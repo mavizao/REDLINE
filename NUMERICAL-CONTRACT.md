@@ -1,0 +1,52 @@
+# REDLINE v1.0 — Numerical Contract & Lossless Verification
+
+> **Policy:** **100% Full Checkpoint Precision (`FP8 E4M3FNUZ` / `BF16`, zero 4-bit re-quantization or lossy KV/attention compression) & Exact `δ = 0` Speculative Verification.** Zero `MXFP4`/`INT4` weight quantization, zero lossy KV eviction or approximate attention, zero `-fast` approximate math flags, `0-ULP` exact `CABECA-PODA` vocabulary pruning, bounded Split-K FP32 tree accumulation (`D-R28-2` / `D-R29-2` below), and zero speculative distribution distortion (`δ = 0` relative to the executing target forward pass).
+
+---
+
+## 1. Verification Guarantees
+
+REDLINE v1.0 enforces four strict numerical invariants across all kernels and runtimes:
+
+| Invariant | Scope | Requirement |
+| :--- | :--- | :--- |
+| **IEEE-754 Edge-Value Parity** | `NaN`, `±Inf`, `-0.0`, ties | Preserves exact PyTorch/IEEE-754 semantics: sticky `NaN` propagation (`0x7FC0` canonical BF16 qNaN and fail-loud sampling abort), empty softmax masks (`l_tot == 0 -> NaN`), and deterministic lowest-index tie-breaking in `argmax` / `topk`. |
+| **BF16 GEMM FP32-Accumulation Bound (`D-R28-2` / `D-R29-2`)** | Custom Split-K / dual GEMMs | **Target primary gate (`D-R28-2`, `native_dentro`):** `max_ulp <= 1` vs `rocBLAS` and `frac(> 0 ULP) <= 0.1%`. **Near-zero destructive-cancellation adjudication (`D-R29-2`):** when a `K >= 2048` Split-K reduction exceeds `1 ULP` vs `rocBLAS` (`native_fora` under strict `D-R28-2`), promotion requires `rocBLAS` itself to exhibit `>= 10 ULP` FP32 cancellation noise (`ref_vs_fp32_max_ulp >= 10`), `frac(> 0 ULP) <= 0.1%`, `frac(> 1 ULP) <= 0.005%`, `cnt(> 4 ULP) <= 1` (`frac <= 0.002%`), and `max_abs <= 1e-3` (`2^-10`), with runtime opt-out (`QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0`) preserved. **Draft-only projections (`draft::mtp.*`):** `max_ulp <= 4` and `frac(> 1 ULP) <= 0.01%` (`D-R29-2`, verified downstream by the exact `δ = 0` target verifier). |
+| **Same-Frame Verdict & Promotion Gate** | Real-weight GPU verification | Every same-frame silicon proof records the strict `D-R28-2` tag (`native_dentro` vs `native_fora` vs `baseline_instavel` when `Original × Original` is non-deterministic); any `native_fora` shape is rejected unless it satisfies every quantitative `D-R29-2` bound above and retains a documented `rocBLAS` opt-out flag. Absence of runtime error is never treated as numerical approval. |
+| **Exact `δ = 0` Speculative Sampling** | `T > 0` (`top_k`, `top_p`, `min_p`, `pp`) | Target marginal distribution is preserved with `δ = 0` distortion relative to non-speculative target execution for both **Leviathan** (MTP3 `B = 1..8`) and **Sun et al. Block Verification** (DFlash2 `B = 1..2`), reusing the bit-identical `W_tot` normalization across acceptance and residual phases. |
+
+---
+
+## 2. Verified Bit-Exact (`0-ULP`) Subsystems
+
+Verified **bit-exact (`0-ULP`)** on AMD Instinct MI300X silicon:
+- **Cold Prefill (`8k / 64k / 128k`):** `6/6` `EXACT` greedy token parity across both Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+- **Flash-Next Decode:** Bit-exact greedy parity (`EXACT(512t)` short code, `EXACT` short prose, `EXACT(256t)` 64k long context).
+- **GDN Deferred Register-Replay & Multi-Step Tree/Lookup Verify:** `0-ULP` bit-exact (`uint32` IEEE-754 identical with `libm.fmaf` and exact FP32 sigmoid division) vs snapshot+rollback and `prefill.so` across `accepted ∈ {1, 2, 3, 4, 8}`.
+- **Exact INT8 `PODA-2` & `CABECA-PODA` Top-K `lm_head`:** `736/736` bit-exact Top-16 IDs (`max_d = 0.00000`) on MI300X across `M ∈ {1, 7, 8, 14, 16}`, `0-ULP` greedy `argmax`, and `0-ULP` exact Top-K (`1 <= top_k <= 64`) at `T > 0` with fused `presence_penalty` (`±|pp|`) and `-Inf` (`0xFF80`) pruned-row fast-skip vs dense BF16.
+- **Single-Pass Dense QSA, 1-Wave Dual Skinny `sk4n3_l16` & Fused MTP3 Prologue:** `0-ULP` bit-exact against 2-pass Split-KV dense, 2-wave `sk4n3_l32`, and unfused `gemma_rmsnorm`.
+
+---
+
+## 3. Exact Distribution-Preserving Speculative Sampling (`δ = 0`)
+
+At `T > 0`, speculative verification runs 100% on GPU inside HIP Graphs without approximating probabilities:
+1. **16-Bit Exact BF16 Histogram in L2:** Maps every finite BF16 logit bit-pattern (`0..65535`) monotonically with zero quantization error; `NaN` or `+Inf` triggers immediate fail-loud abort (`accepted = 0`, `RuntimeError` on host).
+2. **53-Bit `double` Monotonic Prefix-Max Partition & Bit-Identical `W_tot` Reuse:** Guarantees strictly disjoint, contiguous CDF intervals `[p_start, p_end)` across 1,024-thread CTAs with zero 1-ULP gap or race, and reuses the exact IEEE-754 FP64 `W_tot` computed in Phase 1 during Phase 3 residual sampling.
+3. **Deterministic Tie-Breaking:** Ties on `top_k` / `top_p` boundaries resolve strictly by smallest vocabulary index, matching PyTorch CPU reference.
+
+---
+
+## 4. Same-Frame Per-Tensor ULP Attestation (Qwen4 Dual-GEMM & Skinny Projections)
+
+Where Qwen4 fuses `qkv_proj + idx_proj` and `PLE key_proj + value_proj` or replaces small `M <= 32` rocBLAS calls (`draft::mtp.fc_*`) with custom MFMA Split-K skinny kernels, FP32 tree accumulation order differs from `rocBLAS`'s internal tiling. Below is the exact **same-frame MI300X silicon attestation** (`benchmarks/evidence/mi300x/prova_dr28_4_t5b_qwen4.json`) measured on real Qwen4-35B-A3B weights and a real **`125,866`-token** long-context frame (`G = 31,467` compressed groups across all **10/10 QSA layers**; `Original × Original` verified deterministic `0 ULP`):
+
+| Projection / Same-Frame Chain | Shapes Tested | `max_ulp` (vs `rocBLAS`) | `frac > 0 ULP` | `frac > 1 ULP` | Gate Verdict (Section 1 Contract) |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **QSA `qkv_proj`** (dual vs single HIP) | `L = 1, 4, 8, 16, 32` | **`0`** | **`0.000%`** | **`0.0000%`** | **`PASS` (0-ULP bit-exact)** |
+| **QSA `idx_proj` + Radix Top-512 + Split-KV (10/10 QSA layers, 125.8k ctx)** | `pos = 125,866, L = 4`<br>(`40` tokens × `512` = `20,480` groups) | `idx`: **`<= 1`**<br>`gated`: **`0`** | `idx`: **`<= 0.08%`**<br>`gated`: **`0.000%`** | **`0.0000%`** | **`PASS`** — **`0` Top-512 swaps (`100.0000%` overlap)** and **`0-ULP` bit-exact Split-KV output across 10/10 layers** |
+| **`draft::mtp.fc_embedding`** *(draft-only, `δ = 0` target-verified)* | `M = 1, 4, 8, 16, 32` | `0..1` (`M<=16`), `3` (`M=32`) | **`0.000%..0.018%`** | `0%` (`M<=16`), `0.0015%` (`M=32`) | **`PASS`** (within draft `max_ulp <= 4`, `frac > 1 ULP <= 0.01%`; `0` impact on target `δ = 0`) |
+| **`draft::mtp.fc_hidden`** *(draft-only, `δ = 0` target-verified)* | `M = 4, 8, 16, 32` | `0` (`M<=8`), `1` (`M=16`), `2` (`M=32`) | **`0.000%..0.008%`** | `0%` (`M<=16`), `0.0015%` (`M=32`) | **`PASS`** (within draft `max_ulp <= 4`, `frac > 1 ULP <= 0.01%`; `0` impact on target `δ = 0`) |
+| **`PLE value_proj`** (dual vs rocBLAS) | `L = 1, 4, 8, 16, 32` | **`0..1`** | **`0.000%..0.027%`** | **`0.0000%`** | **`PASS`** across 100% of `L` |
+| **`PLE key_proj` (`L = 1, 4`)** | `L = 1, 4` | **`1`** | **`0.012%..0.024%`** | **`0.0000%`** | **`PASS` (`D-R28-2` `native_dentro`)** |
+| **`PLE key_proj` (`L = 8, 16, 32`)** | `L = 8, 16, 32` (`65k..262k` elems) | `5` (`L=8, 16`), `16` (`L=32`)<br>*(`max_abs = 9.77e-4 = 2^-10`)* | **`0.013%..0.024%`** (`<< 0.1%`) | `0.0015%..0.0031%` (`2` elems at `L=8,16`; `4` elems at `L=32`; `cnt_gt_4 = 1`) | **`PASS` under `D-R29-2` (`native_fora` under strict `<=1 ULP` `D-R28-2`)** — across `65,536..262,144` outputs (`K = 2048` dot product), only `2..4` near-zero cancellation elements exceed `1 ULP` (`cnt_2_a_4 = 1..3`, `cnt_gt_4 = 1`, `max_abs = 9.77e-4 <= 1e-3`), where both Split-K (`16..24 ULP` vs FP32) and `rocBLAS` itself (`12..40 ULP` vs FP32: `12` at `L=8,16`, `40` at `L=32`) experience FP32 cancellation noise. Set **`QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0`** to fall back to `F.linear` (`rocBLAS`) bit-for-bit. |

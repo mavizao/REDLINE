@@ -1,0 +1,209 @@
+<!doctype html>
+<!--
+  @file Página do painel de saúde do motor (REDLINE), servida pelo núcleo em `GET /`.
+
+  Responsabilidades:
+  - Declarar a estrutura fixa do painel: topo, faixa de estado, vazão ao vivo (prefill e decode por segundo),
+    última inferência, pesos residentes e cache de prefixo, hardware, grupos avançados, histórico de vazão, contexto,
+    requisições recentes, mistura de tokens, armazenamento e alertas.
+  - Carregar o estilo e os scripts estáticos, sem CDN e sem build, inclusive o modal e o seletor comuns da troca de
+    modelo e de perfil (`ui/common/modal.js`, `modal.css`, `seletor.js` e `seletor.css`).
+
+  @package redline.server.front.painel
+  @llmdoc Textos visíveis em inglês (superfície pública); comentários em pt-BR. O painel servido sempre lê a API
+          real. A prévia com `?exemplo=1` é exclusiva de arquivo local; `?modo=avancado` abre o modo avançado.
+          No serviço, os arquivos vêm de `/static/dashboard/` e o modal comum de `/static/common/` (caminho relativo
+          `../common/`, que vale também no arquivo local).
+-->
+<html lang="en" data-tema="escuro" data-modo="basico">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REDLINE · Engine dashboard</title>
+  <script>
+    if (location.protocol !== 'file:' && !/\/static\/dashboard\//.test(location.pathname)) {
+      document.write('<base href="/static/dashboard/">');
+    }
+    try {
+      document.documentElement.dataset.tema = localStorage.getItem('redline.tema') || 'escuro';
+      document.documentElement.dataset.modo = (/[?&]modo=(basico|avancado)\b/.exec(location.search) || [])[1] || localStorage.getItem('redline.modo') || 'basico';
+    } catch (e) { /* armazenamento local indisponível: ficam os padrões do <html> */ }
+  </script>
+  <link rel="stylesheet" href="style.css?v=1255.0">
+  <link rel="stylesheet" href="../common/modal.css?v=1255.0">
+  <link rel="stylesheet" href="../common/seletor.css?v=1255.0">
+</head>
+<body>
+  <header class="topo">
+    <div class="marca">
+      <div class="marca-logo">R</div>
+      <div>
+        <div class="marca-nome">REDLINE</div>
+        <div class="marca-subtitulo">Engine dashboard</div>
+      </div>
+    </div>
+    <div class="topo-estado">
+      <div class="topo-item topo-item-seletor"><span class="rotulo">Model</span><div class="seletor-redline" id="topo-modelo" data-com-ponto="sim" data-aria-label="Active model (select to switch)"></div></div>
+      <div class="topo-item topo-item-seletor"><span class="rotulo">Profile</span><div class="seletor-redline" id="topo-perfil" data-aria-label="Slots and context profile (select to switch)"></div></div>
+      <div class="topo-item"><span class="rotulo">Weights</span><span class="valor" id="topo-modo-pesos">—</span></div>
+      <div class="topo-item"><span class="rotulo">State</span><span class="valor" id="topo-estado">—</span></div>
+      <div class="topo-item"><span class="rotulo">Decode now</span><span class="valor"><span id="topo-tok" class="num">—</span> <small class="unidade">tok/s</small></span></div>
+      <div class="topo-item"><span class="rotulo">Uptime</span><span class="valor num" id="topo-no-ar">—</span></div>
+    </div>
+    <div class="espaco"></div>
+    <span class="ao-vivo" id="ao-vivo" data-conexao="desconectado"><span class="ponto"></span><span id="ao-vivo-texto">Connecting…</span></span>
+    <div class="alternador" role="group" aria-label="Dashboard mode">
+      <button type="button" data-modo-botao="basico">Basic</button>
+      <button type="button" data-modo-botao="avancado">Advanced</button>
+    </div>
+    <a class="atalho-chat" href="/chat">Open chat</a>
+    <button type="button" class="botao-icone" id="botao-tema" title="Toggle light and dark theme" aria-label="Toggle theme">◐</button>
+  </header>
+
+  <main>
+    <section class="cartao estado-modelo" aria-label="Engine state">
+      <div class="pilulas" id="pilulas">
+        <span class="pilula" data-estado="ocioso">Idle</span>
+        <span class="pilula" data-estado="lendo">Prefill</span>
+        <span class="pilula" data-estado="gerando">Decode</span>
+        <span class="pilula" data-estado="fila">Queue <span id="pilula-fila" class="num"></span></span>
+        <span class="pilula" data-estado="erro">Error</span>
+      </div>
+      <div class="progresso-legenda" id="progresso-legenda">—</div>
+      <div class="progresso" id="progresso" data-ativo="nao" data-indeterminado="nao"><div class="progresso-barra" id="progresso-barra"></div></div>
+      <div class="grade-vagas" id="grade-vagas" aria-label="Engine slots" hidden></div>
+    </section>
+
+    <section class="cartao vivo" aria-labelledby="titulo-vivo">
+      <div class="vivo-cabecalho">
+        <h2 id="titulo-vivo">Live throughput <small id="vivo-subtitulo">per second</small></h2>
+        <div class="vivo-agora" id="vivo-agora"></div>
+        <div class="legenda" id="vivo-legenda"></div>
+      </div>
+      <div class="grafico-vivo-moldura" id="moldura-vivo">
+        <div class="grafico-vivo-grade">
+          <div class="grafico-vivo-celula">
+            <canvas class="grafico-vivo" id="grafico-vivo-prefill" aria-label="Prefill tokens per second of the requests in flight"></canvas>
+          </div>
+          <div class="grafico-vivo-celula">
+            <canvas class="grafico-vivo" id="grafico-vivo-decode" aria-label="Decode tokens per second of the requests in flight"></canvas>
+          </div>
+        </div>
+        <div class="dica-grafico" id="dica-vivo"></div>
+        <div class="vazio-grafico" id="vazio-vivo">No request in flight.</div>
+      </div>
+      <details class="tabela-vazao"><summary>Show data</summary><div class="tabela-moldura">
+        <table><thead><tr><th>Time</th><th>Prefill (tok/s)</th><th>Decode (tok/s)</th></tr></thead><tbody id="dados-vivo"></tbody></table>
+      </div></details>
+    </section>
+
+    <section class="linha-resumo">
+      <div class="cartao">
+        <h3>Last completed request <small id="ultima-hora">waiting for history</small></h3>
+        <p class="aviso-requisicao" id="ultima-tentativa" hidden></p>
+        <div class="resumo-requisicao" id="resumo-requisicao"></div>
+      </div>
+      <article class="cartao residencia"><h3>Resident weights</h3><p id="pesos-residentes" class="num-texto">—</p></article>
+      <article class="cartao residencia" id="cartao-cache">
+        <h3>Prefix cache (KV) <span class="etiqueta" id="cache-etiqueta">—</span></h3>
+        <p id="cache-prefixo" class="num-texto">—</p>
+        <small id="cache-detalhe"></small>
+      </article>
+    </section>
+
+    <section aria-labelledby="titulo-hardware">
+      <h2 class="secao-titulo" id="titulo-hardware"><span>Hardware</span><small id="hardware-ocultos"></small></h2>
+      <div class="grade-cartoes" id="grade-cartoes"></div>
+    </section>
+
+    <section class="so-avancado">
+      <h2 class="secao-titulo"><span>Advanced</span></h2>
+      <div class="grade-grupos" id="grade-grupos"></div>
+    </section>
+
+    <section class="linha-dupla">
+      <div class="cartao">
+        <div class="vazao-cabecalho">
+          <h3>Throughput of finished requests</h3>
+          <div class="legenda">
+            <span><i style="background: var(--serie-2)"></i>prefill tok/s</span>
+            <span><i style="background: var(--serie-1)"></i>decode tok/s</span>
+          </div>
+          <div class="alternador pequeno" id="janelas-vazao" role="group" aria-label="History window">
+            <button type="button" data-janela="15m">15m</button>
+            <button type="button" data-janela="1h">1h</button>
+            <button type="button" data-janela="6h">6h</button>
+            <button type="button" data-janela="24h">24h</button>
+            <button type="button" data-janela="7d">7d</button>
+            <button type="button" data-janela="30d">30d</button>
+          </div>
+        </div>
+        <div class="grafico-grande-moldura">
+          <canvas class="grafico-grande" id="grafico-vazao" aria-label="Prefill and decode rates of finished requests in tokens per second, each on its own scale"></canvas>
+          <div class="dica-grafico" id="dica-vazao"></div>
+          <div class="vazio-grafico" id="vazio-vazao">No history in this window.</div>
+        </div>
+        <details class="tabela-vazao"><summary>Show data</summary><div class="tabela-moldura">
+          <table><thead><tr><th>Bucket start</th><th>Decode (tok/s)</th><th>Prefill (tok/s)</th></tr></thead><tbody id="dados-vazao"></tbody></table>
+        </div></details>
+      </div>
+      <div class="cartao contexto">
+        <h3 style="align-self: stretch">Context in use</h3>
+        <svg class="arco" id="arco-contexto" viewBox="0 0 200 120" aria-hidden="true"></svg>
+        <div class="arco-texto">
+          <div><span class="valor num" id="contexto-pct">—</span><span class="unidade"> %</span></div>
+          <div class="detalhe"><span id="contexto-detalhe" class="num">—</span> tokens</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="cartao">
+      <h3>Recent requests <span class="etiqueta" id="requisicoes-contagem">—</span></h3>
+      <div class="tabela-moldura">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th><th>Status</th><th>Prompt</th><th>Reused</th><th>Output</th>
+              <th title="Prompt tokens computed (reused ones excluded) per second of prefill, measured by the engine">Prefill tok/s</th>
+              <th>Decode tok/s</th><th>TTFT</th><th>MTP</th><th>Duration</th>
+            </tr>
+          </thead>
+          <tbody id="tabela-requisicoes">
+            <tr><td colspan="10" class="tabela-vazia">Waiting for /api/requisicoes…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="linha-tripla">
+      <div class="cartao">
+        <h3>Token mix
+          <span class="alternador pequeno" id="janelas-razao" role="group" aria-label="Token mix window">
+            <button type="button" data-razao="hora">1h</button>
+            <button type="button" data-razao="dia">24h</button>
+            <button type="button" data-razao="carga">Since load</button>
+          </span>
+        </h3>
+        <div class="barra-dividida" id="razao-barra"></div>
+        <div class="razao-legenda" id="razao-legenda"></div>
+      </div>
+      <div class="cartao">
+        <h3>History storage</h3>
+        <ul class="linhas" id="armazenamento"></ul>
+      </div>
+      <div class="cartao">
+        <h3>Recent alerts <span class="etiqueta" id="alertas-contagem">0</span></h3>
+        <ul class="alertas" id="alertas"><li class="vazio">No alerts.</li></ul>
+      </div>
+    </section>
+
+    <div class="rodape">Live over SSE every 1 s at <span class="num">/api/metricas</span> · <span id="rodape-fonte">local server</span></div>
+  </main>
+
+  <script src="sample_data.js?v=1255.0"></script>
+  <script src="charts.js?v=1255.0"></script>
+  <script src="../common/modal.js?v=1255.0"></script>
+  <script src="../common/seletor.js?v=1255.0"></script>
+  <script src="dashboard.js?v=1255.0"></script>
+</body>
+</html>

@@ -1,0 +1,322 @@
+"""Standalone UNIX-socket NDJSON worker daemon for REDLINE on AMD Instinct MI300X (gfx942).
+
+Responsibilities:
+- Auto-detect the model architecture from `<model_dir>/config.json`:
+  - `Qwen4-35B-A3B` (`model_type == "qwen4_moe"` or `hidden_size == 2048`): initializes `MotorQwen4MI300`
+    (PLE in HBM3, up to 1M context, MTP3 T=4 + native Lookup T=8 / Tree M=16).
+  - `Qwen3.8-Flash-Next` (default): initializes `MotorStandaloneMI300` (HIP Graph Occ=4, PLE pinned RAM,
+    continuous batching B=1..8, up to 262k context, DFlash2 T=8 + MTP3 T=4).
+- Bind and serve the UNIX domain socket (`/run/redline/worker-mi300.sock`, or `--socket` / `REDLINE_SOCKET_PATH`)
+  speaking the exact NDJSON streaming protocol consumed by `redline.server.backend.mi300_worker`.
+- Clean shutdown on `SIGINT`/`SIGTERM`, unlinking the socket and releasing engine resources.
+- Provide `--prova-fumaca` / `--smoke-test` for standalone GPU verification.
+
+@package redline.engine
+@llmdoc Daemon IPC residente da MI300X suportando `Qwen3.8-Flash-Next` e `Qwen4-35B-A3B` diretamente
+        a partir do pacote `redline.engine` (100% lossless FP8/BF16, sem ATOM/aiter/vLLM).
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import traceback
+from pathlib import Path
+from typing import Any
+
+from redline.engine.flash_next_engine import (
+    CONTEXTO_MAXIMO_ABI,
+    PASTA_CORE_PADRAO,
+    PASTA_MODELO_PADRAO,
+    MotorStandaloneMI300,
+)
+from redline.engine.qwen4_engine import (
+    CONTEXTO_MAXIMO_QWEN4,
+    MotorQwen4MI300,
+)
+
+SOCKET_PADRAO = Path(os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock"))
+
+
+def _detectar_modelo_qwen4(pasta_modelo: Path) -> bool:
+    """Detecta em `<pasta_modelo>/config.json` se o checkpoint pertence à arquitetura `Qwen4` (`qwen4_moe`).
+
+    @param pasta_modelo Diretório do checkpoint FP8.
+    @return True se `model_type == "qwen4_moe"` ou `text_config.hidden_size == 2048`; False caso contrário.
+    @llmdoc Mantém compatibilidade total com `Qwen3.8-Flash-Next` (`hidden_size == 2560`) sem exigir flag extra.
+    """
+    arq_cfg = Path(pasta_modelo) / "config.json"
+    if not arq_cfg.is_file():
+        return False
+    try:
+        cfg = json.loads(arq_cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    text_cfg = cfg.get("text_config") or cfg
+    if str(cfg.get("model_type") or "") == "qwen4_moe" or str(text_cfg.get("model_type") or "") == "qwen4_moe":
+        return True
+    return text_cfg.get("hidden_size") == 2048
+
+
+def _log(msg: str) -> None:
+    """Imprime linha de log com flush imediato para journald/systemd.
+
+    @param msg Mensagem de log.
+    @return None
+    @llmdoc Garante visibilidade em tempo real no log do serviço systemd.
+    """
+    print(msg, flush=True)
+
+
+def _invocar_geracao_motor(
+    motor: Any,
+    requisicao: dict[str, Any],
+    midias: list[dict[str, Any]] | None,
+) -> Any:
+    """Despacha geração de streaming para o motor, repassando `midias` quando suportado pela assinatura.
+
+    @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300` ou adaptador compatível.
+    @param requisicao Dicionário completo da requisição NDJSON.
+    @param midias Lista de mídias extraída de `requisicao.get("midias") or None`.
+    @return Iterador de eventos de streaming emitido pelo motor.
+    @throws AttributeError Se `motor` não expuser `gerar_streaming_requisicao` nem `gerar`.
+    @llmdoc Em texto puro (`midias is None`), invoca `fn(requisicao)` diretamente sem overhead.
+    """
+    fn = getattr(motor, "gerar_streaming_requisicao", None) or getattr(motor, "gerar", None)
+    if fn is None:
+        raise AttributeError(f"Motor {type(motor).__name__} não implementa 'gerar_streaming_requisicao' nem 'gerar'")
+    if midias is not None:
+        try:
+            sig = inspect.signature(fn)
+            aceita_midias = "midias" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            aceita_midias = False
+        if aceita_midias:
+            return fn(requisicao, midias=midias)
+    return fn(requisicao)
+
+
+def _atender_conexao(conn: socket.socket, motor: Any) -> None:
+    """Processa uma conexão NDJSON do servidor HTTP 8080 e envia eventos de streaming em tempo real.
+
+    @param conn Socket Unix aceito pelo servidor.
+    @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
+    @return None
+    @llmdoc Qualquer exceção interna é convertida em evento `{"tipo": "erro", "mensagem": ...}` antes de fechar.
+    """
+    try:
+        with conn:
+            conn.settimeout(300.0)
+            leitor = conn.makefile("rb")
+            escritor = conn.makefile("wb")
+            try:
+                linha_bruta = leitor.readline()
+                if not linha_bruta:
+                    return
+                requisicao = json.loads(linha_bruta.decode("utf-8"))
+                if not isinstance(requisicao, dict):
+                    raise ValueError("requisição IPC deve ser um objeto JSON")
+
+                if requisicao.get("acao") == "estado":
+                    resp = {"tipo": "estado", "ok": True, "cache_radix": motor._metricas_cache_radix()}
+                    escritor.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                    return
+
+                midias = requisicao.get("midias") or None
+                if midias is not None and not isinstance(midias, list):
+                    raise ValueError("campo 'midias' deve ser uma lista de objetos de mídia")
+
+                for evento in _invocar_geracao_motor(motor, requisicao, midias):
+                    carga = (json.dumps(evento, ensure_ascii=False) + "\n").encode("utf-8")
+                    escritor.write(carga)
+                    escritor.flush()
+            except BrokenPipeError:
+                _log("[worker] Cliente encerrou conexão durante streaming (BrokenPipe)")
+            except Exception as exc:
+                _log(f"[worker] Erro ao processar requisição: {exc}\n{traceback.format_exc()}")
+                try:
+                    err = {"tipo": "erro", "mensagem": f"{type(exc).__name__}: {exc}"}
+                    escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                except OSError:
+                    pass
+            finally:
+                try:
+                    leitor.close()
+                except OSError:
+                    pass
+                try:
+                    escritor.close()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def executar_prova_fumaca(motor: Any) -> int:
+    """Executa bateria rápida de coerência textual e medição de tok/s direto na GPU MI300X.
+
+    @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
+    @return Código de saída (`0` em sucesso).
+    @llmdoc Valida geração greedy em prompt factual curto e em prompt de conversa via chat template.
+    """
+    prompts_crus = [
+        ("factual", "The capital of France is"),
+        ("matematica", "2 + 2 ="),
+    ]
+    for nome, texto in prompts_crus:
+        ids = list(motor.tokenizador.encode(texto, add_special_tokens=False))
+        res = motor.gerar_ids_brutos(ids, max_tokens=32, temperatura=0.0)
+        _log(
+            f"[prova:{nome}] in={res['tokens_entrada']} out={res['tokens_saida']} "
+            f"ttft={res['ttft_ms']:.1f}ms prefill={res['prefill_tok_s']:.1f} tok/s "
+            f"decode={res['decode_tok_s']:.2f} tok/s mtp={res['mtp_tokens_por_passo']:.2f} tok/passo "
+            f"latch_armado={res['latch'].get('armado')} | saida={res['texto']!r}"
+        )
+
+    ids_chat = motor.formatar_prompt_ids(
+        [{"papel": "usuario", "conteudo": "Answer in one short sentence: what is the capital of Brazil?"}],
+        variaveis_template={"enable_thinking": False},
+    )
+    res_chat = motor.gerar_ids_brutos(ids_chat, max_tokens=64, temperatura=0.0)
+    _log(
+        f"[prova:chat] in={res_chat['tokens_entrada']} out={res_chat['tokens_saida']} "
+        f"ttft={res_chat['ttft_ms']:.1f}ms prefill={res_chat['prefill_tok_s']:.1f} tok/s "
+        f"decode={res_chat['decode_tok_s']:.2f} tok/s mtp={res_chat['mtp_tokens_por_passo']:.2f} tok/passo "
+        f"latch_armado={res_chat['latch'].get('armado')} | saida={res_chat['texto']!r}"
+    )
+    return 0
+
+
+def executar_daemon(motor: Any, caminho_socket: Path) -> int:
+    """Abre o socket Unix e serve requisições NDJSON continuamente até `SIGINT`/`SIGTERM`.
+
+    @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
+    @param caminho_socket Caminho absoluto do arquivo de socket Unix.
+    @return Código de saída (`0` em encerramento limpo).
+    @llmdoc Cria o diretório pai, remove socket stale e aplica `chmod 660`.
+    """
+    caminho_socket.parent.mkdir(parents=True, exist_ok=True)
+    if caminho_socket.exists():
+        caminho_socket.unlink()
+
+    servidor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    servidor.bind(str(caminho_socket))
+    os.chmod(caminho_socket, 0o660)
+    servidor.listen(32)
+    servidor.settimeout(0.25)
+
+    parar = threading.Event()
+
+    def _sinal(signum: int, _frame: Any) -> None:
+        _log(f"[worker] Sinal {signum} recebido; encerrando daemon...")
+        parar.set()
+
+    signal.signal(signal.SIGTERM, _sinal)
+    signal.signal(signal.SIGINT, _sinal)
+
+    _log(f"[worker] REDLINE MI300X daemon escutando em unix://{caminho_socket}")
+    try:
+        while not parar.is_set():
+            try:
+                conn, _ = servidor.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if parar.is_set():
+                    break
+                raise
+            t_req = threading.Thread(target=_atender_conexao, args=(conn, motor), daemon=True)
+            t_req.start()
+    finally:
+        try:
+            servidor.close()
+        except OSError:
+            pass
+        try:
+            if caminho_socket.exists():
+                caminho_socket.unlink()
+        except OSError:
+            pass
+        motor.fechar()
+        _log("[worker] REDLINE MI300X daemon encerrado.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada CLI do worker REDLINE MI300X (`python -m redline.engine.worker_daemon`).
+
+    @param argv Argumentos opcionais de linha de comando.
+    @return Código de saída do processo.
+    @llmdoc Suporta `--modelo`, `--core`, `--contexto-max`, `--vagas`, `--socket` e `--prova-fumaca`/`--smoke-test`.
+    """
+    parser = argparse.ArgumentParser(description="REDLINE standalone MI300X worker daemon (Flash-Next / Qwen4)")
+    parser.add_argument("--modelo", "--model", dest="modelo", type=Path, default=PASTA_MODELO_PADRAO, help="FP8 checkpoint directory")
+    parser.add_argument("--core", "--build-dir", dest="core", type=Path, default=PASTA_CORE_PADRAO, help="Compiled gfx942 .so library directory")
+    parser.add_argument(
+        "--contexto-max",
+        "--max-context",
+        dest="contexto_max",
+        type=int,
+        default=None,
+        help="Max context per slot in tokens (multiple of 16; default 262144 Flash-Next / up to 1048576 Qwen4)",
+    )
+    parser.add_argument(
+        "--vagas",
+        "--slots",
+        dest="vagas",
+        type=int,
+        default=8,
+        help="Concurrent slots in paged HBM3 pool (1..8 Flash-Next, 1..16 Qwen4; default 8)",
+    )
+    parser.add_argument("--socket", type=Path, default=SOCKET_PADRAO, help="UNIX IPC socket path")
+    parser.add_argument("--prova-fumaca", "--smoke-test", dest="prova_fumaca", action="store_true", help="Run GPU smoke test and exit")
+    args = parser.parse_args(argv)
+
+    os.environ.setdefault("MK_ALVO_GPU", "gfx942")
+    eh_qwen4 = _detectar_modelo_qwen4(args.modelo)
+    max_vagas = 16 if eh_qwen4 else 8
+    if args.vagas < 1 or args.vagas > max_vagas:
+        parser.error(f"--vagas deve estar em [1, {max_vagas}] (recebido {args.vagas})")
+    if eh_qwen4:
+        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_MAXIMO_QWEN4
+        _log(f"[worker] REDLINE arquitetura: Qwen4-35B-A3B (contexto_max={ctx_max:,}, vagas={args.vagas})")
+        motor: Any = MotorQwen4MI300(
+            pasta_modelo=args.modelo,
+            pasta_core=args.core,
+            contexto_max=ctx_max,
+            vagas=args.vagas,
+            log=_log,
+        )
+    else:
+        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_MAXIMO_ABI
+        _log(f"[worker] REDLINE arquitetura: Qwen3.8-Flash-Next (contexto_max={ctx_max:,}, vagas={args.vagas})")
+        motor = MotorStandaloneMI300(
+            pasta_modelo=args.modelo,
+            pasta_core=args.core,
+            contexto_max=ctx_max,
+            vagas=args.vagas,
+            log=_log,
+        )
+    if args.prova_fumaca:
+        try:
+            return executar_prova_fumaca(motor)
+        finally:
+            motor.fechar()
+    return executar_daemon(motor, args.socket)
+
+
+if __name__ == "__main__":
+    rc = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(rc)

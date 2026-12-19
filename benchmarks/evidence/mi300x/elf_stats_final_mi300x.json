@@ -1,0 +1,67 @@
+{
+  "prefill.so": {
+    "binary": "prefill.so",
+    "size_kb": 631.3,
+    "kernels": 81,
+    "max_vgpr": 338,
+    "max_agpr": 82,
+    "max_sgpr": 95,
+    "max_lds_bytes": 16640,
+    "vgpr_spill": 0,
+    "sgpr_spill": 0,
+    "private_seg_max": 0,
+    "ds_bpermute": 4
+  },
+  "flash_decode.so": {
+    "binary": "flash_decode.so",
+    "size_kb": 1294.7,
+    "kernels": 146,
+    "max_vgpr": 126,
+    "max_agpr": 0,
+    "max_sgpr": 100,
+    "max_lds_bytes": 65536,
+    "vgpr_spill": 0,
+    "sgpr_spill": 0,
+    "private_seg_max": 0,
+    "ds_bpermute": 0
+  },
+  "qwen4_decode.so": {
+    "binary": "qwen4_decode.so",
+    "size_kb": 1537.8,
+    "kernels": 171,
+    "max_vgpr": 128,
+    "max_agpr": 0,
+    "max_sgpr": 106,
+    "max_lds_bytes": 65536,
+    "vgpr_spill": 0,
+    "sgpr_spill": 0,
+    "private_seg_max": 0,
+    "ds_bpermute": 0
+  },
+  "dflash2_draft.so": {
+    "binary": "dflash2_draft.so",
+    "size_kb": 390.7,
+    "kernels": 45,
+    "max_vgpr": 124,
+    "max_agpr": 0,
+    "max_sgpr": 105,
+    "max_lds_bytes": 65536,
+    "vgpr_spill": 0,
+    "sgpr_spill": 0,
+    "private_seg_max": 0,
+    "ds_bpermute": 0
+  },
+  "speculative_tree.so": {
+    "binary": "speculative_tree.so",
+    "size_kb": 177.6,
+    "kernels": 5,
+    "max_vgpr": 338,
+    "max_agpr": 82,
+    "max_sgpr": 68,
+    "max_lds_bytes": 2860,
+    "vgpr_spill": 0,
+    "sgpr_spill": 0,
+    "private_seg_max": 0,
+    "ds_bpermute": 2
+  }
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=REDLINE MI300X Minimum GFX Clock Floor (2100 MHz)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -x /opt/rocm/bin/amd-smi ]; then /opt/rocm/bin/amd-smi set -g 0 -L sclk min 2100; elif [ -x /opt/rocm/core-10.2/bin/amd-smi ]; then /opt/rocm/core-10.2/bin/amd-smi set -g 0 -L sclk min 2100; fi'
+
+[Install]
+WantedBy=multi-user.target

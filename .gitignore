@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build artifacts & compiled HIP binaries
+*.so
+*.o
+*.a
+*.hsaco
+*.co
+*.fatbin
+build/
+dist/
+
+# Logs, traces & temporary benchmark outputs
+*.log
+*.tmp
+*.db
+.DS_Store

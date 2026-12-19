@@ -1,0 +1,72 @@
+name: Bug report
+description: Something broke, produced wrong output or ran slower than documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Security issues must not be filed here: use **Security → Report a vulnerability** instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: What you expected and what you got instead.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      description: Model and architecture, e.g. `AMD Instinct MI300X (gfx942)`. Include `rocm-smi --showproductname` if possible.
+    validations:
+      required: true
+  - type: input
+    id: rocm
+    attributes:
+      label: ROCm version
+      description: Output of `cat /opt/rocm/.info/version` or `hipcc --version`.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Model and checkpoint used, e.g. `Qwen4-35B-A3B FP8`, plus the draft (DFlash2, MTP3) if any.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: REDLINE commit
+      description: Output of `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Launch command and request
+      description: The exact `python -m redline serve ...` command and the request that triggers the problem (slots, context length, temperature, top_k, presence_penalty).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Server and worker output around the failure. Remove anything private before pasting.
+      render: text
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: OS, kernel, host RAM and Python version.
