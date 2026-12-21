@@ -1,0 +1,9 @@
+{
+  "modelo": "Qwen3.8-Flash-Next",
+  "endpoint": "unix:///run/redline/worker-mi300.sock",
+  "caminho_modelo": "/srv/redline/models/qwen3.8-flash-next-fp8",
+  "caminho_tokenizador": "/srv/redline/models/qwen3.8-flash-next-fp8/tokenizer.json",
+  "contexto_maximo": 262144,
+  "vagas": 8,
+  "prazo_s": 300.0
+}

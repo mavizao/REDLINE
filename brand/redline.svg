@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 300" width="1140" height="300" role="img" aria-labelledby="titulo">
+  <title id="titulo">REDLINE</title>
+  <rect width="1140" height="300" rx="24" fill="#0b0d12"/>
+  <g transform="translate(104 66) skewX(-14)" fill="#ff3345">
+    <path d="M0 0H125Q170 0 170 44V61Q170 98 130 105L185 168H124L46 76H115Q125 76 125 66V51Q125 41 115 41H0Z"/>
+    <path d="M0 76H30L46 95V168H0Z"/>
+  </g>
+  <g transform="translate(332 99) skewX(-10)" fill="#f6f7fb" fill-rule="evenodd">
+    <path d="M0 102V0H76Q102 0 102 25V41Q102 62 80 65L110 102H76L47 66H28V102ZM28 23V44H68Q74 44 74 38V29Q74 23 68 23Z"/>
+    <path d="M122 0H215V23H150V40H208V61H150V79H215V102H122Z"/>
+    <path d="M233 0H300Q340 0 340 38V64Q340 102 300 102H233ZM261 24V78H296Q312 78 312 62V40Q312 24 296 24Z"/>
+    <path d="M359 0H387V78H447V102H359Z M464 0H492V102H464Z M513 102V0H541L596 61V0H623V102H596L540 41V102Z"/>
+    <path d="M644 0H737V23H672V79H737V102H644Z"/>
+    <path fill="#ff3345" d="M685 40H752L743 61H685Z"/>
+  </g>
+</svg>

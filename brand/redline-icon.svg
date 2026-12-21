@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="titulo">
+  <title id="titulo">REDLINE</title>
+  <g transform="translate(68 44) skewX(-14)" fill="#ff3345">
+    <path d="M0 0H125Q170 0 170 44V61Q170 98 130 105L185 168H124L46 76H115Q125 76 125 66V51Q125 41 115 41H0Z"/>
+    <path d="M0 76H30L46 95V168H0Z"/>
+  </g>
+</svg>

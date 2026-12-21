@@ -1,0 +1,20 @@
+# REDLINE Python runtime dependencies (AMD Instinct MI300X / ROCm 10.2, Python 3.11+)
+#
+# Install PyTorch for ROCm 10.2 first (matching your host ROCm installation), e.g.:
+#   pip install --pre --index-url https://download.pytorch.org/whl/nightly/rocm10.2 torch
+#
+# Then install these runtime dependencies:
+#   pip install -r requirements.txt
+
+numpy>=1.26
+safetensors>=0.4.5
+tokenizers>=0.20
+transformers>=4.48
+packaging>=24.2
+jinja2>=3.1.6
+tiktoken>=0.7
+Pillow>=10.0
+pypdf>=4.0
+pypdfium2>=4.30
+huggingface_hub>=0.25
+pytest>=8.0

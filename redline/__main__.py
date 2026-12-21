@@ -1,0 +1,352 @@
+"""Unified REDLINE CLI (`python -m redline serve | build | audit`).
+
+Provides a single-command zero-to-serving launcher (`python -m redline serve`) that boots the
+native MI300X worker daemon and the OpenAI/Anthropic HTTP API server together, waits for the
+UNIX socket to become ready, and forwards SIGINT/SIGTERM cleanly to both processes.
+
+@package redline.__main__
+@llmdoc Ponto de entrada unificado de linha de comando do REDLINE (`serve`, `build`, `audit`),
+        mantendo total compatibilidade com os submódulos `redline.engine.worker_daemon` e `redline.server`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def detect_model_family(model_dir: Path) -> tuple[str, int]:
+    """Detect model ID and default max context from `<model_dir>/config.json`.
+
+    @param model_dir Directory containing the FP8 checkpoint and `config.json`.
+    @return Tuple `(model_id, default_max_context)`.
+    @llmdoc Identifica `Qwen4-35B-A3B` (`qwen4_moe` ou `hidden_size == 2048`) vs `Qwen3.8-Flash-Next`.
+    """
+    cfg_path = Path(model_dir) / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            text_cfg = cfg.get("text_config") or cfg
+            if str(cfg.get("model_type") or "") == "qwen4_moe" or str(text_cfg.get("model_type") or "") == "qwen4_moe":
+                return "Qwen4-35B-A3B", 262144
+            if text_cfg.get("hidden_size") == 2048:
+                return "Qwen4-35B-A3B", 262144
+        except (OSError, ValueError):
+            pass
+    return "Qwen3.8-Flash-Next", 262144
+
+
+def build_serve_config(
+    *,
+    model_id: str,
+    model_dir: Path,
+    socket_path: Path,
+    max_context: int,
+    slots: int,
+    timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    """Build the runtime JSON config consumed by `redline.server --engine mi300`.
+
+    @param model_id Canonical model identifier (`Qwen3.8-Flash-Next` or `Qwen4-35B-A3B`).
+    @param model_dir Path to the FP8 model checkpoint directory.
+    @param socket_path Path to the UNIX domain socket exposed by `worker_daemon`.
+    @param max_context Maximum context length per slot (tokens).
+    @param slots Number of concurrent continuous-batching slots.
+    @param timeout_s Per-request IPC timeout in seconds.
+    @return Dictionary ready to serialize to JSON.
+    @llmdoc Contrato de configuração entre `redline serve`, `worker_daemon` e `redline.server`.
+    """
+    return {
+        "modelo": model_id,
+        "endpoint": f"unix://{socket_path}",
+        "caminho_modelo": str(model_dir),
+        "caminho_tokenizador": str(model_dir / "tokenizer.json"),
+        "contexto_maximo": int(max_context),
+        "vagas": int(slots),
+        "prazo_s": float(timeout_s),
+    }
+
+
+def build_worker_env(
+    base_env: dict[str, str],
+    *,
+    core_dir: Path,
+    dflash2_path: Path | None,
+    disable_dflash2: bool,
+    model_id: str | None = None,
+) -> dict[str, str]:
+    """Assemble production-tuned lossless environment variables for the worker process.
+
+    @param base_env Starting environment mapping (typically `os.environ`).
+    @param core_dir Directory containing compiled gfx942 `.so` libraries.
+    @param dflash2_path Optional path to DFlash2 draft checkpoint.
+    @param disable_dflash2 When True, forces `FLASH_DFLASH2=0` and `MK_QWEN4_DFLASH2=0`.
+    @param model_id Optional canonical model ID (`Qwen4-35B-A3B` or `Qwen3.8-Flash-Next`) to route `dflash2_path`.
+    @return New environment dictionary without mutating `base_env`.
+    @llmdoc Configura HIP Graph Occ=4, filas HSA/GPU e histerese adaptativa DFlash2 lossless δ=0 nos dois modelos.
+    """
+    env = dict(base_env)
+    env.setdefault("MK_ALVO_GPU", "gfx942")
+    env.setdefault("HSA_ENABLE_SDMA", "0")
+    env.setdefault("GPU_MAX_HW_QUEUES", "8")
+    env.setdefault("HIP_VISIBLE_DEVICES", "0")
+    env.setdefault("ROCR_VISIBLE_DEVICES", "0")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env["REDLINE_BUILD_DIR"] = str(core_dir)
+
+    existing_pp = env.get("PYTHONPATH", "")
+    root_str = str(REPO_ROOT)
+    if root_str not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+
+    if disable_dflash2:
+        env["FLASH_DFLASH2"] = "0"
+        env["MK_QWEN4_DFLASH2"] = "0"
+    else:
+        if dflash2_path is not None:
+            if model_id == "Qwen4-35B-A3B":
+                env["MK_QWEN4_DFLASH2"] = "1"
+                env["MK_QWEN4_DFLASH2_PATH"] = str(dflash2_path)
+                env.setdefault("FLASH_DFLASH2", "auto")
+            elif model_id == "Qwen3.8-Flash-Next":
+                env["FLASH_DFLASH2"] = "1"
+                env["FLASH_DFLASH2_PATH"] = str(dflash2_path)
+                env.setdefault("MK_QWEN4_DFLASH2", "auto")
+            else:
+                env["FLASH_DFLASH2"] = "1"
+                env["FLASH_DFLASH2_PATH"] = str(dflash2_path)
+                env["MK_QWEN4_DFLASH2"] = "1"
+                env["MK_QWEN4_DFLASH2_PATH"] = str(dflash2_path)
+        else:
+            env.setdefault("FLASH_DFLASH2", "auto")
+            env.setdefault("MK_QWEN4_DFLASH2", "auto")
+        env.setdefault("FLASH_DFLASH2_MAX_B", "2")
+        env.setdefault("FLASH_DFLASH2_AL_MIN", "2.7")
+        env.setdefault("FLASH_DFLASH2_SONDA_1PASSO", "1")
+        env.setdefault("MK_QWEN4_DFLASH2_MAX_B", "2")
+        env.setdefault("MK_QWEN4_DFLASH2_AL_MIN", "2.8")
+        env.setdefault("MK_QWEN4_DFLASH2_SONDA_1PASSO", "1")
+        env.setdefault("DFLASH2_RAZAO_MTP3", "1.15")
+        env.setdefault("DFLASH2_AL_PISO_RELATIVO", "2.25")
+        env.setdefault("DFLASH2_HISTERESE_PASSOS_MIN", "8")
+        env.setdefault("DFLASH2_REHABILITAR_COOLDOWN_BASE", "24")
+        env.setdefault("DFLASH2_REHABILITAR_SONDA_PASSOS", "6")
+        env.setdefault("DFLASH2_MIN_NOVOS_REATIVAR", "64")
+    return env
+
+
+def _wait_unix_socket(socket_path: Path, worker_proc: subprocess.Popen[Any], timeout_s: float) -> bool:
+    """Wait until `socket_path` accepts connections or `worker_proc` exits prematurely.
+
+    @param socket_path UNIX domain socket path.
+    @param worker_proc Active worker subprocess handle.
+    @param timeout_s Maximum seconds to wait.
+    @return True when socket is ready, False on timeout or worker crash.
+    @llmdoc Evita race de startup entre o worker GPU (~37-72 s de boot) e o servidor HTTP.
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if worker_proc.poll() is not None:
+            return False
+        if socket_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(1.0)
+                    s.connect(str(socket_path))
+                return True
+            except OSError:
+                pass
+        time.sleep(0.5)
+    return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the top-level REDLINE argument parser (`serve`, `build`, `audit`).
+
+    @return Configured `argparse.ArgumentParser`.
+    @llmdoc Expõe subcomandos padronizados em inglês para operação humana e por agentes autônomos.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m redline",
+        description="REDLINE — Native Lossless Inference Engine for AMD Instinct MI300X (gfx942)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Launch MI300X worker daemon and OpenAI/Anthropic HTTP API server together")
+    p_serve.add_argument("--model", "--modelo", dest="model", type=Path, required=True, help="Path to FP8 model checkpoint directory")
+    p_serve.add_argument("--core", "--build-dir", dest="core", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Directory containing compiled gfx942 .so libraries")
+    p_serve.add_argument("--slots", "--vagas", dest="slots", type=int, default=8, help="Concurrent continuous-batching slots (default: 8)")
+    p_serve.add_argument("--max-context", "--contexto-max", dest="max_context", type=int, default=None, help="Max context tokens per slot (default: 262144)")
+    p_serve.add_argument("--host", "--endereco", dest="host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
+    p_serve.add_argument("--port", "--porta", dest="port", type=int, default=8080, help="HTTP listen port (default: 8080)")
+    p_serve.add_argument("--socket", type=Path, default=None, help="Custom UNIX IPC socket path")
+    p_serve.add_argument("--dflash2-path", type=Path, default=None, help="Path to DFlash2 draft checkpoint (forces DFlash2=1 on the active model)")
+    p_serve.add_argument("--no-dflash2", action="store_true", help="Disable DFlash2 speculative decoding even if env is set")
+    p_serve.add_argument("--boot-timeout", type=float, default=240.0, help="Worker boot timeout in seconds (default: 240)")
+    p_serve.add_argument("--allow-external", "--permitir-externo", dest="allow_external", action="store_true", help="Allow binding outside loopback")
+    p_serve.add_argument("--allowed-hosts", "--hosts-permitidos", dest="allowed_hosts", default=None, help="CSV of allowed Host headers")
+    p_serve.add_argument("--allowed-origins", "--origens-permitidas", dest="allowed_origins", default=None, help="CSV of allowed Origin headers")
+    p_serve.add_argument("--token-file", "--token-arquivo", dest="token_file", default=None, help="File containing API bearer token")
+    p_serve.add_argument("--allow-no-token", "--permitir-sem-token", dest="allow_no_token", action="store_true", help="Allow external bind without API token (firewall-protected hosts)")
+
+    p_build = sub.add_parser("build", help="Compile all 5 native gfx942 HIP libraries and run the ELF/ISA gate")
+    p_build.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Output directory for compiled .so files")
+
+    p_audit = sub.add_parser("audit", help="Run the CDNA3 ELF/ISA contract gate on compiled .so libraries")
+    p_audit.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Directory containing compiled .so files")
+    p_audit.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON audit report")
+
+    return parser
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    model_dir = args.model.resolve()
+    core_dir = args.core.resolve()
+    if not model_dir.is_dir():
+        print(f"[REDLINE][ERROR] Model directory not found: {model_dir}", file=sys.stderr)
+        return 2
+    model_id, default_ctx = detect_model_family(model_dir)
+    decode_so = "qwen4_decode.so" if model_id == "Qwen4-35B-A3B" else "flash_decode.so"
+    missing_sos = [lib for lib in ("prefill.so", decode_so) if not (core_dir / lib).is_file()]
+    if missing_sos:
+        print(
+            f"[REDLINE][ERROR] Compiled gfx942 libraries missing in {core_dir}: {', '.join(missing_sos)}. "
+            f"Run: python -m redline build --build-dir {core_dir}",
+            file=sys.stderr,
+        )
+        return 2
+
+    max_context = int(args.max_context) if args.max_context is not None else default_ctx
+
+    run_dir = Path(tempfile.mkdtemp(prefix="redline-serve-"))
+    socket_path = args.socket.resolve() if args.socket else (run_dir / "worker-mi300.sock")
+    config_path = run_dir / "config.json"
+    cfg = build_serve_config(
+        model_id=model_id,
+        model_dir=model_dir,
+        socket_path=socket_path,
+        max_context=max_context,
+        slots=args.slots,
+    )
+    config_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    env = build_worker_env(
+        os.environ,
+        core_dir=core_dir,
+        dflash2_path=args.dflash2_path.resolve() if args.dflash2_path else None,
+        disable_dflash2=bool(args.no_dflash2),
+        model_id=model_id,
+    )
+
+    worker_cmd = [
+        sys.executable, "-u", "-m", "redline.engine.worker_daemon",
+        "--model", str(model_dir),
+        "--core", str(core_dir),
+        "--max-context", str(max_context),
+        "--slots", str(args.slots),
+        "--socket", str(socket_path),
+    ]
+    server_cmd = [
+        sys.executable, "-m", "redline.server",
+        "--engine", "mi300",
+        "--config", str(config_path),
+        "--host", str(args.host),
+        "--port", str(args.port),
+    ]
+    if args.allow_external:
+        server_cmd.append("--allow-external")
+    if args.allowed_hosts:
+        server_cmd.extend(["--allowed-hosts", str(args.allowed_hosts)])
+    if args.allowed_origins:
+        server_cmd.extend(["--allowed-origins", str(args.allowed_origins)])
+    if args.token_file:
+        server_cmd.extend(["--token-file", str(args.token_file)])
+    if args.allow_no_token:
+        server_cmd.append("--allow-no-token")
+
+    print(f"[REDLINE] Starting worker for {model_id} ({args.slots}x{max_context}) on unix://{socket_path}...", flush=True)
+    worker_proc = subprocess.Popen(worker_cmd, env=env)
+    server_proc: subprocess.Popen[Any] | None = None
+    stopping = False
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        print(f"[REDLINE] Signal {signum} received; shutting down HTTP server and worker...", flush=True)
+        for proc in (server_proc, worker_proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    try:
+        if not _wait_unix_socket(socket_path, worker_proc, float(args.boot_timeout)):
+            print("[REDLINE][ERROR] Worker failed to open UNIX socket before timeout.", file=sys.stderr)
+            return 1
+
+        print(f"[REDLINE] Worker ready. Starting HTTP API on http://{args.host}:{args.port} ...", flush=True)
+        server_proc = subprocess.Popen(server_cmd, env=env)
+        while True:
+            w_rc = worker_proc.poll()
+            s_rc = server_proc.poll()
+            if w_rc is not None or s_rc is not None:
+                return 0 if stopping else (s_rc if s_rc is not None and s_rc != 0 else (w_rc or 0))
+            time.sleep(0.5)
+    finally:
+        for proc in (server_proc, worker_proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        try:
+            if config_path.exists():
+                config_path.unlink()
+            if socket_path.exists() and socket_path.parent == run_dir:
+                socket_path.unlink()
+            run_dir.rmdir()
+        except OSError:
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for `python -m redline` and the `redline` console script.
+
+    @param argv Optional argument list (defaults to `sys.argv[1:]`).
+    @return Exit code (`0` on success).
+    @llmdoc Despacha `serve`, `build` e `audit` sem acoplamento a caminhos locais legados.
+    """
+    args = build_parser().parse_args(argv)
+    if args.command == "build":
+        env = dict(os.environ)
+        env["REDLINE_BUILD_DIR"] = str(args.build_dir.resolve())
+        env["PYTHON_BIN"] = sys.executable
+        return subprocess.call(["bash", str(REPO_ROOT / "kernels" / "gfx942" / "build_gfx942.sh")], env=env)
+    if args.command == "audit":
+        cmd = [sys.executable, str(REPO_ROOT / "redline" / "tools" / "elf_audit.py"), str(args.build_dir.resolve())]
+        if args.json_out:
+            cmd.extend(["--json-out", str(args.json_out.resolve())])
+        return subprocess.call(cmd)
+    if args.command == "serve":
+        return _run_serve(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
