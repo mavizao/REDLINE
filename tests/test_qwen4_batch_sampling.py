@@ -8,7 +8,7 @@ e buckets intermediários sem pad (`B = 1..8`) no `MotorQwen4MI300` (ABI v17).
         em `NaN`, `+Inf` e massa nula (kernel emulado, fallback Python e validação D2H do Mega-Grafo); (5) empate BF16
         exato na fronteira por menor índice `v`; (6) distribuição marginal exata Leviathan `δ = 0` via Monte Carlo;
         (7) lote misto greedy + `temp > 0` (`usar_spec=True/False`) + vaga dummy com rollback idêntico; e (8) fluxo
-        Mega-Grafo `B=1` e Lote `B=3/5/6/7` em `temp > 0` com Overlap Host-GPU, seeds frescas e telemetria `/api/estado`.
+        Mega-Grafo `B=1` e Lote `B=3/5/6/7` em `temp > 0` com Overlap Host-GPU, seeds frescas e telemetria `/api/state`.
 """
 
 from __future__ import annotations
@@ -1362,7 +1362,7 @@ def test_megagrafo_b1_temp_overlap_e_seeds_frescas() -> None:
 
 
 def test_megagrafo_lote_bucket_intermediario_b3_misto_e_overlap() -> None:
-    """Valida Mega-Grafo Lote `B=3` (sem pad!) com lote misto greedy + `temp > 0` + Overlap Host-GPU + `/api/estado`."""
+    """Valida Mega-Grafo Lote `B=3` (sem pad!) com lote misto greedy + `temp > 0` + Overlap Host-GPU + `/api/state`."""
     m = _criar_motor_f1_stub(vagas=8)
     ativos: list[_TrabalhoQwen4] = []
     # Req 0: greedy (`temp=0.0`), Req 1: `temp=0.7, top_p=0.95`, Req 2: `temp=0.9, top_k=32, min_p=0.05`
@@ -1448,7 +1448,7 @@ def test_megagrafo_lote_bucket_intermediario_b3_misto_e_overlap() -> None:
     assert ativos[1].gerados == [119, 116, 119]
     assert ativos[2].gerados == [121, 122, 129, 128]
 
-    # Telemetria `/api/estado` expõe `passos_megagrafo_b1_temp`, `passos_megagrafo_lote_temp` e `buckets_lote`.
+    # Telemetria `/api/state` expõe `passos_megagrafo_b1_temp`, `passos_megagrafo_lote_temp` e `buckets_lote`.
     m.tabela_ple_gpu = torch.zeros((1,), dtype=torch.uint8)
     m._perfil_host = type("_P", (), {"para_dict": lambda self: {}})()
     m._metricas_carga_shards = {}

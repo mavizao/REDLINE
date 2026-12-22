@@ -2,7 +2,8 @@
 
 Provides a single-command zero-to-serving launcher (`python -m redline serve`) that boots the
 native MI300X worker daemon and the OpenAI/Anthropic HTTP API server together, waits for the
-UNIX socket to become ready, and forwards SIGINT/SIGTERM cleanly to both processes.
+UNIX socket to become ready, and on SIGINT/SIGTERM stops the HTTP server first and the worker after it,
+so the responses in progress can finish. The HTTP options come from the `llm-http-server` package.
 
 @package redline.__main__
 @llmdoc Ponto de entrada unificado de linha de comando do REDLINE (`serve`, `build`, `audit`),
@@ -24,9 +25,13 @@ from pathlib import Path
 from typing import Any
 
 from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu
+from redline.server import aviso_pacote_ausente
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVER_STOP_TIMEOUT_S = 45.0
+"""Time for the HTTP server to stop: it waits up to 30 s for the responses in progress."""
+WORKER_STOP_TIMEOUT_S = 15.0
 
 
 def detect_model_family(model_dir: Path) -> tuple[str, int]:
@@ -183,11 +188,66 @@ def _wait_unix_socket(socket_path: Path, worker_proc: subprocess.Popen[Any], tim
     return False
 
 
+def build_server_cmd(args: argparse.Namespace, config_path: Path) -> list[str]:
+    """Build the command line of the HTTP server from the options of `redline serve`.
+
+    @param args Parsed `serve` options, with the ones added by `add_options`.
+    @param config_path JSON configuration of the engine.
+    @return Command for `subprocess.Popen`.
+    @llmdoc Repassa todas as opções do pacote; uma opção não informada fica de fora e vale o padrão do servidor.
+    """
+    from llm_http_server.app import options_from
+
+    options = options_from(args)
+    cmd = [
+        sys.executable, "-m", "redline.server",
+        "--engine", "mi300",
+        f"--config={config_path}",
+        f"--host={options.address}",
+        f"--port={options.port}",
+        f"--metrics-db={options.database}",
+    ]
+    for flag, value in (
+        ("--allowed-hosts", options.hosts),
+        ("--allowed-origins", options.origins),
+        ("--token-file", options.token_file),
+    ):
+        if value is not None:
+            cmd.append(f"{flag}={value}")
+    for flag, enabled in (
+        ("--allow-external", options.allow_external),
+        ("--allow-no-token", options.allow_no_token),
+        ("--quiet", options.quiet),
+    ):
+        if enabled:
+            cmd.append(flag)
+    return cmd
+
+
+def _stop(proc: subprocess.Popen[Any] | None, timeout_s: float) -> None:
+    """Terminate a child process and wait for it, killing it after `timeout_s`.
+
+    @param proc Child process, or None when it was never started.
+    @param timeout_s Time for an orderly stop, in seconds.
+    @return None
+    @llmdoc Não faz nada com um processo que já terminou.
+    """
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level REDLINE argument parser (`serve`, `build`, `audit`).
 
     @return Configured `argparse.ArgumentParser`.
-    @llmdoc Expõe subcomandos padronizados em inglês para operação humana e por agentes autônomos.
+    @llmdoc Expõe subcomandos padronizados em inglês para operação humana e por agentes autônomos. As opções HTTP do
+            `serve` só entram com o pacote do servidor instalado; `build` e `audit` não dependem dele.
     """
     parser = argparse.ArgumentParser(
         prog="python -m redline",
@@ -195,22 +255,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_serve = sub.add_parser("serve", help="Launch native GPU worker daemon and OpenAI/Anthropic HTTP API server together")
-    p_serve.add_argument("--model", "--modelo", dest="model", type=Path, required=True, help="Path to model checkpoint directory")
-    p_serve.add_argument("--core", "--build-dir", dest="core", type=Path, default=None, help="Directory containing compiled native GPU .so libraries (default: auto-detected build/<arch>)")
-    p_serve.add_argument("--slots", "--vagas", dest="slots", type=int, default=8, help="Concurrent continuous-batching slots (default: 8)")
-    p_serve.add_argument("--max-context", "--contexto-max", dest="max_context", type=int, default=None, help="Max context tokens per slot (default: 262144)")
-    p_serve.add_argument("--host", "--endereco", dest="host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
-    p_serve.add_argument("--port", "--porta", dest="port", type=int, default=8080, help="HTTP listen port (default: 8080)")
-    p_serve.add_argument("--socket", type=Path, default=None, help="Custom UNIX IPC socket path")
-    p_serve.add_argument("--dflash2-path", type=Path, default=None, help="Path to DFlash2 draft checkpoint (forces DFlash2=1 on the active model)")
-    p_serve.add_argument("--no-dflash2", action="store_true", help="Disable DFlash2 speculative decoding even if env is set")
-    p_serve.add_argument("--boot-timeout", type=float, default=240.0, help="Worker boot timeout in seconds (default: 240)")
-    p_serve.add_argument("--allow-external", "--permitir-externo", dest="allow_external", action="store_true", help="Allow binding outside loopback")
-    p_serve.add_argument("--allowed-hosts", "--hosts-permitidos", dest="allowed_hosts", default=None, help="CSV of allowed Host headers")
-    p_serve.add_argument("--allowed-origins", "--origens-permitidas", dest="allowed_origins", default=None, help="CSV of allowed Origin headers")
-    p_serve.add_argument("--token-file", "--token-arquivo", dest="token_file", default=None, help="File containing API bearer token")
-    p_serve.add_argument("--allow-no-token", "--permitir-sem-token", dest="allow_no_token", action="store_true", help="Allow external bind without API token (firewall-protected hosts)")
+    p_serve = sub.add_parser(
+        "serve",
+        help="Launch native GPU worker daemon and OpenAI/Anthropic HTTP API server together",
+        allow_abbrev=False,
+    )
+    engine = p_serve.add_argument_group("Engine")
+    engine.add_argument("--model", type=Path, required=True, help="Path to model checkpoint directory")
+    engine.add_argument("--core", "--build-dir", dest="core", type=Path, default=None, help="Directory containing compiled native GPU .so libraries (default: auto-detected build/<arch>)")
+    engine.add_argument("--slots", type=int, default=8, help="Concurrent continuous-batching slots (default: 8)")
+    engine.add_argument("--max-context", type=int, default=None, help="Max context tokens per slot (default: 262144)")
+    engine.add_argument("--socket", type=Path, default=None, help="Custom UNIX IPC socket path")
+    engine.add_argument("--dflash2-path", type=Path, default=None, help="Path to DFlash2 draft checkpoint (forces DFlash2=1 on the active model)")
+    engine.add_argument("--no-dflash2", action="store_true", help="Disable DFlash2 speculative decoding even if env is set")
+    engine.add_argument("--boot-timeout", type=float, default=240.0, help="Worker boot timeout in seconds (default: 240)")
+    if aviso_pacote_ausente() is None:
+        from llm_http_server.app import add_options
+
+        from redline.server.__main__ import BANCO_PADRAO
+
+        add_options(p_serve, BANCO_PADRAO)
 
     p_build = sub.add_parser("build", help="Compile all 5 native gfx942/gfx950 HIP libraries and run the ELF/ISA gate")
     p_build.add_argument("--arch", choices=("gfx942", "gfx950"), default=None, help="Target AMDGPU architecture (default: auto-detect)")
@@ -276,49 +340,39 @@ def _run_serve(args: argparse.Namespace) -> int:
         "--slots", str(args.slots),
         "--socket", str(socket_path),
     ]
-    server_cmd = [
-        sys.executable, "-m", "redline.server",
-        "--engine", "mi300",
-        "--config", str(config_path),
-        "--host", str(args.host),
-        "--port", str(args.port),
-    ]
-    if args.allow_external:
-        server_cmd.append("--allow-external")
-    if args.allowed_hosts:
-        server_cmd.extend(["--allowed-hosts", str(args.allowed_hosts)])
-    if args.allowed_origins:
-        server_cmd.extend(["--allowed-origins", str(args.allowed_origins)])
-    if args.token_file:
-        server_cmd.extend(["--token-file", str(args.token_file)])
-    if args.allow_no_token:
-        server_cmd.append("--allow-no-token")
+    server_cmd = build_server_cmd(args, config_path)
 
     print(f"[REDLINE] Starting worker for {model_id} ({args.slots}x{max_context}) on unix://{socket_path}...", flush=True)
-    worker_proc = subprocess.Popen(worker_cmd, env=env)
+    # Own sessions: a Ctrl+C in the terminal reaches only this process, which stops the two in order.
+    worker_proc = subprocess.Popen(worker_cmd, env=env, start_new_session=True)
     server_proc: subprocess.Popen[Any] | None = None
     stopping = False
 
     def _shutdown(signum: int, _frame: Any) -> None:
         nonlocal stopping
-        if stopping:
+        if stopping:  # a second signal does not wait for the responses in progress
+            if server_proc is not None and server_proc.poll() is None:
+                server_proc.kill()
             return
         stopping = True
         print(f"[REDLINE] Signal {signum} received; shutting down HTTP server and worker...", flush=True)
-        for proc in (server_proc, worker_proc):
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
+        # The worker stays up until the server is done: the running responses still need it.
+        first = server_proc if server_proc is not None else worker_proc
+        if first.poll() is None:
+            first.terminate()
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
     try:
         if not _wait_unix_socket(socket_path, worker_proc, float(args.boot_timeout)):
+            if stopping:
+                return 0
             print("[REDLINE][ERROR] Worker failed to open UNIX socket before timeout.", file=sys.stderr)
             return 1
 
         print(f"[REDLINE] Worker ready. Starting HTTP API on http://{args.host}:{args.port} ...", flush=True)
-        server_proc = subprocess.Popen(server_cmd, env=env)
+        server_proc = subprocess.Popen(server_cmd, env=env, start_new_session=True)
         while True:
             w_rc = worker_proc.poll()
             s_rc = server_proc.poll()
@@ -326,13 +380,8 @@ def _run_serve(args: argparse.Namespace) -> int:
                 return 0 if stopping else (s_rc if s_rc is not None and s_rc != 0 else (w_rc or 0))
             time.sleep(0.5)
     finally:
-        for proc in (server_proc, worker_proc):
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+        _stop(server_proc, SERVER_STOP_TIMEOUT_S)
+        _stop(worker_proc, WORKER_STOP_TIMEOUT_S)
         try:
             if config_path.exists():
                 config_path.unlink()
@@ -350,6 +399,10 @@ def main(argv: list[str] | None = None) -> int:
     @return Exit code (`0` on success).
     @llmdoc Despacha `serve`, `build` e `audit` sem acoplamento a caminhos locais legados.
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["serve"] and (warning := aviso_pacote_ausente()) is not None:
+        print(warning, file=sys.stderr)
+        return 2
     args = build_parser().parse_args(argv)
     if args.command == "build":
         from redline.engine.gpu_arch import detectar_alvo_gpu

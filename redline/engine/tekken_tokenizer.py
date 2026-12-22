@@ -298,7 +298,7 @@ class TokenizadorTekkenV15:
         @param prefixo_forcado Prefixo de resposta forçada (`<tool_call>\\n`, `<tool_call>\\n<function=NOME>\\n`,
                marcadores `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]` ou texto simples).
         @return Lista de IDs de tokens Tekken v15 a anexar após o fechamento do prompt do assistente.
-        @llmdoc Traduz os prefixos `<tool_call>` gerados por `redline.server.backend.tools` para os tokens
+        @llmdoc Traduz os prefixos `<tool_call>` gerados por `llm_http_server.tools` para os tokens
                 nativos de controle Tekken v15 (`[TOOL_CALLS]`, `[ARGS]`).
         """
         if not prefixo_forcado:

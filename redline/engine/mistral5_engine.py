@@ -7457,7 +7457,7 @@ class MotorMistral5MI350:
         }
 
     def _metricas_cache_radix(self) -> dict[str, Any]:
-        """Retorna telemetria do pool de páginas KV (CoW) e cache Radix / Tier-2 RAM para `/api/estado`.
+        """Retorna telemetria do pool de páginas KV (CoW) e cache Radix / Tier-2 RAM para `/api/state`.
 
         @return Dicionário compatível com `worker_daemon.py`.
         @llmdoc Reporta páginas livres/totais, estatísticas CoW e orçamento de bytes do cache Radix/Tier-2.

@@ -1553,7 +1553,7 @@ class PoolCheckpointsGDNPLE:
             self._livres.clear()
 
     def metricas(self) -> dict[str, Any]:
-        """Retorna telemetria atual do pool pinado de checkpoints GDN+PLE para `/api/estado`.
+        """Retorna telemetria atual do pool pinado de checkpoints GDN+PLE para `/api/state`.
 
         @return Dicionário JSON-compatível com ocupação, teto, reciclagens e evictions.
         @llmdoc Seguro para leitura concorrente por threads HTTP.
@@ -2657,7 +2657,7 @@ class CarregadorPesosQwen4MI300:
         self._hw_fp8_fnuz = fp8_hardware_eh_fnuz(t)
         if not self._hw_fp8_fnuz and self.moe_eh_fnuz:
             raise RuntimeError(
-                "Checkpoint MoE em FP8 E4M3FNUZ não é suportado diretamente em hardware OCP FP8 (gfx950)."
+                "An FP8 E4M3FNUZ MoE checkpoint is not supported directly on OCP FP8 hardware (gfx950)."
             )
         fator_escala_moe = (1.0 if self.moe_eh_fnuz else 2.0) if self._hw_fp8_fnuz else 1.0
         self._log(
@@ -2861,7 +2861,7 @@ class CarregadorPesosQwen4MI300:
         hw_fnuz = getattr(self, "_hw_fp8_fnuz", fp8_hardware_eh_fnuz(t))
         if not hw_fnuz and self.moe_eh_fnuz:
             raise RuntimeError(
-                "Checkpoint MoE em FP8 E4M3FNUZ não é suportado diretamente em hardware OCP FP8 (gfx950)."
+                "An FP8 E4M3FNUZ MoE checkpoint is not supported directly on OCP FP8 hardware (gfx950)."
             )
         fator_escala = (1.0 if self.moe_eh_fnuz else 2.0) if hw_fnuz else 1.0
         if sub == "gate.weight":

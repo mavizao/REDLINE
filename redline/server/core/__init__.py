@@ -1,9 +1,5 @@
-"""Núcleo HTTP do servidor redline.
-
-Responsabilidades:
-- Expor a tabela de rotas (`rotas`), o envoltório que serializa o motor (`fila`),
-  a entrega dos arquivos estáticos (`estaticos`) e o servidor HTTP com despacho e SSE (`servidor`).
+"""Catálogo de modelos e troca de modelo do servidor REDLINE.
 
 @package redline.server.core
-@llmdoc Pacote do núcleo; os tradutores só dependem de `rotas.registrar(metodo, caminho, funcao)`.
+@llmdoc `model_catalog.ControladorTrocaModelo` implementa `llm_http_server.contract.SwitchController`.
 """

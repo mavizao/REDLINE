@@ -5,7 +5,9 @@
 #   ./deploy/install.sh [--venv /opt/redline/.venv] [--models-dir /srv/redline/models]
 #                       [--build-dir /opt/redline/build/gfx942] [--skip-pip] [--install-systemd]
 #
-# Idempotent: safe to re-run. Enforces the strict ELF/ISA gate on all native gfx942 libraries.
+# Idempotent: safe to re-run, and needed after a git pull, with REDLINE stopped: a new version may need new Python
+# packages. The HTTP server, llm-http-server, comes from PyPI.
+# Enforces the strict ELF/ISA gate on all native gfx942 libraries.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

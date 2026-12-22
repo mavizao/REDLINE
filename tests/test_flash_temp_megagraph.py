@@ -11,7 +11,7 @@ Valida integralmente em CPU (sem tocar na GPU local nem na MI300X viva; a execu�
    erro padrão estatístico) e paridade de desempate BF16 exato em `MotorStandaloneMI300._amostrar_especulativo_t4`.
 3. Equivalência de orquestração/rollback/consumo no runtime Python entre o caminho de 2 grafos (`FLASH_MEGAGRAFO_B1_TEMP=0`)
    e o Mega-Grafo `B=1 temp > 0` (`FLASH_MEGAGRAFO_B1_TEMP=1`, com e sem overlap Host-GPU) sobre mocks CPU.
-4. Contabilização de telemetria em `/api/estado`, dreno de voo `"b1_temp"`, aborto fail-loud D-R32-1 em `NaN`/`+Inf`
+4. Contabilização de telemetria em `/api/state`, dreno de voo `"b1_temp"`, aborto fail-loud D-R32-1 em `NaN`/`+Inf`
    e fallback limpo na fronteira `2048` ou falha isolada de captura.
 
 @package megakernel.tests
@@ -1175,7 +1175,7 @@ class _TorchCpuFake:
 
 
 # =================================================================================================
-# 4. EQUIVALÊNCIA EXATA DE ROLLBACK, OVERLAP HOST-GPU E TELEMETRIA `/api/estado`
+# 4. EQUIVALÊNCIA EXATA DE ROLLBACK, OVERLAP HOST-GPU E TELEMETRIA `/api/state`
 # =================================================================================================
 
 
@@ -1244,7 +1244,7 @@ def test_equivalencia_rollback_e_estados_2grafos_vs_megagrafo_temp() -> None:
 
 
 def test_telemetria_estado_e_roteamento_greedy_vs_temp_e_fronteira_2048() -> None:
-    """Valida contadores `/api/estado` (`passos_megagrafo_b1`, `passos_megagrafo_b1_temp`) e recuo na fronteira 2048."""
+    """Valida contadores `/api/state` (`passos_megagrafo_b1`, `passos_megagrafo_b1_temp`) e recuo na fronteira 2048."""
     # 1. Caso `temp > 0`: ambos `passos_megagrafo_b1` e `passos_megagrafo_b1_temp` sobem!
     sim_temp = _MotorTempSimulado(
         flash_megagrafo_b1_temp=True,

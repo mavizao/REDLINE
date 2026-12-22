@@ -22,6 +22,8 @@ Environment=PATH=/opt/rocm/core-10.2/bin:/opt/rocm/bin:/opt/redline/.venv/bin:/u
 ExecStart=/opt/redline/.venv/bin/python -m redline.server --engine mi300 --config /etc/redline/config.json --host 127.0.0.1 --port 8080
 Restart=on-failure
 RestartSec=5
+# The server waits up to 30 s for the responses in progress before it stops.
+TimeoutStopSec=45
 LimitCORE=0
 
 [Install]

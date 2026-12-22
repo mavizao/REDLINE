@@ -2,15 +2,16 @@
 
 Responsibilities:
 - Expose the lossless MI300X model catalog (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`) and their
-  validated `slots x context` production profiles for `/v1/models`, `/api/modelos`, `/api/estado`,
-  `/api/modelo/troca`, and `POST /api/modelo/trocar`.
-- Provide context-limit hints (`dica_contexto`) when a request exceeds the active slot context.
+  validated `slots x context` production profiles for `/v1/models`, `/api/models`, `/api/state` and
+  `/api/model/switch`.
+- Provide context-limit hints (`context_hint`) when a request exceeds the active slot context.
 - Trigger out-of-band model switches via `redline/tools/model_switcher.py` under `systemd-run --collect`
-  so the switcher survives the HTTP service restart cleanly.
+  so the switcher survives the HTTP service restart cleanly, with the queue reserved while it runs.
 
 @package redline.server.core.model_catalog
-@llmdoc Controlador multi-modelo MI300X (gfx942, 100% lossless FP8/BF16) consumido pelo servidor HTTP,
-        dashboard e tradutores OpenAI/Anthropic.
+@llmdoc Controlador multi-modelo MI300X (gfx942, 100% lossless FP8/BF16) no contrato
+        `llm_http_server.contract.SwitchController`. O que os métodos do contrato devolvem chega ao cliente como está
+        aqui, em inglês; `MODELOS_CATALOGO` e o arquivo de estado da troca têm nomes próprios.
 """
 
 from __future__ import annotations
@@ -23,29 +24,40 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from ..backend.base import valor_publico_en
+from llm_http_server.contract import ModelSwitchError, ServerControl, State, profile_label
 
 
 CAMINHO_ESTADO_TROCA_MI300 = os.environ.get("REDLINE_SWITCH_STATE_PATH", "/var/lib/redline/model-switch-state.json")
 CAMINHO_ROTEIRO_TROCA_MI300 = os.environ.get("REDLINE_SWITCH_SCRIPT", "/opt/redline/redline/tools/model_switcher.py")
 EXPIRACAO_TROCA_S = 600.0
+INTERVALO_VIGIA_S = 2.0
+"""Time between checks of a running switch, to release the queue when it ends without restarting this process."""
 MODELO_LEGADO = "legacy-retired"
 
-# Chaves que o arquivo de estado da troca usava antes da API em inglês -> chave atual. O arquivo persiste entre
-# versões (uma troca iniciada pela versão anterior pode ser lida pela nova), então a leitura aceita as duas formas.
-CHAVES_ESTADO_TROCA_LEGADAS = {
-    "em_andamento": "in_progress",
-    "fase": "phase",
-    "modelo": "model",
-    "producao": "production",
-    "perfil": "profile",
-    "perfil_rotulo": "profile_label",
-    "rotulo": "label",
-    "erro": "error",
-    "atualizado_em": "updated_at",
+# Chave do arquivo de estado da troca (como `model_switcher.py` grava, a mesma do contrato) -> nome dela nas versões mais
+# antigas. O arquivo persiste entre versões: a leitura aceita as duas formas.
+CHAVES_ARQUIVO_TROCA = {
+    "in_progress": "em_andamento",
+    "phase": "fase",
+    "model": "modelo",
+    "production": "producao",
+    "profile": "perfil",
+    "profile_label": "perfil_rotulo",
+    "label": "rotulo",
+    "error": "erro",
+    "updated_at": "atualizado_em",
 }
+FASES_ARQUIVO_TROCA = {
+    "preparando_config": "preparing_config",
+    "reiniciando_worker": "restarting_worker",
+    "aguardando_worker": "waiting_for_worker",
+    "reiniciando_http": "restarting_http",
+    "concluido": "done",
+    "erro": "error",
+}
+"""Fase gravada no arquivo de estado da troca -> fase da resposta pública. O arquivo guarda os nomes em português."""
 
 MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
     {
@@ -326,25 +338,18 @@ def _agora_iso() -> str:
 
 
 def normalizar_estado_troca(dados: dict[str, Any]) -> dict[str, Any]:
-    """Converte o estado da troca gravado com as chaves antigas (em português) para as chaves atuais.
+    """Lê o conteúdo do arquivo de estado da troca com as chaves atuais.
 
     @param dados Conteúdo do arquivo de estado da troca.
-    @return Cópia com as chaves de `CHAVES_ESTADO_TROCA_LEGADAS` trocadas pelas atuais; a chave atual, se já existir,
-            vence a antiga.
-    @llmdoc Ponto único de compatibilidade com o arquivo escrito por versões anteriores de `model_switcher.py`.
+    @return Dicionário com as chaves de `CHAVES_ARQUIVO_TROCA` presentes; a atual, se existir, vence a antiga. Os
+            valores ficam como no arquivo.
+    @llmdoc Ponto único de leitura do arquivo gravado por `model_switcher.py`, inclusive o de versões anteriores.
     """
-    normal = dict(dados)
-    for antiga, nova in CHAVES_ESTADO_TROCA_LEGADAS.items():
-        if antiga in normal:
-            valor = normal.pop(antiga)
-            normal.setdefault(nova, valor)
-    return normal
-
-
-def _formatar_rotulo_perfil(vagas: int, contexto: int) -> str:
-    """Format a human-readable `slots x context` label."""
-    unidade = "slot" if vagas == 1 else "slots"
-    return f"{vagas} {unidade} × {contexto:,} tokens"
+    return {
+        atual: dados[atual] if atual in dados else dados[antiga]
+        for atual, antiga in CHAVES_ARQUIVO_TROCA.items()
+        if atual in dados or antiga in dados
+    }
 
 
 def recusa_modelo_legado(modelo: Any) -> str | None:
@@ -360,116 +365,71 @@ def recusa_modelo_legado(modelo: Any) -> str | None:
     return f"model: '{modelo}' is a retired model id; use one of the model ids listed by GET /v1/models: {validos}"
 
 
-def motor_saudavel(estado_motor: Any) -> bool:
-    """Return False when engine state is 'erro', True otherwise.
+def motor_saudavel(estado: State) -> bool:
+    """Return False when the engine state is 'error', True otherwise.
 
-    @param estado_motor Dictionary returned by `motor.estado()`.
+    @param estado Engine state.
     @return True when healthy.
-    @throws TypeError If `estado_motor` is not a dict.
-    @llmdoc Predicado único de saúde compartilhado por `/health` e reconciliação de troca.
+    @llmdoc Predicado de saúde usado na reconciliação da troca.
     """
-    if not isinstance(estado_motor, dict):
-        raise TypeError(f"engine health needs estado() dict, got {type(estado_motor).__name__!r}")
-    return estado_motor.get("state") != "erro"
-
-
-def estado_motor_publico(estado: dict[str, Any]) -> dict[str, Any]:
-    """Traduz para os valores públicos (inglês) os valores enumerados de um `estado()` do motor.
-
-    @param estado Dicionário de `motor.estado()` (ou já enriquecido por `estado_publico`), com os valores internos.
-    @return Cópia com `state`, `sequences[].state`, `prefix_cache.mode` e `real_engine.session` em inglês
-            (`valor_publico_en`); os demais campos e o dicionário recebido ficam intactos.
-    @llmdoc Só para a saída (`/api/estado`, SSE `/api/metricas`); quem compara o estado (por exemplo `motor_saudavel`)
-            lê o dicionário interno antes desta tradução.
-    """
-    publico = dict(estado)
-    if "state" in publico:
-        publico["state"] = valor_publico_en("estado_motor", publico["state"])
-    if isinstance(publico.get("sequences"), list):
-        publico["sequences"] = [
-            dict(item, state=valor_publico_en("estado_motor", item["state"]))
-            if isinstance(item, dict) and "state" in item else item
-            for item in publico["sequences"]
-        ]
-    if isinstance(publico.get("prefix_cache"), dict) and "mode" in publico["prefix_cache"]:
-        publico["prefix_cache"] = dict(publico["prefix_cache"],
-                                       mode=valor_publico_en("modo_cache_prefixo", publico["prefix_cache"]["mode"]))
-    if isinstance(publico.get("real_engine"), dict) and "session" in publico["real_engine"]:
-        publico["real_engine"] = dict(publico["real_engine"],
-                                      session=valor_publico_en("sessao_motor_real", publico["real_engine"]["session"]))
-    return publico
-
-
-def modo_gdn_mxfp4_do_estado(estado: Any) -> int:
-    """REDLINE on MI300X is 100% lossless FP8/BF16 (always 0; no lossy 4-bit GDN mode).
-
-    @param estado Engine state dictionary.
-    @return Always `0`.
-    @throws ValueError If an invalid non-zero lossy mode is reported.
-    @llmdoc Garante contrato lossless na MI300X.
-    """
-    if isinstance(estado, dict) and estado.get("gdn_mxfp4_mode") not in (None, 0):
-        raise ValueError(f"REDLINE MI300X is lossless-only; unsupported gdn_mxfp4_mode={estado.get('gdn_mxfp4_mode')!r}")
-    return 0
-
-
-def id_modelo_ativo(motor_ou_estado: Any) -> str:
-    """Return the active model id from an engine/queue instance or estado() dict.
-
-    @param motor_ou_estado Engine instance or `estado()` dictionary.
-    @return Canonical model ID string.
-    @llmdoc Nunca expõe nomes genéricos ou aposentados como ID de modelo.
-    """
-    estado = motor_ou_estado
-    if not isinstance(estado, dict):
-        obter = getattr(motor_ou_estado, "metadados_modelo", None) or getattr(motor_ou_estado, "estado", None)
-        if obter is not None:
-            estado = obter()
-    if isinstance(estado, dict):
-        ma = estado.get("active_model")
-        if isinstance(ma, dict) and ma.get("id") and str(ma["id"]).lower() not in ("redline", MODELO_LEGADO):
-            return str(ma["id"])
-        if estado.get("model") and str(estado["model"]).lower() not in ("redline", MODELO_LEGADO):
-            return str(estado["model"])
-    return "Qwen3.8-Flash-Next"
-
-
-class ErroTrocaModelo(RuntimeError):
-    """Raised when a model switch request is invalid or rejected.
-
-    @llmdoc Exposta em `POST /api/modelo/trocar` com atributos `.status` e `.mensagem`.
-    """
-
-    def __init__(self, mensagem: str, codigo_http: int = 409) -> None:
-        super().__init__(mensagem)
-        self.mensagem = mensagem
-        self.status = int(codigo_http)
-        self.codigo_http = int(codigo_http)
+    return estado["state"] != "error"
 
 
 class ControladorTrocaModelo:
     """Tracks and orchestrates safe MI300X model switches (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`).
 
-    @llmdoc Implementa integralmente o contrato esperado por `ServidorREDLINE` (`dica_contexto`,
-            `perfil_ativo`, `estado_publico`, `estado_troca_vivo`, `catalogo_api`, `solicitar_troca`
-            e `listar_modelos_openai`).
+    @llmdoc Implementa `llm_http_server.contract.SwitchController`. A troca em si é de `model_switcher.py`, que grava o
+            andamento num arquivo e reinicia o serviço HTTP no fim.
     """
+
+    timeout_s = EXPIRACAO_TROCA_S
 
     def __init__(
         self,
         *,
-        motor: Any = None,
         caminho_estado: str | Path | None = None,
         caminho_roteiro: str | Path | None = None,
+        http_host: str | None = None,
+        http_porta: int | None = None,
     ) -> None:
-        self._motor = motor
+        """Guarda os caminhos da troca e onde este servidor atende.
+
+        @param caminho_estado Arquivo de estado da troca.
+        @param caminho_roteiro Roteiro `model_switcher.py`.
+        @param http_host Endereço em que este servidor responde a `/health`; None usa o padrão do roteiro.
+        @param http_porta Porta deste servidor; None usa a padrão do roteiro.
+        @llmdoc O roteiro confere `/health` nesse endereço depois de reiniciar o serviço: no errado, ele desfaria uma
+                troca que deu certo.
+        """
+        self._http_host = http_host
+        self._http_porta = http_porta
+        self._controle: ServerControl | None = None
         self._caminho_estado = Path(caminho_estado or os.environ.get("REDLINE_SWITCH_STATE_PATH", CAMINHO_ESTADO_TROCA_MI300))
         self._caminho_roteiro = Path(caminho_roteiro or os.environ.get("REDLINE_SWITCH_SCRIPT", CAMINHO_ROTEIRO_TROCA_MI300))
         self._trava = threading.Lock()
         self._ultima_unit_troca: str | None = None
         self._ultimo_proc: subprocess.Popen[Any] | None = None
 
+    @property
+    def enabled(self) -> bool:
+        """True when the switcher script is installed."""
+        return self._caminho_roteiro.is_file()
+
+    def bind(self, control: ServerControl) -> None:
+        """Receive the server handle, used to reserve and release the queue."""
+        self._controle = control
+
+    def refuse_model(self, model: str, state: State) -> str | None:
+        """Refuse a retired model id; any other name is answered by the live model."""
+        return recusa_modelo_legado(model)
+
     def _ler_arquivo_troca(self) -> dict[str, Any] | None:
+        """Lê o arquivo de estado da troca gravado pelo servidor ou pelo `model_switcher.py`.
+
+        @return Estado com as chaves públicas (`normalizar_estado_troca`), ou None se o arquivo não existir, não puder
+                ser lido ou não tiver um objeto JSON.
+        @llmdoc Arquivo ilegível vale como "sem troca": o estado do motor vivo continua respondendo.
+        """
         if not self._caminho_estado.is_file():
             return None
         try:
@@ -479,6 +439,13 @@ class ControladorTrocaModelo:
             return None
 
     def _gravar_estado_troca(self, dados: dict[str, Any]) -> None:
+        """Grava o estado da troca em disco, criando a pasta se faltar.
+
+        @param dados Estado completo da troca.
+        @return None
+        @throws OSError Pasta ou arquivo sem permissão de escrita.
+        @llmdoc Escreve num temporário da mesma pasta e troca com `os.replace`, para quem lê nunca ver meio arquivo.
+        """
         self._caminho_estado.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._caminho_estado.with_name(f".{self._caminho_estado.name}.tmp.{os.getpid()}")
         tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -486,6 +453,12 @@ class ControladorTrocaModelo:
 
     @staticmethod
     def _estado_disco_expirado(dados: dict[str, Any]) -> bool:
+        """Diz se o estado gravado é velho demais para ainda ser uma troca em curso.
+
+        @param dados Estado lido do disco.
+        @return True quando `updated_at` passou de `EXPIRACAO_TROCA_S`; False sem data ou com data inválida.
+        @llmdoc Data sem fuso é lida como UTC.
+        """
         ts_raw = dados.get("updated_at")
         if not isinstance(ts_raw, str) or not ts_raw.strip():
             return False
@@ -500,6 +473,11 @@ class ControladorTrocaModelo:
 
     @staticmethod
     def _unit_systemd_ativa(unit_name: str | None) -> bool | None:
+        """Pergunta ao systemd se a unit transitória da troca ainda roda.
+
+        @param unit_name Nome da unit criada por `systemd-run`, ou None.
+        @return True se ativa ou iniciando, False se terminou, None sem unit, sem systemd ou sem resposta em 3 s.
+        """
         if not unit_name or not Path("/usr/bin/systemctl").is_file():
             return None
         try:
@@ -548,8 +526,8 @@ class ControladorTrocaModelo:
         @param modelo ID canônico do modelo (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` ou `Mistral5-Flash-422B`).
         @param perfil Perfil `<vagas>x<contexto>` (quando omitido, seleciona o perfil com `padrao=True`).
         @param rotulo Rótulo único opcional (gerado automaticamente se omitido).
-        @return Tupla `(argv_switcher, rotulo, metadados_troca)`.
-        @throws ErroTrocaModelo Se modelo ou perfil forem inválidos.
+        @return Tupla `(argv_switcher, rotulo, estado_inicial)`, o último na forma do arquivo de estado da troca.
+        @throws ModelSwitchError Se modelo ou perfil forem inválidos.
         @llmdoc Passa explicitamente `--vagas`, `--contexto`, `--rotulo` e todos os caminhos/units `REDLINE_*`
                 para que `systemd-run --collect` funcione no ambiente limpo do PID 1 sem herdar env do HTTP,
                 resolvendo `pasta_core` pela arquitetura GPU detectada (`resolver_pasta_core_modelo`).
@@ -557,14 +535,13 @@ class ControladorTrocaModelo:
         meta = _MODELOS_POR_ID.get(modelo)
         if meta is None:
             validos = ", ".join(_MODELOS_POR_ID.keys())
-            raise ErroTrocaModelo(f"Unsupported model '{modelo}'. Available: {validos}.", 400)
+            raise ModelSwitchError(400, f"Unsupported model '{modelo}'. Available: {validos}.")
         perfil_alvo = str(perfil or "").strip() or _perfil_padrao_modelo(meta)["id"]
         perfis_por_id = {p["id"]: p for p in meta["perfis"]}
         pf = perfis_por_id.get(perfil_alvo)
         if pf is None:
-            raise ErroTrocaModelo(
-                f"Unsupported profile '{perfil_alvo}' for {modelo}. Available: {', '.join(perfis_por_id)}.",
-                400,
+            raise ModelSwitchError(
+                400, f"Unsupported profile '{perfil_alvo}' for {modelo}. Available: {', '.join(perfis_por_id)}."
             )
 
         rotulo_final = (rotulo or "").strip() or (
@@ -599,6 +576,10 @@ class ControladorTrocaModelo:
             "--unidade-worker", str(unidade_worker),
             "--unidade-http", str(unidade_http),
         ]
+        if self._http_host is not None:
+            argv_switcher += ["--http-host", self._http_host]
+        if self._http_porta is not None:
+            argv_switcher += ["--http-porta", str(self._http_porta)]
         info = {
             "in_progress": True,
             "phase": "preparando_config",
@@ -612,203 +593,145 @@ class ControladorTrocaModelo:
         }
         return argv_switcher, rotulo_final, info
 
-    def perfil_ativo(self, estado_motor: dict | None, somente_cache: bool = False) -> dict[str, Any]:
-        """Derive the active `slots x context` profile dictionary from `estado_motor`.
+    def active_profile(self, state: State) -> dict[str, Any]:
+        """Derive the active `slots x context` profile from the engine state.
 
-        @param estado_motor Engine state dict (may be None).
-        @param somente_cache Compatibility flag (ignored; pure in-memory inspection).
-        @return Dictionary with `id`, `slots`, `context`, `label`, `production`, `cataloged`, `matched_by_dll`.
-        @llmdoc Usado por `/api/estado`, `/api/modelos` e `/api/modelo/troca`.
+        @param state Engine state completed by the queue.
+        @return Dictionary with `id`, `slots`, `context`, `label`, `production` and `cataloged`.
+        @llmdoc Um perfil fora do catálogo (vagas ou contexto escolhidos à mão) também é descrito.
         """
-        _ = somente_cache
-        estado = estado_motor if isinstance(estado_motor, dict) else {}
-        modelo_id = id_modelo_ativo(estado)
-        ma = estado.get("active_model") if isinstance(estado.get("active_model"), dict) else {}
-        cache = ma.get("radix_cache") if isinstance(ma.get("radix_cache"), dict) else {}
-
-        vagas_raw = ma.get("slots") or cache.get("slots") or estado.get("slots") or 8
-        ctx_raw = ma.get("max_context") or ma.get("maximum_context") or cache.get("max_context") or 262144
-        try:
-            vagas = int(vagas_raw)
-        except (TypeError, ValueError):
-            vagas = 8
-        try:
-            contexto = int(ctx_raw)
-        except (TypeError, ValueError):
-            contexto = 262144
-
+        vagas, contexto = state["slots"], state["max_context"]
         perfil_id = f"{vagas}x{contexto}"
-        meta_modelo = _MODELOS_POR_ID.get(modelo_id)
-        if meta_modelo is not None:
-            for item in meta_modelo["perfis"]:
-                if item["id"] == perfil_id:
-                    return {
-                        "id": item["id"],
-                        "slots": item["vagas"],
-                        "context": item["contexto"],
-                        "label": item["rotulo"],
-                        "production": item["producao"],
-                        "cataloged": True,
-                        "matched_by_dll": False,
-                    }
-
-        prod_prefix = meta_modelo["producao"] if meta_modelo is not None else "MI300X-REDLINE"
+        meta = _MODELOS_POR_ID.get(state["model"])
+        for item in meta["perfis"] if meta is not None else ():
+            if item["id"] == perfil_id:
+                return {
+                    "id": perfil_id,
+                    "slots": vagas,
+                    "context": contexto,
+                    "label": item["rotulo"],
+                    "production": item["producao"],
+                    "cataloged": True,
+                }
+        prefixo = meta["producao"] if meta is not None else "MI300X-REDLINE"
         return {
             "id": perfil_id,
             "slots": vagas,
             "context": contexto,
-            "label": _formatar_rotulo_perfil(vagas, contexto),
-            "production": f"{prod_prefix}-{vagas}X{contexto // 1024}K",
+            "label": profile_label(vagas, contexto),
+            "production": f"{prefixo}-{vagas}X{contexto // 1024}K",
             "cataloged": False,
-            "matched_by_dll": False,
         }
 
-    def dica_contexto(self, estado_motor: dict | None, tokens_necessarios: int) -> str:
+    def context_hint(self, state: State, tokens: int) -> str:
         """Return an actionable hint when a request exceeds the active context window.
 
-        @param estado_motor Engine state dictionary.
-        @param tokens_necessarios Total prompt + output tokens requested.
+        @param state Engine state.
+        @param tokens Total prompt + output tokens requested.
         @return English hint string suggesting a larger supported profile, or empty string.
-        @llmdoc Ligado em `ServidorREDLINE.__init__` via `motor.definir_dica_contexto`.
+        @llmdoc Acrescentada pelo servidor à mensagem da recusa por contexto.
         """
-        if not isinstance(tokens_necessarios, int) or tokens_necessarios <= 0:
+        if tokens <= state["max_context"]:
             return ""
-        perfil = self.perfil_ativo(estado_motor)
-        if tokens_necessarios <= perfil["context"]:
-            return ""
-        if tokens_necessarios <= 1048576:
+        if tokens <= 1048576:
             return (
                 "Switch to Qwen4-35B-A3B profile 4x1048576 or 1x1048576 "
                 "(up to 1,048,576 native context tokens on MI300X)."
             )
         return "Maximum supported native context on MI300X is 1,048,576 tokens (Qwen4-35B-A3B)."
 
-    def estado_atual(self) -> dict[str, Any]:
-        """Return raw persisted switch state or idle default."""
-        with self._trava:
-            dados = self._ler_arquivo_troca()
-            if dados is not None:
-                return dados
-            return {
-                "in_progress": False,
-                "phase": "concluido",
-                "error": None,
-                "updated_at": _agora_iso(),
-            }
+    def switch_state(self, state: State) -> dict[str, Any]:
+        """Reconcile the persisted switch state against the live engine.
 
-    def estado_troca_vivo(self, estado_motor: dict, perfil_ativo_atual: str | None) -> dict[str, Any]:
-        """Reconcile persisted switch state against the live engine state.
-
-        @param estado_motor Live dictionary from `motor.estado()`.
-        @param perfil_ativo_atual Active profile id (e.g. `"8x262144"`).
-        @return Reconciled switch status dictionary, with `phase` already in its public (English) value
-                (`valor_publico_en("fase_troca", ...)`).
-        @llmdoc Usado por `/api/estado`, `/api/modelos` e `/api/modelo/troca`; é só a vista pública da troca, então a
-                fase interna (a do arquivo, em português) é comparada aqui dentro e traduzida no retorno.
+        @param state Engine state.
+        @return Switch state in the contract format.
+        @llmdoc Uma troca só é dada como concluída quando o destino está no ar e saudável. Uma troca parada há mais de
+                `EXPIRACAO_TROCA_S` sai como `expired`, mesmo com o destino carregado, se o motor não está saudável. A
+                fase lida do arquivo sai em inglês (`FASES_ARQUIVO_TROCA`). O roteiro não grava o rótulo do perfil:
+                sem ele no arquivo, vale o do perfil de destino.
         """
-        modelo_vivo = id_modelo_ativo(estado_motor)
-        perfil = self.perfil_ativo(estado_motor)
-        perfil_id = perfil_ativo_atual or perfil["id"]
-        saudavel = motor_saudavel(estado_motor) if isinstance(estado_motor, dict) else True
-
-        dados = self._ler_arquivo_troca()
-        if dados is not None:
-            em_and = bool(dados.get("in_progress"))
-            fase = str(dados.get("phase") or "concluido")
-            alvo_modelo = dados.get("model") or modelo_vivo
-            alvo_perfil = dados.get("profile") or perfil_id
-            if em_and and alvo_modelo == modelo_vivo and alvo_perfil == perfil_id:
-                if saudavel:
-                    em_and = False
-                    fase = "concluido"
-                else:
-                    fase = "aguardando_saude"
-            return {
-                "in_progress": em_and,
-                "phase": valor_publico_en("fase_troca", fase),
-                "model": alvo_modelo,
-                "production": dados.get("production") or perfil["production"],
-                "profile": alvo_perfil,
-                "profile_label": dados.get("profile_label") or perfil["label"],
-                "label": dados.get("label"),
-                "error": dados.get("error"),
-                "updated_at": dados.get("updated_at") or _agora_iso(),
-            }
-
-        return {
+        perfil = self.active_profile(state)
+        saudavel = motor_saudavel(state)
+        troca = {
             "in_progress": False,
-            "phase": valor_publico_en("fase_troca", "concluido" if saudavel else "aguardando_saude"),
-            "model": modelo_vivo,
-            "production": perfil["production"],
-            "profile": perfil_id,
+            "phase": "done" if saudavel else "waiting_for_health",
+            "model": state["model"],
+            "profile": perfil["id"],
             "profile_label": perfil["label"],
+            "production": perfil["production"],
             "label": None,
             "error": None,
             "updated_at": _agora_iso(),
         }
+        dados = self._ler_arquivo_troca()
+        if dados is None:
+            return troca
+        no_destino = (dados.get("model") or troca["model"], dados.get("profile") or troca["profile"]) == (
+            troca["model"], troca["profile"])
+        troca.update({chave: valor for chave, valor in dados.items() if valor is not None})
+        if not dados.get("profile_label"):
+            troca["profile_label"] = self._rotulo_perfil(str(troca["model"]), str(troca["profile"]))
+        troca["phase"] = FASES_ARQUIVO_TROCA.get(troca["phase"], troca["phase"])
+        troca["in_progress"] = bool(dados.get("in_progress"))
+        if troca["in_progress"] and no_destino and saudavel:
+            troca.update(in_progress=False, phase="done")
+        elif troca["in_progress"] and self._estado_disco_expirado(dados):
+            troca.update(in_progress=False, phase="expired", error="the model switch stopped reporting its progress")
+        elif troca["in_progress"] and no_destino:
+            troca["phase"] = "waiting_for_health"
+        return troca
 
-    def estado_publico(self, estado_motor: dict) -> dict[str, Any]:
-        """Enrich `motor.estado()` with `active_profile` and `model_switch` for `/api/estado` and SSE.
+    def _rotulo_perfil(self, modelo: str, perfil: str) -> str:
+        """Rótulo de um perfil `<vagas>x<contexto>` de um modelo.
 
-        @param estado_motor Dictionary from `motor.estado()`.
-        @return Copy of `estado_motor` enriched with `active_profile` and `model_switch`, with the enumerated values
-                in English (`estado_motor_publico`).
-        @llmdoc Contrato de `GET /api/estado` e `GET /api/metricas`. A troca é reconciliada com o estado interno (a
-                saúde compara `state` em português) antes de os valores serem traduzidos.
+        @param modelo ID do modelo.
+        @param perfil ID do perfil.
+        @return Rótulo do catálogo, ou o derivado das vagas e do contexto; o próprio ID quando ele não tem essa forma.
+        @llmdoc Mesma regra de `active_profile`.
         """
-        base = dict(estado_motor) if isinstance(estado_motor, dict) else {}
-        perfil = self.perfil_ativo(base)
-        base["active_profile"] = perfil
-        base["model_switch"] = self.estado_troca_vivo(base, perfil["id"])
-        return estado_motor_publico(base)
+        vagas, _, contexto = perfil.partition("x")
+        if not (vagas.isdecimal() and contexto.isdecimal()):
+            return perfil
+        return self.active_profile({"slots": int(vagas), "max_context": int(contexto), "model": modelo})["label"]
 
-    def catalogo_api(self, estado_motor: dict) -> dict[str, Any]:
-        """Build the full `/api/modelos` response for the dashboard and model switcher UI.
+    def catalog(self, state: State) -> list[dict[str, Any]]:
+        """Build the models of `GET /api/models` for the dashboard and the model switcher.
 
-        @param estado_motor Dictionary from `motor.estado()`.
-        @return Dictionary with `active_model`, `active_profile`, `models`, `switch`, `switch_enabled`.
-        @llmdoc Mantém compatibilidade total com `redline/server/ui/dashboard/dashboard.js` e `modal.js`,
-                preenchendo `target`/`architecture`/`vram_gb`/`precision` por modelo e calculando
-                `available`/`switchable` pela GPU detectada e existência dos `.so` obrigatórios.
+        @param state Engine state.
+        @return Catalog models, each with its `profiles`.
+        @llmdoc Preenche alvo, arquitetura, VRAM e precisão por modelo e calcula `available`/`switchable` pela GPU
+                detectada e pela existência dos `.so` obrigatórios.
         """
         from redline.engine.gpu_arch import info_gpu_alvo
 
-        estado = estado_motor if isinstance(estado_motor, dict) else {}
-        modelo_vivo = id_modelo_ativo(estado)
-        perfil_vivo = self.perfil_ativo(estado)
-        troca = self.estado_troca_vivo(estado, perfil_vivo["id"])
-        troca_habilitada = self._caminho_roteiro.is_file()
+        perfil_vivo = self.active_profile(state)
+        troca_habilitada = self.enabled
         gpu_info = info_gpu_alvo()
         alvo_gpu = str(gpu_info["alvo"])
 
         modelos_lista: list[dict[str, Any]] = []
         for meta in MODELOS_CATALOGO:
-            eh_ativo = meta["id"] == modelo_vivo
+            eh_ativo = meta["id"] == state["model"]
             alvos_modelo = tuple(meta.get("alvos_suportados") or ("gfx942", "gfx950"))
-            arq_compativel_modelo = alvo_gpu in alvos_modelo
-            pasta_core = resolver_pasta_core_modelo(meta["id"], alvo_gpu=alvo_gpu)
-            sos_presentes = _tem_binarios_modelo(pasta_core, meta["id"])
-            modelo_disponivel = bool(arq_compativel_modelo and sos_presentes)
+            sos_presentes = _tem_binarios_modelo(resolver_pasta_core_modelo(meta["id"], alvo_gpu=alvo_gpu), meta["id"])
             hw = _metadados_hardware_modelo(meta, gpu_info)
+            contexto = perfil_vivo["context"] if eh_ativo else meta["contexto_max"]
 
-            perfis_out = []
+            perfis = []
             perfis_indisponiveis: list[str] = []
             for pf in meta["perfis"]:
-                alvos_pf = tuple(pf.get("alvos") or alvos_modelo)
-                arq_compativel_pf = alvo_gpu in alvos_pf
-                pf_disponivel = bool(arq_compativel_pf and sos_presentes)
-                pf_switchable = bool(troca_habilitada and pf_disponivel)
+                pf_disponivel = sos_presentes and alvo_gpu in tuple(pf.get("alvos") or alvos_modelo)
                 if not pf_disponivel:
                     perfis_indisponiveis.append(pf["id"])
-                perfis_out.append({
+                perfis.append({
                     "id": pf["id"],
                     "slots": pf["vagas"],
                     "context": pf["contexto"],
                     "label": pf["rotulo"],
                     "production": pf["producao"],
                     "side": "mi350x" if hw["target"] == "gfx950" else "mi300x",
-                    "switchable": pf_switchable,
-                    "under_test": False,
+                    "switchable": troca_habilitada and pf_disponivel,
+                    "on_trial": False,
                     "default": pf["padrao"],
                     "active": eh_ativo and pf["id"] == perfil_vivo["id"],
                 })
@@ -821,16 +744,14 @@ class ControladorTrocaModelo:
                 "platform": meta["berco"],
                 "description": meta["descricao"],
                 "active": eh_ativo,
-                "available": modelo_disponivel,
+                "available": sos_presentes and alvo_gpu in alvos_modelo,
                 "layers": meta["camadas"],
                 "hidden": meta["oculto"],
                 "experts": meta["especialistas"],
                 "top_k": meta["top_k"],
-                "max_context": perfil_vivo["context"] if eh_ativo else meta["contexto_max"],
-                "maximum_context": perfil_vivo["context"] if eh_ativo else meta["contexto_max"],
+                "max_context": contexto,
+                "maximum_context": contexto,
                 "slots": perfil_vivo["slots"] if eh_ativo else meta["vagas_padrao"],
-                "gdn_mxfp4": False,
-                "gdn_mxfp4_mode": 0,
                 "target": hw["target"],
                 "architecture": hw["architecture"],
                 "operating_system": "linux",
@@ -838,63 +759,19 @@ class ControladorTrocaModelo:
                 "memory": hw["memory"],
                 "precision": hw["precision"],
                 "head_embed_precision": "BF16",
-                "profiles": perfis_out,
+                "profiles": perfis,
                 "active_profile": perfil_vivo["id"] if eh_ativo else None,
                 "unavailable_profiles": perfis_indisponiveis,
             }
-            if eh_ativo and isinstance(estado.get("active_model"), dict):
-                item["active_model"] = estado["active_model"]
+            if eh_ativo:
+                item["active_model"] = state["active_model"]
             modelos_lista.append(item)
+        return modelos_lista
 
-        return {
-            "active_model": modelo_vivo,
-            "active_profile": perfil_vivo,
-            "models": modelos_lista,
-            "switch": troca,
-            "switch_enabled": troca_habilitada,
-        }
-
-    def listar_catalogo(self) -> list[dict[str, Any]]:
-        """Return compact catalog metadata list with per-model target and availability."""
-        from redline.engine.gpu_arch import info_gpu_alvo
-
-        gpu_info = info_gpu_alvo()
-        alvo_gpu = str(gpu_info["alvo"])
-        troca_habilitada = self._caminho_roteiro.is_file()
-        saida: list[dict[str, Any]] = []
-        for m in MODELOS_CATALOGO:
-            alvos_modelo = tuple(m.get("alvos_suportados") or ("gfx942", "gfx950"))
-            pasta_core = resolver_pasta_core_modelo(m["id"], alvo_gpu=alvo_gpu)
-            sos_presentes = _tem_binarios_modelo(pasta_core, m["id"])
-            hw = _metadados_hardware_modelo(m, gpu_info)
-            saida.append(
-                {
-                    "id": m["id"],
-                    "name": m["nome"],
-                    "target": hw["target"],
-                    "precision": hw["precision"],
-                    "available": bool(alvo_gpu in alvos_modelo and sos_presentes),
-                    "profiles": [
-                        {
-                            "id": p["id"],
-                            "slots": p["vagas"],
-                            "context": p["contexto"],
-                            "switchable": bool(
-                                troca_habilitada
-                                and alvo_gpu in tuple(p.get("alvos") or alvos_modelo)
-                                and sos_presentes
-                            ),
-                        }
-                        for p in m["perfis"]
-                    ],
-                }
-            )
-        return saida
-
-    def listar_modelos_openai(self, estado: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def openai_models(self, state: State) -> list[dict[str, Any]]:
         """Return OpenAI `/v1/models` list filtered by GPU target, active model first, with per-model `owned_by`.
 
-        @param estado Optional live engine state dictionary.
+        @param state Engine state.
         @return List of OpenAI model metadata entries compatible with the detected GPU architecture.
         @llmdoc Evita anunciar em `/v1/models` modelos exclusivos de `gfx950` numa MI300X (`gfx942`),
                 mantendo sempre o modelo ativo em primeiro e o `owned_by` real de cada modelo (`mistralai`/`qwen`).
@@ -902,19 +779,14 @@ class ControladorTrocaModelo:
         from redline.engine.gpu_arch import detectar_alvo_gpu
 
         alvo_gpu = detectar_alvo_gpu()
-        ativo = id_modelo_ativo(estado or {})
+        ativo = state["model"]
         itens = []
         ids = [
             m["id"]
             for m in MODELOS_CATALOGO
             if alvo_gpu in tuple(m.get("alvos_suportados") or ("gfx942", "gfx950"))
         ]
-        if ativo not in ids:
-            ids.insert(0, ativo)
-        else:
-            ids.remove(ativo)
-            ids.insert(0, ativo)
-        for mid in ids:
+        for mid in [ativo, *(mid for mid in ids if mid != ativo)]:
             meta = _MODELOS_POR_ID.get(mid)
             owned_by = str(meta["owned_by"]) if meta and meta.get("owned_by") else "redline"
             itens.append(
@@ -928,30 +800,27 @@ class ControladorTrocaModelo:
             )
         return itens
 
-    def solicitar_troca(self, corpo: Any, motor_ou_estado: Any) -> tuple[int, dict[str, Any]]:
-        """Validate and launch a live GPU model/profile switch for `POST /api/modelo/trocar`.
+    def request_switch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Validate and launch a live GPU model/profile switch for `POST /api/model/switch`.
 
-        @param corpo Parsed JSON body (`{"modelo": ..., "perfil"?: ...}`).
-        @param motor_ou_estado Active engine instance or state dict.
+        @param body Parsed JSON body (`{"model": ..., "profile"?: ...}`).
         @return Tuple `(http_status, response_dict)` (`200` if already active, `202` when started).
-        @throws ErroTrocaModelo On invalid payload, incompatible GPU target, active requests, or missing switcher script.
-        @llmdoc Seleciona o perfil com `padrao=True` quando `perfil` é omitido e dispara `model_switcher.py`
-                via `systemd-run --collect` para sobreviver ao reinício do HTTP.
+        @throws ModelSwitchError On invalid payload, incompatible GPU target, active requests, or missing switcher script.
+        @llmdoc Seleciona o perfil com `padrao=True` quando `profile` é omitido e dispara `model_switcher.py`
+                via `systemd-run --collect` para sobreviver ao reinício do HTTP. A fila fica reservada desde antes do
+                lançamento; `_vigiar_troca` a libera se a troca terminar sem reiniciar este processo.
         """
-        if not isinstance(corpo, dict):
-            raise ErroTrocaModelo("Request body must be a JSON object with 'modelo'.", 400)
-        modelo = str(corpo.get("modelo") or "").strip()
+        modelo = str(body.get("model") or "").strip()
         if not modelo or modelo not in _MODELOS_POR_ID:
             validos = ", ".join(_MODELOS_POR_ID.keys())
-            raise ErroTrocaModelo(f"Unsupported model '{modelo}'. Available: {validos}.", 400)
+            raise ModelSwitchError(400, f"Unsupported model '{modelo}'. Available: {validos}.")
 
         meta = _MODELOS_POR_ID[modelo]
-        perfil_req = str(corpo.get("perfil") or "").strip() or _perfil_padrao_modelo(meta)["id"]
+        perfil_req = str(body.get("profile") or "").strip() or _perfil_padrao_modelo(meta)["id"]
         perfis_validos = {p["id"]: p for p in meta["perfis"]}
         if perfil_req not in perfis_validos:
-            raise ErroTrocaModelo(
-                f"Unsupported profile '{perfil_req}' for {modelo}. Available: {', '.join(perfis_validos)}.",
-                400,
+            raise ModelSwitchError(
+                400, f"Unsupported profile '{perfil_req}' for {modelo}. Available: {', '.join(perfis_validos)}."
             )
 
         from redline.engine.gpu_arch import detectar_alvo_gpu
@@ -961,51 +830,66 @@ class ControladorTrocaModelo:
         alvos_modelo = tuple(meta.get("alvos_suportados") or ("gfx942", "gfx950"))
         alvos_pf = tuple(pf.get("alvos") or alvos_modelo)
         if alvo_gpu not in alvos_modelo:
-            raise ErroTrocaModelo(
-                f"Model '{modelo}' requires GPU target {', '.join(alvos_modelo)}, but detected target is '{alvo_gpu}'.",
+            raise ModelSwitchError(
                 400,
+                f"Model '{modelo}' requires GPU target {', '.join(alvos_modelo)}, but detected target is '{alvo_gpu}'.",
             )
         if alvo_gpu not in alvos_pf:
-            raise ErroTrocaModelo(
-                f"Profile '{perfil_req}' for '{modelo}' requires GPU target {', '.join(alvos_pf)}, but detected target is '{alvo_gpu}'.",
+            raise ModelSwitchError(
                 400,
+                f"Profile '{perfil_req}' for '{modelo}' requires GPU target {', '.join(alvos_pf)}, "
+                f"but detected target is '{alvo_gpu}'.",
             )
 
-        estado = motor_ou_estado.estado() if hasattr(motor_ou_estado, "estado") else (motor_ou_estado or {})
-        modelo_vivo = id_modelo_ativo(estado)
-        perfil_vivo = self.perfil_ativo(estado)
-        if modelo == modelo_vivo and perfil_req == perfil_vivo["id"] and motor_saudavel(estado):
-            return 200, {
-                "already_active": True,
-                "model": modelo_vivo,
-                "profile": perfil_vivo["id"],
-                "switch": self.estado_troca_vivo(estado, perfil_vivo["id"]),
-            }
+        estado = self._controle.state()
+        perfil_vivo = self.active_profile(estado)
+        if modelo == estado["model"] and perfil_req == perfil_vivo["id"] and motor_saudavel(estado):
+            return 200, {"already_active": True, "model": modelo, "profile": perfil_req,
+                         "switch": self.switch_state(estado)}
 
-        if int(estado.get("in_flight") or 0) > 0 or int(estado.get("queue") or 0) > 0:
-            raise ErroTrocaModelo("Cannot switch models while requests are active or queued.", 409)
+        if self._troca_em_andamento_real():
+            raise ModelSwitchError(409, "A model switch is already in progress.")
+        if not self._controle.reserve_switch():
+            raise ModelSwitchError(409, "Cannot switch models while requests are active or queued.")
+        try:
+            troca = self.iniciar_troca(modelo, perfil_req)
+            threading.Thread(target=self._vigiar_troca, name="redline-model-switch-watch", daemon=True).start()
+        except BaseException:
+            self._controle.release_switch()
+            raise
+        troca = dict(troca, phase=FASES_ARQUIVO_TROCA[troca["phase"]])
+        return 202, {"accepted": True, "model": modelo, "profile": perfil_req, "switch": troca}
 
-        troca_resp = dict(self.iniciar_troca(modelo, perfil_req))
-        troca_resp["phase"] = valor_publico_en("fase_troca", troca_resp.get("phase"))
-        return 202, {"accepted": True, "model": modelo, "profile": perfil_req, "switch": troca_resp}
+    def _vigiar_troca(self) -> None:
+        """Release the queue when the switch ends and this process is still the server.
 
-    def iniciar_troca(self, modelo: str, perfil: str | None = None, callback_fim: Callable[[], None] | None = None) -> dict[str, Any]:
+        @llmdoc Uma troca bem-sucedida reinicia o serviço HTTP, e este processo acaba antes. Só uma troca que falhou,
+                foi interrompida ou expirou chega à liberação.
+        """
+        try:
+            while True:
+                time.sleep(INTERVALO_VIGIA_S)
+                if not self._troca_em_andamento_real():
+                    return
+        finally:
+            self._controle.release_switch()
+
+    def iniciar_troca(self, modelo: str, perfil: str | None = None) -> dict[str, Any]:
         """Launch `model_switcher.py` out-of-band (via `systemd-run --collect` when available).
 
         @param modelo Target model ID (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` or `Mistral5-Flash-422B`).
         @param perfil Target profile `<slots>x<context>` (when omitted, uses the model's `padrao=True` profile).
-        @param callback_fim Optional callback invoked after scheduling the switch.
-        @return Initial persisted switch state dictionary.
-        @throws ErroTrocaModelo On active switch (`409`), missing script (`503`), or launch error (`500`).
+        @return Initial switch state, as written to the state file.
+        @throws ModelSwitchError On active switch (`409`), missing script (`503`), or launch error (`500`).
         @llmdoc Sem trava zumbi em memória: reconcilia estado real em disco + unit systemd e limpa
                 imediatamente em caso de falha de lançamento.
         """
         with self._trava:
             if self._troca_em_andamento_real():
-                raise ErroTrocaModelo("A model switch is already in progress.", 409)
+                raise ModelSwitchError(409, "A model switch is already in progress.")
             roteiro = self._caminho_roteiro
             if not roteiro.is_file():
-                raise ErroTrocaModelo(f"Switcher script not found: {roteiro}", 503)
+                raise ModelSwitchError(503, f"Switcher script not found: {roteiro}")
 
             argv_switcher, _rotulo, estado_inicial = self.montar_comando_troca(modelo, perfil)
             unit_name = f"redline-model-switch-{int(time.time())}"
@@ -1040,19 +924,15 @@ class ControladorTrocaModelo:
                     self._ultimo_proc = subprocess.Popen(cmd)
                     self._ultima_unit_troca = None
             except Exception as erro:
-                estado_erro = dict(estado_inicial)
-                estado_erro["in_progress"] = False
-                estado_erro["phase"] = "erro"
-                estado_erro["error"] = str(erro)
-                estado_erro["updated_at"] = _agora_iso()
+                estado_erro = dict(
+                    estado_inicial, in_progress=False, phase="erro", error=str(erro), updated_at=_agora_iso()
+                )
                 self._ultima_unit_troca = None
                 self._ultimo_proc = None
                 try:
                     self._gravar_estado_troca(estado_erro)
                 except OSError:
                     pass
-                raise ErroTrocaModelo(f"Failed to launch model switcher: {erro}", 500) from erro
+                raise ModelSwitchError(500, f"Failed to launch model switcher: {erro}") from erro
 
-        if callback_fim is not None:
-            callback_fim()
         return estado_inicial

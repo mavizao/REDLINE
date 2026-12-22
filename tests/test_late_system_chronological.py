@@ -1,9 +1,9 @@
 """Testes da preservação cronológica de mensagens `system` tardias (Anthropic, OpenAI, Qwen4 e Flash-Next).
 
 Responsabilidades:
-- Provar que mensagens `system` tardias em `anthropic.py` e `openai.py` não alteram `sistema` inicial e mantêm
+- Provar que mensagens `system` tardias nos tradutores do pacote `llm-http-server` não alteram `system` inicial e mantêm
   o prefixo das mensagens anteriores bit-idêntico entre turnos (evitando recuos do cache de prefixo KV).
-- Provar que `MotorSimulado` e `MotorMI300.conferir_pedido` aceitam `papel="system"` no contrato `PAPEIS`.
+- Provar que `SimulatedEngine` e `MotorMI300.check_request` aceitam `role="system"` no contrato `ROLES`.
 - Provar em `_formatar_prompt_ids_sanitizado` que:
   (a) templates que suportam `system` no meio da conversa (Qwen4) renderizam `<|im_start|>system` nativamente;
   (b) templates que recusam `system` fora da posição 0 (Flash-Next) aplicam fallback automático para
@@ -26,12 +26,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from llm_http_server.contract import ROLES, Capabilities, NoSwitch
+from llm_http_server.mock import SimulatedEngine
+from llm_http_server.translators import anthropic as trad_anthropic
+from llm_http_server.translators import openai as trad_openai
+from llm_http_server.translators.media import MediaReader
 
-from redline.server.backend.base import PAPEIS
+from redline.server.__main__ import MARCA
 from redline.server.backend.mi300_worker import MotorMI300, _serializar_prompt_mi300
-from redline.server.backend.mock import MotorSimulado
-from redline.server.translators import anthropic as trad_anthropic
-from redline.server.translators import openai as trad_openai
 
 
 class _TemplateErrorSimulada(Exception):
@@ -130,32 +132,32 @@ class _TokenizadorFlashNextFalso(_TokenizadorQwen4Falso):
 
 
 def test_papeis_e_motores_aceitam_system_tardio() -> None:
-    """Confirma que `PAPEIS`, `MotorSimulado` e `MotorMI300.conferir_pedido` aceitam `papel='system'` tardio.
+    """Confirma que `ROLES`, `SimulatedEngine` e `MotorMI300.check_request` aceitam `role='system'` tardio.
 
     @return None
     @llmdoc Garante que a camada de backend/validação e serialização aceita o papel `system` em ordem cronológica.
     """
-    assert "system" in PAPEIS
+    assert "system" in ROLES
     mensagens = [
-        {"papel": "user", "conteudo": "Analise o arquivo."},
-        {"papel": "assistant", "conteudo": "Certo."},
-        {"papel": "system", "conteudo": "Nova ferramenta liberada: Foo."},
-        {"papel": "user", "conteudo": "Continue."},
+        {"role": "user", "content": "Analise o arquivo."},
+        {"role": "assistant", "content": "Certo."},
+        {"role": "system", "content": "Nova ferramenta liberada: Foo."},
+        {"role": "user", "content": "Continue."},
     ]
     serializado = _serializar_prompt_mi300(mensagens, sistema="Base")
     assert serializado.index("<system>Base\n") < serializado.index("<user>Analise o arquivo.\n")
     assert serializado.index("<assistant>Certo.\n") < serializado.index("<system>Nova ferramenta liberada: Foo.\n")
     assert serializado.index("<system>Nova ferramenta liberada: Foo.\n") < serializado.index("<user>Continue.\n")
 
-    simulado = MotorSimulado(contexto_max=8192)
+    simulado = SimulatedEngine(capabilities=Capabilities(slots=1, max_context=8192))
     pedido = {
         "id": "req_sys_1",
-        "sistema": "Base",
-        "mensagens": mensagens,
+        "system": "Base",
+        "messages": mensagens,
         "max_tokens": 16,
-        "temperatura": 0.0,
+        "temperature": 0.0,
     }
-    simulado.conferir_pedido(pedido)
+    simulado.check_request(pedido)
 
     motor_mi300 = MotorMI300(
         config_mi300={
@@ -166,11 +168,11 @@ def test_papeis_e_motores_aceitam_system_tardio() -> None:
         },
         transporte=lambda _req: iter(()),
     )
-    motor_mi300.conferir_pedido(pedido)
+    motor_mi300.check_request(pedido)
 
 
 def test_anthropic_e_openai_preservam_prefixo_entre_turnos_com_system_tardio() -> None:
-    """Prova que um novo `role='system'` no turno 2 não altera `sistema` nem os turnos anteriores.
+    """Prova que um novo `role='system'` no turno 2 não altera `system` nem os turnos anteriores.
 
     @return None
     @llmdoc Reproduz o padrão real do Claude Code (`tool_reference` + texto tardio) e o equivalente OpenAI.
@@ -202,19 +204,20 @@ def test_anthropic_e_openai_preservam_prefixo_entre_turnos_com_system_tardio() -
         },
         {"role": "user", "content": [{"type": "text", "text": "Turno 3"}]},
     ]
-    conv1, sys1, ad1 = trad_anthropic.converter_mensagens(msgs_t1)
-    conv2, sys2, ad2 = trad_anthropic.converter_mensagens(msgs_t2)
-    sis1 = trad_anthropic.sistema_do_pedido({"system": "Prompt base"}, sys1)
-    sis2 = trad_anthropic.sistema_do_pedido({"system": "Prompt base"}, sys2)
+    leitor = MediaReader(SimulatedEngine())
+    conv1, sys1, ad1 = trad_anthropic.convert_messages(msgs_t1, leitor)
+    conv2, sys2, ad2 = trad_anthropic.convert_messages(msgs_t2, leitor)
+    sis1 = trad_anthropic.request_system({"system": "Prompt base"}, sys1)
+    sis2 = trad_anthropic.request_system({"system": "Prompt base"}, sys2)
     assert sis1 == sis2 == "Prompt base"
     assert conv2[: len(conv1)] == conv1
     assert conv2[len(conv1) + 1] == {
-        "papel": "system",
-        "conteudo": "The following tools just became available:\nSubagentHandback",
+        "role": "system",
+        "content": "The following tools just became available:\nSubagentHandback",
     }
     assert len(ad1) == 0 and len(ad2) == 1
-    campos1 = trad_anthropic.converter_ferramentas({"tools": tools_anth}, ad1)
-    campos2 = trad_anthropic.converter_ferramentas({"tools": tools_anth}, ad2)
+    campos1 = trad_anthropic.convert_tools({"tools": tools_anth}, ad1)
+    campos2 = trad_anthropic.convert_tools({"tools": tools_anth}, ad2)
     assert campos1 == campos2
 
     oai_t1 = [
@@ -227,9 +230,19 @@ def test_anthropic_e_openai_preservam_prefixo_entre_turnos_com_system_tardio() -
         {"role": "developer", "content": "Lembrete tardio"},
         {"role": "user", "content": "Turno 2"},
     ]
-    sis_o1, m_o1, _ = trad_openai._traduzir_mensagens(oai_t1)
-    sis_o2, m_o2, _ = trad_openai._traduzir_mensagens(oai_t2)
-    assert sis_o1 == sis_o2 == "Prompt base"
+    enviadas: list[dict[str, Any]] = []
+
+    def _transporte(requisicao: dict[str, Any]) -> Any:
+        enviadas.append(requisicao)
+        return iter([{"tipo": "texto", "delta": "ok"}, {"tipo": "fim", "motivo": "fim_turno"}])
+
+    motor = MotorMI300(config_mi300={"modelo": "Qwen4-35B-A3B"}, transporte=_transporte)
+    for turno in (oai_t1, oai_t2):
+        resposta = trad_openai.chat_completions({"body": {"messages": turno}, "headers": {}, "query": {}, "engine": motor,
+                                                 "registry": None, "switch": NoSwitch(), "brand": MARCA})
+        assert resposta["status"] == 200, resposta
+    m_o1, m_o2 = (enviada["mensagens"] for enviada in enviadas)
+    assert [enviada["sistema"] for enviada in enviadas] == ["Prompt base", "Prompt base"]
     assert m_o2[: len(m_o1)] == m_o1
     assert m_o2[len(m_o1)] == {"papel": "system", "conteudo": "Lembrete tardio"}
 

@@ -1,22 +1,24 @@
 """Adaptador do motor nativo MI300X (gfx942 Linux) para o servidor HTTP do projeto.
 
 Responsabilidades:
-- Implementar `MotorMI300(Motor)` para comunicar o servidor HTTP com o motor nativo MI300X
+- Implementar `MotorMI300(Engine)` para comunicar o servidor HTTP com o motor nativo MI300X
   (`runtime/forward_composto_mi300.py`), via worker IPC (socket Unix, TCP, HTTP local ou subprocesso NDJSON)
   configurável por `config_mi300` ou pelas variáveis de ambiente `MK_MI300_CONFIG` e `MK_MI300_ENDPOINT`.
-- Suportar `gerar(...)` e `gerar_streaming(...)` no contrato de eventos do servidor, compatíveis com os
-  tradutores OpenAI e Anthropic SSE em `redline.server/tradutores/`, emitindo eventos de início, fase,
-  raciocínio, texto, chamada de ferramenta e fim com métricas e uso (`tokens_entrada`, `tokens_saida`,
-  `ttft_ms`, `tok_s`).
-- Expor `info_modelo()` e `estado()` com os identificadores reais do modelo (`Qwen3.8-Flash-Next` ou
+- Implementar o contrato `llm_http_server.contract.Engine`: `generate(request)` emite eventos de início, fase,
+  raciocínio, texto, chamada de ferramenta e fim com métricas e uso (`input_tokens`, `output_tokens`, `ttft_ms`,
+  `tok_s`).
+- Declarar em `capabilities` as vagas, o contexto, as mídias, os parâmetros e os rótulos de esforço do modelo carregado.
+- Expor `info_modelo()` e `state()` com os identificadores reais do modelo (`Qwen3.8-Flash-Next` ou
   `Qwen4-35B-A3B`, nunca `redline`), precisão `FP8 E4M3FNUZ` (normal) / `BF16` (cabeça/embed), alvo `gfx942`,
-  `vram_gb: 192`, `contexto_maximo` e métricas de cache Radix HBM3+RAM quando disponíveis.
+  `vram_gb: 192`, `max_context` e métricas de cache Radix HBM3+RAM quando disponíveis.
+- Converter o pedido do contrato no protocolo NDJSON do worker, que tem as chaves em português
+  (`_mensagens_do_worker`), e os eventos do worker nos do contrato (`generate`).
 - Falhar de forma explícita (fail-loud) quando `config_mi300` estiver ausente/inválido ou o backend não
   responder, sem jamais recorrer a fallback silencioso para simulado ou saída sintética.
 - Permitir injeção de `transporte` (callable ou objeto) para testes unitários determinísticos em CPU sem GPU.
 
 @package redline.server.backend
-@llmdoc Adaptador `MotorMI300` (subclasse completa de `Motor`) para MI300X `gfx942` Linux, com validação
+@llmdoc Adaptador `MotorMI300` (subclasse completa de `Engine`) para MI300X `gfx942` Linux, com validação
         fail-loud de configuração, transporte IPC injetável, separação de raciocínio/ferramentas e
         telemetria de cache Radix HBM3+RAM. Não importa Torch/HIP nem usa SHA-256/selos como portão.
 """
@@ -24,7 +26,6 @@ Responsabilidades:
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import io
 import json
@@ -39,35 +40,35 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
-from .base import (
-    CHAVES_METRICAS,
-    LIMITE_MIDIA_ITEM_BYTES,
-    LIMITE_MIDIA_TOTAL_BYTES,
-    MARCADOR_IMAGEM,
-    MARCADOR_VIDEO,
-    MIN_P_PADRAO_MISTRAL5,
-    MIMES_IMAGEM_ACEITOS,
-    MIMES_PDF_ACEITOS,
-    MIMES_VIDEO_ACEITOS,
-    MOTIVOS_FIM,
-    PAPEIS,
-    RECUSA_CONTEUDO_INVALIDO,
-    RECUSA_CONTEXTO_EXCEDIDO,
-    RECUSA_MOTOR,
-    TIPOS_MIDIA_ACEITOS,
-    Motor,
-    PedidoInvalido,
-    modelo_eh_mistral,
-    orcamento_saida,
-    padroes_amostragem_modo,
-    validar_min_p,
-    validar_presence_penalty,
+from llm_http_server.contract import (
+    REFUSAL_CONTEXT_EXCEEDED,
+    REFUSAL_ENGINE,
+    REFUSAL_INVALID_CONTENT,
+    REFUSAL_MEDIA_EXCEEDED,
+    REFUSAL_VISION_MISSING,
+    ROLES,
+    Capabilities,
+    Engine,
+    Event,
+    InvalidRequest,
+    Media,
+    MediaBudget,
+    Request,
+    State,
+    media_refusal,
+    output_budget,
+    thinking_active,
 )
-from .tools import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
+from llm_http_server.reasoning import THINKING_EFFORTS, ThinkingSplitter
+from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
+
+from .sampling import padroes_amostragem_modo, padrao_min_p, validar_min_p, validar_presence_penalty
 
 ALVO_PADRAO_MI300 = "gfx942"
 ARQUITETURA_MI300 = "CDNA3 MI300X"
@@ -83,8 +84,8 @@ CARACTERES_ASCII_POR_TOKEN_ESTIMADO = 2.5
 CARACTERES_POR_TOKEN_ESTIMADO = CARACTERES_ASCII_POR_TOKEN_ESTIMADO
 LIMITE_STDERR_BYTES = 64 * 1024
 CACHE_SONDA_TCP_S = 2.0
-CACHE_MIDIAS_TTL_S = 5.0
-CACHE_MIDIAS_MAX_ENTRADAS = 8
+CACHE_CONTAGEM_TTL_S = 5.0
+CACHE_CONTAGEM_MAX_ENTRADAS = 8
 TOKENS_IMAGEM_FALLBACK = 256
 TOKENS_VIDEO_MINIMO = 2048
 TOKENS_PDF_POR_PAGINA = 2880
@@ -93,7 +94,26 @@ MAX_DIMENSAO_SAIDA_MIDIA = 2048
 MIN_PIXELS_SMART_RESIZE = 65_536
 MAX_PIXELS_SMART_RESIZE = 16_777_216
 FATOR_SMART_RESIZE = 32
-_RE_MARCADORES_VISAO = re.compile(f"{re.escape(MARCADOR_IMAGEM)}|{re.escape(MARCADOR_VIDEO)}")
+PARAMETROS_MI300 = frozenset({"top_p", "top_k", "min_p", "presence_penalty"})
+"""Parâmetros opcionais do contrato que o worker usa; os demais são validados pelo servidor e ignorados."""
+MARCADOR_IMAGEM = "<|vision_start|><|image_pad|><|vision_end|>"
+MARCADOR_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
+
+# Vocabulário do protocolo do worker, que fala português, e o nome de cada valor no contrato do servidor.
+TIPOS_MIDIA_WORKER = {"image": "imagem", "pdf": "pdf", "video": "video"}
+"""Tipo de mídia do contrato -> `tipo` do item de `midias`."""
+MOTIVOS_FIM_WORKER = {
+    "fim_turno": "end_turn", "max_tokens": "max_tokens", "parada": "stop_sequence", "chamada": "tool_call",
+}
+"""`motivo` do evento `fim` do worker -> motivo do contrato."""
+RECUSAS_WORKER = {
+    "contexto_excedido": REFUSAL_CONTEXT_EXCEEDED,
+    "recusa_motor": REFUSAL_ENGINE,
+    "visao_ausente": REFUSAL_VISION_MISSING,
+    "imagem_excedida": REFUSAL_MEDIA_EXCEEDED,
+    "conteudo_invalido": REFUSAL_INVALID_CONTENT,
+}
+"""`recusa` do evento `erro` do worker -> recusa do contrato."""
 
 MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
     "qwen3.8-flash-next": {
@@ -134,6 +154,8 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "alvo_padrao": "gfx950",
         "arquitetura_padrao": "CDNA4 MI350X",
         "vram_gb_padrao": 288,
+        # Níveis do template Tekken V15.
+        "esforcos": ("max", "high", "low"),
     },
 }
 
@@ -330,13 +352,13 @@ def _serializar_prompt_mi300(
 ) -> str:
     """Serializa o prompt do contrato em texto determinístico para estimativa de tokens.
 
-    @param mensagens Lista de mensagens validadas do contrato.
+    @param mensagens Lista de mensagens validadas, com `content` em texto (`_mensagens_em_texto`).
     @param sistema Texto de sistema opcional.
     @param ferramentas Lista de ferramentas do contrato ou None.
     @param prefixo Prefixo forçado de chamada de ferramenta, se houver.
     @return Texto serializado contendo papéis, sistema, ferramentas e prefixo forçado.
     @llmdoc Usado quando não há tokenizador do checkpoint injetado; garante consistência entre
-            `contar_tokens`, `conferir_pedido` e `gerar_streaming`.
+            `count_tokens`, `check_request` e `generate`.
     """
     partes: list[str] = []
     if ferramentas:
@@ -348,11 +370,11 @@ def _serializar_prompt_mi300(
     for mensagem in mensagens:
         chamadas = "".join(
             "<tool_call>"
-            + json.dumps({"nome": c["nome"], "argumentos": c["argumentos"]}, ensure_ascii=False)
+            + json.dumps({"nome": c["name"], "argumentos": c["arguments"]}, ensure_ascii=False)
             + "</tool_call>"
-            for c in (mensagem.get("chamadas") or [])
+            for c in (mensagem.get("tool_calls") or [])
         )
-        partes.append(f"<{mensagem['papel']}>{mensagem['conteudo']}{chamadas}\n")
+        partes.append(f"<{mensagem['role']}>{mensagem['content']}{chamadas}\n")
     return "".join(partes) + prefixo
 
 
@@ -384,7 +406,7 @@ class _AdaptadorTokenizadorHF:
         @param backend Instância de `tokenizers.Tokenizer` ou `PreTrainedTokenizerBase`.
         @param usa_encode_ids True para `tokenizers.Tokenizer` (retorna `.ids`), False para `transformers`.
         @return None
-        @llmdoc Evita acoplamento direto no caminho principal de `contar_tokens`.
+        @llmdoc Evita acoplamento direto no caminho principal de `count_tokens`.
         """
         self._backend = backend
         self._usa_encode_ids = usa_encode_ids
@@ -394,7 +416,7 @@ class _AdaptadorTokenizadorHF:
 
         @param texto Texto a tokenizar.
         @return Lista de IDs inteiros.
-        @llmdoc Interface compatível com `MotorMI300.contar_tokens`.
+        @llmdoc Interface compatível com `MotorMI300.count_tokens`.
         """
         if self._usa_encode_ids:
             return list(self._backend.encode(texto, add_special_tokens=False).ids)
@@ -500,6 +522,46 @@ def _objeto_evento(valor: Any, campo: str) -> dict[str, Any]:
     return dict(valor)
 
 
+def _motivo_fim(bruto: dict[str, Any]) -> str:
+    """Traduz o `motivo` do fim da geração no worker para o motivo do contrato.
+
+    @param bruto Evento `fim`, ou resposta compacta, do worker.
+    @return Motivo do contrato; sem `motivo`, `end_turn`.
+    @throws ErroMotorMI300 Se o worker relatar um motivo desconhecido.
+    @llmdoc Falha alto em vez de tratar um motivo novo como fim normal.
+    """
+    motivo = str(bruto.get("motivo") or "fim_turno")
+    if motivo not in MOTIVOS_FIM_WORKER:
+        raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo!r}")
+    return MOTIVOS_FIM_WORKER[motivo]
+
+
+def _alimentar_stdin(fluxo: Any, carga: bytes) -> threading.Thread:
+    """Escreve o pedido no `stdin` do worker numa thread e fecha o pipe.
+
+    @param fluxo Pipe binário `proc.stdin` do subprocesso.
+    @param carga Pedido serializado.
+    @return Thread daemon, que termina quando o worker lê tudo ou morre.
+    @llmdoc Um pedido maior que o pipe bloqueia a escrita até o worker ler. Fora da thread de quem espera a resposta, o
+            prazo da leitura vale também para o worker travado, que então é morto e solta esta escrita.
+    """
+
+    def _escrever() -> None:
+        try:
+            fluxo.write(carga)
+        except (OSError, ValueError):
+            pass  # o worker saiu sem ler tudo: o código de saída e o stderr dizem por quê
+        finally:
+            try:
+                fluxo.close()
+            except OSError:
+                pass
+
+    t = threading.Thread(target=_escrever, name="mi300-alimentar-stdin", daemon=True)
+    t.start()
+    return t
+
+
 def _drenar_stderr(fluxo: Any, limite_bytes: int = LIMITE_STDERR_BYTES) -> tuple[threading.Thread, bytearray]:
     """Drena `proc.stderr` em thread daemon mantendo no máximo `limite_bytes` em memória.
 
@@ -546,7 +608,7 @@ def _extrair_cache_radix(bruto: Any) -> dict[str, Any] | None:
 
 # Chave pública (inglês) de cada campo da telemetria `cache_radix` que o worker MI300X relata. O worker e o motor
 # continuam com as chaves dele (protocolo do worker); a tradução é feita só quando o bloco entra numa resposta da API
-# (`info_modelo()`/`estado()`, como `radix_cache`). Chave fora do mapa (já em inglês) passa igual.
+# (`info_modelo()`/`state()`, como `radix_cache`). Chave fora do mapa (já em inglês) passa igual.
 _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "acertos_fork_h2h": "h2h_fork_hits",
     "acertos_prefixo": "prefix_hits",
@@ -572,6 +634,7 @@ _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "ckpts_multi_ativos": "multi_ckpts_active",
     "consultas": "queries",
     "contexto_max": "max_context",
+    "cow_isolamentos": "cow_isolations",
     "cpus_host": "host_cpus",
     "decode_aux_ativo": "decode_aux_active",
     "dflash2_al_min_efetivo_por_vaga": "dflash2_al_min_effective_per_slot",
@@ -658,6 +721,7 @@ _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "preprocessamento_cpu": "cpu_preprocessing",
     "ram_disponivel_bytes": "ram_available_bytes",
     "ram_disponivel_gib": "ram_available_gib",
+    "radix_entradas": "radix_entries",
     "raw_key_cauda_por_slot": "raw_key_tail_per_slot",
     "reativacoes_curtas_dflash2": "dflash2_short_reactivations",
     "reciclagens": "recycles",
@@ -691,6 +755,7 @@ _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "tokens_fork_h2h_total": "h2h_fork_tokens_total",
     "tokens_ingeridos": "ingested_tokens",
     "tokens_reaproveitados_total": "reused_tokens_total",
+    "tokens_reusados": "reused_tokens",
     "total_requisicoes": "total_requests",
     "trigramas_indexados": "indexed_trigrams",
     "ultimo_consulta_ms": "last_query_ms",
@@ -967,8 +1032,8 @@ class TransporteIPCWorkerMI300:
         @param requisicao Dicionário de requisição.
         @return Iterador de eventos do worker.
         @throws ErroMotorMI300 Se o processo não iniciar, exceder `prazo_s`, sair com código != 0 ou não responder.
-        @llmdoc Nunca usa `shell=True`; drena `stderr` em thread daemon (teto 64 KB) para evitar deadlock e
-                lê `stdout` com `selectors.DefaultSelector` respeitando `prazo_s` a cada leitura.
+        @llmdoc Nunca usa `shell=True`; escreve o `stdin` e drena `stderr` (teto 64 KB) em threads daemon para evitar
+                deadlock e lê `stdout` com `selectors.DefaultSelector` respeitando `prazo_s` a cada leitura.
         """
         assert self.comando_worker is not None
         origem = self.comando_worker[0]
@@ -984,10 +1049,10 @@ class TransporteIPCWorkerMI300:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         thread_stderr, buffer_stderr = _drenar_stderr(proc.stderr, LIMITE_STDERR_BYTES)
         recebeu = False
+        thread_stdin = None
         try:
             carga = (json.dumps(requisicao, ensure_ascii=False) + "\n").encode("utf-8")
-            proc.stdin.write(carga)
-            proc.stdin.close()
+            thread_stdin = _alimentar_stdin(proc.stdin, carga)
             if os.name != "nt":
                 for evento in self._ler_stdout_subprocesso_posix(proc.stdout, origem):
                     recebeu = True
@@ -1028,13 +1093,96 @@ class TransporteIPCWorkerMI300:
             except OSError:
                 pass
             thread_stderr.join(timeout=2.0)
+            if thread_stdin is not None:
+                thread_stdin.join(timeout=2.0)
 
 
-_MIMES_POR_TIPO_MIDIA: dict[str, tuple[str, ...]] = {
-    "imagem": MIMES_IMAGEM_ACEITOS,
-    "video": MIMES_VIDEO_ACEITOS,
-    "pdf": MIMES_PDF_ACEITOS,
-}
+@dataclass(frozen=True)
+class MidiaMI300:
+    """Mídia pronta para o worker, guardada dentro das partes da mensagem.
+
+    @llmdoc `tipo` é o do contrato (`image`, `video` ou `pdf`). `tokens` é a estimativa usada no orçamento de contexto.
+            Na rota de contagem `dados_b64` fica vazio.
+    """
+
+    tipo: str
+    mime: str
+    dados_b64: str
+    nome: str | None
+    tokens: int
+
+    def para_worker(self) -> dict[str, Any]:
+        """Monta o item de `midias` do protocolo do worker.
+
+        @return Dicionário `{tipo, mime, dados_b64, nome?}`.
+        @llmdoc A ordem dos itens é a das partes nas mensagens.
+        """
+        item = {"tipo": TIPOS_MIDIA_WORKER[self.tipo], "mime": self.mime, "dados_b64": self.dados_b64}
+        if self.nome:
+            item["nome"] = self.nome
+        return item
+
+
+def _midias_das_mensagens(mensagens: list[dict[str, Any]]) -> list[MidiaMI300]:
+    """Lista as mídias das mensagens na ordem em que aparecem.
+
+    @param mensagens Lista de mensagens do contrato.
+    @return Lista de mídias, vazia num pedido só de texto.
+    @llmdoc `content` só é lista quando a mensagem tem mídia.
+    """
+    return [parte["media"] for m in mensagens if isinstance(m["content"], list)
+            for parte in m["content"] if parte["type"] == "media"]
+
+
+def _mensagens_em_texto(mensagens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Troca as partes de cada mensagem por um texto só, com o marcador visual no lugar de cada mídia.
+
+    @param mensagens Lista de mensagens do contrato.
+    @return Lista de mensagens com `content` em texto; as que já são texto voltam iguais.
+    @llmdoc Usada só para contar tokens; os tokens da própria mídia são somados à parte.
+    """
+    saida = []
+    for m in mensagens:
+        if isinstance(m["content"], list):
+            texto = "".join(
+                parte["text"] if parte["type"] == "text"
+                else MARCADOR_VIDEO if parte["media"].tipo == "video" else MARCADOR_IMAGEM
+                for parte in m["content"]
+            )
+            m = dict(m, content=texto)
+        saida.append(m)
+    return saida
+
+
+def _mensagens_do_worker(mensagens: list[dict[str, Any]], em_partes: bool) -> list[dict[str, Any]]:
+    """Escreve as mensagens do contrato no protocolo do worker.
+
+    @param mensagens Lista de mensagens do contrato, já validadas.
+    @param em_partes True num pedido com mídia: as mensagens `user` e `tool` levam `conteudo` em partes
+           `{"type": "text", "text"}` e `{"type": "image|pdf|video"}`.
+    @return Mensagens com `papel`, `conteudo` e, quando houver, `chamadas` ou `id_chamada`.
+    @llmdoc O worker neutraliza os marcadores visuais dentro das partes de texto e só casa as partes de mídia com
+            `midias`. Num texto solto, um marcador escrito pelo cliente tomaria o lugar da mídia real; por isso até as
+            mensagens sem mídia vão em partes.
+    """
+    saida = []
+    for m in mensagens:
+        conteudo = m["content"]
+        if em_partes and m["role"] in ("user", "tool"):
+            partes = conteudo if isinstance(conteudo, list) else [{"type": "text", "text": conteudo}]
+            conteudo = [
+                {"type": "text", "text": parte["text"]} if parte["type"] == "text" else {"type": parte["media"].tipo}
+                for parte in partes
+            ]
+        mensagem = {"papel": m["role"], "conteudo": conteudo}
+        if "tool_calls" in m:
+            mensagem["chamadas"] = [
+                {"id": c["id"], "nome": c["name"], "argumentos": c["arguments"]} for c in m["tool_calls"]
+            ]
+        if "tool_call_id" in m:
+            mensagem["id_chamada"] = m["tool_call_id"]
+        saida.append(mensagem)
+    return saida
 
 
 def _dimensoes_imagem_bytes(dados: bytes) -> tuple[int, int] | None:
@@ -1112,8 +1260,8 @@ def _smart_resize_tokens_imagem(largura: int, altura: int) -> int:
         w_bar = max(fator, math.floor(largura / beta / fator) * fator)
     elif h_bar * w_bar < MIN_PIXELS_SMART_RESIZE:
         beta = math.sqrt(float(MIN_PIXELS_SMART_RESIZE) / (altura * largura))
-        h_bar = max(fator, math.ceil(altura / beta / fator) * fator)
-        w_bar = max(fator, math.ceil(largura / beta / fator) * fator)
+        h_bar = max(fator, math.ceil(altura * beta / fator) * fator)
+        w_bar = max(fator, math.ceil(largura * beta / fator) * fator)
     return max(1, (h_bar // fator) * (w_bar // fator))
 
 
@@ -1141,13 +1289,13 @@ def _contar_paginas_pdf_bytes(bruto: bytes) -> int:
 def _estimar_tokens_midia_bytes(tipo: str, bruto: bytes) -> int:
     """Estima conservadoramente os tokens visuais de um item de mídia já decodificado em bytes.
 
-    @param tipo Tipo normalizado (`"imagem"`, `"video"` ou `"pdf"`).
+    @param tipo Tipo normalizado (`"image"`, `"video"` ou `"pdf"`).
     @param bruto Bytes decodificados do payload.
     @return Estimativa inteira positiva de tokens visuais consumidos no contexto do modelo.
     @llmdoc Usa cabeçalho real + downscale 2048px + `smart_resize` para imagens (fallback 256), piso 2048/proporcional
             para vídeo e `2880` tokens/página (A4 2048x1448 -> 64x45, teto `MAX_PAGINAS_PDF_VISUAL = 16`) para PDF visual.
     """
-    if tipo == "imagem":
+    if tipo == "image":
         dims = _dimensoes_imagem_bytes(bruto)
         return _smart_resize_tokens_imagem(dims[0], dims[1]) if dims is not None else TOKENS_IMAGEM_FALLBACK
     if tipo == "video":
@@ -1158,134 +1306,8 @@ def _estimar_tokens_midia_bytes(tipo: str, bruto: bytes) -> int:
     return TOKENS_IMAGEM_FALLBACK
 
 
-def _assinatura_b64_compacta(dados_b64: str) -> tuple[int, bytes]:
-    """Gera assinatura criptográfica integral (BLAKE2b-16) da string base64 sem reter o payload gigante.
-
-    @param dados_b64 String base64 recebida no item de mídia.
-    @return Tupla `(comprimento, blake2b_16_integral)` com 0 bytes de base64 retidos no cache.
-    @llmdoc Hasheia integralmente o conteúdo de `dados_b64` em C (sem `id()` e sem amostragem parcial de bordas),
-            eliminando qualquer colisão por reuso de endereço `mmap` ou payload adulterado no miolo.
-    """
-    digest = hashlib.blake2b(dados_b64.encode("utf-8", "surrogateescape"), digest_size=16).digest()
-    return (len(dados_b64), digest)
-
-
-def _validar_alinhamento_marcadores_midias(
-    mensagens: list[dict[str, Any]],
-    validadas: list[dict[str, Any]],
-) -> None:
-    """Confere o invariante fail-closed entre marcadores visuais nas mensagens e a lista `midias`.
-
-    @param mensagens Lista de mensagens já validadas do pedido.
-    @param validadas Lista normalizada de itens de mídia do pedido.
-    @return None quando quantidade e tipos casam exatamente em ordem.
-    @throws PedidoInvalido Recusa 400 (`RECUSA_CONTEUDO_INVALIDO`) em qualquer divergência de quantidade ou tipo.
-    @llmdoc `imagem` e `pdf` visual correspondem a 1 `MARCADOR_IMAGEM` inicial (expandido em N páginas no worker);
-            `video` corresponde a 1 `MARCADOR_VIDEO`. Recusa também marcadores órfãos quando `midias` é vazio.
-    """
-    marcadores: list[str] = []
-    for msg in mensagens:
-        conteudo = msg.get("conteudo") if isinstance(msg, dict) else None
-        if isinstance(conteudo, str) and "<|vision_start|>" in conteudo:
-            marcadores.extend(_RE_MARCADORES_VISAO.findall(conteudo))
-    esperados = [MARCADOR_VIDEO if item["tipo"] == "video" else MARCADOR_IMAGEM for item in validadas]
-    if len(marcadores) != len(esperados):
-        raise PedidoInvalido(
-            RECUSA_CONTEUDO_INVALIDO,
-            f"media markers in messages ({len(marcadores)}) do not match midias count ({len(esperados)})",
-        )
-    for idx, (encontrado, esperado) in enumerate(zip(marcadores, esperados)):
-        if encontrado != esperado:
-            raise PedidoInvalido(
-                RECUSA_CONTEUDO_INVALIDO,
-                f"media marker at index {idx} does not match midias[{idx}] type ({validadas[idx]['tipo']!r})",
-            )
-
-
-def _validar_midias_pedido(
-    midias: Any,
-    mensagens: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Valida, normaliza e estima os tokens visuais do campo opcional `midias` em passagem única (fail-closed).
-
-    @param midias Lista de dicts `{tipo, mime, dados_b64, nome?}` ou None.
-    @param mensagens Lista opcional de mensagens para conferir alinhamento estrito com `MARCADOR_IMAGEM`/`MARCADOR_VIDEO`.
-    @return Tupla `(lista_normalizada, tokens_visuais_estimados)` (vazia e `0` quando `midias` é None/vazia).
-    @throws PedidoInvalido Recusa 400 para áudio, tipo/MIME não suportado, base64 inválido, excesso de tamanho
-            (24 MiB por item / 42 MiB total) ou desalinhamento entre marcadores e `midias` (`RECUSA_CONTEUDO_INVALIDO`).
-    @llmdoc Rejeita áudio explicitamente (`"audio inputs are not supported by this model"`), protege a memória
-            do worker IPC antes da serialização e evita decodificações base64 redundantes.
-    """
-    if midias is None:
-        if mensagens is not None:
-            _validar_alinhamento_marcadores_midias(mensagens, [])
-        return [], 0
-    if not isinstance(midias, list):
-        raise PedidoInvalido(RECUSA_MOTOR, "midias must be a list of media objects")
-    validadas: list[dict[str, Any]] = []
-    total_bytes = 0
-    tokens_visuais = 0
-    limite_item_mib = LIMITE_MIDIA_ITEM_BYTES // (1024 * 1024)
-    limite_total_mib = LIMITE_MIDIA_TOTAL_BYTES // (1024 * 1024)
-    limite_b64 = ((LIMITE_MIDIA_ITEM_BYTES + 2) // 3) * 4 + 16
-    for idx, item in enumerate(midias):
-        if not isinstance(item, dict):
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}] must be an object")
-        tipo_bruto = item.get("tipo")
-        if isinstance(tipo_bruto, str) and tipo_bruto.strip().lower().startswith("audio"):
-            raise PedidoInvalido(RECUSA_MOTOR, "audio inputs are not supported by this model")
-        if not isinstance(tipo_bruto, str) or tipo_bruto not in _MIMES_POR_TIPO_MIDIA:
-            raise PedidoInvalido(
-                RECUSA_MOTOR,
-                f"midias[{idx}].tipo must be one of: {', '.join(TIPOS_MIDIA_ACEITOS)}",
-            )
-        mime_bruto = item.get("mime")
-        if not isinstance(mime_bruto, str) or not mime_bruto.strip():
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}].mime must be a non-empty string")
-        mime_norm = mime_bruto.strip().lower()
-        if mime_norm == "image/jpg":
-            mime_norm = "image/jpeg"
-        if mime_norm.startswith("audio/"):
-            raise PedidoInvalido(RECUSA_MOTOR, "audio inputs are not supported by this model")
-        if mime_norm not in _MIMES_POR_TIPO_MIDIA[tipo_bruto]:
-            raise PedidoInvalido(
-                RECUSA_MOTOR,
-                f"midias[{idx}].mime {mime_bruto!r} is not supported for media type {tipo_bruto!r}",
-            )
-        dados_b64 = item.get("dados_b64")
-        if not isinstance(dados_b64, str) or not dados_b64.strip():
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}].dados_b64 must be a non-empty base64 string")
-        b64_limpo = re.sub(r"\s+", "", dados_b64)
-        if len(b64_limpo) > limite_b64:
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}] exceeds the {limite_item_mib} MiB per-item limit")
-        try:
-            bruto = base64.b64decode(b64_limpo, validate=True)
-        except (binascii.Error, ValueError) as erro:
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}].dados_b64 is not valid base64: {erro}") from erro
-        if not bruto:
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}].dados_b64 decoded to empty payload")
-        if len(bruto) > LIMITE_MIDIA_ITEM_BYTES:
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}] exceeds the {limite_item_mib} MiB per-item limit")
-        total_bytes += len(bruto)
-        if total_bytes > LIMITE_MIDIA_TOTAL_BYTES:
-            raise PedidoInvalido(
-                RECUSA_MOTOR, f"total media payload exceeds the {limite_total_mib} MiB limit"
-            )
-        nome = item.get("nome")
-        if nome is not None and not isinstance(nome, str):
-            raise PedidoInvalido(RECUSA_MOTOR, f"midias[{idx}].nome must be a string")
-        tokens_visuais += _estimar_tokens_midia_bytes(tipo_bruto, bruto)
-        normalizado: dict[str, Any] = {"tipo": tipo_bruto, "mime": mime_norm, "dados_b64": b64_limpo}
-        if nome:
-            normalizado["nome"] = nome
-        validadas.append(normalizado)
-    if mensagens is not None:
-        _validar_alinhamento_marcadores_midias(mensagens, validadas)
-    return validadas, tokens_visuais
-
-
-class MotorMI300(Motor):
-    """Motor de inferência MI300X/MI350X (`gfx942`/`gfx950` Linux) compatível com o contrato HTTP/SSE do servidor.
+class MotorMI300(Engine):
+    """Motor de inferência MI300X/MI350X (`gfx942`/`gfx950` Linux) no contrato `llm_http_server.contract.Engine`.
 
     @llmdoc Comunica-se com o worker nativo (`worker_daemon.py`) via transporte IPC ou transporte injetado em
             testes. Sempre expõe IDs reais (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, `Mistral5-Flash-422B`),
@@ -1313,7 +1335,8 @@ class MotorMI300(Motor):
         @param tokenizador Objeto opcional com `.contar_tokens(...)` ou `.codificar(...)`.
         @param relogio Função monotônica em segundos para medir `ttft_ms`, `tok_s` e `duracao_ms`.
         @return None
-        @throws ErroConfiguracaoMI300 Se a configuração for ausente, inválida ou proibir o modelo.
+        @throws ErroConfiguracaoMI300 Se a configuração for ausente, inválida ou proibir o modelo, ou se os padrões de
+                amostragem do ambiente (`REDLINE_PRESENCE_PENALTY*`) forem inválidos.
         @llmdoc Sem `transporte` injetado, exige backend IPC real configurado; nunca cria fallback simulado.
         """
         cfg = carregar_configuracao_mi300(
@@ -1328,18 +1351,13 @@ class MotorMI300(Motor):
 
         self._config = cfg
         self._modelo_info = dict(cfg["modelo_info"])
-        self._suporta_multimodal_override: bool | None = None
         self.modelo = cfg["modelo"]
         self.alvo = cfg["alvo"]
         self.arquitetura = cfg["arquitetura"]
         self.vram_gb = cfg["vram_gb"]
         self.precisao = cfg["precisao"]
         self.precisao_cabeca_embed = cfg["precisao_cabeca_embed"]
-        self.contexto_max = cfg["contexto_maximo"]
-        self.contexto_maximo = cfg["contexto_maximo"]
-        self.capacidade = cfg["vagas"]
         self.motor_nativo = cfg["motor_nativo"]
-        self.raciocinio_padrao = cfg["raciocinio_padrao"]
         self._tokenizador = (
             tokenizador if tokenizador is not None else _carregar_tokenizador_opcional(cfg["caminho_tokenizador"])
         )
@@ -1350,14 +1368,6 @@ class MotorMI300(Motor):
         self._requisicoes_ativas: dict[int, dict[str, Any]] = {}
         self._cache_radix: dict[str, Any] | None = cfg["cache_radix"]
         self._cache_sonda_tcp: tuple[tuple[str, int, int], bool, float] | None = None
-        self._cache_midias: list[
-            tuple[
-                tuple[tuple[Any, Any, Any, tuple[int, bytes]], ...],
-                tuple[tuple[str, str, str | None, bool], ...],
-                int,
-                float,
-            ]
-        ] = []
         self._cache_contagem_tokens: list[tuple[bytes, int, float]] = []
 
         if transporte is not None:
@@ -1370,51 +1380,39 @@ class MotorMI300(Motor):
             )
 
         self._estado: dict[str, Any] = {
-            "state": "ocioso",
-            "queue": 0,
-            "in_flight": 0,
+            "state": "idle",
             "context_used": 0,
-            "max_context": self.contexto_max,
-            "maximum_context": self.contexto_maximo,
-            "model": self.modelo,
-            "model_name": self.modelo,
             "current_request": None,
             "last_error": None,
         }
+        self.capabilities = Capabilities(
+            slots=cfg["vagas"],
+            max_context=cfg["contexto_maximo"],
+            media=self._midias_aceitas(),
+            parameters=PARAMETROS_MI300,
+            default_thinking=cfg["raciocinio_padrao"],
+            thinking_efforts=self._modelo_info.get("esforcos") or THINKING_EFFORTS,
+        )
+        try:
+            for raciocinio in (True, False):
+                self.sampling_defaults(raciocinio)
+        except ValueError as erro:
+            raise ErroConfiguracaoMI300(str(erro)) from erro
 
     def _multimodal_efetivo(self, cache_radix: dict[str, Any] | None = None) -> dict[str, bool]:
         """Resolve o bloco `multimodal` efetivo a partir da telemetria viva ou do catálogo do modelo ativo.
 
         @param cache_radix Bloco `cache_radix` opcional já lido sob trava; se `None`, lê `self._cache_radix`.
         @return Dicionário com `active`, `images`, `videos`, `visual_pdf` e `audio` (todos booleanos).
-        @llmdoc Prioridade: (1) override explícito via `motor.suporta_multimodal = ...`; (2) telemetria viva
-                `cache_radix["multimodal"]` do worker (se `ativo`/`active` for `False`, todas as mídias ficam
-                `False`); (3) catálogo do modelo ativo (`False` para `Mistral5-Flash-422B` sem torre visual).
+        @llmdoc Prioridade: (1) telemetria viva `cache_radix["multimodal"]` do worker (se `ativo`/`active` for `False`,
+                todas as mídias ficam `False`); (2) catálogo do modelo ativo (`False` para `Mistral5-Flash-422B` sem
+                torre visual).
         """
-        override = getattr(self, "_suporta_multimodal_override", None)
-        if override is not None:
-            ativo_ov = bool(override)
-            return {
-                "active": ativo_ov,
-                "images": ativo_ov,
-                "videos": ativo_ov,
-                "visual_pdf": ativo_ov,
-                "audio": False,
-            }
-
         cr = cache_radix
         if cr is None:
-            trava = getattr(self, "_trava_estado", None)
-            if trava is not None:
-                with trava:
-                    cr_raw = getattr(self, "_cache_radix", None)
-                    cr = dict(cr_raw) if isinstance(cr_raw, dict) else None
-            else:
-                cr_raw = getattr(self, "_cache_radix", None)
-                cr = dict(cr_raw) if isinstance(cr_raw, dict) else None
-
-        modelo_info = getattr(self, "_modelo_info", None) or {}
-        suporta_modelo = bool(modelo_info.get("suporta_multimodal", False))
+            with self._trava_estado:
+                cr = dict(self._cache_radix) if self._cache_radix is not None else None
+        suporta_modelo = bool(self._modelo_info.get("suporta_multimodal", False))
 
         if isinstance(cr, dict) and isinstance(cr.get("multimodal"), dict):
             mm = cr["multimodal"]
@@ -1451,33 +1449,51 @@ class MotorMI300(Motor):
             "audio": False,
         }
 
-    @property
-    def suporta_multimodal(self) -> bool:
-        """Indica se o modelo/worker ativo suporta entradas multimodais (`multimodal.active`).
+    def _midias_aceitas(self) -> frozenset[str]:
+        """Lista os tipos de mídia do contrato que o worker lê agora.
 
-        @return `True` apenas quando o bloco multimodal efetivo está ativo; `False` para `Mistral5-Flash-422B`
-                ou quando a telemetria viva reporta `multimodal.ativo == False`.
-        @llmdoc Lido por `motor_suporta_multimodal`, tradutores OpenAI/Anthropic e `conferir_pedido`.
+        @return Conjunto com `image`, `video` e `pdf`, vazio num modelo só de texto.
+        @llmdoc `capabilities.media` guarda o valor da construção. A telemetria do worker pode desligar a visão depois
+                disso, e então `prepare_media` e `_validar_pedido` recusam o pedido.
         """
-        return bool(self._multimodal_efetivo()["active"])
+        bloco = self._multimodal_efetivo()
+        return frozenset(
+            tipo for tipo, chave in (("image", "images"), ("video", "videos"), ("pdf", "visual_pdf")) if bloco[chave]
+        )
 
-    @suporta_multimodal.setter
-    def suporta_multimodal(self, valor: bool) -> None:
-        self._suporta_multimodal_override = bool(valor)
+    def sampling_defaults(self, thinking: bool) -> dict[str, float | int]:
+        """Devolve os padrões oficiais do modelo (Qwen ou Mistral 5) para os campos de amostragem que o cliente omite.
 
-    def capacidades(self) -> dict[str, Any]:
-        """Devolve as capacidades efetivas do modelo/worker ativo (incluindo `multimodal` dinâmico).
-
-        @return Dicionário com `multimodal`, `slots`, `max_context`, `target` e `precision`.
-        @llmdoc Reflete a telemetria viva do worker (ou o catálogo do modelo ativo antes do primeiro evento).
+        @param thinking True quando o pedido abre com raciocínio.
+        @return Dicionário com `temperature`, `top_p`, `top_k`, `presence_penalty` e, no Mistral 5, `min_p`.
+        @throws ValueError Se o override de `presence_penalty` no ambiente for inválido.
+        @llmdoc Os mesmos valores servem a `_resolver_amostragem_pedido`.
         """
-        return {
-            "multimodal": self._multimodal_efetivo(),
-            "slots": self.capacidade,
-            "max_context": self.contexto_max,
-            "target": self.alvo,
-            "precision": self.precisao,
-        }
+        return padroes_amostragem_modo(thinking, modelo=self.modelo)
+
+    def start_engine(self) -> dict[str, Any]:
+        """Informa que não há sessão a abrir antes do primeiro pedido.
+
+        @return `{"phase": "deferred", "reason"}`.
+        @llmdoc O worker é outro processo, e o transporte abre uma conexão por pedido.
+        """
+        return {"phase": "deferred", "reason": "each request opens its own connection to the worker"}
+
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> MidiaMI300:
+        """Estima os tokens de uma mídia, reserva-os no orçamento e a deixa no formato do worker.
+
+        @param media_item Item já validado pelo servidor (dados embutidos, MIME e tamanho).
+        @param budget Orçamento de tokens de mídia do pedido.
+        @return Item guardado na parte `media` da mensagem.
+        @throws InvalidRequest Se o worker não lê esse tipo ou a mídia não cabe no contexto.
+        @llmdoc A imagem é decodificada no worker; aqui só o cabeçalho é lido.
+        """
+        if media_item.kind not in self._midias_aceitas():
+            raise media_refusal(media_item.kind)
+        tokens = _estimar_tokens_midia_bytes(media_item.kind, media_item.data)
+        budget.reserve(tokens)
+        dados_b64 = "" if budget.count_only else base64.b64encode(media_item.data).decode("ascii")
+        return MidiaMI300(media_item.kind, media_item.mime, dados_b64, media_item.name, tokens)
 
     def info_modelo(self) -> dict[str, Any]:
         """Devolve metadados completos do modelo e do hardware MI300X/MI350X ativo.
@@ -1485,8 +1501,7 @@ class MotorMI300(Motor):
         @return Dicionário com ID real (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` ou `Mistral5-Flash-422B`), precisão,
                 `BF16` (cabeça/embed), alvo GPU, `vram_gb`, `maximum_context`, `multimodal` dinâmico e `radix_cache`
                 (a telemetria do worker com as chaves em inglês, `_telemetria_em_ingles`).
-        @llmdoc Nunca retorna `redline`; usado em `estado()`, `/v1/models` e `/api/modelos`. As chaves são as públicas
-                da API (em inglês).
+        @llmdoc Nunca retorna `redline`; é o `active_model` de `state()`, que chega ao cliente como está aqui.
         """
         with self._trava_estado:
             cache_radix = dict(self._cache_radix) if self._cache_radix is not None else None
@@ -1503,41 +1518,51 @@ class MotorMI300(Motor):
             "vram_gb": self.vram_gb,
             "precision": self.precisao,
             "head_embed_precision": self.precisao_cabeca_embed,
-            "maximum_context": self.contexto_maximo,
-            "max_context": self.contexto_max,
-            "slots": self.capacidade,
+            "maximum_context": self.capabilities.max_context,
+            "max_context": self.capabilities.max_context,
+            "slots": self.capabilities.slots,
             "native_engine": self.motor_nativo,
             "multimodal": self._multimodal_efetivo(cache_radix),
             "radix_cache": _telemetria_em_ingles(cache_radix),
         }
 
-    def estado(self) -> dict[str, Any]:
+    def model_metadata(self) -> State:
+        """Devolve só os campos do modelo, sem sondar o worker.
+
+        @return Dicionário com `model`, `model_name`, `active_model` e `max_context`.
+        @llmdoc Lido a cada pedido pelo servidor.
+        """
+        return {
+            "model": self.modelo,
+            "model_name": self.modelo,
+            "active_model": self.info_modelo(),
+            "max_context": self.capabilities.max_context,
+        }
+
+    def state(self) -> State:
         """Devolve o estado instantâneo do motor MI300X, seguro para chamada concorrente.
 
-        @return Dicionário no contrato de `Motor.estado()`, enriquecido com `active_model`, alvo `gfx942`,
-                precisão, VRAM e métricas de cache Radix HBM3+RAM quando disponíveis.
-        @llmdoc Lido por `GET /api/estado`, `GET /health` e SSE `/api/metricas`.
+        @return Dicionário no contrato de `Engine.state()`, com alvo, precisão, VRAM e métricas de cache Radix
+                HBM3+RAM quando disponíveis.
+        @llmdoc Lido por `GET /api/state`, `GET /health` e SSE `/api/metrics`. A fila e as vagas são acrescentadas
+                pelo servidor.
         """
-        info = self.info_modelo()
+        metadados = self.model_metadata()
+        info = metadados["active_model"]
         with self._trava_estado:
             copia = dict(self._estado)
             if copia["current_request"] is not None:
                 copia["current_request"] = dict(copia["current_request"])
             sequencias: list[dict[str, Any]] = []
             for item in sorted(self._requisicoes_ativas.values(), key=lambda x: int(x.get("vaga", 0))):
-                info_s = dict(item["info"])
-                info_s["state"] = item["fase"]
-                info_s["slot"] = int(item.get("vaga", 0))
-                sequencias.append(info_s)
-        copia["model"] = self.modelo
-        copia["model_name"] = self.modelo
-        copia["active_model"] = info
+                sequencias.append(dict(item["info"], state=item["fase"], slot=int(item.get("vaga", 0))))
+        copia.update(metadados)
+        copia["maximum_context"] = self.capabilities.max_context
         copia["target"] = self.alvo
-        copia["slots"] = self.capacidade
         copia["vram_gb"] = self.vram_gb
         copia["precision"] = self.precisao
         copia["head_embed_precision"] = self.precisao_cabeca_embed
-        copia["default_reasoning"] = bool(self.raciocinio_padrao)
+        copia["default_reasoning"] = self.capabilities.default_thinking
         copia["radix_cache"] = info["radix_cache"]
         if sequencias:
             copia["sequences"] = sequencias
@@ -1599,41 +1624,40 @@ class MotorMI300(Motor):
             elif not endpoint_cfg:
                 # Transporte in-process injetado em testes (sem endpoint externo nem `comando_worker`).
                 worker_vivo = True
-        em_erro = copia.get("state") == "erro"
+        em_erro = copia["state"] == "error"
         contaminado = bool(em_erro or (bool(cr) and not worker_vivo))
         copia["real_engine"] = {
             "resident_pid": int(pid_worker) if worker_vivo else None,
-            "tainted": contaminado,
+            "contaminated": contaminado,
             "target": self.alvo,
             "vram_gb": self.vram_gb,
         }
         pos_vagas = cr.get("positions_per_slot")
         copia["prefix_cache"] = {
             "available": bool(worker_vivo and not em_erro),
-            "mode": "vaga",
+            "mode": "slot",
             "origin": "MI300X HBM3 + Tier 2 RAM",
             "positions_per_slot": list(pos_vagas) if isinstance(pos_vagas, list) else None,
-            "stored_position": cr.get("cached_tokens"),
+            "saved_position": cr.get("cached_tokens"),
             "reuses": cr.get("prefix_hits"),
             "reused_tokens": cr.get("reused_tokens_total"),
         }
         return copia
 
     def _recomputar_estado_ativo_travado(self, chave_preferida: int | None = None) -> None:
-        """Recalcula `state`, `in_flight` e `current_request` a partir das requisições ativas (sob trava).
+        """Recalcula `state` e `current_request` a partir das requisições ativas (sob trava).
 
         @param chave_preferida Chave interna da requisição que acabou de progredir, se ainda ativa.
         @return None
         @llmdoc Deve ser chamada apenas com `self._trava_estado` adquirida.
         """
-        self._estado["in_flight"] = self._em_curso
         if not self._requisicoes_ativas:
             self._estado["current_request"] = None
             return
-        if any(item["fase"] == "gerando" for item in self._requisicoes_ativas.values()):
-            self._estado["state"] = "gerando"
+        if any(item["fase"] == "generating" for item in self._requisicoes_ativas.values()):
+            self._estado["state"] = "generating"
         else:
-            self._estado["state"] = "lendo"
+            self._estado["state"] = "reading"
         if chave_preferida is not None and chave_preferida in self._requisicoes_ativas:
             alvo = self._requisicoes_ativas[chave_preferida]
         else:
@@ -1647,8 +1671,8 @@ class MotorMI300(Motor):
         @param tokens_entrada Tokens estimados de entrada.
         @return Chave inteira única desta execução em `self._requisicoes_ativas`.
         @llmdoc Mantém `self._estado` coerente sob múltiplas vagas simultâneas (`vagas > 1`) e atribui um índice de
-                `vaga` estável (`0..capacidade-1`, menor vaga livre) preservado até `_finalizar_requisicao`, para o
-                gráfico ao vivo (`AmostradorVazao`) não renumerar pedidos em curso quando outro termina.
+                `vaga` estável (`0..vagas-1`, menor vaga livre) preservado até `_finalizar_requisicao`, para o
+                gráfico ao vivo (`ThroughputSampler`) não renumerar pedidos em curso quando outro termina.
         """
         with self._trava_estado:
             self._seq_requisicao += 1
@@ -1660,7 +1684,7 @@ class MotorMI300(Motor):
             self._em_curso += 1
             self._requisicoes_ativas[chave_req] = {
                 "vaga": vaga,
-                "fase": "lendo",
+                "fase": "reading",
                 "info": {
                     "id": id_req,
                     "tokens": tokens_entrada,
@@ -1685,7 +1709,7 @@ class MotorMI300(Motor):
         """Atualiza o progresso de uma requisição ativa sem sobrescrever outras concorrentes.
 
         @param chave_req Chave interna devolvida por `_registrar_inicio_requisicao`.
-        @param fase Nova fase da requisição (`"lendo"` ou `"gerando"`), opcional.
+        @param fase Nova fase da requisição (`"reading"` ou `"generating"`), opcional.
         @param contexto_usado Contexto consumido observado, opcional.
         @param info Campos a mesclar no resumo público da requisição ativa, opcional.
         @param cache_radix Bloco de métricas Radix reportado pelo worker, opcional.
@@ -1711,8 +1735,8 @@ class MotorMI300(Motor):
         @param chave_req Chave interna devolvida por `_registrar_inicio_requisicao`.
         @param erro_fatal Mensagem de erro de backend se esta requisição falhou, ou None.
         @return None
-        @llmdoc Só volta `state="ocioso"` e `current_request=None` quando `self._em_curso == 0`; se o último
-                pedido concluir sem erro, limpa eventual estado `"erro"` para `"ocioso"`, preservando `last_error`
+        @llmdoc Só volta `state="idle"` e `current_request=None` quando `self._em_curso == 0`; se o último
+                pedido concluir sem erro, limpa eventual estado `"error"` para `"idle"`, preservando `last_error`
                 como diagnóstico.
         """
         with self._trava_estado:
@@ -1726,175 +1750,83 @@ class MotorMI300(Motor):
             if self._em_curso > 0:
                 self._recomputar_estado_ativo_travado()
             else:
-                self._estado["in_flight"] = 0
                 self._estado["current_request"] = None
-                self._estado["state"] = "erro" if erro_fatal is not None else "ocioso"
+                self._estado["state"] = "error" if erro_fatal is not None else "idle"
 
-    def _atualizar_estado(self, **campos: Any) -> None:
-        """Atualiza campos internos de estado sob trava de thread.
-
-        @param campos Pares chave=valor a aplicar (chaves públicas do `estado()`); `requisicao` atualiza
-               `current_request`.
-        @return None
-        @llmdoc Único ponto de escrita em `self._estado` e `self._cache_radix`.
-        """
-        with self._trava_estado:
-            cache_radix = campos.pop("cache_radix", None)
-            if cache_radix is not None:
-                self._cache_radix = _extrair_cache_radix(cache_radix)
-            requisicao = campos.pop("requisicao", None)
-            self._estado.update(campos)
-            if requisicao is not None:
-                if self._estado["current_request"] is None:
-                    self._estado["current_request"] = {}
-                self._estado["current_request"].update(requisicao)
-
-    def _validar_midias_com_cache(
-        self,
-        midias: Any,
-        *,
-        mensagens: list[dict[str, Any]] | None = None,
-        consumir: bool = False,
-        popular_cache: bool = True,
-    ) -> tuple[list[dict[str, Any]], int]:
-        """Valida `midias` reutilizando o resultado recente de `conferir_pedido` sem re-decodificar nem reter base64.
-
-        @param midias Lista opcional de itens de mídia do pedido.
-        @param mensagens Lista opcional de mensagens para conferir alinhamento de marcadores visuais (fail-closed).
-        @param consumir Se True (chamada de `gerar_streaming`), consome e libera a entrada em cache.
-        @param popular_cache Se False (ex.: `contar_tokens`), não grava nova entrada em `_cache_midias`.
-        @return Tupla `(midias_normalizadas, tokens_visuais_estimados)`.
-        @throws PedidoInvalido Em mídia inválida, áudio, excesso de tamanho ou divergência de marcadores.
-        @llmdoc Guarda apenas chaves compactas `(len, blake2b_16)` (hash integral do payload sem `id()`) e metadados
-                mínimos (0 bytes de base64 retidos no processo HTTP), evitando decodificação duplicada entre
-                `conferir_pedido` e `gerar_streaming`.
-        """
-        if midias is None or (isinstance(midias, list) and not midias):
-            if mensagens is not None:
-                _validar_alinhamento_marcadores_midias(mensagens, [])
-            return [], 0
-        agora = self._relogio()
-        chave_compacta: tuple[tuple[Any, Any, Any, tuple[int, bytes]], ...] | None = None
-        if isinstance(midias, list) and all(
-            isinstance(it, dict) and isinstance(it.get("dados_b64"), str) for it in midias
-        ):
-            chave_compacta = tuple(
-                (it.get("tipo"), it.get("mime"), it.get("nome"), _assinatura_b64_compacta(it["dados_b64"]))
-                for it in midias
-            )
-            with self._trava_estado:
-                self._cache_midias = [
-                    entrada for entrada in self._cache_midias if (agora - entrada[3]) < CACHE_MIDIAS_TTL_S
-                ]
-                for idx_c, (chave_c, meta_c, tok_c, _ts_c) in enumerate(self._cache_midias):
-                    if chave_c == chave_compacta:
-                        if consumir:
-                            self._cache_midias.pop(idx_c)
-                        reconstruidas: list[dict[str, Any]] = []
-                        for item_orig, (tipo_v, mime_v, nome_v, limpar_ws) in zip(midias, meta_c):
-                            b64_final = (
-                                re.sub(r"\s+", "", item_orig["dados_b64"]) if limpar_ws else item_orig["dados_b64"]
-                            )
-                            norm: dict[str, Any] = {"tipo": tipo_v, "mime": mime_v, "dados_b64": b64_final}
-                            if nome_v:
-                                norm["nome"] = nome_v
-                            reconstruidas.append(norm)
-                        if mensagens is not None:
-                            _validar_alinhamento_marcadores_midias(mensagens, reconstruidas)
-                        return reconstruidas, tok_c
-        validadas, tokens_visuais = _validar_midias_pedido(midias, mensagens=mensagens)
-        if popular_cache and not consumir and chave_compacta is not None and validadas:
-            meta_compacta = tuple(
-                (
-                    item_v["tipo"],
-                    item_v["mime"],
-                    item_v.get("nome"),
-                    len(item_v["dados_b64"]) != len(item_orig["dados_b64"]),
-                )
-                for item_orig, item_v in zip(midias, validadas)
-            )
-            with self._trava_estado:
-                self._cache_midias.append((chave_compacta, meta_compacta, tokens_visuais, agora))
-                if len(self._cache_midias) > CACHE_MIDIAS_MAX_ENTRADAS:
-                    self._cache_midias = self._cache_midias[-CACHE_MIDIAS_MAX_ENTRADAS:]
-        return validadas, tokens_visuais
-
-    def _validar_pedido(
-        self,
-        pedido: dict[str, Any],
-        *,
-        consumir_cache_midia: bool = False,
-    ) -> tuple[PreparoFerramentas, list[dict[str, Any]], int]:
+    def _validar_pedido(self, pedido: Request) -> tuple[PreparedTools, list[MidiaMI300]]:
         """Valida o pedido de inferência contra o contrato do servidor em passagem única.
 
-        @param pedido Dicionário do contrato (`mensagens`, `sistema`, `max_tokens`, `parar`, `ferramentas`, `midias`...).
-        @param consumir_cache_midia Se True, consome o cache de validação de `midias` de `conferir_pedido`.
-        @return Tupla `(PreparoFerramentas, midias_validadas, tokens_visuais_estimados)`.
-        @throws ValueError Se qualquer campo estiver malformado ou fora do contrato; PedidoInvalido para mídia inválida.
-        @llmdoc Compartilhado por `conferir_pedido` e `gerar_streaming` sem re-decodificar base64.
+        @param pedido Pedido no formato do contrato.
+        @return Tupla `(PreparedTools, mídias na ordem das mensagens)`.
+        @throws ValueError Se qualquer campo estiver malformado; InvalidRequest para mídia que o worker não lê.
+        @llmdoc Compartilhado por `check_request`, `count_tokens` e `generate`.
         """
         if not isinstance(pedido, dict):
             raise ValueError("request must be an object")
-        mensagens = pedido.get("mensagens")
+        mensagens = pedido.get("messages")
         if not isinstance(mensagens, list) or not mensagens:
             raise ValueError("request without messages")
         for mensagem in mensagens:
-            if not isinstance(mensagem, dict) or mensagem.get("papel") not in PAPEIS:
-                raise ValueError(f"message with invalid role (use {PAPEIS})")
-            if not isinstance(mensagem.get("conteudo"), str):
+            if not isinstance(mensagem, dict) or mensagem.get("role") not in ROLES:
+                raise ValueError(f"message with invalid role (use {ROLES})")
+            conteudo = mensagem.get("content")
+            if isinstance(conteudo, str):
+                continue
+            if not isinstance(conteudo, list) or mensagem["role"] not in ("user", "tool"):
                 raise ValueError("message without text content")
-        validar_historico(mensagens)
+            for parte in conteudo:
+                tipo = parte.get("type") if isinstance(parte, dict) else None
+                if not (tipo == "text" and isinstance(parte.get("text"), str)
+                        or tipo == "media" and isinstance(parte.get("media"), MidiaMI300)):
+                    raise ValueError("message with an invalid content part")
+        validate_history(mensagens)
         max_tokens = pedido.get("max_tokens")
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
         ):
             raise ValueError("max_tokens must be a positive integer")
-        parar = pedido.get("parar") or []
+        parar = pedido.get("stop") or []
         if not isinstance(parar, list) or not all(isinstance(p, str) and p for p in parar):
-            raise ValueError("parar must be a list of non-empty strings")
-        sistema = pedido.get("sistema") or ""
-        if not isinstance(sistema, str):
-            raise ValueError("sistema must be text")
-        midias_brutas = pedido.get("midias")
-        if midias_brutas and not self.suporta_multimodal:
-            raise PedidoInvalido(
-                RECUSA_CONTEUDO_INVALIDO,
-                f"multimodal media inputs are not supported by active model {getattr(self, 'modelo', 'unknown')!r}",
-            )
-        midias_validadas, tokens_visuais = self._validar_midias_com_cache(
-            midias_brutas, mensagens=mensagens, consumir=consumir_cache_midia
-        )
-        return preparar_ferramentas(pedido), midias_validadas, tokens_visuais
+            raise ValueError("stop sequences must be a list of non-empty strings")
+        if not isinstance(pedido.get("system") or "", str):
+            raise ValueError("the system prompt must be a string")
+        midias = _midias_das_mensagens(mensagens)
+        if midias:
+            aceitas = self._midias_aceitas()
+            for midia in midias:
+                if midia.tipo not in aceitas:
+                    raise media_refusal(midia.tipo)
+        return prepare_tools(pedido), midias
 
     @staticmethod
     def _assinatura_contagem_texto(
         mensagens: list[dict[str, Any]],
         sistema: str,
-        preparo: PreparoFerramentas,
+        preparo: PreparedTools,
         escolha_ferramenta: dict[str, Any] | None,
         variaveis_template: dict[str, Any] | None,
     ) -> bytes:
-        """Gera digest BLAKE2b-16 compacto do texto de entrada para deduplicar `conferir_pedido` -> `gerar_streaming`.
+        """Gera digest BLAKE2b-16 compacto do texto de entrada para deduplicar `check_request` -> `generate`.
 
         @param mensagens Lista de mensagens já validadas.
         @param sistema Texto de sistema.
-        @param preparo Ferramentas já preparadas (`ferramentas`, `prefixo`).
+        @param preparo Ferramentas já preparadas (`tools`, `prefix`).
         @param escolha_ferramenta Política de escolha de ferramentas ou None.
         @param variaveis_template Preferências de template ou None.
         @return Digest BLAKE2b de 16 bytes (0 bytes de texto retidos em memória).
-        @llmdoc Evita rodar uma segunda tokenização completa de 129k+ tokens entre `conferir_pedido` e `gerar_streaming`.
+        @llmdoc Evita rodar uma segunda tokenização completa de 129k+ tokens entre `check_request` e `generate`.
         """
         h = hashlib.blake2b(digest_size=16)
         h.update(b"redline_tok_cnt_v1|")
         h.update(sistema.encode("utf-8", errors="replace"))
         h.update(b"\x00")
-        h.update((preparo.prefixo or "").encode("utf-8", errors="replace"))
+        h.update((preparo.prefix or "").encode("utf-8", errors="replace"))
         h.update(b"\x00")
         for m in mensagens:
             h.update(json.dumps(m, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
             h.update(b"\x00")
-        if preparo.ferramentas:
-            h.update(json.dumps(preparo.ferramentas, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+        if preparo.tools:
+            h.update(json.dumps(preparo.tools, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
         h.update(b"\x00")
         if escolha_ferramenta is not None:
             h.update(json.dumps(escolha_ferramenta, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
@@ -1903,50 +1835,42 @@ class MotorMI300(Motor):
             h.update(json.dumps(variaveis_template, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
         return h.digest()
 
-    def _variaveis_efetivas_template(
-        self,
-        variaveis_template: dict[str, Any] | None,
-        preparo: PreparoFerramentas,
-    ) -> dict[str, Any]:
-        """Normaliza `variaveis_template` com o `enable_thinking` efetivo deste motor e pedido.
+    def _variaveis_efetivas_template(self, pedido: Request) -> dict[str, Any]:
+        """Normaliza `template_variables` com o `enable_thinking` efetivo deste motor e pedido.
 
-        @param variaveis_template Preferências do pedido (`enable_thinking`, `reasoning_effort`) ou None.
-        @param preparo Ferramentas já preparadas (prefixo forçado desliga o raciocínio).
-        @return Dicionário de variáveis do template idêntico ao enviado em `gerar_streaming`.
-        @llmdoc Garante paridade exata entre `contar_tokens`, `conferir_pedido` e `gerar_streaming` mesmo quando
-                `self.raciocinio_padrao` é `True` ou quando `preparo.prefixo` força chamada de ferramenta.
+        @param pedido Pedido no formato do contrato.
+        @return Dicionário de variáveis do template enviado ao worker.
+        @llmdoc A mesma função serve à contagem e à geração, para as duas verem o mesmo prompt quando o motor raciocina
+                por padrão ou quando uma chamada forçada desliga o raciocínio.
         """
-        raciocinio_aberto = self._raciocinio_aberto({"variaveis_template": variaveis_template}, preparo)
-        efetivas = dict(variaveis_template or {})
-        efetivas["enable_thinking"] = bool(raciocinio_aberto)
+        raciocinio_aberto = thinking_active(pedido, self.capabilities)
+        efetivas = dict(pedido.get("template_variables") or {})
+        efetivas["enable_thinking"] = raciocinio_aberto
         if not raciocinio_aberto:
             efetivas.pop("reasoning_effort", None)
         return efetivas
 
     def _contar_tokens_texto(
         self,
-        mensagens: list[dict[str, Any]],
-        sistema: str,
-        preparo: PreparoFerramentas,
-        escolha_ferramenta: dict[str, Any] | None = None,
-        variaveis_template: dict[str, Any] | None = None,
+        pedido: Request,
+        preparo: PreparedTools,
         *,
         popular_cache: bool = False,
         consumir: bool = False,
     ) -> int:
-        """Conta apenas os tokens textuais do prompt já validado, deduplicando `conferir_pedido` -> `gerar_streaming`.
+        """Conta apenas os tokens textuais do prompt já validado, deduplicando `check_request` -> `generate`.
 
-        @param mensagens Lista de mensagens já validadas.
-        @param sistema Texto de sistema.
+        @param pedido Pedido já validado.
         @param preparo Ferramentas já preparadas.
-        @param escolha_ferramenta Política de escolha de ferramentas ou None.
-        @param variaveis_template Preferências do template ou None.
-        @param popular_cache Se True (`conferir_pedido`), armazena `(digest_16, total, ts)` sem reter texto.
-        @param consumir Se True (`gerar_streaming`), reutiliza e consome o total recém-calculado em `conferir_pedido`.
+        @param popular_cache Se True (`check_request`), armazena `(digest_16, total, ts)` sem reter texto.
+        @param consumir Se True (`generate`), reutiliza e consome o total recém-calculado em `check_request`.
         @return Inteiro de tokens textuais do prompt.
         @llmdoc Elimina a 2ª tokenização integral de 129k tokens no processo HTTP mantendo 100% de exatidão.
         """
-        variaveis_efetivas = self._variaveis_efetivas_template(variaveis_template, preparo)
+        mensagens = _mensagens_em_texto(pedido["messages"])
+        sistema = pedido.get("system") or ""
+        escolha_ferramenta = pedido.get("tool_choice")
+        variaveis_efetivas = self._variaveis_efetivas_template(pedido)
         chave: bytes | None = None
         agora = self._relogio() if (popular_cache or consumir) else 0.0
         if popular_cache or consumir:
@@ -1956,123 +1880,83 @@ class MotorMI300(Motor):
             if consumir:
                 with self._trava_estado:
                     self._cache_contagem_tokens = [
-                        e for e in self._cache_contagem_tokens if (agora - e[2]) < CACHE_MIDIAS_TTL_S
+                        e for e in self._cache_contagem_tokens if (agora - e[2]) < CACHE_CONTAGEM_TTL_S
                     ]
                     for idx_t, (ch_t, total_t, _ts_t) in enumerate(self._cache_contagem_tokens):
                         if ch_t == chave:
                             self._cache_contagem_tokens.pop(idx_t)
                             return total_t
 
-        if self._tokenizador is not None:
-            if hasattr(self._tokenizador, "contar_tokens"):
-                total = int(
-                    self._tokenizador.contar_tokens(
-                        mensagens, sistema, preparo.ferramentas, escolha_ferramenta, variaveis_efetivas
-                    )
+        if hasattr(self._tokenizador, "contar_tokens"):
+            total = int(
+                self._tokenizador.contar_tokens(
+                    mensagens, sistema, preparo.tools, escolha_ferramenta, variaveis_efetivas
                 )
-            elif hasattr(self._tokenizador, "codificar"):
-                texto = _serializar_prompt_mi300(mensagens, sistema, preparo.ferramentas, preparo.prefixo)
+            )
+        else:
+            texto = _serializar_prompt_mi300(mensagens, sistema, preparo.tools, preparo.prefix)
+            if hasattr(self._tokenizador, "codificar"):
                 total = len(self._tokenizador.codificar(texto))
             else:
-                texto = _serializar_prompt_mi300(mensagens, sistema, preparo.ferramentas, preparo.prefixo)
                 total = _estimar_tokens_texto(texto)
-        else:
-            texto = _serializar_prompt_mi300(mensagens, sistema, preparo.ferramentas, preparo.prefixo)
-            total = _estimar_tokens_texto(texto)
 
         if popular_cache and not consumir and chave is not None:
             with self._trava_estado:
                 self._cache_contagem_tokens = [
-                    e for e in self._cache_contagem_tokens if (agora - e[2]) < CACHE_MIDIAS_TTL_S
+                    e for e in self._cache_contagem_tokens if (agora - e[2]) < CACHE_CONTAGEM_TTL_S
                 ]
                 self._cache_contagem_tokens.append((chave, total, agora))
-                if len(self._cache_contagem_tokens) > CACHE_MIDIAS_MAX_ENTRADAS:
-                    self._cache_contagem_tokens = self._cache_contagem_tokens[-CACHE_MIDIAS_MAX_ENTRADAS:]
+                if len(self._cache_contagem_tokens) > CACHE_CONTAGEM_MAX_ENTRADAS:
+                    self._cache_contagem_tokens = self._cache_contagem_tokens[-CACHE_CONTAGEM_MAX_ENTRADAS:]
         return total
 
-    def contar_tokens(
-        self,
-        mensagens: list[dict[str, Any]],
-        sistema: str = "",
-        ferramentas: list[Any] | None = None,
-        escolha_ferramenta: dict[str, Any] | None = None,
-        variaveis_template: dict[str, Any] | None = None,
-        midias: list[dict[str, Any]] | None = None,
-    ) -> int:
-        """Conta os tokens do prompt para o pedido MI300X, somando estimativa visual realista para `midias`.
+    def count_tokens(self, request: Request) -> int:
+        """Conta os tokens do prompt, somando a estimativa visual das mídias.
 
-        @param mensagens Lista de mensagens do contrato.
-        @param sistema Texto de sistema opcional.
-        @param ferramentas Lista de ferramentas do contrato ou None.
-        @param escolha_ferramenta Política de escolha de ferramentas ou None.
-        @param variaveis_template Preferências do template (`enable_thinking`, `reasoning_effort`) ou None.
-        @param midias Lista opcional de mídias multimodais (`imagem`, `video`, `pdf`).
-        @return Número total de tokens do prompt (texto + estimativa visual realista).
-        @throws ValueError Se histórico ou ferramentas forem inválidos; PedidoInvalido para mídia inválida.
-        @llmdoc Valida com as mesmas regras de `gerar_streaming` antes de contar.
+        @param request Pedido no formato do contrato.
+        @return Número total de tokens do prompt.
+        @throws ValueError Se o pedido for malformado; InvalidRequest para mídia que o worker não lê.
+        @llmdoc Valida com as mesmas regras de `generate` antes de contar.
         """
-        validar_historico(mensagens)
-        preparo = preparar_ferramentas({"ferramentas": ferramentas, "escolha_ferramenta": escolha_ferramenta})
-        tokens_texto = self._contar_tokens_texto(
-            mensagens, sistema, preparo, escolha_ferramenta, variaveis_template
-        )
-        if midias and not self.suporta_multimodal:
-            raise PedidoInvalido(
-                RECUSA_CONTEUDO_INVALIDO,
-                f"multimodal media inputs are not supported by active model {getattr(self, 'modelo', 'unknown')!r}",
-            )
-        _, tokens_visuais = self._validar_midias_com_cache(
-            midias, mensagens=mensagens, consumir=False, popular_cache=False
-        )
-        return tokens_texto + tokens_visuais
+        preparo, midias = self._validar_pedido(request)
+        return self._contar_tokens_texto(request, preparo) + sum(midia.tokens for midia in midias)
 
-    def conferir_pedido(self, pedido: dict[str, Any]) -> None:
+    def check_request(self, request: Request) -> None:
         """Confere validade do pedido, contexto máximo (texto + mídias) e orçamento de saída sem acionar o backend.
 
-        @param pedido Dicionário do contrato.
+        @param request Pedido no formato do contrato.
         @return None quando o pedido cabe no contexto do MI300X.
-        @throws ValueError Para pedido malformado; PedidoInvalido para contexto/saída excedidos ou mídia inválida.
+        @throws ValueError Para pedido malformado; InvalidRequest para contexto excedido ou mídia não lida.
         @llmdoc Chamado pelos tradutores antes de abrir a resposta HTTP/SSE para devolver 400 limpo.
         """
-        preparo, _midias, tokens_visuais = self._validar_pedido(pedido, consumir_cache_midia=False)
+        preparo, midias = self._validar_pedido(request)
         tokens_prompt = (
-            self._contar_tokens_texto(
-                pedido["mensagens"],
-                pedido.get("sistema") or "",
-                preparo,
-                pedido.get("escolha_ferramenta"),
-                pedido.get("variaveis_template"),
-                popular_cache=True,
-                consumir=False,
-            )
-            + tokens_visuais
+            self._contar_tokens_texto(request, preparo, popular_cache=True) + sum(midia.tokens for midia in midias)
         )
-        orcamento_saida(tokens_prompt, pedido.get("max_tokens"), self.contexto_max)
-        raciocinio_aberto = self._raciocinio_aberto(pedido, preparo)
-        self._resolver_amostragem_pedido(pedido, raciocinio_aberto)
+        output_budget(tokens_prompt, request.get("max_tokens"), self.capabilities)
+        self._resolver_amostragem_pedido(request, thinking_active(request, self.capabilities))
 
     def _resolver_amostragem_pedido(
         self, pedido: dict[str, Any], raciocinio_aberto: bool
     ) -> tuple[float, float, int, float]:
-        """Resolve e valida `(temperatura, top_p, top_k, presence_penalty)` sem tocar env quando todos já vieram no pedido.
+        """Resolve e valida `(temperature, top_p, top_k, presence_penalty)` sem tocar env quando todos já vieram no pedido.
 
         @param pedido Dicionário do contrato recebido pela rota ou chamador interno.
         @param raciocinio_aberto Modo efetivo (`True` = Thinking; `False` = Non-thinking).
-        @return Tupla `(temperatura, top_p, top_k, presence_penalty)` validada.
-        @throws PedidoInvalido Se `presence_penalty` do pedido ou o override de env estiver inválido.
-        @llmdoc Consulta `padroes_amostragem_modo(..., modelo=getattr(self, "modelo", None))` somente quando
-                algum dos 4 campos foi omitido, preservando integralmente o contrato 4-tupla e isolando os
-                defaults oficiais do Mistral 5 sem alterar os modelos Qwen.
+        @return Tupla `(temperature, top_p, top_k, presence_penalty)` validada.
+        @throws InvalidRequest Se `presence_penalty` do pedido ou o override de env estiver inválido.
+        @llmdoc Só consulta `sampling_defaults` quando algum dos 4 campos foi omitido, impedindo que uma env
+                mal configurada derrube pedidos que já informam todos os parâmetros (A2).
         """
-        faltam = any(pedido.get(k) is None for k in ("temperatura", "top_p", "top_k", "presence_penalty"))
+        faltam = any(pedido.get(k) is None for k in ("temperature", "top_p", "top_k", "presence_penalty"))
         padroes_modo: dict[str, Any] = {}
         if faltam:
             try:
-                padroes_modo = padroes_amostragem_modo(bool(raciocinio_aberto), modelo=getattr(self, "modelo", None))
+                padroes_modo = self.sampling_defaults(raciocinio_aberto)
             except ValueError as erro:
-                raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
+                raise InvalidRequest(REFUSAL_INVALID_CONTENT, str(erro)) from erro
         temperatura_ef = float(
-            padroes_modo["temperatura"] if pedido.get("temperatura") is None else pedido["temperatura"]
+            padroes_modo["temperature"] if pedido.get("temperature") is None else pedido["temperature"]
         )
         top_p_ef = float(padroes_modo["top_p"] if pedido.get("top_p") is None else pedido["top_p"])
         top_k_ef = int(padroes_modo["top_k"] if pedido.get("top_k") is None else pedido["top_k"])
@@ -2080,45 +1964,23 @@ class MotorMI300(Motor):
         try:
             presence_penalty_ef = validar_presence_penalty(pp_bruto)
         except ValueError as erro:
-            raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
+            raise InvalidRequest(REFUSAL_INVALID_CONTENT, str(erro)) from erro
         return temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef
 
-    def _resolver_min_p_pedido(self, pedido: dict[str, Any], raciocinio_aberto: bool) -> float:
+    def _resolver_min_p_pedido(self, pedido: Request) -> float:
         """Resolve e valida `min_p` do pedido ou o padrão oficial do modelo ativo (`0.005` no Mistral 5; `0.0` em Qwen).
 
-        @param pedido Dicionário do contrato recebido pela rota ou chamador interno.
-        @param raciocinio_aberto Modo efetivo (`True` = Thinking; `False` = Non-thinking).
+        @param pedido Pedido recebido pela rota ou por um chamador interno.
         @return Float finito validado em `[0.0, 1.0]`.
-        @throws PedidoInvalido Se `min_p` estiver fora de `[0.0, 1.0]` ou for inválido.
-        @llmdoc Resolve diretamente por `modelo_eh_mistral` sem depender de `REDLINE_PRESENCE_PENALTY*` nem
-                engolir erros de configuração (A7), preservando a retrocompatibilidade da 4-tupla nos testes.
+        @throws InvalidRequest Se `min_p` estiver fora de `[0.0, 1.0]` ou não for número.
+        @llmdoc Não consulta `sampling_defaults`, que falha com `REDLINE_PRESENCE_PENALTY*` inválida: `min_p` não
+                depende dela (A7).
         """
-        _ = raciocinio_aberto
-        if pedido.get("min_p") is not None:
-            min_p_bruto = pedido["min_p"]
-        else:
-            min_p_bruto = MIN_P_PADRAO_MISTRAL5 if modelo_eh_mistral(getattr(self, "modelo", None)) else 0.0
+        bruto = pedido.get("min_p")
         try:
-            return validar_min_p(min_p_bruto)
+            return padrao_min_p(self.modelo) if bruto is None else validar_min_p(bruto)
         except ValueError as erro:
-            raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
-
-    def _raciocinio_aberto(self, pedido: dict[str, Any], preparo: PreparoFerramentas) -> bool:
-        """Indica se o prompt deste pedido inicia dentro de `<think>` aberto.
-
-        @param pedido Dicionário do contrato.
-        @param preparo Ferramentas validadas (prefixo forçado desliga o raciocínio).
-        @return True quando o raciocínio está aberto no prompt.
-        @llmdoc Segue a mesma regra de `MotorSimulado` e `MotorReal`.
-        """
-        if preparo.prefixo:
-            return False
-        variaveis = pedido.get("variaveis_template") or {}
-        if variaveis.get("enable_thinking") is False:
-            return False
-        if variaveis.get("enable_thinking") is True or "reasoning_effort" in variaveis:
-            return True
-        return self.raciocinio_padrao
+            raise InvalidRequest(REFUSAL_INVALID_CONTENT, str(erro)) from erro
 
     def _invocar_transporte(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
         """Aciona o transporte (injetado ou IPC) e normaliza a resposta em iterador de eventos.
@@ -2170,65 +2032,44 @@ class MotorMI300(Motor):
         if not recebeu:
             raise ErroMotorMI300("MI300X backend ended the stream without emitting events")
 
-    def gerar(self, pedido: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Processa um pedido no motor MI300X e devolve o fluxo de eventos do contrato.
-
-        @param pedido Dicionário no formato do contrato `Motor.gerar`.
-        @return Iterador de eventos (`inicio`, `fase`, `raciocinio`, `texto`, `chamada`, `fim`).
-        @throws ErroMotorMI300 Se o backend MI300X não responder ou falhar (fail-loud).
-        @llmdoc Delega diretamente para `gerar_streaming`, preservando compatibilidade total com `FilaMultiplexada`
-                e os tradutores OpenAI e Anthropic.
-        """
-        yield from self.gerar_streaming(pedido)
-
-    def gerar_streaming(self, pedido: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    def generate(self, request: Request) -> Iterator[Event]:
         """Executa geração em streaming no motor MI300X emitindo texto, raciocínio, chamadas e uso.
 
-        @param pedido Dicionário no formato do contrato `Motor`.
-        @return Iterador de eventos com texto, raciocínio, chamadas de ferramenta e evento `fim` trazendo
-                `tokens_entrada`, `tokens_saida`, `ttft_ms`, `tok_s`, `uso` e `metricas`.
+        @param request Pedido no formato do contrato `Engine`.
+        @return Iterador de eventos com texto, raciocínio, chamadas de ferramenta e evento `end` trazendo
+                `input_tokens`, `output_tokens`, `ttft_ms`, `tok_s`, `usage` e `metrics`.
         @throws ErroMotorMI300 Em qualquer falha do backend (sem fallback silencioso).
-        @llmdoc Recusas de contexto/saída (`PedidoInvalido`) saem como evento `erro` com `pedido_invalido=True`
-                sem contaminar o estado do motor; falhas de backend põem o motor em `erro` e levantam `ErroMotorMI300`.
+        @llmdoc Recusas de contexto/saída (`InvalidRequest`) saem como evento `error` com `invalid_request=True`
+                sem contaminar o estado do motor; falhas de backend põem o motor em `error` e levantam `ErroMotorMI300`.
+                A requisição ao worker e os eventos que ele devolve seguem o protocolo NDJSON dele, em português.
         """
         try:
-            preparo, midias_validadas, tokens_visuais = self._validar_pedido(pedido, consumir_cache_midia=True)
-        except PedidoInvalido as recusa:
-            yield recusa.evento()
+            preparo, midias = self._validar_pedido(request)
+        except InvalidRequest as recusa:
+            yield recusa.event()
             return
         except ValueError as erro:
-            yield {"tipo": "erro", "mensagem": str(erro), "pedido_invalido": True, "recusa": "recusa_motor"}
+            yield {"type": "error", "message": str(erro), "invalid_request": True, "refusal": REFUSAL_ENGINE}
             return
 
         tokens_estimados = (
-            self._contar_tokens_texto(
-                pedido["mensagens"],
-                pedido.get("sistema") or "",
-                preparo,
-                pedido.get("escolha_ferramenta"),
-                pedido.get("variaveis_template"),
-                popular_cache=False,
-                consumir=True,
-            )
-            + tokens_visuais
+            self._contar_tokens_texto(request, preparo, consumir=True) + sum(midia.tokens for midia in midias)
         )
         try:
-            limite_saida = orcamento_saida(tokens_estimados, pedido.get("max_tokens"), self.contexto_max)
-        except PedidoInvalido as recusa:
-            yield recusa.evento()
+            limite_saida = output_budget(tokens_estimados, request.get("max_tokens"), self.capabilities)
+        except InvalidRequest as recusa:
+            yield recusa.event()
             return
 
-        raciocinio_aberto = self._raciocinio_aberto(pedido, preparo)
-        id_req = str(pedido.get("id") or "req_mi300")
-        variaveis_worker = dict(pedido.get("variaveis_template") or {})
-        variaveis_worker["enable_thinking"] = bool(raciocinio_aberto)
+        raciocinio_aberto = thinking_active(request, self.capabilities)
+        id_req = str(request.get("id") or "req_mi300")
         try:
             temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef = self._resolver_amostragem_pedido(
-                pedido, raciocinio_aberto
+                request, raciocinio_aberto
             )
-            min_p_ef = self._resolver_min_p_pedido(pedido, raciocinio_aberto)
-        except PedidoInvalido as recusa:
-            yield recusa.evento()
+            min_p_ef = self._resolver_min_p_pedido(request)
+        except InvalidRequest as recusa:
+            yield recusa.event()
             return
         requisicao_worker = {
             "id": id_req,
@@ -2236,28 +2077,25 @@ class MotorMI300(Motor):
             "alvo": self.alvo,
             "precisao": self.precisao,
             "precisao_cabeca_embed": self.precisao_cabeca_embed,
-            "sistema": pedido.get("sistema") or "",
-            "mensagens": pedido["mensagens"],
+            "sistema": request.get("system") or "",
+            "mensagens": _mensagens_do_worker(request["messages"], em_partes=bool(midias)),
             "max_tokens": limite_saida,
             "temperatura": temperatura_ef,
             "top_p": top_p_ef,
             "top_k": top_k_ef,
             "presence_penalty": presence_penalty_ef,
-            "parar": list(pedido.get("parar") or []),
-            "ferramentas": preparo.ferramentas,
-            "prefixo_forcado": preparo.prefixo,
-            "variaveis_template": variaveis_worker,
+            "parar": list(request.get("stop") or []),
+            "ferramentas": preparo.tools,
+            "prefixo_forcado": preparo.prefix,
+            "variaveis_template": self._variaveis_efetivas_template(request),
             "streaming": True,
         }
-        if min_p_ef > 0.0 or pedido.get("min_p") is not None:
+        if min_p_ef > 0.0 or request.get("min_p") is not None:
             requisicao_worker["min_p"] = min_p_ef
-        if midias_validadas:
-            requisicao_worker["midias"] = midias_validadas
+        if midias:
+            requisicao_worker["midias"] = [midia.para_worker() for midia in midias]
 
-        emitiu_raciocinio_explicito = False
-
-        def _fluxo_bruto() -> Iterator[dict[str, Any]]:
-            nonlocal emitiu_raciocinio_explicito
+        def _fluxo_bruto() -> Iterator[Event]:
             t_inicio = self._relogio()
             t_primeiro_token: float | None = None
             tokens_entrada = tokens_estimados
@@ -2266,7 +2104,7 @@ class MotorMI300(Motor):
             emitiu_inicio = False
             emitiu_fase_gerando = False
             emitiu_fim = False
-            motivo_final = "fim_turno"
+            motivo_final = "end_turn"
             metricas_backend: dict[str, Any] = {}
 
             chave_req = self._registrar_inicio_requisicao(id_req, tokens_entrada)
@@ -2280,9 +2118,7 @@ class MotorMI300(Motor):
                     tipo = bruto.get("tipo")
                     # Aceita resposta compacta única (dict sem campo 'tipo', contendo texto/raciocinio).
                     if tipo is None and any(k in bruto for k in ("texto", "raciocinio", "delta")):
-                        motivo_final = str(bruto.get("motivo") or "fim_turno")
-                        if motivo_final not in MOTIVOS_FIM:
-                            raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo_final!r}")
+                        motivo_final = _motivo_fim(bruto)
                         tokens_entrada = _inteiro_evento(
                             bruto.get("tokens_entrada", bruto.get("tokens_prompt", tokens_entrada)),
                             "tokens_entrada",
@@ -2292,28 +2128,27 @@ class MotorMI300(Motor):
                         )
                         emitiu_inicio = True
                         yield {
-                            "tipo": "inicio",
+                            "type": "start",
                             "id": id_req,
-                            "tokens_prompt": tokens_entrada,
-                            "tokens_entrada": tokens_entrada,
-                            "tokens_reaproveitados": tokens_reaproveitados,
+                            "prompt_tokens": tokens_entrada,
+                            "input_tokens": tokens_entrada,
+                            "reused_tokens": tokens_reaproveitados,
                         }
-                        yield {"tipo": "fase", "fase": "lendo", "progresso": 1.0}
+                        yield {"type": "phase", "phase": "reading", "progress": 1.0}
                         emitiu_fase_gerando = True
                         self._atualizar_requisicao(
                             chave_req,
-                            fase="gerando",
+                            fase="generating",
                             contexto_usado=tokens_entrada,
                             info={"id": id_req, "tokens": tokens_entrada, "progress": 1.0},
                         )
-                        yield {"tipo": "fase", "fase": "gerando"}
+                        yield {"type": "phase", "phase": "generating"}
                         t_primeiro_token = self._relogio()
                         if bruto.get("raciocinio"):
-                            emitiu_raciocinio_explicito = True
-                            yield {"tipo": "raciocinio", "delta": str(bruto["raciocinio"])}
+                            yield {"type": "thinking", "delta": str(bruto["raciocinio"])}
                         texto_unico = bruto.get("texto", bruto.get("delta", ""))
                         if texto_unico:
-                            yield {"tipo": "texto", "delta": str(texto_unico)}
+                            yield {"type": "text", "delta": str(texto_unico)}
                         tokens_saida = _inteiro_evento(
                             bruto.get(
                                 "tokens_saida",
@@ -2330,10 +2165,10 @@ class MotorMI300(Motor):
 
                     if tipo == "erro":
                         if bruto.get("pedido_invalido") is True:
-                            evento_recusa = dict(bruto)
-                            evento_recusa["pedido_invalido"] = True
-                            if not evento_recusa.get("recusa"):
-                                msg_min = str(evento_recusa.get("mensagem") or "").lower()
+                            mensagem_recusa = str(bruto.get("mensagem") or "")
+                            recusa_worker = RECUSAS_WORKER.get(bruto.get("recusa"))
+                            if recusa_worker is None:
+                                msg_min = mensagem_recusa.lower()
                                 if any(
                                     termo in msg_min
                                     for termo in (
@@ -2346,9 +2181,13 @@ class MotorMI300(Motor):
                                         "prompt exceeds",
                                     )
                                 ):
-                                    evento_recusa["recusa"] = RECUSA_CONTEXTO_EXCEDIDO
+                                    recusa_worker = REFUSAL_CONTEXT_EXCEEDED
                                 else:
-                                    evento_recusa["recusa"] = RECUSA_CONTEUDO_INVALIDO
+                                    recusa_worker = REFUSAL_INVALID_CONTENT
+                            evento_recusa = {"type": "error", "message": mensagem_recusa, "invalid_request": True,
+                                             "refusal": recusa_worker}
+                            if bruto.get("tokens_necessarios") is not None:
+                                evento_recusa["tokens_needed"] = bruto["tokens_necessarios"]
                             yield evento_recusa
                             return
                         mensagem_erro = str(bruto.get("mensagem") or "unknown error in the MI300X backend")
@@ -2376,59 +2215,49 @@ class MotorMI300(Motor):
                             },
                         )
                         yield {
-                            "tipo": "inicio",
+                            "type": "start",
                             "id": str(bruto.get("id") or id_req),
-                            "tokens_prompt": tokens_entrada,
-                            "tokens_entrada": tokens_entrada,
-                            "tokens_reaproveitados": tokens_reaproveitados,
+                            "prompt_tokens": tokens_entrada,
+                            "input_tokens": tokens_entrada,
+                            "reused_tokens": tokens_reaproveitados,
                         }
                         continue
 
                     if not emitiu_inicio:
                         emitiu_inicio = True
                         yield {
-                            "tipo": "inicio",
+                            "type": "start",
                             "id": id_req,
-                            "tokens_prompt": tokens_entrada,
-                            "tokens_entrada": tokens_entrada,
-                            "tokens_reaproveitados": tokens_reaproveitados,
+                            "prompt_tokens": tokens_entrada,
+                            "input_tokens": tokens_entrada,
+                            "reused_tokens": tokens_reaproveitados,
                         }
 
                     if tipo == "fase":
                         fase = str(bruto.get("fase") or "lendo")
-                        if "tokens_reaproveitados" in bruto and bruto["tokens_reaproveitados"] is not None:
+                        if bruto.get("tokens_reaproveitados") is not None:
                             tokens_reaproveitados = max(
                                 tokens_reaproveitados,
                                 _inteiro_evento(bruto["tokens_reaproveitados"], "tokens_reaproveitados"),
                             )
                         if fase == "gerando":
-                            ja_emitiu_gerando = emitiu_fase_gerando
-                            emitiu_fase_gerando = True
                             if t_primeiro_token is None:
                                 t_primeiro_token = self._relogio()
-                            toks_saida_ev = bruto.get("tokens_saida")
-                            if toks_saida_ev is not None:
-                                out_ev = max(tokens_saida, _inteiro_evento(toks_saida_ev, "tokens_saida"))
-                                self._atualizar_requisicao(
-                                    chave_req,
-                                    fase="gerando",
-                                    contexto_usado=tokens_entrada + out_ev,
-                                    info={
-                                        "consumed": tokens_entrada,
-                                        "base": tokens_reaproveitados,
-                                        "progress": 1.0,
-                                        "output_tokens": out_ev,
-                                    },
-                                )
-                            else:
-                                self._atualizar_requisicao(
-                                    chave_req,
-                                    fase="gerando",
-                                    contexto_usado=tokens_entrada,
-                                    info={"consumed": tokens_entrada, "base": tokens_reaproveitados, "progress": 1.0},
-                                )
-                            if not ja_emitiu_gerando:
-                                yield {"tipo": "fase", "fase": "gerando"}
+                            info_geracao = {"consumed": tokens_entrada, "base": tokens_reaproveitados, "progress": 1.0}
+                            saida_ev = 0
+                            if bruto.get("tokens_saida") is not None:
+                                saida_ev = max(tokens_saida, _inteiro_evento(bruto["tokens_saida"], "tokens_saida"))
+                                info_geracao["output_tokens"] = saida_ev
+                            self._atualizar_requisicao(
+                                chave_req,
+                                fase="generating",
+                                contexto_usado=tokens_entrada + saida_ev,
+                                info=info_geracao,
+                            )
+                            # O worker repete esta fase durante uma chamada de ferramenta longa, só para o painel.
+                            if not emitiu_fase_gerando:
+                                emitiu_fase_gerando = True
+                                yield {"type": "phase", "phase": "generating"}
                         else:
                             progresso = _numero_evento(bruto.get("progresso", 0.0), "progresso")
                             base_ev = (
@@ -2444,22 +2273,21 @@ class MotorMI300(Motor):
                                 )
                             self._atualizar_requisicao(
                                 chave_req,
-                                fase="lendo",
+                                fase="reading",
                                 contexto_usado=consumidos_ev,
                                 info={"progress": progresso, "consumed": consumidos_ev, "base": base_ev},
                             )
-                            yield {"tipo": "fase", "fase": "lendo", "progresso": progresso}
+                            yield {"type": "phase", "phase": "reading", "progress": progresso}
                         continue
 
                     if tipo in ("raciocinio", "texto", "chamada"):
                         if not emitiu_fase_gerando:
                             emitiu_fase_gerando = True
-                            self._atualizar_requisicao(chave_req, fase="gerando", contexto_usado=tokens_entrada)
-                            yield {"tipo": "fase", "fase": "gerando"}
+                            self._atualizar_requisicao(chave_req, fase="generating", contexto_usado=tokens_entrada)
+                            yield {"type": "phase", "phase": "generating"}
                         if t_primeiro_token is None:
                             t_primeiro_token = self._relogio()
                         if tipo == "raciocinio":
-                            emitiu_raciocinio_explicito = True
                             delta = str(bruto.get("delta") or "")
                             if delta:
                                 tokens_saida += _inteiro_evento(bruto.get("tokens", 1), "tokens")
@@ -2468,7 +2296,7 @@ class MotorMI300(Motor):
                                     contexto_usado=tokens_entrada + tokens_saida,
                                     info={"output_tokens": tokens_saida},
                                 )
-                                yield {"tipo": "raciocinio", "delta": delta}
+                                yield {"type": "thinking", "delta": delta}
                         elif tipo == "texto":
                             delta = str(bruto.get("delta") or "")
                             if delta:
@@ -2478,31 +2306,30 @@ class MotorMI300(Motor):
                                     contexto_usado=tokens_entrada + tokens_saida,
                                     info={"output_tokens": tokens_saida},
                                 )
-                                yield {"tipo": "texto", "delta": delta}
+                                yield {"type": "text", "delta": delta}
                         else:
                             tokens_saida += _inteiro_evento(bruto.get("tokens", 1), "tokens")
+                            # Sem `id`: o worker numera as chamadas a partir de zero em cada resposta (`call_0`), e
+                            # um id não pode se repetir na conversa. O servidor cria um.
                             yield {
-                                "tipo": "chamada",
-                                "id": str(bruto.get("id") or "0"),
-                                "nome": str(bruto.get("nome") or ""),
-                                "argumentos": _objeto_evento(bruto.get("argumentos"), "argumentos"),
+                                "type": "tool_call",
+                                "name": str(bruto.get("nome") or ""),
+                                "arguments": _objeto_evento(bruto.get("argumentos"), "argumentos"),
                             }
                         continue
 
                     if tipo == "fim":
                         emitiu_fim = True
-                        motivo_final = str(bruto.get("motivo") or "fim_turno")
-                        if motivo_final not in MOTIVOS_FIM:
-                            raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo_final!r}")
+                        motivo_final = _motivo_fim(bruto)
                         if "tokens_entrada" in bruto:
                             tokens_entrada = _inteiro_evento(bruto["tokens_entrada"], "tokens_entrada")
-                        if "tokens_reaproveitados" in bruto and bruto["tokens_reaproveitados"] is not None:
-                            tokens_reaproveitados = max(
-                                tokens_reaproveitados,
-                                _inteiro_evento(bruto["tokens_reaproveitados"], "tokens_reaproveitados"),
-                            )
                         if "tokens_saida" in bruto:
                             tokens_saida = _inteiro_evento(bruto["tokens_saida"], "tokens_saida")
+                        # O valor do fim é o efetivo; os anteriores podem ser estimativa.
+                        if bruto.get("tokens_reaproveitados") is not None:
+                            tokens_reaproveitados = _inteiro_evento(
+                                bruto["tokens_reaproveitados"], "tokens_reaproveitados"
+                            )
                         metricas_backend = _objeto_evento(bruto.get("metricas"), "metricas")
                         for chave_m in (
                             "ttft_ms",
@@ -2555,41 +2382,41 @@ class MotorMI300(Motor):
                     "tempo_por_token_ms",
                 )
 
-                metricas_finais: dict[str, Any] = {chave: metricas_backend.get(chave) for chave in CHAVES_METRICAS}
-                metricas_finais.update(
-                    {
-                        "prefill_tok_s": prefill_tok_s,
-                        "decode_tok_s": decode_tok_s,
-                        "tok_s": decode_tok_s,
-                        "ttft_ms": ttft_ms,
-                        "tempo_por_token_ms": tempo_por_token_ms,
-                        "duracao_ms": duracao_ms,
-                    }
-                )
+                metricas_finais: dict[str, Any] = {
+                    "prefill_tok_s": prefill_tok_s,
+                    "decode_tok_s": decode_tok_s,
+                    "ttft_ms": ttft_ms,
+                    "time_per_token_ms": tempo_por_token_ms,
+                    "mtp_acceptance": metricas_backend.get("mtp_aceitacao"),
+                    "engram_misses": metricas_backend.get("engram_faltas"),
+                    "engram_wait_ms": metricas_backend.get("engram_espera_ms"),
+                    "duration_ms": duracao_ms,
+                    "tok_s": decode_tok_s,
+                }
                 uso = {
-                    "tokens_entrada": tokens_entrada,
-                    "tokens_saida": tokens_saida,
-                    "tokens_reaproveitados": tokens_reaproveitados,
+                    "input_tokens": tokens_entrada,
+                    "output_tokens": tokens_saida,
+                    "reused_tokens": tokens_reaproveitados,
                     "ttft_ms": ttft_ms,
                     "tok_s": decode_tok_s,
                 }
                 evento_fim: dict[str, Any] = {
-                    "tipo": "fim",
-                    "motivo": motivo_final,
-                    "tokens_entrada": tokens_entrada,
-                    "tokens_saida": tokens_saida,
+                    "type": "end",
+                    "reason": motivo_final,
+                    "input_tokens": tokens_entrada,
+                    "output_tokens": tokens_saida,
                     "ttft_ms": ttft_ms,
                     "tok_s": decode_tok_s,
-                    "uso": uso,
-                    "metricas": metricas_finais,
-                    "motor_real": {"tokens_reaproveitados": tokens_reaproveitados},
+                    "usage": uso,
+                    "metrics": metricas_finais,
+                    "real_engine": {"reused_tokens": tokens_reaproveitados},
                 }
                 with self._trava_estado:
                     entrada_vaga = self._requisicoes_ativas.get(chave_req)
                     vaga_req = int(entrada_vaga["vaga"]) if entrada_vaga is not None and "vaga" in entrada_vaga else 0
                     if self._cache_radix is not None:
-                        evento_fim["cache_radix"] = dict(self._cache_radix)
-                evento_fim["lote"] = {"vaga": vaga_req}
+                        evento_fim["radix_cache"] = _telemetria_em_ingles(self._cache_radix)
+                evento_fim["batch"] = {"slot": vaga_req}
                 self._finalizar_requisicao(chave_req)
                 yield evento_fim
             except ErroMotorMI300 as erro:
@@ -2602,64 +2429,45 @@ class MotorMI300(Motor):
             finally:
                 self._finalizar_requisicao(chave_req, erro_fatal=erro_fatal)
 
-        # Quando o backend emite eventos `raciocinio` separados ou texto cru com `<think>`/`<tool_call>`,
-        # `interpretar_eventos` trata ferramentas e raciocínio de forma uniforme com o resto do servidor.
-        fluxo = _fluxo_bruto()
-        if preparo.ferramentas or raciocinio_aberto:
-            # A68: o motor Mistral 5 consome `prefixo_forcado` em Tekken (`[TOOL_CALLS]`) e emite
-            # eventos `chamada` nativos (nunca completa sintaxe ChatML `<tool_call>`). Não semear
-            # o prefixo ChatML no `InterpretadorChamadas` evita vazar `<tool_call>\n<function=...>`
-            # caso uma chamada forçada seja truncada por `max_tokens`.
-            eh_mistral = "mistral" in str(getattr(self, "modelo", "") or "").lower()
-            preparo_interp = (
-                PreparoFerramentas(
-                    ferramentas=preparo.ferramentas,
-                    esquemas=preparo.esquemas,
-                    prefixo="",
-                    chamada_unica=preparo.chamada_unica,
-                )
-                if (eh_mistral and preparo.prefixo)
-                else preparo
-            )
-            # Só aciona SeparadorRaciocinio se o backend ainda não tiver separado `raciocinio` explicitamente.
-            # Para suportar ambos sem buffering prévio, envolve em um adaptador que só aplica separação se
-            # o primeiro delta não vier já classificado como `raciocinio`.
-            yield from _envolver_raciocinio_e_ferramentas(fluxo, preparo_interp, raciocinio_aberto)
-        else:
-            yield from fluxo
+        # A68: o motor Mistral 5 consome `prefixo_forcado` em Tekken (`[TOOL_CALLS]`) e emite eventos `chamada`
+        # nativos (nunca completa sintaxe ChatML `<tool_call>`). Não semear o prefixo ChatML no interpretador evita
+        # vazar `<tool_call>\n<function=...>` caso uma chamada forçada seja truncada por `max_tokens`.
+        if "mistral" in self.modelo.lower():
+            preparo = replace(preparo, prefix="")
+        yield from _envolver_raciocinio_e_ferramentas(_fluxo_bruto(), preparo, raciocinio_aberto)
 
 
 def _envolver_raciocinio_e_ferramentas(
     eventos: Iterator[dict[str, Any]],
-    preparo: PreparoFerramentas,
+    preparo: PreparedTools,
     raciocinio_aberto: bool,
 ) -> Iterator[dict[str, Any]]:
-    """Envolve eventos do motor MI300X preservando `raciocinio` explícito e separando `<think>`/`<tool_call>`.
+    """Envolve eventos do motor MI300X preservando `thinking` explícito e separando `<think>`/`<tool_call>`.
 
     @param eventos Iterador de eventos emitido pelo fluxo bruto do `MotorMI300`.
     @param preparo Ferramentas validadas do pedido.
     @param raciocinio_aberto Verdadeiro quando o prompt abriu `<think>`.
     @return Iterador de eventos pronto para os tradutores OpenAI e Anthropic.
-    @llmdoc Se o backend já entregar eventos `raciocinio` pré-separados, os eventos `texto` seguintes não
-            passam por `SeparadorRaciocinio` (evitando classificá-los como raciocínio); caso contrário, usa
-            exatamente `ferramentas.interpretar_eventos`.
+    @llmdoc Se o backend já entregar o raciocínio separado, os eventos `text` seguintes não
+            passam por `ThinkingSplitter` (evitando classificá-los como raciocínio); caso contrário, usa
+            exatamente `llm_http_server.tools.parse_events`. Sem ferramentas no pedido, uma chamada nativa do
+            Mistral volta como texto: o cliente não ofereceu função nenhuma.
     """
-    from .reasoning import SeparadorRaciocinio
 
     def _separar_condicional() -> Iterator[dict[str, Any]]:
-        separador = SeparadorRaciocinio() if raciocinio_aberto else None
+        separador = ThinkingSplitter() if raciocinio_aberto else None
         raciocinio_ja_separado = False
         try:
             for evento in eventos:
-                tipo = evento.get("tipo")
-                if tipo == "raciocinio":
+                tipo = evento.get("type")
+                if tipo == "thinking":
                     raciocinio_ja_separado = True
                     separador = None
                     yield evento
-                elif tipo == "texto" and separador is not None and not raciocinio_ja_separado:
-                    yield from separador.alimentar(evento["delta"])
-                elif tipo == "fim" and separador is not None and not raciocinio_ja_separado:
-                    yield from separador.concluir()
+                elif tipo == "text" and separador is not None and not raciocinio_ja_separado:
+                    yield from separador.feed(evento["delta"])
+                elif tipo in ("tool_call", "end") and separador is not None and not raciocinio_ja_separado:
+                    yield from separador.finish()
                     yield evento
                 else:
                     yield evento
@@ -2668,7 +2476,15 @@ def _envolver_raciocinio_e_ferramentas(
             if fechar is not None:
                 fechar()
 
-    if preparo.ferramentas:
-        yield from interpretar_eventos(_separar_condicional(), preparo, raciocinio_aberto=False)
-    else:
-        yield from _separar_condicional()
+    if preparo.tools:
+        yield from parse_events(_separar_condicional(), preparo, open_thinking=False)
+        return
+    with closing(_separar_condicional()) as fluxo:
+        for evento in fluxo:
+            if evento["type"] == "tool_call":
+                argumentos = json.dumps(evento["arguments"], ensure_ascii=False)
+                yield {"type": "text", "delta": f"{evento['name']}({argumentos})"}
+            elif evento["type"] == "end" and evento["reason"] == "tool_call":
+                yield dict(evento, reason="end_turn")
+            else:
+                yield evento

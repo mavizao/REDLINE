@@ -4,13 +4,13 @@
 Responsabilidades:
 - Validar o modelo, perfil (`vagas` × `contexto`), pasta de pesos e socket antes de interromper o worker vivo.
 - Persistir fases da troca de forma atômica (`os.replace`) em `/var/lib/redline/troca-modelo-estado.json`
-  para sondagem contínua em `/api/modelo/troca`, `/api/estado` e `/chat`.
+  para sondagem contínua em `/api/model/switch`, `/api/state` e `/chat`.
 - Atualizar `/etc/megakernel/mi300-config.json` e `/etc/redline/worker.env` atomicamente,
   reiniciar `megakernel-worker-mi300.service` e aguardar o socket Unix do worker ficar pronto para conexões.
 - Em caso de falha na subida do worker novo ou do HTTP 8080, restaurar automaticamente os arquivos anteriores
   (`mi300-config.json` e `mi300-worker.env`), religar o worker anterior quando houver backup válido, registrar
   `fase="erro"` com o motivo e liberar/reiniciar o serviço HTTP para destravar a fila.
-- Reiniciar `megakernel-http8080.service` somente após o novo worker responder no socket, sondar `/api/saude`
+- Reiniciar `megakernel-http8080.service` somente após o novo worker responder no socket, sondar `/health`
   até obter HTTP 200 e somente então marcar `fase="concluido"` e `em_andamento=False`.
 
 @package scripts.portabilidade.trocar_modelo_mi300
@@ -25,6 +25,7 @@ import http.client
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -138,19 +139,33 @@ def agora_iso() -> str:
 
 
 def gravar_texto_atomico(caminho: Path, conteudo: str, modo: int | None = None) -> None:
-    """Grava um arquivo de texto via arquivo temporário + `os.replace`.
+    """Grava um arquivo de texto via arquivo temporário + `os.replace`, sem ampliar quem pode lê-lo.
 
     @param caminho Caminho final do arquivo.
     @param conteudo Conteúdo UTF-8 completo.
-    @param modo Permissão octal opcional (ex.: `0o644`).
+    @param modo Permissão octal; None mantém a permissão e o dono do arquivo que existe, ou usa `0o644` num novo.
     @return None
-    @llmdoc Garante leitura íntegra durante sondagens concorrentes de HTTP e systemd.
+    @throws PermissionError O dono do arquivo não pode ser mantido; o arquivo fica como estava.
+    @llmdoc Garante leitura íntegra durante sondagens concorrentes de HTTP e systemd. O temporário nasce fechado, porque
+            `worker.env` pode ter credenciais. Sem `modo`, um conteúdo igual ao atual não grava nada, para o rollback de uma
+            troca recusada aqui não falhar pelo mesmo motivo.
     """
     caminho.parent.mkdir(parents=True, exist_ok=True)
     temporario = caminho.with_name(f".{caminho.name}.tmp.{os.getpid()}")
-    temporario.write_text(conteudo, encoding="utf-8")
-    if modo is not None:
-        os.chmod(temporario, modo)
+    atual = caminho.stat() if modo is None and caminho.exists() else None
+    if atual is not None and caminho.read_bytes() == conteudo.encode("utf-8"):
+        return
+    temporario.unlink(missing_ok=True)
+    with os.fdopen(os.open(temporario, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as saida:
+        saida.write(conteudo)
+    if atual is not None:
+        try:
+            os.chown(temporario, atual.st_uid, atual.st_gid)
+        except PermissionError as erro:
+            temporario.unlink()
+            raise PermissionError(f"cannot keep the owner of {caminho}; run the switch as root or as its owner") from erro
+        modo = stat.S_IMODE(atual.st_mode)
+    os.chmod(temporario, 0o644 if modo is None else modo)
     os.replace(temporario, caminho)
 
 
@@ -579,24 +594,24 @@ def _estado_em_andamento(caminho_estado: Path) -> bool:
 
 
 def sondar_http(
-    caminho: str = "/api/saude",
     *,
     host: str = HTTP_HOST_PADRAO,
     porta: int = HTTP_PORTA_PADRAO,
     prazo_conexao_s: float = 2.0,
 ) -> tuple[bool, int | None]:
-    """Executa uma sondagem `GET` simples no servidor HTTP local e verifica HTTP 200.
+    """Executa uma sondagem `GET /health` no servidor HTTP local e verifica HTTP 200.
 
-    @param caminho Rota HTTP (ex.: `/api/saude`, `/health` ou `/api/modelo/troca`).
-    @param host Endereço de loopback do serviço HTTP.
+    @param host Endereço em que o serviço HTTP atende.
     @param porta Porta TCP do serviço HTTP.
     @param prazo_conexao_s Tempo limite em segundos da conexão e leitura.
     @return Tupla `(status_200, codigo_http_ou_none)`.
-    @llmdoc Usa `http.client` da stdlib sem dependências externas e envia `Host` explícito de loopback.
+    @llmdoc Usa `http.client` da stdlib sem dependências externas e envia `Host` explícito desse endereço, que precisa estar
+            em `--allowed-hosts` num servidor externo. `/health` responde sem token.
     """
     con = http.client.HTTPConnection(host, int(porta), timeout=prazo_conexao_s)
     try:
-        con.request("GET", caminho, headers={"Host": f"{host}:{int(porta)}"})
+        nome = f"[{host}]" if ":" in host else host
+        con.request("GET", "/health", headers={"Host": f"{nome}:{int(porta)}"})
         resp = con.getresponse()
         resp.read()
         return resp.status == 200, int(resp.status)
@@ -614,10 +629,10 @@ def aguardar_http_saudavel(
     prazo_s: float = PRAZO_HTTP_PADRAO_S,
     intervalo_s: float = 0.5,
 ) -> None:
-    """Aguarda `GET /api/saude` (ou `/health`) devolver HTTP 200 após o reinício do serviço HTTP.
+    """Aguarda `GET /health` devolver HTTP 200 após o reinício do serviço HTTP.
 
     @param unidade_http Nome da unidade systemd do servidor HTTP 8080.
-    @param host Endereço de loopback do serviço HTTP.
+    @param host Endereço em que o serviço HTTP atende.
     @param porta Porta TCP do serviço HTTP.
     @param prazo_s Prazo máximo em segundos para confirmação de saúde.
     @param intervalo_s Intervalo entre sondagens consecutivas.
@@ -628,15 +643,9 @@ def aguardar_http_saudavel(
     limite = time.monotonic() + max(0.0, float(prazo_s))
     ultimo_status: int | None = None
     while True:
-        ok, status = sondar_http("/api/saude", host=host, porta=porta)
-        ultimo_status = status
+        ok, ultimo_status = sondar_http(host=host, porta=porta)
         if ok:
             return
-        if status == 404:
-            ok_health, status_health = sondar_http("/health", host=host, porta=porta)
-            ultimo_status = status_health
-            if ok_health:
-                return
         if _servico_falhou(unidade_http):
             detalhe_log = _ultimas_linhas_journal(unidade_http)
             raise RuntimeError(f"{unidade_http} failed during startup: {detalhe_log}")
@@ -647,7 +656,7 @@ def aguardar_http_saudavel(
     ativo = _servico_ativo(unidade_http)
     detalhe_log = _ultimas_linhas_journal(unidade_http)
     raise RuntimeError(
-        f"timed out after {int(prazo_s)}s waiting for http://{host}:{int(porta)}/api/saude "
+        f"timed out after {int(prazo_s)}s waiting for http://{host}:{int(porta)}/health "
         f"(service active={ativo}, last status={ultimo_status}): {detalhe_log}"
     )
 
@@ -662,17 +671,17 @@ def liberar_reserva_http(
     """Libera a reserva da `FilaMultiplexada` no HTTP 8080 após falha/rollback de troca.
 
     @param unidade_http Nome da unidade systemd do servidor HTTP 8080.
-    @param host Endereço de loopback do serviço HTTP.
+    @param host Endereço em que o serviço HTTP atende.
     @param porta Porta TCP do serviço HTTP.
     @param forcar_restart Quando True, reinicia diretamente `unidade_http` (usado no rollback pós-restart HTTP).
     @return None
     @throws RuntimeError Se o fallback `systemctl restart` falhar.
-    @llmdoc Deve ser chamada somente após gravar `em_andamento=False` no JSON de estado: sondar
-            `GET /api/modelo/troca` dispara `ler_estado_troca()`, que libera a fila sem derrubar conexões;
-            se retornar não-200 (ex.: autenticação exigida ou serviço indisponível), cai para `systemctl restart`.
+    @llmdoc Deve ser chamada somente após gravar `em_andamento=False` no JSON de estado: o servidor que reservou a fila
+            vê o fim da troca nesse arquivo e a libera sozinho em poucos segundos (`ControladorTrocaModelo`), sem
+            derrubar conexões. Se ele não estiver saudável, cai para `systemctl restart`.
     """
     if not forcar_restart:
-        ok, _status = sondar_http("/api/modelo/troca", host=host, porta=porta)
+        ok, _status = sondar_http(host=host, porta=porta)
         if ok:
             return
     res = _systemctl("restart", unidade_http, prazo_s=60.0)
@@ -806,11 +815,11 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
 
     def _restaurar_anterior() -> None:
         if backup_config is not None:
-            gravar_texto_atomico(caminho_config, backup_config, modo=0o644)
+            gravar_texto_atomico(caminho_config, backup_config)
         else:
             caminho_config.unlink(missing_ok=True)
         if backup_env is not None:
-            gravar_texto_atomico(caminho_env, backup_env, modo=0o644)
+            gravar_texto_atomico(caminho_env, backup_env)
         else:
             caminho_env.unlink(missing_ok=True)
         # A20/A17: religa o worker sempre que houver config ou env anterior válido.
@@ -851,8 +860,8 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
             env_anterior=env_anterior,
         )
         arquivos_alterados = True
-        gravar_texto_atomico(caminho_config, json.dumps(nova_config, ensure_ascii=False, indent=2) + "\n", modo=0o644)
-        gravar_texto_atomico(caminho_env, novo_env, modo=0o644)
+        gravar_texto_atomico(caminho_config, json.dumps(nova_config, ensure_ascii=False, indent=2) + "\n")
+        gravar_texto_atomico(caminho_env, novo_env)
 
         gravar_estado(
             caminho_estado,

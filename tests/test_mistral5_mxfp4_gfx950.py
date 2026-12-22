@@ -42,6 +42,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from llm_http_server.contract import Capabilities
+from llm_http_server.core.queue import MultiplexedQueue
+from llm_http_server.tools import PreparedTools, parse_events
 
 from redline.__main__ import detect_model_family
 from redline.engine.mistral5_engine import (
@@ -72,8 +75,8 @@ from redline.engine.tekken_tokenizer import (
     normalizar_esforco_raciocinio,
 )
 from redline.engine.worker_daemon import _detectar_modelo_mistral5
-from redline.server.backend.base import MOTIVOS_FIM
 from redline.server.backend.mi300_worker import (
+    MOTIVOS_FIM_WORKER,
     _carregar_tokenizador_opcional,
     carregar_configuracao_mi300,
     normalizar_modelo_mi300,
@@ -487,7 +490,7 @@ def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_pat
     assert "[SYSTEM_PROMPT]Prompt sistema teste[/SYSTEM_PROMPT]" in tok.decode(capturado["ids_in"], skip_special_tokens=False)
     assert capturado["max_tokens"] == motor.contexto_maximo - len(capturado["ids_in"])
     fim_ok = evs_ok[-1]
-    assert fim_ok["tipo"] == "fim" and fim_ok["motivo"] == "fim_turno" and fim_ok["motivo"] in MOTIVOS_FIM
+    assert fim_ok["tipo"] == "fim" and fim_ok["motivo"] == "fim_turno" and fim_ok["motivo"] in MOTIVOS_FIM_WORKER
 
     # A10: término sem EOS -> motivo == "max_tokens" (nunca "comprimento")
     def _stub_gen_max(ids_in: list[int], **_kwargs: Any):
@@ -497,7 +500,7 @@ def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_pat
 
     motor._gerar_ids_iter = _stub_gen_max  # type: ignore[method-assign]
     evs_max = list(motor.gerar_streaming_requisicao({"ids_entrada": [1, 50], "max_tokens": 7}))
-    assert evs_max[-1]["motivo"] == "max_tokens" and evs_max[-1]["motivo"] in MOTIVOS_FIM
+    assert evs_max[-1]["motivo"] == "max_tokens" and evs_max[-1]["motivo"] in MOTIVOS_FIM_WORKER
 
     # A18: parada por stop sequence preserva métricas reais acumuladas (nunca zeradas!)
     def _stub_gen_stop(ids_in: list[int], **_kwargs: Any):
@@ -1515,17 +1518,16 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Valida A64/A65/A66 (`interpretar_eventos` com chamada nativa + truncada) e A67 (`build_parser` sem abortar).
+    """Valida A64/A65/A66 (`parse_events` com chamada nativa + truncada) e A67 (`build_parser` sem abortar).
 
     @param monkeypatch Fixture pytest para simular GPU não suportada na CLI.
     @return None
-    @llmdoc Prova em CPU que `interpretar_eventos` limpa o prefixo `<tool_call>` semeado ao receber chamada nativa,
-            impõe `chamada_unica` e validação de schema, rejeita chamada truncada em `max_tokens` e que
+    @llmdoc Prova em CPU que `parse_events` limpa o prefixo `<tool_call>` semeado ao receber chamada nativa,
+            impõe `single_call` e validação de schema, rejeita chamada truncada em `max_tokens` e que
             `build_parser()` não dispara `RuntimeError` em GPU fora de `gfx942`/`gfx950`.
     """
     from redline.__main__ import build_parser
     from redline.engine import gpu_arch
-    from redline.server.backend.tools import PreparoFerramentas, interpretar_eventos
 
     esquemas = {
         "get_weather": {
@@ -1534,45 +1536,45 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
             "additionalProperties": False,
         }
     }
-    preparo_forcado = PreparoFerramentas(
-        ferramentas=[{"type": "function", "function": {"name": "get_weather", "parameters": esquemas["get_weather"]}}],
-        esquemas=esquemas,
-        prefixo="<tool_call>\n<function=get_weather>\n",
-        chamada_unica=True,
+    preparo_forcado = PreparedTools(
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": esquemas["get_weather"]}}],
+        schemas=esquemas,
+        prefix="<tool_call>\n<function=get_weather>\n",
+        single_call=True,
     )
     evs = list(
-        interpretar_eventos(
+        parse_events(
             iter([
-                {"tipo": "chamada", "id": "call_0", "nome": "get_weather", "argumentos": {"city": "SP"}},
-                {"tipo": "chamada", "id": "call_1", "nome": "get_weather", "argumentos": {"city": "RJ"}},
-                {"tipo": "fim", "motivo": "chamada"},
+                {"type": "tool_call", "id": "call_0", "name": "get_weather", "arguments": {"city": "SP"}},
+                {"type": "tool_call", "id": "call_1", "name": "get_weather", "arguments": {"city": "RJ"}},
+                {"type": "end", "reason": "tool_call"},
             ]),
             preparo_forcado,
-            raciocinio_aberto=False,
+            open_thinking=False,
         )
     )
-    # A64: nenhum texto espúrio `<tool_call>` emitido; A65: 2ª chamada descartada por chamada_unica
-    assert [e for e in evs if e["tipo"] == "texto"] == []
-    chamadas = [e for e in evs if e["tipo"] == "chamada"]
-    assert len(chamadas) == 1 and chamadas[0]["argumentos"] == {"city": "SP"}
-    fim = [e for e in evs if e["tipo"] == "fim"][0]
-    assert fim["motivo"] == "chamada"
-    assert any("at most one call" in d for d in fim.get("diagnostico_ferramentas", []))
+    # A64: nenhum texto espúrio `<tool_call>` emitido; A65: 2ª chamada descartada por single_call
+    assert [e for e in evs if e["type"] == "text"] == []
+    chamadas = [e for e in evs if e["type"] == "tool_call"]
+    assert len(chamadas) == 1 and chamadas[0]["arguments"] == {"city": "SP"}
+    fim = [e for e in evs if e["type"] == "end"][0]
+    assert fim["reason"] == "tool_call"
+    assert any("at most one call" in d for d in fim.get("tool_diagnostics", []))
 
-    # A65: função desconhecida cai para texto + diagnóstico e motivo volta para fim_turno
+    # A65: função desconhecida cai para texto + diagnóstico e motivo volta para end_turn
     evs_unk = list(
-        interpretar_eventos(
+        parse_events(
             iter([
-                {"tipo": "chamada", "id": "call_0", "nome": "inexistente", "argumentos": {}},
-                {"tipo": "fim", "motivo": "chamada"},
+                {"type": "tool_call", "id": "call_0", "name": "inexistente", "arguments": {}},
+                {"type": "end", "reason": "tool_call"},
             ]),
-            PreparoFerramentas(ferramentas=[], esquemas=esquemas, prefixo="", chamada_unica=False),
-            raciocinio_aberto=False,
+            PreparedTools(tools=[], schemas=esquemas, prefix="", single_call=False),
+            open_thinking=False,
         )
     )
-    assert [e for e in evs_unk if e["tipo"] == "chamada"] == []
-    assert any("unknown function" in d for d in evs_unk[-1].get("diagnostico_ferramentas", []))
-    assert evs_unk[-1]["motivo"] == "fim_turno"
+    assert [e for e in evs_unk if e["type"] == "tool_call"] == []
+    assert any("unknown function" in d for d in evs_unk[-1].get("tool_diagnostics", []))
+    assert evs_unk[-1]["reason"] == "end_turn"
 
     # A66 + A68: chamada truncada por max_tokens antes de [ARGS] cai para texto (sem argumentos={})
     # e sem vazar prefixo ChatML `<tool_call>` quando `prefixo=""` no interpretador do Mistral
@@ -1606,7 +1608,7 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
     assert "get_wea" in txt_trunc and "<tool_call>" not in txt_trunc
     assert [e for e in evs_trunc if e["tipo"] == "fim"][0]["motivo"] == "max_tokens"
 
-    # A68 + A70: exercício direto de MotorMI300.gerar_streaming (self.modelo, nunca self.config)
+    # A68 + A70: exercício direto de MotorMI300.generate (self.modelo, nunca self.config)
     # em Mistral com chamada forçada truncada (sem vazar `<tool_call>`) e em Qwen4 com tools
     import threading as _th
     import time as _time
@@ -1642,10 +1644,7 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
         m_http.precisao = "MXFP4" if "Mistral" in nome_mod else "FP8 E4M3FN"
         m_http.precisao_cabeca_embed = "BF16"
         m_http._config = {"modelo": nome_mod}
-        m_http.contexto_max = 8192
-        m_http.saida_maxima = 4096
-        m_http.raciocinio_padrao = False
-        m_http._vagas = 8
+        m_http.capabilities = Capabilities(slots=8, max_context=8192)
         m_http._trava = _th.Lock()
         m_http._trava_estado = _th.Lock()
         m_http._cache_radix = None
@@ -1654,7 +1653,7 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
         m_http._cache_radix_ultimo = {}
         m_http._relogio = _time.perf_counter
         m_http._tokenizador = _TokCountFake()
-        m_http._validar_pedido = lambda _p, **_kw: (preparo_forcado, [], 0)  # type: ignore[method-assign]
+        m_http._validar_pedido = lambda _p: (preparo_forcado, [])  # type: ignore[method-assign]
         m_http._contar_tokens_texto = lambda *_a, **_kw: 16  # type: ignore[method-assign]
         m_http._obter_telemetria_cache_radix = lambda: {}  # type: ignore[method-assign]
         m_http._registrar_inicio_requisicao = lambda *_a, **_kw: "req_t"  # type: ignore[method-assign]
@@ -1664,48 +1663,48 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
 
         pedido_t = {
             "id": "req_a68_a70",
-            "mensagens": [{"papel": "user", "conteudo": "tempo"}],
+            "messages": [{"role": "user", "content": "tempo"}],
             "max_tokens": 16,
-            "ferramentas": [
+            "tools": [
                 {
-                    "nome": "get_weather",
-                    "descricao": "weather",
-                    "parametros": {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "parameters": {
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
                         "additionalProperties": False,
                     },
                 }
             ],
-            "escolha_ferramenta": {"tipo": "especifica", "nome": "get_weather"},
+            "tool_choice": {"type": "specific", "name": "get_weather"},
         }
-        evs_m = list(m_http.gerar_streaming(pedido_t))
+        evs_m = list(m_http.generate(pedido_t))
         if not espera_prefixo_chatml:
-            txt_m = "".join(e["delta"] for e in evs_m if e["tipo"] == "texto")
+            txt_m = "".join(e["delta"] for e in evs_m if e["type"] == "text")
             assert txt_m == "get_wea" and "<tool_call>" not in txt_m
         else:
-            chs_m = [e for e in evs_m if e["tipo"] == "chamada"]
-            assert len(chs_m) == 1 and chs_m[0]["nome"] == "get_weather" and chs_m[0]["argumentos"] == {"city": "SP"}
+            chs_m = [e for e in evs_m if e["type"] == "tool_call"]
+            assert len(chs_m) == 1 and chs_m[0]["name"] == "get_weather" and chs_m[0]["arguments"] == {"city": "SP"}
 
     # A65: schema malformado (anyOf não lista) cai para texto + diagnóstico sem derrubar o stream
     evs_bad_schema = list(
-        interpretar_eventos(
+        parse_events(
             iter([
-                {"tipo": "chamada", "id": "call_0", "nome": "bad_tool", "argumentos": {"x": "1"}},
-                {"tipo": "fim", "motivo": "chamada"},
+                {"type": "tool_call", "id": "call_0", "name": "bad_tool", "arguments": {"x": "1"}},
+                {"type": "end", "reason": "tool_call"},
             ]),
-            PreparoFerramentas(
-                ferramentas=[],
-                esquemas={"bad_tool": {"type": "object", "properties": {"x": {"anyOf": "invalido"}}}},
-                prefixo="",
-                chamada_unica=False,
+            PreparedTools(
+                tools=[],
+                schemas={"bad_tool": {"type": "object", "properties": {"x": {"anyOf": "invalido"}}}},
+                prefix="",
+                single_call=False,
             ),
-            raciocinio_aberto=False,
+            open_thinking=False,
         )
     )
-    assert [e for e in evs_bad_schema if e["tipo"] == "chamada"] == []
-    assert evs_bad_schema[-1]["motivo"] == "fim_turno"
-    assert evs_bad_schema[-1].get("diagnostico_ferramentas")
+    assert [e for e in evs_bad_schema if e["type"] == "tool_call"] == []
+    assert evs_bad_schema[-1]["reason"] == "end_turn"
+    assert evs_bad_schema[-1].get("tool_diagnostics")
 
     # A67 + A69: build_parser() não aborta com GPU desconhecida e `audit --arch gfx950` respeita REDLINE_BUILD_DIR
     def _gpu_desconhecida(*_a: Any, **_kw: Any) -> str:
@@ -1736,7 +1735,7 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
             (3) `fase=lendo`/`fase=gerando` + heartbeat a cada 32 tokens em `tool_call` longa (`A8`) +
                 `_atualizar_requisicao` real no `MotorMI300` (`A9`);
             (4) `inicio["tokens_reaproveitados"]` + `fim["motor_real"]["tokens_reaproveitados"]` passando por
-                `FilaMultiplexada` (`A5`/`A11`) e `mtp_aceitacao` na escala `[0.0, 1.0]` com denominador exato de
+                `MultiplexedQueue` (`A5`/`A11`) e `mtp_acceptance` na escala `[0.0, 1.0]` com denominador exato de
                 drafts propostos em Lookup (`A7`/`A10`);
             (5) `gerar_call_id_tekken()` único entre turnos e `normalizar_call_id_tekken` para `toolu_01...` (`A3`/`A6`).
     """
@@ -1748,8 +1747,6 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
         _TrabalhoM5,
     )
     from redline.server.backend.mi300_worker import MotorMI300
-    from redline.server.backend.tools import PreparoFerramentas
-    from redline.server.core.queue import FilaMultiplexada
 
     # Fix #5 + A3/A6: normalização determinística e geração única de call_id 9 chars [A-Za-z0-9]{9}
     cid_anth = "toolu_01A2B3C4D5E6F7G8H9I0J1K2"
@@ -1779,63 +1776,47 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
     assert "[TOOL_RESULTS]feito[/TOOL_RESULTS]" in dec_hist
 
     # Defaults oficiais Mistral 5 (T=1.0, top_p=1.0, top_k=0, min_p=0.005, pp=0.0) sem regredir Qwen
-    from redline.server.backend.base import padroes_amostragem_modo
-    from redline.server.translators.anthropic import converter_corpo as converter_anthropic
-    from redline.server.translators.openai import _parametros_comuns as params_openai
+    # Os tradutores são do pacote `llm-http-server`; o modelo entra pelo motor, que declara padrões e esforços.
+    from llm_http_server.translators.anthropic import convert_body
+    from llm_http_server.translators.openai import _read_parameters, _thinking_options
+
+    from redline.server.backend.sampling import padroes_amostragem_modo
 
     p_m5 = padroes_amostragem_modo(False, modelo="Mistral5-Flash-422B")
-    assert p_m5 == {"temperatura": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005, "presence_penalty": 0.0}
+    assert p_m5 == {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005, "presence_penalty": 0.0}
     p_q4 = padroes_amostragem_modo(False, modelo="Qwen4-35B-A3B")
-    assert p_q4 == {"temperatura": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}
+    assert p_q4 == {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}
     p_fn = padroes_amostragem_modo(True, modelo="Qwen3.8-Flash-Next")
-    assert p_fn == {"temperatura": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
+    assert p_fn == {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
 
-    ped_anth_m5 = converter_anthropic(
-        {"model": "claude-sonnet-4", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]},
-        modelo_ativo="Mistral5-Flash-422B",
+    m5_http = MotorMI300(config_mi300={"modelo": "Mistral5-Flash-422B"}, transporte=lambda _r: iter(()))
+    q4_http = MotorMI300(config_mi300={"modelo": "Qwen4-35B-A3B"}, transporte=lambda _r: iter(()))
+    ped_anth_m5 = convert_body(
+        {"model": "claude-sonnet-4", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]}, m5_http,
     )
-    assert ped_anth_m5["temperatura"] == 1.0 and ped_anth_m5["top_p"] == 1.0 and ped_anth_m5["top_k"] == 0
+    assert ped_anth_m5["temperature"] == 1.0 and ped_anth_m5["top_p"] == 1.0 and ped_anth_m5["top_k"] == 0
     assert ped_anth_m5["min_p"] == pytest.approx(0.005) and ped_anth_m5["presence_penalty"] == 0.0
-    ped_anth_q4 = converter_anthropic(
-        {"model": "Qwen4-35B-A3B", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]},
-        modelo_ativo="Qwen4-35B-A3B",
+    ped_anth_q4 = convert_body(
+        {"model": "Qwen4-35B-A3B", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]}, q4_http,
     )
-    assert ped_anth_q4["temperatura"] == 0.7 and ped_anth_q4["presence_penalty"] == 1.5 and "min_p" not in ped_anth_q4
+    assert ped_anth_q4["temperature"] == 0.7 and ped_anth_q4["presence_penalty"] == 1.5 and "min_p" not in ped_anth_q4
 
-    par_oai_m5 = params_openai({}, raciocinio_ativo=False, modelo_ativo="Mistral5-Flash-422B")
-    assert par_oai_m5["temperatura"] == 1.0 and par_oai_m5["top_p"] == 1.0 and par_oai_m5["top_k"] == 0
+    par_oai_m5 = _read_parameters({}, m5_http, False)
+    assert par_oai_m5["temperature"] == 1.0 and par_oai_m5["top_p"] == 1.0 and par_oai_m5["top_k"] == 0
     assert par_oai_m5["min_p"] == pytest.approx(0.005) and par_oai_m5["presence_penalty"] == 0.0
 
     # A6: reasoning_effort="high" no Mistral 5 permanece "high" (não sobe para "max"), preservando Qwen intacto
-    from redline.server.translators.openai import _opcoes_raciocinio as opcoes_rac_oai
-    assert opcoes_rac_oai({"reasoning_effort": "high"}, modelo_ativo="Mistral5-Flash-422B") == {"reasoning_effort": "high"}
-    assert opcoes_rac_oai({"reasoning_effort": "max"}, modelo_ativo="Mistral5-Flash-422B") == {"reasoning_effort": "max"}
-    assert opcoes_rac_oai({"reasoning_effort": "high"}, modelo_ativo="Qwen4-35B-A3B") == {"reasoning_effort": "xhigh"}
+    esf_m5, esf_q4 = m5_http.capabilities.thinking_efforts, q4_http.capabilities.thinking_efforts
+    assert _thinking_options({"reasoning_effort": "high"}, esf_m5) == {"reasoning_effort": "high"}
+    assert _thinking_options({"reasoning_effort": "max"}, esf_m5) == {"reasoning_effort": "max"}
+    assert _thinking_options({"reasoning_effort": "high"}, esf_q4) == {"reasoning_effort": "xhigh"}
 
     # A7: _resolver_min_p_pedido não engole nem depende de REDLINE_PRESENCE_PENALTY_MISTRAL inválida
-    w_m5_a7 = MotorMI300.__new__(MotorMI300)
-    w_m5_a7.modelo = "Mistral5-Flash-422B"
     os.environ["REDLINE_PRESENCE_PENALTY_MISTRAL"] = "invalido_teste"
     try:
-        assert w_m5_a7._resolver_min_p_pedido({}, False) == pytest.approx(0.005)
+        assert m5_http._resolver_min_p_pedido({}) == pytest.approx(0.005)
     finally:
         os.environ.pop("REDLINE_PRESENCE_PENALTY_MISTRAL", None)
-
-    # A9: ValueError em motor.estado() via id_modelo_ativo vira erro JSON no contrato Anthropic
-    from redline.server.translators.anthropic import tratar_mensagens as tratar_mensagens_anth
-
-    class _MotorEstadoFalho:
-        suporta_multimodal = False
-        raciocinio_padrao = False
-
-        def estado(self) -> dict[str, Any]:
-            raise ValueError("estado corrompido simulado")
-
-    resp_a9 = tratar_mensagens_anth({
-        "corpo": {"model": "Mistral5-Flash-422B", "max_tokens": 16, "messages": [{"role": "user", "content": "oi"}]},
-        "motor": _MotorEstadoFalho(),
-    })
-    assert resp_a9["status"] == 500 and resp_a9["json"]["type"] == "error" and resp_a9["json"]["error"]["type"] == "api_error"
 
     # Valida filtro min_p exato em _probabilidades_de_logits
     lgt_mp = torch.tensor([10.0, 9.0, 0.0, -5.0], dtype=torch.float32)
@@ -1915,18 +1896,14 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
     m_http.precisao = "MXFP4"
     m_http.precisao_cabeca_embed = "BF16"
     m_http._config = {"modelo": "Mistral5-Flash-422B"}
-    m_http.contexto_max = 1048576
-    m_http.contexto_maximo = 1048576
-    m_http.saida_maxima = 32000
-    m_http.raciocinio_padrao = False
-    m_http._vagas = 8
+    m_http.capabilities = Capabilities(slots=8, max_context=1048576, max_output_tokens=32000)
     m_http._trava = threading.Lock()
     m_http._trava_estado = threading.Lock()
     m_http._cache_radix = None
     m_http._seq_requisicao = 0
     m_http._em_curso = 0
     m_http._estado = {
-        "state": "ocioso",
+        "state": "idle",
         "in_flight": 0,
         "context_used": 0,
         "current_request": None,
@@ -1937,7 +1914,7 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
     m_http._cache_radix_ultimo = {}
     m_http._relogio = __import__("time").perf_counter
     m_http._tokenizador = None
-    m_http._validar_pedido = lambda _p, **_kw: (PreparoFerramentas(ferramentas=None, esquemas={}, prefixo="", chamada_unica=False), [], 0)  # type: ignore[method-assign]
+    m_http._validar_pedido = lambda _p, **_kw: (PreparedTools(tools=None, schemas={}, prefix="", single_call=False), [])  # type: ignore[method-assign]
     m_http._contar_tokens_texto = lambda *_a, **_kw: 8192  # type: ignore[method-assign]
     m_http._obter_telemetria_cache_radix = lambda: {}  # type: ignore[method-assign]
     snapshots_estado: list[dict[str, Any]] = []
@@ -1949,49 +1926,48 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
         if ent is not None:
             snapshots_estado.append({"fase": ent.get("fase"), "info": dict(ent.get("info") or {})})
 
-    m_http.capacidade = 8
     m_http._atualizar_requisicao = _spy_atualizar  # type: ignore[method-assign]
     m_http._invocar_transporte = lambda _req: iter(evs_m5)  # type: ignore[method-assign]
 
     class _RegistroStub:
-        """Stub mínimo do Registro de métricas para validar `FilaMultiplexada` de ponta a ponta.
+        """Stub mínimo do Registro de métricas para validar `MultiplexedQueue` de ponta a ponta.
 
-        @llmdoc Captura métricas publicadas e linhas de requisição gravadas por `FilaMultiplexada._registrar_linha`.
+        @llmdoc Captura métricas publicadas e linhas de requisição gravadas por `MultiplexedQueue._record_row`.
         """
 
         def __init__(self) -> None:
             self.metricas: list[tuple[str, float]] = []
             self.linhas: list[dict[str, Any]] = []
 
-        def publicar(self, nome: str, valor: float, _agora: float) -> None:
+        def publish(self, nome: str, valor: float, _agora: float | None = None) -> None:
             self.metricas.append((nome, valor))
 
-        def registrar_requisicao(self, linha: dict[str, Any]) -> None:
+        def record_request(self, linha: dict[str, Any]) -> None:
             self.linhas.append(dict(linha))
 
     reg_stub = _RegistroStub()
-    fila = FilaMultiplexada(m_http, reg_stub)
+    fila = MultiplexedQueue(m_http, reg_stub)
     evs_http = list(
-        fila.gerar({
+        fila.generate({
             "id": "req_5fixes",
-            "mensagens": [{"papel": "user", "conteudo": "clima"}],
+            "messages": [{"role": "user", "content": "clima"}],
             "max_tokens": 256,
         })
     )
-    assert evs_http[0]["tipo"] == "inicio" and evs_http[0]["tokens_reaproveitados"] == 4096
-    assert any(s["fase"] == "lendo" and s["info"].get("consumed") == 6144 and s["info"].get("base") == 4096 for s in snapshots_estado)
-    assert any(s["fase"] == "gerando" and int(s["info"].get("output_tokens") or 0) >= 32 for s in snapshots_estado)
+    assert evs_http[0]["type"] == "start" and evs_http[0]["reused_tokens"] == 4096
+    assert any(s["fase"] == "reading" and s["info"].get("consumed") == 6144 and s["info"].get("base") == 4096 for s in snapshots_estado)
+    assert any(s["fase"] == "generating" and int(s["info"].get("output_tokens") or 0) >= 32 for s in snapshots_estado)
     ev_fim_http = evs_http[-1]
-    assert ev_fim_http["tipo"] == "fim"
-    assert ev_fim_http["uso"]["tokens_reaproveitados"] == 4096
-    assert ev_fim_http["motor_real"]["tokens_reaproveitados"] == 4096  # A5 para core/queue.py
-    assert ev_fim_http["metricas"]["mtp_aceitacao"] == pytest.approx(0.6167)  # A7 escala 0..1
-    assert ev_fim_http["metricas"]["tempo_por_token_ms"] == pytest.approx(6.25)
+    assert ev_fim_http["type"] == "end"
+    assert ev_fim_http["usage"]["reused_tokens"] == 4096
+    assert ev_fim_http["real_engine"]["reused_tokens"] == 4096  # A5 para core/queue.py
+    assert ev_fim_http["metrics"]["mtp_acceptance"] == pytest.approx(0.6167)  # A7 escala 0..1
+    assert ev_fim_http["metrics"]["time_per_token_ms"] == pytest.approx(6.25)
     assert len(reg_stub.linhas) == 1
     assert reg_stub.linhas[0]["status"] == 200
-    assert reg_stub.linhas[0]["reaproveitado"] == 4096  # A5/A11 via FilaMultiplexada
-    assert reg_stub.linhas[0]["mtp_aceitacao"] == pytest.approx(0.6167)
-    assert reg_stub.linhas[0]["tempo_por_token_ms"] == pytest.approx(6.25)
+    assert reg_stub.linhas[0]["reused"] == 4096  # A5/A11 via MultiplexedQueue
+    assert reg_stub.linhas[0]["mtp_acceptance"] == pytest.approx(0.6167)
+    assert reg_stub.linhas[0]["time_per_token_ms"] == pytest.approx(6.25)
 
     # A10: Lookup com 3 drafts propostos e 3 aceitos (4 tokens emitidos) deve registrar 100% (1.0), não 3/7 (0.4286)
     import time

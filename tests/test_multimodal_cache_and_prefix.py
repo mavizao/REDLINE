@@ -2,7 +2,7 @@
 
 @package tests.test_multimodal_cache_and_prefix
 @llmdoc Prova 100% em CPU: (1) cache LRU por BLAKE2b de mídias em `prefill.py` sem reprocessamento em turnos
-        repetidos; (2) eliminação da 2ª tokenização redundante entre `conferir_pedido` e `gerar_streaming` em
+        repetidos; (2) eliminação da 2ª tokenização redundante entre `check_request` e `generate` em
         `mi300_worker.py`; (3) hit de prefixo multimodal por `digest_midias_ate` e multi-checkpoints `16k` em
         `qwen4_engine.py` quando novas mídias tardias são anexadas, preservando isolamento criptográfico total.
 """
@@ -128,23 +128,23 @@ def test_mi300_worker_deduplicates_second_tokenization_between_check_and_stream(
 
     pedido = {
         "id": "req_dedup_1",
-        "sistema": "You are a helpful assistant.",
-        "mensagens": [{"papel": "user", "conteudo": "hello world " * 500}],
+        "system": "You are a helpful assistant.",
+        "messages": [{"role": "user", "content": "hello world " * 500}],
         "max_tokens": 64,
-        "temperatura": 0.0,
+        "temperature": 0.0,
     }
-    motor.conferir_pedido(pedido)
+    motor.check_request(pedido)
     assert tok.chamadas == 1
 
-    eventos = list(motor.gerar_streaming(pedido))
-    assert any(ev.get("tipo") == "fim" for ev in eventos)
-    assert tok.chamadas == 1, "gerar_streaming must reuse the conferir_pedido count without re-tokenizing"
+    eventos = list(motor.generate(pedido))
+    assert any(ev.get("type") == "end" for ev in eventos)
+    assert tok.chamadas == 1, "generate must reuse the check_request count without re-tokenizing"
 
     # Prompt diferente não deve dar falso hit
-    pedido2 = dict(pedido, mensagens=[{"papel": "user", "conteudo": "different prompt " * 500}])
-    motor.conferir_pedido(pedido2)
+    pedido2 = dict(pedido, messages=[{"role": "user", "content": "different prompt " * 500}])
+    motor.check_request(pedido2)
     assert tok.chamadas == 2
-    list(motor.gerar_streaming(pedido2))
+    list(motor.generate(pedido2))
     assert tok.chamadas == 2
 
 
@@ -400,36 +400,24 @@ def test_qwen4_ckpt_refcount_and_adaptive_a6() -> None:
     assert motor._calcular_passos_decode_preemptivo_a6(400.0) == 2
 
 
-def test_a6_digest_midia_cache_h_fail_closed_tail_only_e_a7_a8_worker_hashes() -> None:
-    """Valida A6 (fail-closed tail-only em `_digest_midia_cache_h`), A7 (hash integral base64 sem `id()`) e A8 (hash integral das mensagens)."""
+def test_a6_digest_midia_cache_h_fail_closed_tail_only_e_a8_worker_hashes() -> None:
+    """Valida A6 (fail-closed tail-only em `_digest_midia_cache_h`) e A8 (hash integral das mensagens)."""
+    from llm_http_server.tools import PreparedTools
+
     from redline.engine.prefill import _digest_midia_cache_h
-    from redline.server.backend.mi300_worker import (
-        MotorMI300,
-        PreparoFerramentas,
-        _assinatura_b64_compacta,
-    )
 
     # A6: inputs_embeds com offset > 0 sem faixas_midias/digest_midia NUNCA pode retornar b"" (texto puro)
     fake_emb = object()
     assert _digest_midia_cache_h(fake_emb, None, (), 64, 128, inputs_embeds_offset=64) is None
     assert _digest_midia_cache_h(None, None, (), 64, 128, inputs_embeds_offset=0) == b""
 
-    # A7: mesmas bordas de 4 KiB mas miolo diferente devem produzir assinaturas distintas (hash integral, sem id())
-    borda = "A" * 5000
-    s1 = borda + "BBBB" + borda
-    s2 = borda + "CCCC" + borda
-    s1_copia = "".join([borda, "BBBB", borda])
-    assert _assinatura_b64_compacta(s1) != _assinatura_b64_compacta(s2)
-    assert _assinatura_b64_compacta(s1) == _assinatura_b64_compacta(s1_copia)
-    assert len(_assinatura_b64_compacta(s1)) == 2  # (len, blake2b_16), sem id()
-
     # A8: campos extras em mensagens alteram o digest de contagem de tokens
-    prep = PreparoFerramentas(ferramentas=[], esquemas={}, prefixo="", chamada_unica=False)
+    prep = PreparedTools(tools=[], schemas={}, prefix="", single_call=False)
     d1 = MotorMI300._assinatura_contagem_texto(
-        [{"papel": "user", "conteudo": "oi", "nome": "alice"}], "", prep, None, None
+        [{"role": "user", "content": "oi", "name": "alice"}], "", prep, None, None
     )
     d2 = MotorMI300._assinatura_contagem_texto(
-        [{"papel": "user", "conteudo": "oi", "nome": "bob"}], "", prep, None, None
+        [{"role": "user", "content": "oi", "name": "bob"}], "", prep, None, None
     )
     assert d1 != d2
 
