@@ -214,7 +214,28 @@ def test_registro_mistral5_catalogo_switcher_cli(tmp_path: Path) -> None:
     assert cat is not None
     assert cat["camadas"] == 52 and cat["oculto"] == 5632 and cat["especialistas"] == 512
     assert "Mistral5-Flash-422B" in MODELOS_PERMITIDOS_MI300
-    assert (8, 262144) in PERFIS_PERMITIDOS_MI300["Mistral5-Flash-422B"]
+    perfis_cat = {p["id"] for p in cat["perfis"]}
+    for pid, par in (
+        ("8x524288", (8, 524288)),
+        ("8x262144", (8, 262144)),
+        ("8x131072", (8, 131072)),
+        ("4x1048576", (4, 1048576)),
+        ("4x524288", (4, 524288)),
+        ("4x262144", (4, 262144)),
+        ("1x1048576", (1, 1048576)),
+    ):
+        assert pid in perfis_cat
+        assert par in PERFIS_PERMITIDOS_MI300["Mistral5-Flash-422B"]
+
+    # Valida buckets HIP Graph de contexto até 1M (1,048,576)
+    m_stub = object.__new__(MotorMistral5MI350)
+    m_stub.dsa_topk = 2048
+    m_stub._buf_idx_scores_cap = 1048576
+    assert m_stub._bucket_ctx_grafo(2048) == 2048
+    assert m_stub._bucket_ctx_grafo(200000) == 262144
+    assert m_stub._bucket_ctx_grafo(524288) == 524288
+    assert m_stub._bucket_ctx_grafo(1048576) == 1048576
+    assert m_stub._bucket_ctx_grafo(1048577) == 0
 
     norm = normalizar_modelo_mi300("NemoChonk-Flash-422B-A24B-Preview")
     assert norm["id"] == "Mistral5-Flash-422B"

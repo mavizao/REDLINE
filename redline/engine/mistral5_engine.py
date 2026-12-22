@@ -1403,8 +1403,8 @@ class MotorMistral5MI350:
         self._buf_spec_emit_host_pp = torch.zeros((2, M_MAX), dtype=torch.int32, pin_memory=True)
         self._buf_spec_emit_host = self._buf_spec_emit_host_pp[0]
 
-        # Buffers estáticos do indexador DSA (>2048) para captura HIP Graph em buckets de contexto
-        self._buf_idx_scores_cap = min(self.contexto_maximo, 131072)
+        # Buffers estáticos do indexador DSA (>2048) para captura HIP Graph em buckets de contexto até 1M
+        self._buf_idx_scores_cap = min(self.contexto_maximo, CONTEXTO_MAXIMO_MISTRAL5)
         self._buf_idx_scores = torch.empty((M_MAX, self._buf_idx_scores_cap), dtype=torch.float32, device=self.device)
         self._buf_idx_topk = torch.empty((M_MAX, self.dsa_topk), dtype=torch.int32, device=self.device)
 
@@ -2403,15 +2403,15 @@ class MotorMistral5MI350:
         )
 
     def _bucket_ctx_grafo(self, seq_len: int) -> int:
-        """Arredonda `seq_len` para o bucket de captura HIP Graph (`2048`, `4096`, `16384`, `65536`, `131072`).
+        """Arredonda `seq_len` para o bucket de captura HIP Graph (`2048`, `4096`, ..., `1048576`).
 
         @param seq_len Comprimento atual da sequência (inclusivo).
         @return Limite `max_seq_cap` do grafo HIP correspondente (`<= 2048` dispensa indexador).
-        @llmdoc Permite rodar decode 100% em HIP Graph mesmo com indexador DSA ativo (`> 2048`).
+        @llmdoc Permite rodar decode 100% em HIP Graph mesmo com indexador DSA ativo (`> 2048` até `1M`).
         """
         if seq_len <= self.dsa_topk:
             return self.dsa_topk
-        for cap in (4096, 8192, 16384, 32768, 65536, 131072):
+        for cap in (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576):
             if seq_len <= cap and cap <= self._buf_idx_scores_cap:
                 return cap
         return 0
@@ -2686,7 +2686,7 @@ class MotorMistral5MI350:
 
         @param M Número de tokens no passo MTP (`1..4`).
         @param usar_poda2 Se inclui CABECA-PODA INT8 0-ULP no último token.
-        @param ctx_cap Capacidade do contexto (`2048` sem indexador; `4096..131072` com indexador).
+        @param ctx_cap Capacidade do contexto (`2048` sem indexador; `4096..1048576` com indexador).
         @return `torch.cuda.CUDAGraph` pronto para `.replay()`.
         @llmdoc Elimina 100% do overhead CPU dos ~25 lançamentos por passo de MTP (< 0.3 ms/draft!).
         """
@@ -2735,7 +2735,7 @@ class MotorMistral5MI350:
 
         @param B Número de sequências (`1..vagas`).
         @param usar_poda2 Se inclui CABECA-PODA INT8 0-ULP no grafo.
-        @param ctx_cap Capacidade do grafo (`2048` sem indexador; `4096..131072` com indexador DSA).
+        @param ctx_cap Capacidade do grafo (`2048` sem indexador; `4096..1048576` com indexador DSA).
         @param T Tokens por sequência (`1`, `4` ou `8`).
         @param modo_spec_gdp Usa GDP speculative snapshot sem mutar antes do commit.
         @param commit_greedy_spec Inclui verificação greedy + commit GDP dentro do mesmo grafo.
@@ -5564,7 +5564,7 @@ class MotorMistral5MI350:
         @param lim_passos Limite máximo aceitável por vaga neste passo.
         @param max_p_passo Comprimento máximo causal esperado no passo.
         @return None
-        @llmdoc Usa HIP Graph em `<= 131072` e fallback eager seguro acima do maior bucket (A22).
+        @llmdoc Usa HIP Graph em `<= _buf_idx_scores_cap` (até `1M`) e fallback eager seguro acima do maior bucket (A22).
         """
         B = len(ativos)
         M_spec = B * T_spec

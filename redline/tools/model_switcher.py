@@ -46,7 +46,15 @@ MODELOS_PERMITIDOS_MI300: dict[str, str] = {
 PERFIS_PERMITIDOS_MI300: dict[str, set[tuple[int, int]]] = {
     "Qwen3.8-Flash-Next": {(8, 524288), (8, 262144), (4, 262144), (1, 262144)},
     "Qwen4-35B-A3B": {(8, 1048576), (8, 262144), (4, 1048576), (1, 1048576)},
-    "Mistral5-Flash-422B": {(8, 262144), (8, 131072), (4, 262144), (1, 1048576)},
+    "Mistral5-Flash-422B": {
+        (8, 524288),
+        (8, 262144),
+        (8, 131072),
+        (4, 1048576),
+        (4, 524288),
+        (4, 262144),
+        (1, 1048576),
+    },
 }
 ALVOS_MODELO_MI300: dict[str, tuple[str, ...]] = {
     "Qwen3.8-Flash-Next": ("gfx942", "gfx950"),

@@ -127,8 +127,11 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "vram_gb_padrao": 288,
         "memoria_padrao": "288 GB HBM3E",
         "perfis": (
+            {"id": "8x524288", "vagas": 8, "contexto": 524288, "rotulo": "8 slots × 524,288 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-8X512K", "padrao": False, "alvos": ("gfx950",)},
             {"id": "8x262144", "vagas": 8, "contexto": 262144, "rotulo": "8 slots × 262,144 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-8X262K", "padrao": True, "alvos": ("gfx950",)},
             {"id": "8x131072", "vagas": 8, "contexto": 131072, "rotulo": "8 slots × 131,072 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-8X131K", "padrao": False, "alvos": ("gfx950",)},
+            {"id": "4x1048576", "vagas": 4, "contexto": 1048576, "rotulo": "4 slots × 1,048,576 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-4X1M", "padrao": False, "alvos": ("gfx950",)},
+            {"id": "4x524288", "vagas": 4, "contexto": 524288, "rotulo": "4 slots × 524,288 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-4X512K", "padrao": False, "alvos": ("gfx950",)},
             {"id": "4x262144", "vagas": 4, "contexto": 262144, "rotulo": "4 slots × 262,144 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-4X262K", "padrao": False, "alvos": ("gfx950",)},
             {"id": "1x1048576", "vagas": 1, "contexto": 1048576, "rotulo": "1 slot × 1,048,576 tokens", "producao": "MI350X-MISTRAL5-FLASH-422B-1X1M", "padrao": False, "alvos": ("gfx950",)},
         ),
