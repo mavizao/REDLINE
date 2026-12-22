@@ -31,12 +31,12 @@ _RE_PREFIXO_TOOL_FUNC = re.compile(r"^<tool_call>\s*<function=([^>\n]+)>\s*$")
 _RE_MARCADORES_MISTRAL_TOOL = re.compile(r"(\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\])")
 _RE_CALL_ID_TEKKEN_VALIDO = re.compile(r"^[A-Za-z0-9]{9}$")
 _ALFABETO_CALL_ID_TEKKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-_MAPA_ESFORCO_TEKKEN: dict[str, str] = {
-    "": "none",
-    "none": "none",
-    "off": "none",
-    "false": "none",
-    "0": "none",
+_MAPA_ESFORCO_TEKKEN: dict[str, str | None] = {
+    "": None,
+    "none": None,
+    "off": None,
+    "false": None,
+    "0": None,
     "low": "low",
     "medium": "high",
     "high": "high",
@@ -83,21 +83,22 @@ def normalizar_esforco_raciocinio(
     *,
     enable_thinking: bool | None = None,
     prefixo_forcado: str = "",
-) -> str:
-    """Resolve e valida `reasoning_effort` no vocabulário Tekken v15 (`none`, `low`, `high`, `max`).
+) -> str | None:
+    """Resolve e valida `reasoning_effort` no vocabulário oficial Tekken v15 (`None`, `low`, `high`, `max`).
 
     @param reasoning_effort Valor bruto vindo do pedido (`none`, `low`, `medium`, `high`, `xhigh`, `max` ou None).
     @param enable_thinking Flag booleana explícita (`False` tem precedência absoluta sobre `reasoning_effort`).
-    @param prefixo_forcado Prefixo de resposta forçado; quando presente, desliga raciocínio (`"none"`).
-    @return String canônica aceita pelo bloco `[MODEL_SETTINGS]` do Tekken v15 (`none`, `low`, `high` ou `max`).
+    @param prefixo_forcado Prefixo de resposta forçado; quando presente, desliga raciocínio (`None`).
+    @return `'low'`, `'high'`, `'max'` ou `None` (que omite `[MODEL_SETTINGS]`, equivalente a `ModelSettings.none()`).
     @throws ValueError Se `reasoning_effort` contiver um valor desconhecido.
-    @llmdoc Mapeia explicitamente valores legados OpenAI/Qwen (`medium` -> `high`, `xhigh` -> `max`) e
-            garante precedência de `enable_thinking is False` (A29/A58).
+    @llmdoc Alinhado 1:1 ao `model_settings_builder` do checkpoint (`values: ["low", "high", "max"]`,
+            `accepts_none: true`) e ao `InstructTokenizerV15` do `mistral-common`: nunca emite `"none"` dentro
+            de `[MODEL_SETTINGS]` e garante precedência de `enable_thinking is False` (A29/A58).
     """
     if prefixo_forcado:
-        return "none"
+        return None
     if enable_thinking is False:
-        return "none"
+        return None
     if reasoning_effort is not None:
         ef = str(reasoning_effort).strip().lower()
         if ef not in _MAPA_ESFORCO_TEKKEN:
@@ -106,7 +107,7 @@ def normalizar_esforco_raciocinio(
                 "(expected one of: none, low, medium, high, xhigh, max)"
             )
         return _MAPA_ESFORCO_TEKKEN[ef]
-    return "high" if enable_thinking is True else "none"
+    return "high" if enable_thinking is True else None
 
 
 ID_UNK_TEKKEN = 0
@@ -362,53 +363,73 @@ class TokenizadorTekkenV15:
             prefixo_forcado=prefixo_forcado,
         )
 
-        # Bloco [MODEL_SETTINGS] no protocolo Tekken v15 ("none" desliga [THINK], "low"/"high"/"max" liga).
-        config_json = json.dumps({"reasoning_effort": esforco_efetivo}, ensure_ascii=False, separators=(",", ":"))
-        ids.append(self._especial_por_str.get("[MODEL_SETTINGS]", ID_CONFIG_MODELO_TEKKEN))
-        ids.extend(self.encode(config_json, add_special_tokens=False))
-        ids.append(self._especial_por_str.get("[/MODEL_SETTINGS]", ID_FIM_CONFIG_MODELO_TEKKEN))
-
         sistema_partes: list[str] = []
         if sistema:
             sistema_partes.append(str(sistema))
         outras_msgs: list[dict[str, Any]] = []
+        viu_nao_sistema = False
         for msg in mensagens:
             papel = str(msg.get("role") or msg.get("papel") or "").strip().lower()
             conteudo = msg.get("content")
             if conteudo is None:
                 conteudo = msg.get("conteudo")
             texto = self._extrair_texto(conteudo)
-            if papel in ("system", "sistema", "developer"):
+            if papel in ("system", "sistema", "developer") and not viu_nao_sistema:
                 if texto:
                     sistema_partes.append(texto)
             else:
+                viu_nao_sistema = True
                 outras_msgs.append({"papel": papel, "texto": texto, "bruta": msg})
 
+        id_sys = self._especial_por_str.get("[SYSTEM_PROMPT]", ID_SISTEMA_TEKKEN)
+        id_fim_sys = self._especial_por_str.get("[/SYSTEM_PROMPT]", ID_FIM_SISTEMA_TEKKEN)
         if sistema_partes:
-            ids.append(self._especial_por_str.get("[SYSTEM_PROMPT]", ID_SISTEMA_TEKKEN))
+            ids.append(id_sys)
             ids.extend(self.encode("\n\n".join(sistema_partes), add_special_tokens=False))
-            ids.append(self._especial_por_str.get("[/SYSTEM_PROMPT]", ID_FIM_SISTEMA_TEKKEN))
+            ids.append(id_fim_sys)
 
+        # Ordem oficial `InstructTokenizerV15` (herda de V13): `[AVAILABLE_TOOLS]` seguido de
+        # `[MODEL_SETTINGS]` (omitido quando `ModelSettings.none()`), serializados com `json.dumps`
+        # padrão (`ensure_ascii=False`) imediatamente antes do primeiro `[INST]`.
+        blocos_tools_settings: list[int] = []
         if tools:
-            ferr_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
-            ids.append(self._especial_por_str.get("[AVAILABLE_TOOLS]", ID_FERRAMENTAS_TEKKEN))
-            ids.extend(self.encode(ferr_json, add_special_tokens=False))
-            ids.append(self._especial_por_str.get("[/AVAILABLE_TOOLS]", ID_FIM_FERRAMENTAS_TEKKEN))
+            ferr_json = json.dumps(tools, ensure_ascii=False)
+            blocos_tools_settings.append(self._especial_por_str.get("[AVAILABLE_TOOLS]", ID_FERRAMENTAS_TEKKEN))
+            blocos_tools_settings.extend(self.encode(ferr_json, add_special_tokens=False))
+            blocos_tools_settings.append(self._especial_por_str.get("[/AVAILABLE_TOOLS]", ID_FIM_FERRAMENTAS_TEKKEN))
+        if esforco_efetivo is not None:
+            config_json = json.dumps({"reasoning_effort": esforco_efetivo}, ensure_ascii=False)
+            blocos_tools_settings.append(self._especial_por_str.get("[MODEL_SETTINGS]", ID_CONFIG_MODELO_TEKKEN))
+            blocos_tools_settings.extend(self.encode(config_json, add_special_tokens=False))
+            blocos_tools_settings.append(self._especial_por_str.get("[/MODEL_SETTINGS]", ID_FIM_CONFIG_MODELO_TEKKEN))
 
         id_inst = self._especial_por_str.get("[INST]", ID_INST_TEKKEN)
         id_fim_inst = self._especial_por_str.get("[/INST]", ID_FIM_INST_TEKKEN)
         id_tool_res = self._especial_por_str.get("[TOOL_RESULTS]", ID_RESULTADO_FERR_TEKKEN)
         id_fim_tool_res = self._especial_por_str.get("[/TOOL_RESULTS]", ID_FIM_RESULTADO_FERR_TEKKEN)
-        id_call_id = self.id_call_id
-        id_tool_cont = self._especial_por_str.get("[TOOL_CONTENT]", ID_CONTEUDO_FERR_TEKKEN)
         id_tool_calls = self.id_tool_calls
         id_args = self.id_args
+
+        emitiu_tools_settings = False
+        tem_usuario = any(item["papel"] in ("user", "usuario") for item in outras_msgs)
+        if not tem_usuario and blocos_tools_settings:
+            ids.extend(blocos_tools_settings)
+            emitiu_tools_settings = True
 
         for item in outras_msgs:
             papel = item["papel"]
             texto = item["texto"]
             bruta = item["bruta"]
-            if papel in ("user", "usuario"):
+            if papel in ("system", "sistema", "developer"):
+                # A5: preserva mensagens system/developer tardias na posição cronológica sem invalidar o prefixo Radix.
+                if texto:
+                    ids.append(id_sys)
+                    ids.extend(self.encode(texto, add_special_tokens=False))
+                    ids.append(id_fim_sys)
+            elif papel in ("user", "usuario"):
+                if not emitiu_tools_settings and blocos_tools_settings:
+                    ids.extend(blocos_tools_settings)
+                    emitiu_tools_settings = True
                 ids.append(id_inst)
                 if texto:
                     ids.extend(self.encode(texto, add_special_tokens=False))
@@ -427,41 +448,32 @@ class TokenizadorTekkenV15:
                         continue
                     fn = ch.get("function") if isinstance(ch.get("function"), dict) else None
                     nome = str((fn or {}).get("name") or ch.get("nome") or ch.get("name") or "")
-                    cid = normalizar_call_id_tekken(str(ch.get("id") or ch.get("id_chamada") or ""))
                     if fn is not None and "arguments" in fn:
                         args_raw = fn.get("arguments")
                     elif "argumentos" in ch:
                         args_raw = ch.get("argumentos")
                     else:
                         args_raw = ch.get("arguments")
-                    args_str = (
-                        args_raw
-                        if isinstance(args_raw, str)
-                        else json.dumps(args_raw if args_raw is not None else {}, ensure_ascii=False)
-                    )
+                    if isinstance(args_raw, str):
+                        try:
+                            args_str = json.dumps(json.loads(args_raw), ensure_ascii=False)
+                        except (ValueError, TypeError):
+                            args_str = args_raw
+                    else:
+                        args_str = json.dumps(args_raw if args_raw is not None else {}, ensure_ascii=False)
+                    # Protocolo oficial `InstructTokenizerV13`/`V15`: sem `[CALL_ID]` em `[TOOL_CALLS]`.
                     ids.append(id_tool_calls)
                     ids.extend(self.encode(nome, add_special_tokens=False))
-                    if cid:
-                        ids.append(id_call_id)
-                        ids.extend(self.encode(cid, add_special_tokens=False))
                     ids.append(id_args)
                     ids.extend(self.encode(args_str, add_special_tokens=False))
                 ids.append(self.eos_token_id)
             elif papel in ("tool", "ferramenta"):
-                cid = normalizar_call_id_tekken(str(bruta.get("id_chamada") or bruta.get("tool_call_id") or bruta.get("id") or ""))
+                # Protocolo oficial `InstructTokenizerV13`/`V15`: sem `[CALL_ID]` nem `[TOOL_CONTENT]`.
                 ids.append(id_tool_res)
-                if cid:
-                    ids.append(id_call_id)
-                    ids.extend(self.encode(cid, add_special_tokens=False))
-                ids.append(id_tool_cont)
                 if texto:
                     ids.extend(self.encode(texto, add_special_tokens=False))
                 ids.append(id_fim_tool_res)
 
-        if add_generation_prompt and esforco_efetivo == "none":
-            # Fecha o bloco [THINK][/THINK] vazio para garantir resposta direta sem tokens de raciocínio.
-            ids.append(self.id_pensar_abre)
-            ids.append(self.id_pensar_fecha)
         if add_generation_prompt and prefixo_forcado:
             ids.extend(self.codificar_prefixo_forcado(prefixo_forcado))
         return ids

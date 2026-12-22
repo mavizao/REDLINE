@@ -101,10 +101,48 @@ TOP_K_PADRAO_NON_THINKING = 20
 PRESENCE_PENALTY_PADRAO_NON_THINKING = 1.5
 """Penalidade de presença padrão oficial Qwen para modo Non-thinking quando omitida."""
 
+TEMPERATURA_PADRAO_MISTRAL5 = 1.0
+"""Temperatura padrão oficial Mistral 5 Flash (`README.md` do checkpoint)."""
+TOP_P_PADRAO_MISTRAL5 = 1.0
+"""Nucleus sampling (`top_p`) padrão oficial Mistral 5 Flash (`README.md` do checkpoint)."""
+TOP_K_PADRAO_MISTRAL5 = 0
+"""Filtro `top_k` padrão oficial Mistral 5 Flash (`0` = desabilitado; usa `min_p = 0.005`)."""
+MIN_P_PADRAO_MISTRAL5 = 0.005
+"""Filtro `min_p` padrão oficial Mistral 5 Flash (`README.md` do checkpoint)."""
+PRESENCE_PENALTY_PADRAO_MISTRAL5 = 0.0
+"""Penalidade de presença padrão oficial Mistral 5 Flash (`0.0`, sem penalizar nomes de ferramentas)."""
+
 PRESENCE_PENALTY_MIN = -2.0
 """Limite inferior aceito para `presence_penalty` (contrato OpenAI/Anthropic/vLLM)."""
 PRESENCE_PENALTY_MAX = 2.0
 """Limite superior aceito para `presence_penalty` (contrato OpenAI/Anthropic/vLLM)."""
+
+
+def modelo_eh_mistral(modelo: str | None) -> bool:
+    """Identifica se o identificador de modelo pertence à família Mistral 5 / NemoChonk.
+
+    @param modelo Identificador do modelo ativo ou pedido (ex.: `Mistral5-Flash-422B`), ou None.
+    @return `True` se o identificador corresponder à família Mistral; `False` para Qwen ou ausente.
+    @llmdoc Usado por `padroes_amostragem_modo` para isolar os defaults oficiais do Mistral 5 sem alterar Qwen.
+    """
+    if not modelo:
+        return False
+    low = str(modelo).strip().lower()
+    return "mistral" in low or "nemochonk" in low
+
+
+def validar_min_p(valor: Any) -> float:
+    """Valida e normaliza `min_p` como número finito em `[0.0, 1.0]`.
+
+    @param valor Valor numérico (não booleano) de `min_p`.
+    @return Float finito em `[0.0, 1.0]` (`-0.0` normalizado para `0.0`).
+    @throws ValueError Se booleano, não numérico, não finito ou fora de `[0.0, 1.0]`.
+    @llmdoc Ponto único de validação de `min_p` compartilhado por tradutores HTTP e backend.
+    """
+    num = numero_finito_ou_none(valor)
+    if num is None or num < 0.0 or num > 1.0:
+        raise ValueError(f"min_p must be a finite number in [0, 1], got {valor!r}")
+    return 0.0 if num == 0.0 else num
 
 
 def numero_finito_ou_none(valor: Any) -> float | None:
@@ -140,17 +178,27 @@ def validar_presence_penalty(valor: Any) -> float:
     return 0.0 if num == 0.0 else num
 
 
-def resolver_presence_penalty_padrao(raciocinio_ativo: bool) -> float:
-    """Resolve o valor padrão de `presence_penalty` para o modo (`Thinking` ou `Non-thinking`) com suporte a env.
+def resolver_presence_penalty_padrao(raciocinio_ativo: bool, *, modelo: str | None = None) -> float:
+    """Resolve o valor padrão de `presence_penalty` para o modo (`Thinking` ou `Non-thinking`) e família de modelo.
 
     @param raciocinio_ativo `True` para modo Thinking; `False` para modo Non-thinking.
+    @param modelo Identificador opcional do modelo ativo; quando Mistral 5, usa default `0.0`.
     @return Valor padrão validado em `[-2.0, 2.0]`.
     @throws ValueError Se a variável de ambiente configurada contiver valor inválido ou fora de `[-2.0, 2.0]`.
-    @llmdoc Precedência: `REDLINE_PRESENCE_PENALTY_THINKING` / `REDLINE_PRESENCE_PENALTY_NON_THINKING` ->
-            `REDLINE_PRESENCE_PENALTY` -> padrão oficial do README Qwen (`0.0` Thinking / `1.5` Non-thinking).
+    @llmdoc Precedência: para Mistral 5 (`REDLINE_PRESENCE_PENALTY_MISTRAL` -> `REDLINE_PRESENCE_PENALTY` -> `0.0`);
+            para Qwen (`REDLINE_PRESENCE_PENALTY_THINKING`/`NON_THINKING` -> `REDLINE_PRESENCE_PENALTY` ->
+            `0.0` Thinking / `1.5` Non-thinking).
     """
-    chave_modo = "REDLINE_PRESENCE_PENALTY_THINKING" if raciocinio_ativo else "REDLINE_PRESENCE_PENALTY_NON_THINKING"
-    for nome_env in (chave_modo, "REDLINE_PRESENCE_PENALTY"):
+    eh_mistral = modelo_eh_mistral(modelo)
+    chaves_env = (
+        ("REDLINE_PRESENCE_PENALTY_MISTRAL", "REDLINE_PRESENCE_PENALTY")
+        if eh_mistral
+        else (
+            "REDLINE_PRESENCE_PENALTY_THINKING" if raciocinio_ativo else "REDLINE_PRESENCE_PENALTY_NON_THINKING",
+            "REDLINE_PRESENCE_PENALTY",
+        )
+    )
+    for nome_env in chaves_env:
         bruto = os.environ.get(nome_env)
         if bruto is not None and bruto.strip() != "":
             try:
@@ -161,18 +209,31 @@ def resolver_presence_penalty_padrao(raciocinio_ativo: bool) -> float:
                 return validar_presence_penalty(num)
             except ValueError as erro:
                 raise ValueError(f"invalid {nome_env}: {erro}") from erro
+    if eh_mistral:
+        return PRESENCE_PENALTY_PADRAO_MISTRAL5
     return PRESENCE_PENALTY_PADRAO_THINKING if raciocinio_ativo else PRESENCE_PENALTY_PADRAO_NON_THINKING
 
 
-def padroes_amostragem_modo(raciocinio_ativo: bool) -> dict[str, float | int]:
-    """Devolve o perfil padrão oficial de amostragem Qwen para o modo (`Thinking` ou `Non-thinking`).
+def padroes_amostragem_modo(raciocinio_ativo: bool, *, modelo: str | None = None) -> dict[str, float | int]:
+    """Devolve o perfil padrão oficial de amostragem para o modo e família de modelo (`Qwen` ou `Mistral 5`).
 
     @param raciocinio_ativo `True` para Thinking; `False` para Non-thinking.
-    @return Dicionário `{"temperatura", "top_p", "top_k", "presence_penalty"}`.
+    @param modelo Identificador opcional do modelo ativo; quando Mistral 5, aplica o perfil oficial do README
+                  Mistral 5 Flash (`T=1.0, top_p=1.0, top_k=0, min_p=0.005, presence_penalty=0.0`).
+    @return Dicionário `{"temperatura", "top_p", "top_k", "min_p", "presence_penalty"}`.
     @throws ValueError Se o override de `presence_penalty` em variável de ambiente for inválido.
-    @llmdoc Centraliza os perfis do README oficial dos checkpoints Qwen (`Thinking: T=1.0, top_p=0.95, top_k=20,
-            presence_penalty=0.0`; `Non-thinking: T=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`).
+    @llmdoc Mantém 100% intactos os perfis oficiais dos checkpoints Qwen (`Thinking: T=1.0, top_p=0.95, top_k=20,
+            min_p=0.0, presence_penalty=0.0`; `Non-thinking: T=0.7, top_p=0.80, top_k=20, min_p=0.0,
+            presence_penalty=1.5`) e aplica isoladamente o perfil oficial do Mistral 5 quando ativo.
     """
+    if modelo_eh_mistral(modelo):
+        return {
+            "temperatura": TEMPERATURA_PADRAO_MISTRAL5,
+            "top_p": TOP_P_PADRAO_MISTRAL5,
+            "top_k": TOP_K_PADRAO_MISTRAL5,
+            "min_p": MIN_P_PADRAO_MISTRAL5,
+            "presence_penalty": resolver_presence_penalty_padrao(raciocinio_ativo, modelo=modelo),
+        }
     if raciocinio_ativo:
         return {
             "temperatura": TEMPERATURA_PADRAO_THINKING,

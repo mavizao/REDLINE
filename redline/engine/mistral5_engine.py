@@ -394,14 +394,19 @@ def _carregar_lib_mistral5(pasta_core: Path) -> ctypes.CDLL:
 
     # Exports opcionais das prioridades 1/2/3/5 em `mistral5.so` (fallback limpo se `.so` antigo estiver em uso)
     assinaturas_opcionais: dict[str, list[Any]] = {
+        "mk_m5_moe_build_tiles_bm64": [vp, vp, vp, ci, vp],
+        "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16": [vp] * 9 + [cf, ci, ci, vp],
+        "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32": [vp] * 9 + [ci, ci, vp],
         "mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16": [vp] * 9 + [cf, ci, ci, vp],
         "mk_m5_moe_grouped_bm64_w2_scatter_f32": [vp] * 9 + [ci, ci, vp],
         "mk_m5_moe_reduzir10_rmsnorm_bf16": [vp, vp, vp, cf, ci, vp],
         "mk_m5_dsa_attn_prefill_mfma_fp8": [vp] * 7 + [ci, ci, ci, ci, vp],
         "mk_m5_dsa_indexer_scores_prefill_mfma_fp8": [vp] * 7 + [ci, ci, ci, ci, vp],
+        "mk_m5_dsa_topk2048_radix_f32": [vp, vp, ci, ci, ci, vp],
         "mk_m5_gdp_conv1d_silu_strided_bf16": [vp, ci, vp, vp, vp, ci, ci, vp],
         "mk_m5_gdp_hh3_onorm_bf16": [vp] * 11 + [ci, ci, cf, cf, vp],
         "mk_m5_gdp_prefill_wy_bf16": [vp] * 7 + [ci, vp, vp, vp, vp, ci, cf, cf, vp],
+        "mk_m5_gdp_prefill_wy_strided_bf16": [vp] * 7 + [ci, vp, vp, vp, vp, ci, cf, cf, ci, ci, ci, vp],
         "mk_m5_gemm_bf16_mfma_m32_nt": [vp, vp, vp, ci, ci, ci, ci, ci, cf, vp],
         "mk_m5_gemm_bf16_mfma_m32_sk_nt": [vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, cf, vp],
         "mk_m5_moe_m32_mxfp4_bf16": [vp] * 15 + [cf, cf, ci, vp],
@@ -732,6 +737,7 @@ class _TrabalhoM5:
     modo_spec: str
     mtp_profundidade: int
     usar_radix: bool
+    min_p: float = 0.0
     fila_saida: queue.Queue[dict[str, Any] | None] = field(default_factory=queue.Queue)
     cancelado: threading.Event = field(default_factory=threading.Event)
     vaga: int = -1
@@ -854,15 +860,24 @@ class MotorMistral5MI350:
         self.tokenizador = TokenizadorTekkenV15(self.pasta_modelo)
         self.lib = _carregar_lib_mistral5(self.pasta_core)
 
-        # Vincula handles opcionais das prioridades 1/2/3/5 (fallback automático para kernels existentes)
+        # Vincula handles opcionais das prioridades 1/2/3/5 e prefill v2 em `mistral5.so`
+        self._fn_moe_build_tiles_bm64 = getattr(self.lib, "mk_m5_moe_build_tiles_bm64", None)
+        self._fn_moe_bm64_bn128_w1_quant = getattr(
+            self.lib, "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16", None
+        )
+        self._fn_moe_bm64_bn128_w2_scatter = getattr(
+            self.lib, "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32", None
+        )
         self._fn_moe_bm64_w1_quant = getattr(self.lib, "mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16", None)
         self._fn_moe_bm64_w2_scatter = getattr(self.lib, "mk_m5_moe_grouped_bm64_w2_scatter_f32", None)
         self._fn_moe_reduzir10_rmsnorm = getattr(self.lib, "mk_m5_moe_reduzir10_rmsnorm_bf16", None)
         self._fn_dsa_attn_prefill_mfma_fp8 = getattr(self.lib, "mk_m5_dsa_attn_prefill_mfma_fp8", None)
         self._fn_dsa_idx_scores_prefill_mfma_fp8 = getattr(self.lib, "mk_m5_dsa_indexer_scores_prefill_mfma_fp8", None)
+        self._fn_dsa_topk2048_radix = getattr(self.lib, "mk_m5_dsa_topk2048_radix_f32", None)
         self._fn_gdp_conv1d_strided = getattr(self.lib, "mk_m5_gdp_conv1d_silu_strided_bf16", None)
         self._fn_gdp_hh3_onorm = getattr(self.lib, "mk_m5_gdp_hh3_onorm_bf16", None)
         self._fn_gdp_prefill_wy = getattr(self.lib, "mk_m5_gdp_prefill_wy_bf16", None)
+        self._fn_gdp_prefill_wy_strided = getattr(self.lib, "mk_m5_gdp_prefill_wy_strided_bf16", None)
         self._fn_gdp_prefill_wy_ws = getattr(self.lib, "mk_m5_gdp_prefill_wy_workspace_bytes", None)
         self._buf_gdp_wy_ws: torch.Tensor | None = None
         self._fn_gemm_m32_nt = getattr(self.lib, "mk_m5_gemm_bf16_mfma_m32_nt", None)
@@ -2850,6 +2865,28 @@ class MotorMistral5MI350:
             "mk_m5_wide_write_read_norm_bf16",
         )
 
+        # Buffers de trabalho reutilizados por todo o loop de 52 blocos (evita churn do alocador sem reter HBM após o chunk)
+        qkv_c_buf = torch.empty((L, GDP_CONV_DIM_M5), dtype=torch.bfloat16, device=self.device)
+        of32_buf = torch.empty((L, GDP_CABECAS_M5, GDP_DIM_V_M5), dtype=torch.float32, device=self.device)
+        onorm_buf = torch.empty((L, 2560), dtype=torch.bfloat16, device=self.device)
+        q_c_buf = torch.empty((L, 8192), dtype=torch.bfloat16, device=self.device)
+        k_c_buf = torch.empty((L, 256), dtype=torch.bfloat16, device=self.device)
+        v_c_buf = torch.empty((L, 256), dtype=torch.bfloat16, device=self.device)
+        ik_c_buf = torch.empty((L, 128), dtype=torch.bfloat16, device=self.device)
+        iw_c_buf = torch.empty((L, 8), dtype=torch.bfloat16, device=self.device)
+        a_out_buf = torch.empty((L, 8192), dtype=torch.bfloat16, device=self.device)
+        qln_buf = torch.empty((L, DIM_OCULTA_M5), dtype=torch.bfloat16, device=self.device) if pos_fim > self.dsa_topk else None
+        topk_idx_buf = torch.empty((L, self.dsa_topk), dtype=torch.int32, device=self.device) if pos_fim > self.dsa_topk else None
+        topk_ids_moe_buf = torch.empty((L, TOPK_MOE_M5), dtype=torch.int32, device=self.device)
+        topk_w_moe_buf = torch.empty((L, TOPK_MOE_M5), dtype=torch.float32, device=self.device)
+        M_tot_chunk = L * TOPK_MOE_M5
+        znorm_buf = torch.empty((L, LATENTE_MOE_M5), dtype=torch.bfloat16, device=self.device)
+        z_fp8_buf = torch.empty((L, LATENTE_MOE_M5), dtype=torch.uint8, device=self.device)
+        z_sc_buf = torch.empty((L, LATENTE_MOE_M5 // 32), dtype=torch.uint8, device=self.device)
+        h_fp8_buf = torch.empty((M_tot_chunk, OCULTO_MOE_M5), dtype=torch.uint8, device=self.device)
+        h_sc_buf = torch.empty((M_tot_chunk, OCULTO_MOE_M5 // 32), dtype=torch.uint8, device=self.device)
+        parcial_f32_buf = torch.empty((L, TOPK_MOE_M5, LATENTE_MOE_M5), dtype=torch.float32, device=self.device)
+
         n_blocos = len(self.blocos)
         for bi in range(n_blocos):
             bl = self.blocos[bi]
@@ -2857,12 +2894,13 @@ class MotorMistral5MI350:
             if bl.mixer == "gdp":
                 qkv_gate = F.linear(x_mixer, bl.gdp_wqkv_gate)
                 decay_beta = F.linear(x_mixer, bl.gdp_w_decay_beta)
-                qkv_c = torch.empty((L, GDP_CONV_DIM_M5), dtype=torch.bfloat16, device=self.device)
-                of32 = torch.empty((L, GDP_CABECAS_M5, GDP_DIM_V_M5), dtype=torch.float32, device=self.device)
-                onorm = torch.empty((L, 2560), dtype=torch.bfloat16, device=self.device)
+                qkv_c = qkv_c_buf
+                of32 = of32_buf
+                onorm = onorm_buf
                 fn_conv_strided = getattr(self, "_fn_gdp_conv1d_strided", None)
                 fn_hh3_onorm = getattr(self, "_fn_gdp_hh3_onorm", None)
                 fn_wy = getattr(self, "_fn_gdp_prefill_wy", None)
+                fn_wy_strided = getattr(self, "_fn_gdp_prefill_wy_strided", None)
                 fn_wy_ws = getattr(self, "_fn_gdp_prefill_wy_ws", None)
                 if fn_conv_strided is not None and fn_hh3_onorm is not None:
                     # Caminho strided sem unpack GDP: lê `qkv_gate` direto com stride_cols=30720
@@ -2874,36 +2912,58 @@ class MotorMistral5MI350:
                         ),
                         "mk_m5_gdp_conv1d_silu_strided_bf16",
                     )
-                    gate_c = qkv_gate[:, GDP_CONV_DIM_M5:].contiguous()
-                    dec_c = decay_beta[:, :GDP_CABECAS_M5].contiguous()
-                    bet_c = decay_beta[:, GDP_CABECAS_M5:].contiguous()
-                    if fn_wy is not None and fn_wy_ws is not None and L >= 64:
+                    if fn_wy_strided is not None and fn_wy_ws is not None and L >= 64 and qkv_gate.is_contiguous() and decay_beta.is_contiguous():
+                        # Zero cópias `.contiguous()`: lê gate (+28160, stride 30720), decay (+0, stride 160) e beta (+40, stride 160) direto!
                         ws_bytes = int(fn_wy_ws(L))
                         ws_buf = getattr(self, "_buf_gdp_wy_ws", None)
                         if ws_buf is None or ws_buf.numel() * ws_buf.element_size() < ws_bytes:
                             ws_buf = torch.empty((ws_bytes + 3) // 4, dtype=torch.float32, device=self.device)
                             self._buf_gdp_wy_ws = ws_buf
                         _checar_rc(
-                            fn_wy(
-                                qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
+                            fn_wy_strided(
+                                qkv_c.data_ptr(),
+                                qkv_gate.data_ptr() + GDP_CONV_DIM_M5 * 2,
+                                decay_beta.data_ptr(),
+                                decay_beta.data_ptr() + GDP_CABECAS_M5 * 2,
                                 bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(),
                                 self.gdp_S[bl.gdp_idx].data_ptr(), vaga,
                                 of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(),
-                                ws_buf.data_ptr(), L, self.gdp_lower_bound, self.eps, st,
+                                ws_buf.data_ptr(), L, self.gdp_lower_bound, self.eps,
+                                30720, 160, 160, st,
                             ),
-                            "mk_m5_gdp_prefill_wy_bf16",
+                            "mk_m5_gdp_prefill_wy_strided_bf16",
                         )
                     else:
-                        _checar_rc(
-                            fn_hh3_onorm(
-                                qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
-                                bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(),
-                                self.gdp_S[bl.gdp_idx].data_ptr(), slot_id_t.data_ptr(),
-                                of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(),
-                                1, L, self.gdp_lower_bound, self.eps, st,
-                            ),
-                            "mk_m5_gdp_hh3_onorm_bf16",
-                        )
+                        gate_c = qkv_gate[:, GDP_CONV_DIM_M5:].contiguous()
+                        dec_c = decay_beta[:, :GDP_CABECAS_M5].contiguous()
+                        bet_c = decay_beta[:, GDP_CABECAS_M5:].contiguous()
+                        if fn_wy is not None and fn_wy_ws is not None and L >= 64:
+                            ws_bytes = int(fn_wy_ws(L))
+                            ws_buf = getattr(self, "_buf_gdp_wy_ws", None)
+                            if ws_buf is None or ws_buf.numel() * ws_buf.element_size() < ws_bytes:
+                                ws_buf = torch.empty((ws_bytes + 3) // 4, dtype=torch.float32, device=self.device)
+                                self._buf_gdp_wy_ws = ws_buf
+                            _checar_rc(
+                                fn_wy(
+                                    qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
+                                    bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(),
+                                    self.gdp_S[bl.gdp_idx].data_ptr(), vaga,
+                                    of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(),
+                                    ws_buf.data_ptr(), L, self.gdp_lower_bound, self.eps, st,
+                                ),
+                                "mk_m5_gdp_prefill_wy_bf16",
+                            )
+                        else:
+                            _checar_rc(
+                                fn_hh3_onorm(
+                                    qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
+                                    bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(),
+                                    self.gdp_S[bl.gdp_idx].data_ptr(), slot_id_t.data_ptr(),
+                                    of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(),
+                                    1, L, self.gdp_lower_bound, self.eps, st,
+                                ),
+                                "mk_m5_gdp_hh3_onorm_bf16",
+                            )
                 else:
                     gate_c = torch.empty((L, 2560), dtype=torch.bfloat16, device=self.device)
                     dec_c = torch.empty((L, GDP_CABECAS_M5), dtype=torch.bfloat16, device=self.device)
@@ -2931,11 +2991,11 @@ class MotorMistral5MI350:
             else:
                 qkv = F.linear(x_mixer, bl.dsa_wqkv)
                 ikw = F.linear(x_mixer, bl.idx_wk_wp)
-                q_c = torch.empty((L, 8192), dtype=torch.bfloat16, device=self.device)
-                k_c = torch.empty((L, 256), dtype=torch.bfloat16, device=self.device)
-                v_c = torch.empty((L, 256), dtype=torch.bfloat16, device=self.device)
-                ik_c = torch.empty((L, 128), dtype=torch.bfloat16, device=self.device)
-                iw_c = torch.empty((L, 8), dtype=torch.bfloat16, device=self.device)
+                q_c = q_c_buf
+                k_c = k_c_buf
+                v_c = v_c_buf
+                ik_c = ik_c_buf
+                iw_c = iw_c_buf
                 _checar_rc(
                     self.lib.mk_m5_unpack_dsa_qkv_bf16(
                         qkv.data_ptr(), ikw.data_ptr(),
@@ -2964,7 +3024,8 @@ class MotorMistral5MI350:
                 topk_ptr = 0
                 topk_idx: torch.Tensor | None = None
                 if pos_fim > self.dsa_topk:
-                    qln = torch.empty((L, DIM_OCULTA_M5), dtype=torch.bfloat16, device=self.device)
+                    assert qln_buf is not None and topk_idx_buf is not None
+                    qln = qln_buf
                     _checar_rc(
                         self.lib.mk_m5_layernorm_bf16(
                             x_mixer.data_ptr(), bl.idx_q_ln_w.data_ptr(), bl.idx_q_ln_b.data_ptr(),
@@ -2975,8 +3036,12 @@ class MotorMistral5MI350:
                     qb = F.linear(qln, bl.idx_wq_b)
                     # A21: limita scores_idx FP32 a <= 256 MiB em contextos longos (até 1M tokens)
                     l_max_idx = max(1, PREFILL_IDX_SCORES_MAX_BYTES_M5 // max(1, pos_fim * 4))
-                    topk_idx = torch.empty((L, self.dsa_topk), dtype=torch.int32, device=self.device)
+                    topk_idx = topk_idx_buf
                     fn_idx_mfma = getattr(self, "_fn_dsa_idx_scores_prefill_mfma_fp8", None)
+                    fn_topk_radix = getattr(self, "_fn_dsa_topk2048_radix", None)
+                    usar_topk_nativo = (
+                        fn_topk_radix is not None and 1 <= self.dsa_topk <= 2048 and pos_fim >= self.dsa_topk
+                    )
                     for sub_ini in range(0, L, l_max_idx):
                         sub_fim = min(sub_ini + l_max_idx, L)
                         sub_l = sub_fim - sub_ini
@@ -3009,13 +3074,24 @@ class MotorMistral5MI350:
                                 ),
                                 "mk_m5_dsa_indexer_scores_fp8",
                             )
-                        topk_idx[sub_ini:sub_fim].copy_(
-                            torch.topk(scores_sub, k=self.dsa_topk, dim=-1).indices.to(torch.int32)
-                        )
+                        if usar_topk_nativo:
+                            assert fn_topk_radix is not None
+                            _checar_rc(
+                                fn_topk_radix(
+                                    scores_sub.data_ptr(),
+                                    topk_idx[sub_ini:sub_fim].data_ptr(),
+                                    sub_l, pos_fim, self.dsa_topk, st,
+                                ),
+                                "mk_m5_dsa_topk2048_radix_f32",
+                            )
+                        else:
+                            topk_idx[sub_ini:sub_fim].copy_(
+                                torch.topk(scores_sub, k=self.dsa_topk, dim=-1).indices.to(torch.int32)
+                            )
                         del scores_sub
                     topk_ptr = topk_idx.data_ptr()
 
-                a_out = torch.empty((L, 8192), dtype=torch.bfloat16, device=self.device)
+                a_out = a_out_buf
                 fn_dsa_prefill = getattr(self, "_fn_dsa_attn_prefill_mfma_fp8", None)
                 if fn_dsa_prefill is not None:
                     # MFMA FP8 1-pass direto em BF16: ZERO alocação de pout/plse e ZERO Fase 2!
@@ -3095,8 +3171,8 @@ class MotorMistral5MI350:
 
                 # Routed MoE (BF16 MFMA gate -> float, evitando cast FP32 do peso a cada camada!)
                 gate_lgt = F.linear(x_sc, bl.moe_gate_w).float()
-                topk_ids = torch.empty((L, TOPK_MOE_M5), dtype=torch.int32, device=self.device)
-                topk_w = torch.empty((L, TOPK_MOE_M5), dtype=torch.float32, device=self.device)
+                topk_ids = topk_ids_moe_buf
+                topk_w = topk_w_moe_buf
                 _checar_rc(
                     self.lib.mk_m5_moe_rotear_sigmoid_topk10(
                         gate_lgt.data_ptr(), bl.moe_biases.data_ptr(),
@@ -3113,15 +3189,85 @@ class MotorMistral5MI350:
                 tok_ord = torch.div(ordem, TOPK_MOE_M5, rounding_mode="floor")
                 w_ord = topk_w.view(-1)[ordem].contiguous()
                 M_tot = int(flat_e.numel())
-                znorm = torch.empty((L, LATENTE_MOE_M5), dtype=torch.bfloat16, device=self.device)
+                znorm = znorm_buf
 
+                fn_build_bm64 = getattr(self, "_fn_moe_build_tiles_bm64", None)
+                fn_bn128_w1 = getattr(self, "_fn_moe_bm64_bn128_w1_quant", None)
+                fn_bn128_w2 = getattr(self, "_fn_moe_bm64_bn128_w2_scatter", None)
                 fn_bm64_w1 = getattr(self, "_fn_moe_bm64_w1_quant", None)
                 fn_bm64_w2 = getattr(self, "_fn_moe_bm64_w2_scatter", None)
-                if fn_bm64_w1 is not None and fn_bm64_w2 is not None:
+                if fn_build_bm64 is not None and fn_bn128_w1 is not None and fn_bn128_w2 is not None:
+                    # Prefill v2: ZERO `torch.unique_consecutive` (ZERO sync CPU-GPU!), `tile_meta` O(1),
+                    # `BM=64, BN=128, BK=128` (`Occ=4`) cortando leituras de `z_fp8`/`h_fp8` pela metade!
+                    z_fp8 = z_fp8_buf
+                    z_sc = z_sc_buf
+                    _checar_rc(
+                        self.lib.mk_m5_quant_bf16_para_mxfp8(
+                            z.contiguous().data_ptr(), z_fp8.data_ptr(), z_sc.data_ptr(), L, LATENTE_MOE_M5, st,
+                        ),
+                        "mk_m5_quant_bf16_para_mxfp8",
+                    )
+                    tok_ord_i32 = tok_ord.to(torch.int32).contiguous()
+                    ordem_i32 = ordem.to(torch.int32).contiguous()
+                    max_tiles_64 = (M_tot + 63) // 64 + NUM_ESPECIALISTAS_M5
+                    if self._buf_prefill_tile_meta.shape[0] < max_tiles_64:
+                        self._buf_prefill_tile_meta = torch.empty((max_tiles_64, 3), dtype=torch.int32, device=self.device)
+                    tile_meta_64 = self._buf_prefill_tile_meta
+                    d_nt_64 = self._buf_prefill_d_ntiles
+                    _checar_rc(
+                        fn_build_bm64(
+                            e_ord.data_ptr(), tile_meta_64.data_ptr(), d_nt_64.data_ptr(), M_tot, st,
+                        ),
+                        "mk_m5_moe_build_tiles_bm64",
+                    )
+
+                    h_fp8 = h_fp8_buf
+                    h_sc = h_sc_buf
+                    _checar_rc(
+                        fn_bn128_w1(
+                            z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+                            tile_meta_64.data_ptr(), d_nt_64.data_ptr(),
+                            bl.moe_w1_u8.data_ptr(), bl.moe_s1_u8.data_ptr(),
+                            h_fp8.data_ptr(), h_sc.data_ptr(),
+                            self.clamp_scale, max_tiles_64, M_tot, st,
+                        ),
+                        "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16",
+                    )
+
+                    parcial_f32 = parcial_f32_buf
+                    _checar_rc(
+                        fn_bn128_w2(
+                            h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+                            tile_meta_64.data_ptr(), d_nt_64.data_ptr(),
+                            bl.moe_w2_u8.data_ptr(), bl.moe_s2_u8.data_ptr(),
+                            parcial_f32.data_ptr(), max_tiles_64, M_tot, st,
+                        ),
+                        "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32",
+                    )
+
+                    fn_red10 = getattr(self, "_fn_moe_reduzir10_rmsnorm", None)
+                    if fn_red10 is not None:
+                        _checar_rc(
+                            fn_red10(
+                                parcial_f32.data_ptr(), bl.moe_norm_w.data_ptr(),
+                                znorm.data_ptr(), self.eps, L, st,
+                            ),
+                            "mk_m5_moe_reduzir10_rmsnorm_bf16",
+                        )
+                    else:
+                        routed_bf = parcial_f32.sum(dim=1).to(torch.bfloat16).contiguous()
+                        _checar_rc(
+                            self.lib.mk_m5_rmsnorm_bf16(
+                                routed_bf.data_ptr(), 0, bl.moe_norm_w.data_ptr(),
+                                znorm.data_ptr(), self.eps, L, LATENTE_MOE_M5, st,
+                            ),
+                            "mk_m5_rmsnorm_bf16",
+                        )
+                elif fn_bm64_w1 is not None and fn_bm64_w2 is not None:
                     # Prioridade 1: quantiza `z` 1 única vez (sem index_select!), funde W1+quant MXFP8 (ZERO h_all BF16!)
                     # e funde W2+scatter FP32 -> parcial_f32 [L, 10, 1536] -> reduzir10+RMSNorm!
-                    z_fp8 = torch.empty((L, LATENTE_MOE_M5), dtype=torch.uint8, device=self.device)
-                    z_sc = torch.empty((L, LATENTE_MOE_M5 // 32), dtype=torch.uint8, device=self.device)
+                    z_fp8 = z_fp8_buf
+                    z_sc = z_sc_buf
                     _checar_rc(
                         self.lib.mk_m5_quant_bf16_para_mxfp8(
                             z.contiguous().data_ptr(), z_fp8.data_ptr(), z_sc.data_ptr(), L, LATENTE_MOE_M5, st,
@@ -3136,8 +3282,8 @@ class MotorMistral5MI350:
                     exp_offs_i32 = torch.zeros((n_exps_ativos + 1,), dtype=torch.int32, device=self.device)
                     exp_offs_i32[1:] = torch.cumsum(counts_u, dim=0, dtype=torch.int32)
 
-                    h_fp8 = torch.empty((M_tot, OCULTO_MOE_M5), dtype=torch.uint8, device=self.device)
-                    h_sc = torch.empty((M_tot, OCULTO_MOE_M5 // 32), dtype=torch.uint8, device=self.device)
+                    h_fp8 = h_fp8_buf
+                    h_sc = h_sc_buf
                     _checar_rc(
                         fn_bm64_w1(
                             z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
@@ -3149,7 +3295,7 @@ class MotorMistral5MI350:
                         "mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16",
                     )
 
-                    parcial_f32 = torch.empty((L, TOPK_MOE_M5, LATENTE_MOE_M5), dtype=torch.float32, device=self.device)
+                    parcial_f32 = parcial_f32_buf
                     _checar_rc(
                         fn_bm64_w2(
                             h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
@@ -3263,6 +3409,7 @@ class MotorMistral5MI350:
         temperatura: float,
         top_p: float,
         top_k: int,
+        min_p: float = 0.0,
     ) -> torch.Tensor:
         """Constrói a distribuição exata de amostragem a partir de `logits [V]` FP32 (para `T > 0` e Leviathan `δ=0`).
 
@@ -3270,6 +3417,7 @@ class MotorMistral5MI350:
         @param temperatura Temperatura estritamente `> 0.0`.
         @param top_p Nucleus sampling (`<= 1.0`).
         @param top_k Top-K sampling (`<= 0` desativa).
+        @param min_p Filtro relativo ao pico (`0.0` desativa; oficial Mistral 5 = `0.005`).
         @return Vetor `[V]` FP32 de probabilidades normalizadas somando 1.0.
         @throws ValueError Se `temperatura <= 0.0` ou não finita (A12).
         @llmdoc Usado tanto no amostrador padrão quanto no critério Leviathan `δ=0` de verificação especulativa.
@@ -3277,6 +3425,7 @@ class MotorMistral5MI350:
         temp_f = float(temperatura)
         if not math.isfinite(temp_f) or temp_f <= 0.0:
             raise ValueError(f"temperatura must be finite and > 0.0 for _probabilidades_de_logits, got {temperatura!r}")
+        min_p_f = max(0.0, min(1.0, float(min_p)))
         esc = logits / temp_f
         if top_p <= 0.0:
             # A11: `top_p <= 0` restringe a distribuição estritamente ao token mais provável (argmax determinístico).
@@ -3286,6 +3435,9 @@ class MotorMistral5MI350:
         if top_k > 0 and top_k < esc.numel():
             vals, idxs = torch.topk(esc, k=top_k)
             p_sub = F.softmax(vals, dim=-1)
+            if min_p_f > 0.0:
+                p_sub = p_sub.masked_fill(p_sub < (min_p_f * p_sub.max()), 0.0)
+                p_sub = p_sub / p_sub.sum()
             if top_p < 1.0:
                 cdf = torch.cumsum(p_sub, dim=-1)
                 p_sub = p_sub.masked_fill((cdf - p_sub) > top_p, 0.0)
@@ -3294,6 +3446,9 @@ class MotorMistral5MI350:
             probs.scatter_(0, idxs, p_sub)
             return probs
         probs = F.softmax(esc, dim=-1)
+        if min_p_f > 0.0:
+            probs = probs.masked_fill(probs < (min_p_f * probs.max()), 0.0)
+            probs = probs / probs.sum()
         if top_p < 1.0:
             s_probs, s_idx = torch.sort(probs, descending=True)
             cdf = torch.cumsum(s_probs, dim=-1)
@@ -3314,6 +3469,7 @@ class MotorMistral5MI350:
         top_k: int,
         presence_penalty: float,
         vistos: set[int] | None,
+        min_p: float = 0.0,
     ) -> int:
         """Amostra o próximo token a partir de `h_last [1, 5632]` (CABECA-PODA 0-ULP no greedy; BF16 MFMA no T>0).
 
@@ -3323,6 +3479,7 @@ class MotorMistral5MI350:
         @param top_k Top-K sampling (`<= 0` desativa).
         @param presence_penalty Penalidade de presença aditiva.
         @param vistos Conjunto de IDs já gerados na requisição (para `presence_penalty`).
+        @param min_p Filtro relativo ao pico (`0.0` desativa; oficial Mistral 5 = `0.005`).
         @return ID do próximo token.
         @llmdoc Usa `F.linear(h_last, self.output_weight).float()` em BF16 nativo (~0.45 ms vs ~5 ms FP32);
                 qualquer NaN dispara `RuntimeError` (D-R32-1).
@@ -3355,7 +3512,9 @@ class MotorMistral5MI350:
             logits.index_add_(0, idx_v, torch.full((len(vistos),), -float(presence_penalty), dtype=torch.float32, device=self.device))
         if temperatura <= 0.0:
             return int(torch.argmax(logits).item())
-        probs = self._probabilidades_de_logits(logits, temperatura=temperatura, top_p=top_p, top_k=top_k)
+        probs = self._probabilidades_de_logits(
+            logits, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p
+        )
         return int(torch.multinomial(probs, 1).item())
 
     def _mtp_gerar_drafts_b1(
@@ -3372,6 +3531,7 @@ class MotorMistral5MI350:
         top_k: int,
         presence_penalty: float,
         vistos: set[int],
+        min_p: float = 0.0,
     ) -> tuple[list[int], list[torch.Tensor] | None]:
         """Gera `profundidade` (até 3) tokens de rascunho via cabeçote nativo `mtp_layers.0` (KV 100% sincronizado).
 
@@ -3428,7 +3588,7 @@ class MotorMistral5MI350:
             if temperatura <= 0.0:
                 d_tok = int(torch.argmax(lgt).item())
             else:
-                q_p = self._probabilidades_de_logits(lgt, temperatura=temperatura, top_p=top_p, top_k=top_k)
+                q_p = self._probabilidades_de_logits(lgt, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p)
                 d_tok = int(torch.multinomial(q_p, 1).item())
                 assert q_probs_list is not None
                 q_probs_list.append(q_p)
@@ -3470,7 +3630,7 @@ class MotorMistral5MI350:
                 if temperatura <= 0.0:
                     d_tok = int(torch.argmax(lgt).item())
                 else:
-                    q_p = self._probabilidades_de_logits(lgt, temperatura=temperatura, top_p=top_p, top_k=top_k)
+                    q_p = self._probabilidades_de_logits(lgt, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p)
                     d_tok = int(torch.multinomial(q_p, 1).item())
                     assert q_probs_list is not None
                     q_probs_list.append(q_p)
@@ -3836,6 +3996,7 @@ class MotorMistral5MI350:
         temperatura: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 0,
+        min_p: float = 0.0,
         presence_penalty: float = 0.0,
         parar_em_eos: bool = True,
         modo_spec: str = "auto",
@@ -4009,7 +4170,7 @@ class MotorMistral5MI350:
                 self._sincronizar_bt0_vaga(vaga, bt_req_gpu)
                 tok0 = self._amostrar_de_hidden(
                     h_last, temperatura=temperatura, top_p=top_p, top_k=top_k,
-                    presence_penalty=presence_penalty, vistos=vistos,
+                    presence_penalty=presence_penalty, vistos=vistos, min_p=min_p,
                 )
                 torch.cuda.synchronize()
                 t_ttft = time.perf_counter() - t0
@@ -4203,7 +4364,7 @@ class MotorMistral5MI350:
                                 toks_acc_mtp, h_acc_mtp, pos_mtp_ini, paginas,
                                 profundidade=prof_eff, greedy_poda=greedy_poda,
                                 temperatura=temperatura, top_p=top_p, top_k=top_k,
-                                presence_penalty=presence_penalty, vistos=vistos,
+                                presence_penalty=presence_penalty, vistos=vistos, min_p=min_p,
                             )
                             origem_spec = f"mtp{prof_eff}"
 
@@ -4239,7 +4400,7 @@ class MotorMistral5MI350:
                         else:
                             nxt = self._amostrar_de_hidden(
                                 self._buf_h_final[:1], temperatura=temperatura, top_p=top_p, top_k=top_k,
-                                presence_penalty=presence_penalty, vistos=vistos,
+                                presence_penalty=presence_penalty, vistos=vistos, min_p=min_p,
                             )
 
                         emitidos = [nxt]
@@ -4368,7 +4529,7 @@ class MotorMistral5MI350:
                                             0, idx_v,
                                             torch.full((len(vistos_loc),), -float(presence_penalty), dtype=torch.float32, device=self.device),
                                         )
-                                    p_i = self._probabilidades_de_logits(l_i, temperatura=temperatura, top_p=top_p, top_k=top_k)
+                                    p_i = self._probabilidades_de_logits(l_i, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p)
                                     d_cand = bloco_in[i + 1]
                                     p_d = float(p_i[d_cand].item())
                                     if q_probs_draft is not None and i < len(q_probs_draft):
@@ -4406,7 +4567,7 @@ class MotorMistral5MI350:
                                             0, idx_v,
                                             torch.full((len(vistos_loc),), -float(presence_penalty), dtype=torch.float32, device=self.device),
                                         )
-                                    p_last = self._probabilidades_de_logits(l_last, temperatura=temperatura, top_p=top_p, top_k=top_k)
+                                    p_last = self._probabilidades_de_logits(l_last, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p)
                                     emitidos.append(int(torch.multinomial(p_last, 1).item()))
 
                             n_acc = min(len(emitidos), lim_passo)
@@ -4531,6 +4692,7 @@ class MotorMistral5MI350:
         temperatura: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 0,
+        min_p: float = 0.0,
         presence_penalty: float = 0.0,
         parar_em_eos: bool = True,
         modo_spec: str = "auto",
@@ -4555,7 +4717,7 @@ class MotorMistral5MI350:
         resumo: dict[str, Any] | None = None
         for ev in self._gerar_ids_iter(
             ids_entrada, max_tokens=max_tokens, temperatura=temperatura,
-            top_p=top_p, top_k=top_k, presence_penalty=presence_penalty,
+            top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
             parar_em_eos=parar_em_eos, modo_spec=modo_spec,
             mtp_profundidade=mtp_profundidade, usar_radix=usar_radix,
         ):
@@ -4573,6 +4735,7 @@ class MotorMistral5MI350:
         temperatura: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 0,
+        min_p: float = 0.0,
         presence_penalty: float = 0.0,
         parar_em_eos: bool = True,
         modo_spec: str = "auto",
@@ -4588,6 +4751,7 @@ class MotorMistral5MI350:
         @param temperatura Temperatura (`0.0` = CABECA-PODA INT8 0-ULP em lote).
         @param top_p Nucleus sampling.
         @param top_k Top-K sampling.
+        @param min_p Filtro relativo ao pico (`0.0` desativa; oficial Mistral 5 = `0.005`).
         @param presence_penalty Penalidade de presença.
         @param parar_em_eos Encerra cada sequência ao gerar `</s>`.
         @param modo_spec `"auto"` / `"mtp"` ativa Batch Spec (`T=4` em `B<=4`, `T=2` em `B=5..8`); `"none"` força `T=1`.
@@ -4684,7 +4848,7 @@ class MotorMistral5MI350:
                         continue
                     t0_tok = self._amostrar_de_hidden(
                         h_last, temperatura=temperatura, top_p=top_p, top_k=top_k,
-                        presence_penalty=presence_penalty, vistos=v_set,
+                        min_p=min_p, presence_penalty=presence_penalty, vistos=v_set,
                     )
                     gerados.append([t0_tok])
                     v_set.add(t0_tok)
@@ -4921,7 +5085,7 @@ class MotorMistral5MI350:
                                 # A12: argmax determinístico sem dividir por 0.0
                                 nxt = int(torch.argmax(l_b).item())
                             else:
-                                p_b = self._probabilidades_de_logits(l_b, temperatura=temperatura, top_p=top_p, top_k=top_k)
+                                p_b = self._probabilidades_de_logits(l_b, temperatura=temperatura, top_p=top_p, top_k=top_k, min_p=min_p)
                                 nxt = int(torch.multinomial(p_b, 1).item())
                             gerados[b].append(nxt)
                             vistos_lote[b].add(nxt)
@@ -4965,6 +5129,7 @@ class MotorMistral5MI350:
         temperatura: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 0,
+        min_p: float = 0.0,
         presence_penalty: float = 0.0,
         parar_em_eos: bool = True,
         modo_spec: str = "auto",
@@ -5044,6 +5209,7 @@ class MotorMistral5MI350:
                 temperatura=float(temperatura),
                 top_p=float(top_p),
                 top_k=int(top_k),
+                min_p=float(min_p),
                 presence_penalty=float(presence_penalty),
                 parar_em_eos=bool(parar_em_eos),
                 modo_spec=modo_spec,
@@ -5943,6 +6109,7 @@ class MotorMistral5MI350:
                 temperatura=trab.temperatura,
                 top_p=trab.top_p,
                 top_k=trab.top_k,
+                min_p=trab.min_p,
                 presence_penalty=trab.presence_penalty,
                 vistos=trab.vistos,
             )
@@ -6048,7 +6215,7 @@ class MotorMistral5MI350:
                 trab.toks_acc_mtp, trab.h_acc_mtp, trab.pos_mtp_ini, trab.paginas,
                 profundidade=prof_eff, greedy_poda=trab.greedy_poda,
                 temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k,
-                presence_penalty=trab.presence_penalty, vistos=trab.vistos,
+                min_p=trab.min_p, presence_penalty=trab.presence_penalty, vistos=trab.vistos,
             )
             origem_spec = f"mtp{prof_eff}"
 
@@ -6090,7 +6257,7 @@ class MotorMistral5MI350:
 
             nxt = self._amostrar_de_hidden(
                 self._buf_h_final[:1], temperatura=trab.temperatura, top_p=trab.top_p,
-                top_k=trab.top_k, presence_penalty=trab.presence_penalty, vistos=trab.vistos,
+                top_k=trab.top_k, min_p=trab.min_p, presence_penalty=trab.presence_penalty, vistos=trab.vistos,
             )
             if trab.usar_mtp:
                 if trab.toks_acc_mtp and trab.h_acc_mtp is not None:
@@ -6208,7 +6375,7 @@ class MotorMistral5MI350:
                             0, idx_v,
                             torch.full((len(vistos_loc),), -float(trab.presence_penalty), dtype=torch.float32, device=self.device),
                         )
-                    p_i = self._probabilidades_de_logits(l_i, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k)
+                    p_i = self._probabilidades_de_logits(l_i, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k, min_p=trab.min_p)
                     d_cand = bloco_in[i + 1]
                     p_d = float(p_i[d_cand].item())
                     if q_probs_draft is not None and i < len(q_probs_draft):
@@ -6245,7 +6412,7 @@ class MotorMistral5MI350:
                             0, idx_v,
                             torch.full((len(vistos_loc),), -float(trab.presence_penalty), dtype=torch.float32, device=self.device),
                         )
-                    p_last = self._probabilidades_de_logits(l_last, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k)
+                    p_last = self._probabilidades_de_logits(l_last, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k, min_p=trab.min_p)
                     emitidos.append(int(torch.multinomial(p_last, 1).item()))
             n_acc = min(len(emitidos), lim_passo)
             emitidos = emitidos[:n_acc]
@@ -6338,7 +6505,7 @@ class MotorMistral5MI350:
             aceitou_tudo = True
             for i in range(T_blk - 1):
                 p_i = self._probabilidades_de_logits(
-                    _logits_com_pp(i), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k,
+                    _logits_com_pp(i), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k, min_p=trab.min_p,
                 )
                 d_cand = bloco_toks[i + 1]
                 p_d = float(p_i[d_cand].item())
@@ -6359,7 +6526,7 @@ class MotorMistral5MI350:
                     break
             if aceitou_tudo:
                 p_last = self._probabilidades_de_logits(
-                    _logits_com_pp(T_blk - 1), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k,
+                    _logits_com_pp(T_blk - 1), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k, min_p=trab.min_p,
                 )
                 emitidos.append(int(torch.multinomial(p_last, 1).item()))
 
@@ -6568,7 +6735,7 @@ class MotorMistral5MI350:
             if trab.temperatura <= 0.0:
                 nxt = int(torch.argmax(l_b).item())
             else:
-                p_b = self._probabilidades_de_logits(l_b, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k)
+                p_b = self._probabilidades_de_logits(l_b, temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k, min_p=trab.min_p)
                 nxt = int(torch.multinomial(p_b, 1).item())
             if trab.usar_mtp:
                 if trab.toks_acc_mtp and trab.h_acc_mtp is not None:
@@ -6867,9 +7034,10 @@ class MotorMistral5MI350:
             return
         max_tokens = min(max_tokens, self.contexto_maximo - len(ids_in))
 
-        temperatura = float(requisicao.get("temperatura") if requisicao.get("temperatura") is not None else 0.7)
-        top_p = float(requisicao.get("top_p") if requisicao.get("top_p") is not None else 0.95)
+        temperatura = float(requisicao.get("temperatura") if requisicao.get("temperatura") is not None else 1.0)
+        top_p = float(requisicao.get("top_p") if requisicao.get("top_p") is not None else 1.0)
         top_k = int(requisicao.get("top_k") or 0)
+        min_p = float(requisicao.get("min_p") if requisicao.get("min_p") is not None else 0.005)
         presence_penalty = float(requisicao.get("presence_penalty") or 0.0)
         stops = [str(s) for s in (requisicao.get("stop") or requisicao.get("parar") or []) if s]
         max_stop_len = max((len(s) for s in stops), default=0)
@@ -7004,13 +7172,13 @@ class MotorMistral5MI350:
         if usar_escalonador:
             gen = self._submeter_trabalho_streaming(
                 ids_in, max_tokens=max_tokens, temperatura=temperatura,
-                top_p=top_p, top_k=top_k, presence_penalty=presence_penalty,
+                top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
                 modo_spec=modo_spec_req,
             )
         else:
             gen = self._gerar_ids_iter(
                 ids_in, max_tokens=max_tokens, temperatura=temperatura,
-                top_p=top_p, top_k=top_k, presence_penalty=presence_penalty,
+                top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
                 modo_spec=modo_spec_req,
             )
         emitiu_inicio_stream = False

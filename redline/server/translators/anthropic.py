@@ -116,7 +116,7 @@ from ..backend.base import (
 from ..backend.tools import (ferramenta_template, preparar_ferramentas, serializar_argumentos, validar_ferramentas,
                                  validar_historico)
 from ..core.attachments import ErroAnexo, extrair_texto_pdf_ou_sinalizar_escaneado, sanitizar_nome_arquivo
-from ..core.model_catalog import recusa_modelo_legado
+from ..core.model_catalog import id_modelo_ativo, recusa_modelo_legado
 from ..core.queue import ErroTrocaModeloEmAndamento
 from ..core.keepalive import intercalar_manter_vivo
 
@@ -1004,20 +1004,29 @@ def _modelo_do_corpo(corpo: dict) -> str:
     return modelo
 
 
-def converter_corpo(corpo: Any, *, aceitar_midia: bool = False, raciocinio_padrao: bool = False) -> dict:
+def converter_corpo(
+    corpo: Any,
+    *,
+    aceitar_midia: bool = False,
+    raciocinio_padrao: bool = False,
+    modelo_ativo: str | None = None,
+) -> dict:
     """Valida o corpo de `POST /v1/messages` e monta o `pedido` do motor.
 
     @param corpo Corpo JSON já decodificado pelo núcleo.
     @param aceitar_midia Se True, aceita blocos `image` e `document` e inclui `midias` no pedido quando não vazio.
     @param raciocinio_padrao Modo padrão do motor quando o cliente omite `thinking` (`True` = Thinking;
            `False` = Non-thinking), garantindo coerência com `Motor._raciocinio_aberto`.
+    @param modelo_ativo Identificador do modelo ativo no motor (ex.: `Mistral5-Flash-422B` ou `Qwen4-35B-A3B`) para
+           resolver defaults de amostragem por família de modelo sem alterar Qwen.
     @return dict Pedido no formato do contrato do motor (com `ferramentas`, `escolha_ferramenta`,
-            `variaveis_template` e `midias` quando houver).
+            `variaveis_template`, `min_p` e `midias` quando houver).
     @throws ErroAnthropic Se faltar campo obrigatório, algum valor for inválido ou `model` for o id aposentado `redline`.
     @llmdoc `metadata` e campos desconhecidos são aceitos e ignorados. As mensagens são convertidas antes das
             ferramentas, porque os blocos `tool_addition` das mensagens `system` entram na lista de ferramentas.
             `thinking` vira `variaveis_template` por `converter_raciocinio`, que precisa saber se as ferramentas forçam
-            a chamada; os defaults de `temperature`/`top_p`/`top_k`/`presence_penalty` seguem o modo efetivo.
+            a chamada; os defaults de `temperature`/`top_p`/`top_k`/`min_p`/`presence_penalty` seguem o modo e o
+            modelo ativo (Mistral 5 usa `T=1.0, top_p=1.0, top_k=0, min_p=0.005, presence_penalty=0.0`).
     """
     if not isinstance(corpo, dict):
         raise ErroAnthropic("invalid_request_error", "request body must be a JSON object")
@@ -1039,13 +1048,14 @@ def converter_corpo(corpo: Any, *, aceitar_midia: bool = False, raciocinio_padra
     else:
         raciocinio_ativo = bool(raciocinio_padrao)
 
+    modelo_amostragem = modelo_ativo or modelo
     faltam_padroes = any(
-        corpo.get(c) is None for c in ("temperature", "top_p", "top_k", "presence_penalty")
+        corpo.get(c) is None for c in ("temperature", "top_p", "top_k", "min_p", "presence_penalty")
     )
     padroes: dict[str, Any] = {}
     if faltam_padroes:
         try:
-            padroes = padroes_amostragem_modo(raciocinio_ativo)
+            padroes = padroes_amostragem_modo(raciocinio_ativo, modelo=modelo_amostragem)
         except ValueError as erro:
             raise ErroAnthropic("api_error", str(erro)) from erro
 
@@ -1060,6 +1070,10 @@ def converter_corpo(corpo: Any, *, aceitar_midia: bool = False, raciocinio_padra
     top_k = padroes["top_k"] if corpo.get("top_k") is None else corpo["top_k"]
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
         raise ErroAnthropic("invalid_request_error", "top_k: must be an integer greater than or equal to zero")
+    min_p_bruto = padroes.get("min_p", 0.0) if corpo.get("min_p") is None else corpo["min_p"]
+    min_p = numero_finito_ou_none(min_p_bruto)
+    if min_p is None or not 0 <= min_p <= 1:
+        raise ErroAnthropic("invalid_request_error", "min_p: must be a number between 0 and 1")
     pp_bruto = padroes["presence_penalty"] if corpo.get("presence_penalty") is None else corpo["presence_penalty"]
     presence_penalty = numero_finito_ou_none(pp_bruto)
     if presence_penalty is None or not PRESENCE_PENALTY_MIN <= presence_penalty <= PRESENCE_PENALTY_MAX:
@@ -1081,6 +1095,8 @@ def converter_corpo(corpo: Any, *, aceitar_midia: bool = False, raciocinio_padra
         **ferramentas,
         **raciocinio,
     }
+    if float(min_p) > 0.0 or corpo.get("min_p") is not None:
+        pedido["min_p"] = 0.0 if float(min_p) == 0.0 else float(min_p)
     if midias:
         pedido["midias"] = midias
     return pedido
@@ -1256,8 +1272,15 @@ def tratar_mensagens(contexto: dict) -> dict:
     aceita_midia = motor_suporta_multimodal(motor)
     raciocinio_padrao = motor_raciocinio_padrao(motor)
     try:
+        try:
+            modelo_ativo = id_modelo_ativo(motor)
+        except Exception as erro:
+            raise ErroAnthropic("api_error", f"Engine failure: {erro}") from erro
         pedido = converter_corpo(
-            contexto.get("corpo"), aceitar_midia=aceita_midia, raciocinio_padrao=raciocinio_padrao
+            contexto.get("corpo"),
+            aceitar_midia=aceita_midia,
+            raciocinio_padrao=raciocinio_padrao,
+            modelo_ativo=modelo_ativo,
         )
         conferir_no_motor(motor, pedido)
     except ErroAnthropic as erro:

@@ -185,7 +185,8 @@ def test_tekken_v15_e_carregamento_mi300_worker(tmp_path: Path) -> None:
     chat_ids = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=False)
     assert chat_ids[0] == ID_BOS_TEKKEN
     assert ID_INST_TEKKEN in chat_ids
-    assert chat_ids[-2:] == [tok.id_pensar_abre, tok.id_pensar_fecha]
+    assert chat_ids[-1] == ID_FIM_INST_TEKKEN
+    assert tok.id_pensar_abre not in chat_ids
 
     chat_think = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=True)
     assert chat_think[-1] == ID_FIM_INST_TEKKEN
@@ -300,8 +301,9 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
     _criar_tekken_sintetico(tmp_path)
     tok = TokenizadorTekkenV15(tmp_path)
 
-    # A29/A58: enable_thinking=False vence reasoning_effort; medium->high, xhigh->max; inválido falha alto
-    assert normalizar_esforco_raciocinio("high", enable_thinking=False) == "none"
+    # A29/A58 + V15 oficial: enable_thinking=False -> None (omite [MODEL_SETTINGS], sem "none" nem [THINK][/THINK])
+    assert normalizar_esforco_raciocinio("high", enable_thinking=False) is None
+    assert normalizar_esforco_raciocinio("none") is None
     assert normalizar_esforco_raciocinio("medium") == "high"
     assert normalizar_esforco_raciocinio("xhigh") == "max"
     assert normalizar_esforco_raciocinio("low", enable_thinking=True) == "low"
@@ -314,23 +316,58 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
         reasoning_effort="high",
     )
     txt_sem_pensar = tok.decode(ids_sem_pensar, skip_special_tokens=False)
-    assert '{"reasoning_effort":"none"}' in txt_sem_pensar
-    assert ids_sem_pensar[-2:] == [ID_PENSAR_TEKKEN, ID_FIM_PENSAR_TEKKEN]
+    assert "[MODEL_SETTINGS]" not in txt_sem_pensar
+    assert "[THINK]" not in txt_sem_pensar
+    assert txt_sem_pensar == "<s>[INST]Oi[/INST]"
 
-    ids_med = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort="medium")
-    assert '{"reasoning_effort":"high"}' in tok.decode(ids_med, skip_special_tokens=False)
+    # Ordem oficial InstructTokenizerV15: <s> -> [SYSTEM_PROMPT] -> [AVAILABLE_TOOLS] -> [MODEL_SETTINGS] -> [INST]
+    tools_ex = [{"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}]
+    ids_med = tok.formatar_chat_ids(
+        [{"role": "user", "content": "Oi"}],
+        sistema="Seja objetivo.",
+        tools=tools_ex,
+        reasoning_effort="medium",
+    )
+    txt_med = tok.decode(ids_med, skip_special_tokens=False)
+    assert '{"reasoning_effort": "high"}' in txt_med
+    assert '"name": "Bash"' in txt_med  # json.dumps padrao com espaco apos ":" e ","
+    pos_sys = txt_med.index("[SYSTEM_PROMPT]")
+    pos_tools = txt_med.index("[AVAILABLE_TOOLS]")
+    pos_cfg = txt_med.index("[MODEL_SETTINGS]")
+    pos_inst = txt_med.index("[INST]")
+    assert pos_sys < pos_tools < pos_cfg < pos_inst
+
     ids_xh = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort="xhigh")
-    assert '{"reasoning_effort":"max"}' in tok.decode(ids_xh, skip_special_tokens=False)
+    assert '[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]Oi[/INST]' in tok.decode(
+        ids_xh, skip_special_tokens=False
+    )
 
-    # A11/A40: `sistema` gera bloco [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] no início
+    # A5: mensagem system/developer tardia permanece na posição cronológica sem alterar o prefixo Radix!
+    ids_late_sys = tok.formatar_chat_ids(
+        [
+            {"role": "system", "content": "Instrução inicial."},
+            {"role": "user", "content": "Turno 1"},
+            {"role": "assistant", "content": "Resp 1"},
+            {"role": "system", "content": "Aviso tardio."},
+            {"role": "user", "content": "Turno 2"},
+        ],
+        enable_thinking=False,
+    )
+    txt_late_sys = tok.decode(ids_late_sys, skip_special_tokens=False)
+    assert txt_late_sys == (
+        "<s>[SYSTEM_PROMPT]Instrução inicial.[/SYSTEM_PROMPT]"
+        "[INST]Turno 1[/INST]Resp 1</s>"
+        "[SYSTEM_PROMPT]Aviso tardio.[/SYSTEM_PROMPT]"
+        "[INST]Turno 2[/INST]"
+    )
     ids_sis = tok.formatar_chat_ids(
         [{"papel": "usuario", "conteudo": "Pergunta"}],
         sistema="Seja objetivo.",
     )
     assert ID_SISTEMA_TEKKEN in ids_sis and ID_FIM_SISTEMA_TEKKEN in ids_sis
-    assert "[SYSTEM_PROMPT]Seja objetivo.[/SYSTEM_PROMPT]" in tok.decode(ids_sis, skip_special_tokens=False)
+    assert tok.decode(ids_sis, skip_special_tokens=False) == "<s>[SYSTEM_PROMPT]Seja objetivo.[/SYSTEM_PROMPT][INST]Pergunta[/INST]"
 
-    # A13/A41: esquema IPC REDLINE `chamadas` + `id_chamada`
+    # Protocolo oficial InstructTokenizerV13/V15: SEM [CALL_ID] nem [TOOL_CONTENT] no historico!
     msgs_ipc = [
         {"papel": "usuario", "conteudo": "Clima em SP?"},
         {
@@ -342,26 +379,26 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
     ]
     ids_ipc = tok.formatar_chat_ids(msgs_ipc, enable_thinking=False)
     assert ID_CHAMADA_FERR_TEKKEN in ids_ipc
-    assert ID_CALL_ID_TEKKEN in ids_ipc
+    assert ID_CALL_ID_TEKKEN not in ids_ipc
     assert ID_ARGS_TEKKEN in ids_ipc
     assert ID_RESULTADO_FERR_TEKKEN in ids_ipc
-    assert ID_CONTEUDO_FERR_TEKKEN in ids_ipc
+    assert ID_CONTEUDO_FERR_TEKKEN not in ids_ipc
     assert ID_FIM_RESULTADO_FERR_TEKKEN in ids_ipc
     dec_ipc = tok.decode(ids_ipc, skip_special_tokens=False)
-    cid_sp_norm = normalizar_call_id_tekken("call_sp_1")
-    assert len(cid_sp_norm) == 9 and cid_sp_norm.isalnum()
-    assert f'[TOOL_CALLS]clima[CALL_ID]{cid_sp_norm}[ARGS]{{"cidade": "SP"}}' in dec_ipc
-    assert f'[TOOL_RESULTS][CALL_ID]{cid_sp_norm}[TOOL_CONTENT]{{"temp":25}}[/TOOL_RESULTS]' in dec_ipc
+    assert '[TOOL_CALLS]clima[ARGS]{"cidade": "SP"}</s>' in dec_ipc
+    assert '[TOOL_RESULTS]{"temp":25}[/TOOL_RESULTS]' in dec_ipc
 
-    # A14: prefixo_forcado vindo de `tools.py` força reasoning_effort="none" e mapeia para tokens Tekken
+    # A14: prefixo_forcado vindo de `tools.py` omite [MODEL_SETTINGS] e mapeia direto para tokens Tekken
     ids_req = tok.formatar_chat_ids(
         [{"role": "user", "content": "Chame a ferramenta"}],
         enable_thinking=True,
         reasoning_effort="max",
         prefixo_forcado="<tool_call>\n",
     )
-    assert '{"reasoning_effort":"none"}' in tok.decode(ids_req, skip_special_tokens=False)
-    assert ids_req[-3:] == [ID_PENSAR_TEKKEN, ID_FIM_PENSAR_TEKKEN, ID_CHAMADA_FERR_TEKKEN]
+    dec_req = tok.decode(ids_req, skip_special_tokens=False)
+    assert "[MODEL_SETTINGS]" not in dec_req
+    assert "[THINK]" not in dec_req
+    assert ids_req[-1] == ID_CHAMADA_FERR_TEKKEN
 
     ids_esp = tok.formatar_chat_ids(
         [{"role": "user", "content": "Chame clima"}],
@@ -369,7 +406,7 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
         prefixo_forcado="<tool_call>\n<function=clima>\n",
     )
     assert ids_esp[-1] == ID_ARGS_TEKKEN
-    assert "[THINK][/THINK][TOOL_CALLS]clima[ARGS]" in tok.decode(ids_esp, skip_special_tokens=False)
+    assert "[/INST][TOOL_CALLS]clima[ARGS]" in tok.decode(ids_esp, skip_special_tokens=False)
 
 
 def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_path: Path) -> None:
@@ -1717,8 +1754,75 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
     )
     dec_hist = tok.decode(ids_hist, skip_special_tokens=False)
     assert "toolu_01" not in dec_hist
-    assert f"[TOOL_CALLS]Agent[CALL_ID]{n1}[ARGS]" in dec_hist
-    assert f"[TOOL_RESULTS][CALL_ID]{n1}[TOOL_CONTENT]feito[/TOOL_RESULTS]" in dec_hist
+    assert "[CALL_ID]" not in dec_hist
+    assert "[TOOL_CONTENT]" not in dec_hist
+    assert '[TOOL_CALLS]Agent[ARGS]{"q": "oi"}</s>' in dec_hist
+    assert "[TOOL_RESULTS]feito[/TOOL_RESULTS]" in dec_hist
+
+    # Defaults oficiais Mistral 5 (T=1.0, top_p=1.0, top_k=0, min_p=0.005, pp=0.0) sem regredir Qwen
+    from redline.server.backend.base import padroes_amostragem_modo
+    from redline.server.translators.anthropic import converter_corpo as converter_anthropic
+    from redline.server.translators.openai import _parametros_comuns as params_openai
+
+    p_m5 = padroes_amostragem_modo(False, modelo="Mistral5-Flash-422B")
+    assert p_m5 == {"temperatura": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005, "presence_penalty": 0.0}
+    p_q4 = padroes_amostragem_modo(False, modelo="Qwen4-35B-A3B")
+    assert p_q4 == {"temperatura": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}
+    p_fn = padroes_amostragem_modo(True, modelo="Qwen3.8-Flash-Next")
+    assert p_fn == {"temperatura": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
+
+    ped_anth_m5 = converter_anthropic(
+        {"model": "claude-sonnet-4", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]},
+        modelo_ativo="Mistral5-Flash-422B",
+    )
+    assert ped_anth_m5["temperatura"] == 1.0 and ped_anth_m5["top_p"] == 1.0 and ped_anth_m5["top_k"] == 0
+    assert ped_anth_m5["min_p"] == pytest.approx(0.005) and ped_anth_m5["presence_penalty"] == 0.0
+    ped_anth_q4 = converter_anthropic(
+        {"model": "Qwen4-35B-A3B", "max_tokens": 64, "messages": [{"role": "user", "content": "oi"}]},
+        modelo_ativo="Qwen4-35B-A3B",
+    )
+    assert ped_anth_q4["temperatura"] == 0.7 and ped_anth_q4["presence_penalty"] == 1.5 and "min_p" not in ped_anth_q4
+
+    par_oai_m5 = params_openai({}, raciocinio_ativo=False, modelo_ativo="Mistral5-Flash-422B")
+    assert par_oai_m5["temperatura"] == 1.0 and par_oai_m5["top_p"] == 1.0 and par_oai_m5["top_k"] == 0
+    assert par_oai_m5["min_p"] == pytest.approx(0.005) and par_oai_m5["presence_penalty"] == 0.0
+
+    # A6: reasoning_effort="high" no Mistral 5 permanece "high" (não sobe para "max"), preservando Qwen intacto
+    from redline.server.translators.openai import _opcoes_raciocinio as opcoes_rac_oai
+    assert opcoes_rac_oai({"reasoning_effort": "high"}, modelo_ativo="Mistral5-Flash-422B") == {"reasoning_effort": "high"}
+    assert opcoes_rac_oai({"reasoning_effort": "max"}, modelo_ativo="Mistral5-Flash-422B") == {"reasoning_effort": "max"}
+    assert opcoes_rac_oai({"reasoning_effort": "high"}, modelo_ativo="Qwen4-35B-A3B") == {"reasoning_effort": "xhigh"}
+
+    # A7: _resolver_min_p_pedido não engole nem depende de REDLINE_PRESENCE_PENALTY_MISTRAL inválida
+    w_m5_a7 = MotorMI300.__new__(MotorMI300)
+    w_m5_a7.modelo = "Mistral5-Flash-422B"
+    os.environ["REDLINE_PRESENCE_PENALTY_MISTRAL"] = "invalido_teste"
+    try:
+        assert w_m5_a7._resolver_min_p_pedido({}, False) == pytest.approx(0.005)
+    finally:
+        os.environ.pop("REDLINE_PRESENCE_PENALTY_MISTRAL", None)
+
+    # A9: ValueError em motor.estado() via id_modelo_ativo vira erro JSON no contrato Anthropic
+    from redline.server.translators.anthropic import tratar_mensagens as tratar_mensagens_anth
+
+    class _MotorEstadoFalho:
+        suporta_multimodal = False
+        raciocinio_padrao = False
+
+        def estado(self) -> dict[str, Any]:
+            raise ValueError("estado corrompido simulado")
+
+    resp_a9 = tratar_mensagens_anth({
+        "corpo": {"model": "Mistral5-Flash-422B", "max_tokens": 16, "messages": [{"role": "user", "content": "oi"}]},
+        "motor": _MotorEstadoFalho(),
+    })
+    assert resp_a9["status"] == 500 and resp_a9["json"]["type"] == "error" and resp_a9["json"]["error"]["type"] == "api_error"
+
+    # Valida filtro min_p exato em _probabilidades_de_logits
+    lgt_mp = torch.tensor([10.0, 9.0, 0.0, -5.0], dtype=torch.float32)
+    probs_mp = MotorMistral5MI350._probabilidades_de_logits(lgt_mp, temperatura=1.0, top_p=1.0, top_k=0, min_p=0.1)
+    assert probs_mp[0] > 0.0 and probs_mp[1] > 0.0 and probs_mp[2] == 0.0 and probs_mp[3] == 0.0
+    assert float(probs_mp.sum().item()) == pytest.approx(1.0)
 
     # Fix #1 + A4: checkpoints intermediários a cada 4096 com ordem A28 quando Tier-2 ativo, e desligado sem Tier-2
     assert PASSO_CHECKPOINT_RADIX_M5 == 4096
@@ -1996,3 +2100,184 @@ def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) 
             cont_25 += 1
     assert cont_11 + cont_25 == 200
     assert 25 <= cont_11 <= 80  # ~50 esperado (25% de 200) -> prova δ=0 residual exata!
+
+
+@pytest.mark.skipif(
+    _SO_M5 is None or not _tem_gpu_gfx950(),
+    reason="requer GPU real gfx950 (MI350X) e mistral5.so compilado",
+)
+def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
+    """Valida em GPU real gfx950 a paridade 0-ULP dos novos kernels v2 de prefill do Mistral 5.
+
+    @return None
+    @llmdoc Cobre: (1) `mk_m5_moe_build_tiles_bm64` + `bm64_bn128_w1_quant` + `bm64_bn128_w2_scatter` bit-exatos
+            (`0-ULP`) frente ao caminho `bm64` (incluindo `M_tot=0`); (2) `mk_m5_dsa_topk2048_radix_f32` exato
+            frente a `torch.topk` sob máscara causal `-inf`, zeros de ReLU, empates nos 22 bits superiores e `NaN`;
+            (3) `mk_m5_gdp_prefill_wy_strided_bf16` bit-exato frente a `mk_m5_gdp_prefill_wy_bf16`.
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import (
+        GDP_CABECAS_M5,
+        GDP_CONV_DIM_M5,
+        LATENTE_MOE_M5,
+        NUM_ESPECIALISTAS_M5,
+        OCULTO_MOE_M5,
+        TOPK_MOE_M5,
+        _carregar_lib_mistral5,
+    )
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    torch.manual_seed(2026)
+
+    # 1) MoE build_tiles_bm64 + bm64_bn128_w1/w2 vs bm64_w1/w2 (0-ULP) + M_tot=0
+    L = 128
+    M_tot = L * TOPK_MOE_M5
+    n_exp = 16
+    topk_ids = torch.randint(0, n_exp, (L, TOPK_MOE_M5), dtype=torch.int32, device=dev)
+    topk_w = torch.rand((L, TOPK_MOE_M5), dtype=torch.float32, device=dev)
+    flat_e = topk_ids.view(-1)
+    ordem = torch.argsort(flat_e, stable=True)
+    e_ord = flat_e[ordem].contiguous()
+    tok_ord_i32 = torch.div(ordem, TOPK_MOE_M5, rounding_mode="floor").to(torch.int32).contiguous()
+    ordem_i32 = ordem.to(torch.int32).contiguous()
+    w_ord = topk_w.view(-1)[ordem].contiguous()
+
+    z_fp8 = torch.randint(0, 120, (L, LATENTE_MOE_M5), dtype=torch.uint8, device=dev)
+    z_sc = torch.randint(124, 129, (L, LATENTE_MOE_M5 // 32), dtype=torch.uint8, device=dev)
+    w1_u8 = torch.randint(0, 256, (n_exp, OCULTO_MOE_M5, LATENTE_MOE_M5 // 2), dtype=torch.uint8, device=dev)
+    s1_u8 = torch.randint(123, 128, (n_exp, OCULTO_MOE_M5, LATENTE_MOE_M5 // 32), dtype=torch.uint8, device=dev)
+    w2_u8 = torch.randint(0, 256, (n_exp, LATENTE_MOE_M5, OCULTO_MOE_M5 // 2), dtype=torch.uint8, device=dev)
+    s2_u8 = torch.randint(123, 128, (n_exp, LATENTE_MOE_M5, OCULTO_MOE_M5 // 32), dtype=torch.uint8, device=dev)
+
+    exp_ids_u, counts_u = torch.unique_consecutive(e_ord, return_counts=True)
+    exp_ids_i32 = exp_ids_u.to(torch.int32).contiguous()
+    n_exps_ativos = int(exp_ids_i32.numel())
+    exp_offs_i32 = torch.zeros((n_exps_ativos + 1,), dtype=torch.int32, device=dev)
+    exp_offs_i32[1:] = torch.cumsum(counts_u, dim=0, dtype=torch.int32)
+
+    h1_v1 = torch.empty((M_tot, OCULTO_MOE_M5), dtype=torch.uint8, device=dev)
+    hs1_v1 = torch.empty((M_tot, OCULTO_MOE_M5 // 32), dtype=torch.uint8, device=dev)
+    p_v1 = torch.empty((L, TOPK_MOE_M5, LATENTE_MOE_M5), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16(
+        z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+        exp_ids_i32.data_ptr(), exp_offs_i32.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h1_v1.data_ptr(), hs1_v1.data_ptr(),
+        16.0, n_exps_ativos, M_tot, st,
+    ) == 0
+    assert lib.mk_m5_moe_grouped_bm64_w2_scatter_f32(
+        h1_v1.data_ptr(), hs1_v1.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        exp_ids_i32.data_ptr(), exp_offs_i32.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), p_v1.data_ptr(),
+        n_exps_ativos, M_tot, st,
+    ) == 0
+
+    max_tiles = (M_tot + 63) // 64 + NUM_ESPECIALISTAS_M5
+    tile_meta = torch.empty((max_tiles, 3), dtype=torch.int32, device=dev)
+    d_nt = torch.tensor([999], dtype=torch.int32, device=dev)
+    assert lib.mk_m5_moe_build_tiles_bm64(e_ord.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), 0, st) == 0
+    torch.cuda.synchronize()
+    assert int(d_nt[0].item()) == 0
+
+    # A4: eid inválido fora de [0, 511] sinaliza fail-loud (d_ntiles == -1 e NaN propagado no W2)
+    e_bad = e_ord.clone()
+    e_bad[0] = 999
+    assert lib.mk_m5_moe_build_tiles_bm64(e_bad.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), M_tot, st) == 0
+    p_bad = torch.zeros_like(p_v1)
+    assert lib.mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32(
+        h1_v1.data_ptr(), hs1_v1.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        tile_meta.data_ptr(), d_nt.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), p_bad.data_ptr(),
+        max_tiles, M_tot, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert int(d_nt[0].item()) == -1
+    assert bool(torch.isnan(p_bad.view(-1)[0]).item())
+
+    assert lib.mk_m5_moe_build_tiles_bm64(e_ord.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), M_tot, st) == 0
+    h1_v2 = torch.empty_like(h1_v1)
+    hs1_v2 = torch.empty_like(hs1_v1)
+    p_v2 = torch.empty_like(p_v1)
+    assert lib.mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16(
+        z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+        tile_meta.data_ptr(), d_nt.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h1_v2.data_ptr(), hs1_v2.data_ptr(),
+        16.0, max_tiles, M_tot, st,
+    ) == 0
+    assert lib.mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32(
+        h1_v2.data_ptr(), hs1_v2.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        tile_meta.data_ptr(), d_nt.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), p_v2.data_ptr(),
+        max_tiles, M_tot, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(h1_v1, h1_v2)
+    assert torch.equal(hs1_v1, hs1_v2)
+    assert torch.equal(p_v1, p_v2)
+
+    # 2) DSA Top-K 2048 Radix com máscara causal, zeros de ReLU, empates nos 22 bits superiores e NaN
+    scores = torch.randn((32, 4096), dtype=torch.float32, device=dev)
+    scores[:, 2500:] = float("-inf")
+    scores = torch.where((scores < 0.0) & torch.isfinite(scores), torch.zeros_like(scores), scores)
+    # Injeta empates pesados nos 22 bits superiores (linha 0) e NaN (linha 1)
+    scores[0, :2300] = 1.0 + torch.arange(2300, device=dev, dtype=torch.float32) * 1e-7
+    scores[1, 7] = float("nan")
+    out_rx = torch.empty((32, 2048), dtype=torch.int32, device=dev)
+    out_rx2 = torch.empty((32, 2048), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_rx.data_ptr(), 32, 4096, 2048, st) == 0
+    assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_rx2.data_ptr(), 32, 4096, 2048, st) == 0
+    assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_rx.data_ptr(), 32, 1024, 2048, st) == -1
+    torch.cuda.synchronize()
+    # A1+A2: 100% determinístico entre execuções e bit-idêntico ao `torch.topk` (ordem + desempate por índice crescente)!
+    assert torch.equal(out_rx, out_rx2)
+    ref_top = torch.topk(scores, k=2048, dim=-1)
+    ref_vals, ref_idx = ref_top.values, ref_top.indices.to(torch.int32)
+    rx_long = out_rx.long()
+    assert bool((rx_long >= 0).all() and (rx_long < 4096).all())
+    rx_sorted_idx = torch.sort(rx_long, dim=-1).values
+    assert bool((rx_sorted_idx[:, 1:] > rx_sorted_idx[:, :-1]).all())
+    rx_vals = torch.gather(scores, 1, rx_long)
+    # NaN presente na linha 1 (D-R32-1) e linhas finitas (incluindo linha 0 com empates nos 22 bits e zeros de ReLU)
+    # 100% bit-idênticas em valores E em ordem exata de índices ao `torch.topk`!
+    assert bool(torch.isnan(rx_vals[1]).any())
+    for r_i in (0, 2, 15, 31):
+        assert torch.equal(rx_vals[r_i], ref_vals[r_i])
+        assert torch.equal(out_rx[r_i], ref_idx[r_i])
+
+    # 3) GDP WY strided vs contiguous (0-ULP)
+    qkv_gate = torch.randn((L, 30720), dtype=torch.bfloat16, device=dev)
+    decay_beta = torch.randn((L, 160), dtype=torch.bfloat16, device=dev)
+    qkv_c = torch.randn((L, GDP_CONV_DIM_M5), dtype=torch.bfloat16, device=dev)
+    a_log = torch.randn((GDP_CABECAS_M5,), dtype=torch.bfloat16, device=dev)
+    dt_bias = torch.randn((GDP_CABECAS_M5,), dtype=torch.bfloat16, device=dev)
+    onw = torch.randn((2560,), dtype=torch.bfloat16, device=dev)
+    ws_b = int(lib.mk_m5_gdp_prefill_wy_workspace_bytes(L))
+    ws = torch.empty((ws_b + 3) // 4, dtype=torch.float32, device=dev)
+    S1 = torch.zeros((1, GDP_CABECAS_M5, 64, 128), dtype=torch.float32, device=dev)
+    S2 = torch.zeros_like(S1)
+    of1 = torch.empty((L, GDP_CABECAS_M5, 64), dtype=torch.float32, device=dev)
+    of2 = torch.empty_like(of1)
+    ob1 = torch.empty((L, 2560), dtype=torch.bfloat16, device=dev)
+    ob2 = torch.empty_like(ob1)
+    gate_c = qkv_gate[:, GDP_CONV_DIM_M5:].contiguous()
+    dec_c = decay_beta[:, :GDP_CABECAS_M5].contiguous()
+    bet_c = decay_beta[:, GDP_CABECAS_M5:].contiguous()
+    assert lib.mk_m5_gdp_prefill_wy_bf16(
+        qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
+        a_log.data_ptr(), dt_bias.data_ptr(), S1.data_ptr(), 0, of1.data_ptr(), onw.data_ptr(), ob1.data_ptr(),
+        ws.data_ptr(), L, -20.0, 1e-5, st,
+    ) == 0
+    assert lib.mk_m5_gdp_prefill_wy_strided_bf16(
+        qkv_c.data_ptr(), qkv_gate.data_ptr() + GDP_CONV_DIM_M5 * 2,
+        decay_beta.data_ptr(), decay_beta.data_ptr() + GDP_CABECAS_M5 * 2,
+        a_log.data_ptr(), dt_bias.data_ptr(), S2.data_ptr(), 0, of2.data_ptr(), onw.data_ptr(), ob2.data_ptr(),
+        ws.data_ptr(), L, -20.0, 1e-5, 30720, 160, 160, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(S1, S2)
+    assert torch.equal(of1, of2)
+    assert torch.equal(ob1, ob2)

@@ -107,6 +107,7 @@ from ..backend.base import (
     TOP_K_PADRAO_NON_THINKING,
     TOP_P_PADRAO_NON_THINKING,
     PedidoInvalido,
+    modelo_eh_mistral,
     motor_raciocinio_padrao,
     motor_suporta_multimodal,
     numero_finito_ou_none,
@@ -157,11 +158,21 @@ _PAPEIS_ACEITOS = ("system", "developer", "user", "assistant", "tool")
 
 ESFORCOS_OPENAI = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh",
                    "xhigh": "xhigh", "max": "xhigh"}
-"""`reasoning_effort` da API OpenAI → esforço canônico do template (`xhigh`, `medium`, `low`); None = desligado.
+"""`reasoning_effort` da API OpenAI → esforço canônico do template Qwen (`xhigh`, `medium`, `low`); None = desligado.
 
-Os três níveis canônicos do servidor são `low`, `medium` e `xhigh` (no Tekken do Mistral 5 traduzidos 1:1 para
-`low`, `high` e `max`). `minimal` cai em `low`, `high`/`max` caem em `xhigh` e `none` desliga o raciocínio.
+Os três níveis canônicos do servidor para Qwen são `low`, `medium` e `xhigh`. `minimal` cai em `low`, `high`/`max`
+caem em `xhigh` e `none` desliga o raciocínio.
 """
+
+ESFORCOS_OPENAI_MISTRAL = {"none": None, "minimal": "low", "low": "low", "medium": "high", "high": "high",
+                           "xhigh": "max", "max": "max"}
+"""`reasoning_effort` da API OpenAI → esforço nativo Tekken V15 (`low`, `high`, `max`); None = desligado.
+
+Preserva o nível nativo `high` do Mistral 5 sem escalá-lo para `max`, e traduz `medium` → `high` e `xhigh` → `max`.
+"""
+
+ESFORCOS_TEMPLATE_MISTRAL = {"low": "low", "high": "high", "max": "max"}
+"""Valores crus aceitos em `chat_template_kwargs.reasoning_effort` no template Tekken V15 do Mistral 5."""
 
 CHAVES_KWARGS_TEMPLATE = ("enable_thinking", "reasoning_effort")
 """Chaves aceitas em `chat_template_kwargs` (convenção do vLLM e do SGLang), com os valores crus do template."""
@@ -702,14 +713,21 @@ def _ler_inteiro_positivo(corpo: dict, nome: str) -> int | None:
     return valor
 
 
-def _parametros_comuns(corpo: dict, *, raciocinio_ativo: bool = False) -> dict:
+def _parametros_comuns(
+    corpo: dict,
+    *,
+    raciocinio_ativo: bool = False,
+    modelo_ativo: str | None = None,
+) -> dict:
     """Valida e traduz os parâmetros comuns a Chat Completions e Completions.
 
     @param corpo Corpo da requisição.
-    @param raciocinio_ativo `True` para defaults do modo Thinking (`T=1.0, top_p=0.95, top_k=20, pp=0.0`);
-        `False` para Non-thinking (`T=0.7, top_p=0.80, top_k=20, pp=1.5`).
+    @param raciocinio_ativo `True` para defaults do modo Thinking (`T=1.0, top_p=0.95, top_k=20, pp=0.0` em Qwen);
+        `False` para Non-thinking (`T=0.7, top_p=0.80, top_k=20, pp=1.5` em Qwen).
+    @param modelo_ativo Identificador do modelo ativo no motor (`Mistral5-Flash-422B` aplica
+        `T=1.0, top_p=1.0, top_k=0, min_p=0.005, pp=0.0`), preservando Qwen intacto.
     @return Dicionário com `max_tokens` (None quando o cliente não manda nenhum dos dois campos), `temperatura`,
-        `top_p`, `top_k`, `presence_penalty`, `parar`, `fluxo` e `incluir_uso`.
+        `top_p`, `top_k`, `min_p`, `presence_penalty`, `parar`, `fluxo` e `incluir_uso`.
     @throws ErroOpenAI 400 para valores fora do aceito (`n` diferente de 1, `stop` inválido ...).
     @llmdoc `max_completion_tokens` tem prioridade sobre `max_tokens`; `user` e `seed`
         são aceitos e ignorados. Sem limite explícito do cliente, quem decide é o motor (`orcamento_saida`: até
@@ -723,13 +741,14 @@ def _parametros_comuns(corpo: dict, *, raciocinio_ativo: bool = False) -> dict:
     if max_tokens is None:
         max_tokens = _ler_inteiro_positivo(corpo, "max_tokens")
 
+    modelo_amostragem = modelo_ativo or (corpo.get("model") if isinstance(corpo.get("model"), str) else None)
     faltam_padroes = any(
-        corpo.get(c) is None for c in ("temperature", "top_p", "top_k", "presence_penalty")
+        corpo.get(c) is None for c in ("temperature", "top_p", "top_k", "min_p", "presence_penalty")
     )
     padroes: dict[str, Any] = {}
     if faltam_padroes:
         try:
-            padroes = padroes_amostragem_modo(raciocinio_ativo)
+            padroes = padroes_amostragem_modo(raciocinio_ativo, modelo=modelo_amostragem)
         except ValueError as erro:
             raise ErroOpenAI(500, str(erro), tipo="server_error", codigo="invalid_env_config") from erro
 
@@ -748,6 +767,11 @@ def _parametros_comuns(corpo: dict, *, raciocinio_ativo: bool = False) -> dict:
         top_k = padroes["top_k"]
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
         raise ErroOpenAI(400, "`top_k` must be a non-negative integer.", codigo="invalid_value", parametro="top_k")
+
+    min_p_bruto = padroes.get("min_p", 0.0) if corpo.get("min_p") is None else corpo["min_p"]
+    min_p = numero_finito_ou_none(min_p_bruto)
+    if min_p is None or not 0 <= min_p <= 1:
+        raise ErroOpenAI(400, "`min_p` must be a number between 0 and 1.", codigo="invalid_value", parametro="min_p")
 
     pp_bruto = padroes["presence_penalty"] if corpo.get("presence_penalty") is None else corpo["presence_penalty"]
     presence_penalty = numero_finito_ou_none(pp_bruto)
@@ -782,7 +806,9 @@ def _parametros_comuns(corpo: dict, *, raciocinio_ativo: bool = False) -> dict:
                          codigo="invalid_type", parametro="stream_options.include_usage")
 
     pp_f = 0.0 if float(presence_penalty) == 0.0 else float(presence_penalty)
+    min_p_f = 0.0 if float(min_p) == 0.0 else float(min_p)
     return {"max_tokens": max_tokens, "temperatura": float(temperatura), "top_p": float(top_p), "top_k": int(top_k),
+            "min_p": min_p_f, "min_p_explicito": corpo.get("min_p") is not None,
             "presence_penalty": pp_f, "parar": parar, "fluxo": fluxo, "incluir_uso": incluir_uso}
 
 
@@ -991,22 +1017,26 @@ class _Geracao:
                          codigo="engine_error")
 
 
-def _opcoes_raciocinio(corpo: dict) -> dict:
+def _opcoes_raciocinio(corpo: dict, *, modelo_ativo: str | None = None) -> dict:
     """Extrai as preferências do template para Chat Completions.
 
     @param corpo Corpo da requisição.
+    @param modelo_ativo Identificador do modelo ativo no motor; quando Mistral 5, usa a escala nativa Tekken V15
+            (`low`/`high`/`max`) para que `high` não suba indevidamente para `max`.
     @return Preferências explícitas, ou dicionário vazio para preservar o padrão do servidor.
     @throws ErroOpenAI 400 para tipo incorreto, esforço não suportado, chave desconhecida em `chat_template_kwargs`,
             valores divergentes entre o corpo e `chat_template_kwargs`, ou esforço junto a raciocínio desligado.
     @llmdoc Duas fontes: o corpo (`enable_thinking` e `reasoning_effort` no vocabulário da OpenAI, de
-            `ESFORCOS_OPENAI`, em que `none` desliga o raciocínio) e `chat_template_kwargs` (valores crus do template,
-            `ESFORCOS_RACIOCINIO`). A mesma chave nas duas fontes precisa concordar. O template não aplica esforço
-            quando `enable_thinking` é falso, por isso essa combinação é recusada. Pedidos com os valores antigos
-            (`xhigh`, `medium`, `low`, `enable_thinking`) dão as mesmas preferências de antes. `chat_template_kwargs`
+            `ESFORCOS_OPENAI` em Qwen ou `ESFORCOS_OPENAI_MISTRAL` no Mistral 5, em que `none` desliga o raciocínio) e
+            `chat_template_kwargs` (valores crus do template: `ESFORCOS_RACIOCINIO` em Qwen ou
+            `ESFORCOS_TEMPLATE_MISTRAL` no Mistral 5). A mesma chave nas duas fontes precisa concordar. O template não
+            aplica esforço quando `enable_thinking` é falso, por isso essa combinação é recusada. `chat_template_kwargs`
             nulo vale ausente (clientes que serializam o campo opcional como null), como o `thinking` nulo da API
             Anthropic; chave desconhecida dentro dele continua 400.
     """
-    fontes = [("", corpo, ESFORCOS_OPENAI)]
+    eh_mistral = modelo_eh_mistral(modelo_ativo)
+    esforcos_corpo = ESFORCOS_OPENAI_MISTRAL if eh_mistral else ESFORCOS_OPENAI
+    fontes = [("", corpo, esforcos_corpo)]
     if corpo.get("chat_template_kwargs") is not None:
         from redline.server.backend.reasoning import ESFORCOS_RACIOCINIO
 
@@ -1018,7 +1048,8 @@ def _opcoes_raciocinio(corpo: dict) -> dict:
         if desconhecidas:
             raise ErroOpenAI(400, "`chat_template_kwargs` only accepts " + ", ".join(CHAVES_KWARGS_TEMPLATE) + ".",
                              codigo="invalid_value", parametro="chat_template_kwargs." + desconhecidas[0])
-        fontes.append(("chat_template_kwargs.", kwargs, {esforco: esforco for esforco in ESFORCOS_RACIOCINIO}))
+        esforcos_tpl = ESFORCOS_TEMPLATE_MISTRAL if eh_mistral else {e: e for e in ESFORCOS_RACIOCINIO}
+        fontes.append(("chat_template_kwargs.", kwargs, esforcos_tpl))
     opcoes = {}
     for prefixo, fonte, esforcos in fontes:
         parcial = {}
@@ -1072,6 +1103,8 @@ def _montar_pedido(identificador: str, sistema: str, mensagens: list[dict], para
               "temperatura": parametros["temperatura"], "top_p": parametros["top_p"], "top_k": parametros["top_k"],
               "presence_penalty": parametros["presence_penalty"],
               "parar": parametros["parar"], "modelo": modelo_ativo}
+    if float(parametros.get("min_p") or 0.0) > 0.0 or parametros.get("min_p_explicito"):
+        pedido["min_p"] = float(parametros.get("min_p") or 0.0)
     if parametros["max_tokens"] is not None:
         pedido["max_tokens"] = parametros["max_tokens"]
     if variaveis_template:
@@ -1187,9 +1220,13 @@ def chat_completions(contexto: dict) -> dict:
     """
     try:
         corpo = _exigir_corpo(contexto)
+        try:
+            modelo_ativo = id_modelo_ativo(contexto.get("motor"))
+        except Exception as erro:
+            raise ErroOpenAI(500, f"Engine failure: {erro}", tipo="server_error", codigo="engine_error") from erro
         aceita_midia = motor_suporta_multimodal(contexto.get("motor"))
         sistema, mensagens, midias = _traduzir_mensagens(corpo.get("messages"), aceitar_midia=aceita_midia)
-        variaveis_template = _opcoes_raciocinio(corpo)
+        variaveis_template = _opcoes_raciocinio(corpo, modelo_ativo=modelo_ativo)
         ferramentas = _traduzir_ferramentas(corpo)
         if "escolha_ferramenta" in ferramentas and (variaveis_template.get("enable_thinking") is True
                                                     or "reasoning_effort" in variaveis_template):
@@ -1203,9 +1240,8 @@ def chat_completions(contexto: dict) -> dict:
             raciocinio_ativo = True
         else:
             raciocinio_ativo = motor_raciocinio_padrao(contexto.get("motor"))
-        parametros = _parametros_comuns(corpo, raciocinio_ativo=raciocinio_ativo)
+        parametros = _parametros_comuns(corpo, raciocinio_ativo=raciocinio_ativo, modelo_ativo=modelo_ativo)
         identificador = _novo_id("chatcmpl")
-        modelo_ativo = id_modelo_ativo(contexto.get("motor"))
         pedido = _montar_pedido(identificador, sistema, mensagens, parametros, variaveis_template, ferramentas,
                                 modelo_ativo=modelo_ativo, midias=midias)
         _conferir_no_motor(contexto["motor"], pedido)
@@ -1332,10 +1368,13 @@ def completions(contexto: dict) -> dict:
     try:
         corpo = _exigir_corpo(contexto)
         prompt = sanitizar_marcadores_visao(_prompt_legado(corpo))
+        try:
+            modelo_ativo = id_modelo_ativo(contexto.get("motor"))
+        except Exception as erro:
+            raise ErroOpenAI(500, f"Engine failure: {erro}", tipo="server_error", codigo="engine_error") from erro
         raciocinio_ativo = motor_raciocinio_padrao(contexto.get("motor"))
-        parametros = _parametros_comuns(corpo, raciocinio_ativo=raciocinio_ativo)
+        parametros = _parametros_comuns(corpo, raciocinio_ativo=raciocinio_ativo, modelo_ativo=modelo_ativo)
         identificador = _novo_id("cmpl")
-        modelo_ativo = id_modelo_ativo(contexto.get("motor"))
         pedido = _montar_pedido(identificador, "", [{"papel": "user", "conteudo": prompt}], parametros,
                                 modelo_ativo=modelo_ativo)
         _conferir_no_motor(contexto["motor"], pedido)

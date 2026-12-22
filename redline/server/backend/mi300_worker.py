@@ -49,6 +49,7 @@ from .base import (
     LIMITE_MIDIA_TOTAL_BYTES,
     MARCADOR_IMAGEM,
     MARCADOR_VIDEO,
+    MIN_P_PADRAO_MISTRAL5,
     MIMES_IMAGEM_ACEITOS,
     MIMES_PDF_ACEITOS,
     MIMES_VIDEO_ACEITOS,
@@ -60,8 +61,10 @@ from .base import (
     TIPOS_MIDIA_ACEITOS,
     Motor,
     PedidoInvalido,
+    modelo_eh_mistral,
     orcamento_saida,
     padroes_amostragem_modo,
+    validar_min_p,
     validar_presence_penalty,
 )
 from .tools import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
@@ -2057,14 +2060,15 @@ class MotorMI300(Motor):
         @param raciocinio_aberto Modo efetivo (`True` = Thinking; `False` = Non-thinking).
         @return Tupla `(temperatura, top_p, top_k, presence_penalty)` validada.
         @throws PedidoInvalido Se `presence_penalty` do pedido ou o override de env estiver inválido.
-        @llmdoc Só consulta `padroes_amostragem_modo` quando algum dos 4 campos foi omitido, impedindo que uma env
-                mal configurada derrube pedidos que já informam todos os parâmetros (A2).
+        @llmdoc Consulta `padroes_amostragem_modo(..., modelo=getattr(self, "modelo", None))` somente quando
+                algum dos 4 campos foi omitido, preservando integralmente o contrato 4-tupla e isolando os
+                defaults oficiais do Mistral 5 sem alterar os modelos Qwen.
         """
         faltam = any(pedido.get(k) is None for k in ("temperatura", "top_p", "top_k", "presence_penalty"))
         padroes_modo: dict[str, Any] = {}
         if faltam:
             try:
-                padroes_modo = padroes_amostragem_modo(bool(raciocinio_aberto))
+                padroes_modo = padroes_amostragem_modo(bool(raciocinio_aberto), modelo=getattr(self, "modelo", None))
             except ValueError as erro:
                 raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
         temperatura_ef = float(
@@ -2078,6 +2082,26 @@ class MotorMI300(Motor):
         except ValueError as erro:
             raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
         return temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef
+
+    def _resolver_min_p_pedido(self, pedido: dict[str, Any], raciocinio_aberto: bool) -> float:
+        """Resolve e valida `min_p` do pedido ou o padrão oficial do modelo ativo (`0.005` no Mistral 5; `0.0` em Qwen).
+
+        @param pedido Dicionário do contrato recebido pela rota ou chamador interno.
+        @param raciocinio_aberto Modo efetivo (`True` = Thinking; `False` = Non-thinking).
+        @return Float finito validado em `[0.0, 1.0]`.
+        @throws PedidoInvalido Se `min_p` estiver fora de `[0.0, 1.0]` ou for inválido.
+        @llmdoc Resolve diretamente por `modelo_eh_mistral` sem depender de `REDLINE_PRESENCE_PENALTY*` nem
+                engolir erros de configuração (A7), preservando a retrocompatibilidade da 4-tupla nos testes.
+        """
+        _ = raciocinio_aberto
+        if pedido.get("min_p") is not None:
+            min_p_bruto = pedido["min_p"]
+        else:
+            min_p_bruto = MIN_P_PADRAO_MISTRAL5 if modelo_eh_mistral(getattr(self, "modelo", None)) else 0.0
+        try:
+            return validar_min_p(min_p_bruto)
+        except ValueError as erro:
+            raise PedidoInvalido(RECUSA_CONTEUDO_INVALIDO, str(erro)) from erro
 
     def _raciocinio_aberto(self, pedido: dict[str, Any], preparo: PreparoFerramentas) -> bool:
         """Indica se o prompt deste pedido inicia dentro de `<think>` aberto.
@@ -2202,6 +2226,7 @@ class MotorMI300(Motor):
             temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef = self._resolver_amostragem_pedido(
                 pedido, raciocinio_aberto
             )
+            min_p_ef = self._resolver_min_p_pedido(pedido, raciocinio_aberto)
         except PedidoInvalido as recusa:
             yield recusa.evento()
             return
@@ -2224,6 +2249,8 @@ class MotorMI300(Motor):
             "variaveis_template": variaveis_worker,
             "streaming": True,
         }
+        if min_p_ef > 0.0 or pedido.get("min_p") is not None:
+            requisicao_worker["min_p"] = min_p_ef
         if midias_validadas:
             requisicao_worker["midias"] = midias_validadas
 
