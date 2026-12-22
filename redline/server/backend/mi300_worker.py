@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -84,6 +85,8 @@ CARACTERES_ASCII_POR_TOKEN_ESTIMADO = 2.5
 CARACTERES_POR_TOKEN_ESTIMADO = CARACTERES_ASCII_POR_TOKEN_ESTIMADO
 LIMITE_STDERR_BYTES = 64 * 1024
 CACHE_SONDA_TCP_S = 2.0
+CACHE_SONDA_ESTADO_S = 2.0
+PRAZO_SONDA_ESTADO_S = 0.5
 CACHE_CONTAGEM_TTL_S = 5.0
 CACHE_CONTAGEM_MAX_ENTRADAS = 8
 TOKENS_IMAGEM_FALLBACK = 256
@@ -612,6 +615,8 @@ def _extrair_cache_radix(bruto: Any) -> dict[str, Any] | None:
 _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "acertos_fork_h2h": "h2h_fork_hits",
     "acertos_prefixo": "prefix_hits",
+    "acertos_radix": "radix_hits",
+    "acertos_tier2": "tier2_hits",
     "alocados": "allocated",
     "arquitetura": "architecture",
     "ativo": "active",
@@ -978,7 +983,7 @@ class TransporteIPCWorkerMI300:
                     raise ErroMotorMI300("worker MI300X devolveu tipo JSON inesperado")
         except ErroMotorMI300:
             raise
-        except (urllib.error.URLError, OSError, TimeoutError) as erro:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as erro:
             raise ErroMotorMI300(f"MI300X backend ({self.endpoint}) did not respond: {erro}") from erro
 
     def _ler_stdout_subprocesso_posix(self, stdout: Any, origem: str) -> Iterator[dict[str, Any]]:
@@ -1367,7 +1372,9 @@ class MotorMI300(Engine):
         self._seq_requisicao = 0
         self._requisicoes_ativas: dict[int, dict[str, Any]] = {}
         self._cache_radix: dict[str, Any] | None = cfg["cache_radix"]
+        self._geracao_cache_radix: int = 0
         self._cache_sonda_tcp: tuple[tuple[str, int, int], bool, float] | None = None
+        self._ultima_sonda_estado_ts: float | None = None
         self._cache_contagem_tokens: list[tuple[bytes, int, float]] = []
 
         if transporte is not None:
@@ -1471,12 +1478,77 @@ class MotorMI300(Engine):
         """
         return padroes_amostragem_modo(thinking, modelo=self.modelo)
 
+    def _sondar_estado_worker(self, *, forcar: bool = False) -> dict[str, Any] | None:
+        """Consulta `{"acao": "estado"}` no endpoint IPC do worker com limite de taxa e prazo curto.
+
+        @param forcar Quando `True`, ignora a janela `CACHE_SONDA_ESTADO_S` (ex.: na subida em `start_engine`).
+        @return Cópia do bloco `cache_radix` normalizado quando o worker responder, ou `None` se indisponível,
+                limitado por taxa ou sem transporte IPC com endpoint (`unix://`, `tcp://`, `http(s)://`).
+        @llmdoc Nunca aciona `comando_worker` (evita lançar subprocesso) nem transportes simulados injetados em
+                testes. Engole falhas de I/O, timeout ou `ErroMotorMI300` para nunca derrubar `/health` ou `/api/state`.
+        """
+        transporte = self._transporte
+        if not isinstance(transporte, TransporteIPCWorkerMI300) or not transporte.endpoint:
+            return None
+        esquema = urlsplit(transporte.endpoint).scheme.lower()
+        if esquema not in ("unix", "tcp", "http", "https"):
+            return None
+
+        agora = self._relogio()
+        with self._trava_estado:
+            if (
+                not forcar
+                and self._ultima_sonda_estado_ts is not None
+                and (agora - self._ultima_sonda_estado_ts) < CACHE_SONDA_ESTADO_S
+            ):
+                return None
+            self._ultima_sonda_estado_ts = agora
+            geracao_ini = getattr(self, "_geracao_cache_radix", 0)
+
+        prazo_sonda = min(PRAZO_SONDA_ESTADO_S, float(transporte.prazo_s))
+        try:
+            sonda = TransporteIPCWorkerMI300(endpoint=transporte.endpoint, prazo_s=prazo_sonda)
+            with closing(sonda.executar({"acao": "estado"})) as eventos:
+                resp = next(eventos, None)
+        except (OSError, TimeoutError, http.client.HTTPException, ErroMotorMI300, ErroConfiguracaoMI300, ValueError):
+            with self._trava_estado:
+                self._ultima_sonda_estado_ts = self._relogio()
+            return None
+
+        if not isinstance(resp, dict):
+            with self._trava_estado:
+                self._ultima_sonda_estado_ts = self._relogio()
+            return None
+
+        bruto_cr = resp.get("cache_radix")
+        if not isinstance(bruto_cr, dict):
+            with self._trava_estado:
+                self._ultima_sonda_estado_ts = self._relogio()
+            return None
+
+        extraido = _extrair_cache_radix(bruto_cr)
+        if extraido is None:
+            with self._trava_estado:
+                self._ultima_sonda_estado_ts = self._relogio()
+            return None
+
+        with self._trava_estado:
+            self._ultima_sonda_estado_ts = self._relogio()
+            if getattr(self, "_geracao_cache_radix", 0) != geracao_ini:
+                return dict(self._cache_radix) if self._cache_radix is not None else None
+            self._cache_radix = extraido
+            self._cache_sonda_tcp = None
+        return dict(extraido)
+
     def start_engine(self) -> dict[str, Any]:
-        """Informa que não há sessão a abrir antes do primeiro pedido.
+        """Sonda a telemetria inicial do worker (se acessível) e informa conexão sob demanda por pedido.
 
         @return `{"phase": "deferred", "reason"}`.
-        @llmdoc O worker é outro processo, e o transporte abre uma conexão por pedido.
+        @llmdoc O worker é outro processo, e o transporte abre uma conexão por pedido. A sonda inicial
+                `{"acao": "estado"}` preenche `self._cache_radix` (incluindo `pid_worker`) na subida do servidor
+                antes da primeira requisição, sem falhar se o worker ainda estiver carregando pesos.
         """
+        self._sondar_estado_worker(forcar=True)
         return {"phase": "deferred", "reason": "each request opens its own connection to the worker"}
 
     def prepare_media(self, media_item: Media, budget: MediaBudget) -> MidiaMI300:
@@ -1539,16 +1611,101 @@ class MotorMI300(Engine):
             "max_context": self.capabilities.max_context,
         }
 
+    def _verificar_worker_vivo(self, pid_worker: Any) -> bool:
+        """Verifica se o processo ou endpoint do worker informado em `pid_worker` está ativo.
+
+        @param pid_worker Valor bruto de `worker_pid` extraído da telemetria `radix_cache`.
+        @return `True` quando o PID é inteiro positivo válido e a prova de vida do transporte confirma atividade.
+        @llmdoc Valida `unix://` (socket existente + `os.kill(pid, 0)`), `tcp://`/`http(s)://` (sonda TCP com cache),
+                `comando_worker` (`os.kill(pid, 0)`) e transporte injetado em testes (sem endpoint externo).
+        """
+        pid_valido = isinstance(pid_worker, int) and not isinstance(pid_worker, bool) and pid_worker > 0
+        if not pid_valido:
+            return False
+        endpoint_cfg = str(self._config.get("endpoint") or "").strip()
+        if endpoint_cfg.startswith("unix://"):
+            caminho_sock = Path(endpoint_cfg[len("unix://") :])
+            if caminho_sock.exists():
+                try:
+                    os.kill(pid_worker, 0)
+                    return True
+                except PermissionError:
+                    return True
+                except OSError:
+                    return False
+            return False
+        if endpoint_cfg.startswith(("http://", "https://", "tcp://")):
+            try:
+                parsed = urlsplit(endpoint_cfg)
+                host_ep = parsed.hostname
+                porta_bruta = parsed.port
+                if parsed.scheme == "tcp":
+                    porta_ep = porta_bruta
+                else:
+                    porta_ep = porta_bruta if porta_bruta is not None else (443 if parsed.scheme == "https" else 80)
+                if host_ep and porta_ep is not None:
+                    chave_sonda = (host_ep, int(porta_ep), int(pid_worker))
+                    agora = self._relogio()
+                    with self._trava_estado:
+                        cache_sonda = self._cache_sonda_tcp
+                    if (
+                        cache_sonda is not None
+                        and cache_sonda[0] == chave_sonda
+                        and (agora - cache_sonda[2]) < CACHE_SONDA_TCP_S
+                    ):
+                        return cache_sonda[1]
+                    try:
+                        with socket.create_connection((host_ep, int(porta_ep)), timeout=0.2):
+                            vivo = True
+                    except OSError:
+                        vivo = False
+                    with self._trava_estado:
+                        self._cache_sonda_tcp = (chave_sonda, vivo, self._relogio())
+                    return vivo
+            except (OSError, ValueError):
+                return False
+            return False
+        if self._config.get("comando_worker"):
+            # Subprocesso local (`comando_worker`): valida prova de vida via `os.kill(pid, 0)` (A23).
+            try:
+                os.kill(pid_worker, 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+        if not endpoint_cfg:
+            # Transporte in-process injetado em testes (sem endpoint externo nem `comando_worker`).
+            return True
+        return False
+
     def state(self) -> State:
         """Devolve o estado instantâneo do motor MI300X, seguro para chamada concorrente.
 
         @return Dicionário no contrato de `Engine.state()`, com alvo, precisão, VRAM e métricas de cache Radix
                 HBM3+RAM quando disponíveis.
         @llmdoc Lido por `GET /api/state`, `GET /health` e SSE `/api/metrics`. A fila e as vagas são acrescentadas
-                pelo servidor.
+                pelo servidor. Quando `self._cache_radix` está ausente, sem `pid_worker` válido ou com o worker
+                aparentando morto (ex.: reinício com novo PID), sonda `{"acao": "estado"}` com limitação de taxa.
         """
         metadados = self.model_metadata()
         info = metadados["active_model"]
+        cr = info["radix_cache"] if isinstance(info.get("radix_cache"), dict) else {}
+        pid_worker = cr.get("worker_pid")
+        worker_vivo = self._verificar_worker_vivo(pid_worker)
+
+        with self._trava_estado:
+            cache_ausente = self._cache_radix is None
+        endpoint_cfg = str(self._config.get("endpoint") or "").strip()
+        endpoint_rede = endpoint_cfg.startswith(("tcp://", "http://", "https://"))
+        if cache_ausente or not worker_vivo or endpoint_rede:
+            if self._sondar_estado_worker() is not None:
+                metadados = self.model_metadata()
+                info = metadados["active_model"]
+                cr = info["radix_cache"] if isinstance(info.get("radix_cache"), dict) else {}
+                pid_worker = cr.get("worker_pid")
+                worker_vivo = self._verificar_worker_vivo(pid_worker)
+
         with self._trava_estado:
             copia = dict(self._estado)
             if copia["current_request"] is not None:
@@ -1566,64 +1723,6 @@ class MotorMI300(Engine):
         copia["radix_cache"] = info["radix_cache"]
         if sequencias:
             copia["sequences"] = sequencias
-        cr = info["radix_cache"] if isinstance(info.get("radix_cache"), dict) else {}
-        pid_worker = cr.get("worker_pid")
-        pid_valido = isinstance(pid_worker, int) and not isinstance(pid_worker, bool) and pid_worker > 0
-        worker_vivo = False
-        if pid_valido:
-            endpoint_cfg = str(self._config.get("endpoint") or "").strip()
-            if endpoint_cfg.startswith("unix://"):
-                caminho_sock = Path(endpoint_cfg[len("unix://") :])
-                if caminho_sock.exists():
-                    try:
-                        os.kill(pid_worker, 0)
-                        worker_vivo = True
-                    except PermissionError:
-                        worker_vivo = True
-                    except OSError:
-                        worker_vivo = False
-            elif endpoint_cfg.startswith(("http://", "https://", "tcp://")):
-                try:
-                    parsed = urlsplit(endpoint_cfg)
-                    host_ep = parsed.hostname
-                    porta_bruta = parsed.port
-                    if parsed.scheme == "tcp":
-                        porta_ep = porta_bruta
-                    else:
-                        porta_ep = porta_bruta if porta_bruta is not None else (443 if parsed.scheme == "https" else 80)
-                    if host_ep and porta_ep is not None:
-                        chave_sonda = (host_ep, int(porta_ep), int(pid_worker))
-                        agora = self._relogio()
-                        with self._trava_estado:
-                            cache_sonda = self._cache_sonda_tcp
-                        if (
-                            cache_sonda is not None
-                            and cache_sonda[0] == chave_sonda
-                            and (agora - cache_sonda[2]) < CACHE_SONDA_TCP_S
-                        ):
-                            worker_vivo = cache_sonda[1]
-                        else:
-                            try:
-                                with socket.create_connection((host_ep, int(porta_ep)), timeout=0.2):
-                                    worker_vivo = True
-                            except OSError:
-                                worker_vivo = False
-                            with self._trava_estado:
-                                self._cache_sonda_tcp = (chave_sonda, worker_vivo, self._relogio())
-                except (OSError, ValueError):
-                    worker_vivo = False
-            elif self._config.get("comando_worker"):
-                # Subprocesso local (`comando_worker`): valida prova de vida via `os.kill(pid, 0)` (A23).
-                try:
-                    os.kill(pid_worker, 0)
-                    worker_vivo = True
-                except PermissionError:
-                    worker_vivo = True
-                except OSError:
-                    worker_vivo = False
-            elif not endpoint_cfg:
-                # Transporte in-process injetado em testes (sem endpoint externo nem `comando_worker`).
-                worker_vivo = True
         em_erro = copia["state"] == "error"
         contaminado = bool(em_erro or (bool(cr) and not worker_vivo))
         copia["real_engine"] = {
@@ -1633,14 +1732,25 @@ class MotorMI300(Engine):
             "vram_gb": self.vram_gb,
         }
         pos_vagas = cr.get("positions_per_slot")
+        origem_cache = (
+            "MI350X HBM3E + Tier 2 RAM"
+            if "gfx950" in self.alvo.lower()
+            else "MI300X HBM3 + Tier 2 RAM"
+        )
+        reusos = cr.get("prefix_hits")
+        if reusos is None:
+            reusos = cr.get("hits")
+        tokens_reusados = cr.get("reused_tokens_total")
+        if tokens_reusados is None:
+            tokens_reusados = cr.get("reused_tokens")
         copia["prefix_cache"] = {
             "available": bool(worker_vivo and not em_erro),
             "mode": "slot",
-            "origin": "MI300X HBM3 + Tier 2 RAM",
+            "origin": origem_cache,
             "positions_per_slot": list(pos_vagas) if isinstance(pos_vagas, list) else None,
             "saved_position": cr.get("cached_tokens"),
-            "reuses": cr.get("prefix_hits"),
-            "reused_tokens": cr.get("reused_tokens_total"),
+            "reuses": reusos,
+            "reused_tokens": tokens_reusados,
         }
         return copia
 
@@ -1719,6 +1829,7 @@ class MotorMI300(Engine):
         with self._trava_estado:
             if cache_radix is not None:
                 self._cache_radix = _extrair_cache_radix(cache_radix)
+                self._geracao_cache_radix = getattr(self, "_geracao_cache_radix", 0) + 1
             if contexto_usado is not None:
                 self._estado["context_used"] = contexto_usado
             entrada = self._requisicoes_ativas.get(chave_req)

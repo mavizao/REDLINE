@@ -2470,3 +2470,938 @@ def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
             sl_i = int(m_stub._buf_seq_lens[ti_m].item())
             assert bool(torch.isfinite(scores_cap[ti_m, :sl_i]).all().item())
             assert bool(torch.isneginf(scores_cap[ti_m, sl_i:]).all().item())
+
+    # A12: exercita o caminho NATIVO de Top-K no decode/MTP (sem `torch.topk`) e split `n_splits=8` em `65536`!
+    m_stub._fn_dsa_topk2048_radix = lib.mk_m5_dsa_topk2048_radix_f32
+    m_stub._fn_dsa_topk2048_split = lib.mk_m5_dsa_topk2048_split_f32
+    m_stub._buf_dec_topk_s1_vals = torch.empty((M_idx, 8 * 2048), dtype=torch.float32, device=dev)
+    m_stub._buf_dec_topk_s1_idx = torch.empty((M_idx, 8 * 2048), dtype=torch.int32, device=dev)
+    m_stub._buf_dec_topk_s2_idx = torch.empty((M_idx, 2048), dtype=torch.int32, device=dev)
+
+    def _proibir_topk(*_args, **_kwargs):
+        raise AssertionError("torch.topk nao deve ser chamado quando os kernels nativos de Top-K estao ativos")
+
+    torch.topk = _proibir_topk  # type: ignore[assignment]
+    try:
+        m_stub._buf_idx_scores.fill_(float("nan"))
+        m_stub._buf_idx_topk.fill_(-1)
+        m_stub._passo_decode_em_buffers(1, False, max_seq_sub, T=M_idx)
+        topk_dec_nativo = m_stub._buf_idx_topk.clone()
+
+        m_stub._buf_idx_scores.fill_(float("nan"))
+        m_stub._buf_idx_topk.fill_(-1)
+        m_stub._mtp_passo_em_buffers(M_idx, max_seq_sub, False)
+        topk_mtp_nativo = m_stub._buf_idx_topk.clone()
+    finally:
+        torch.topk = topk_orig  # type: ignore[assignment]
+
+    torch.cuda.synchronize()
+    for scores_cap, topk_nat in ((capturas_scores[0][3], topk_dec_nativo), (capturas_scores[1][3], topk_mtp_nativo)):
+        ref_nat = torch.empty((M_idx, 2048), dtype=torch.int32, device=dev)
+        assert lib.mk_m5_dsa_topk2048_radix_f32(
+            scores_cap.data_ptr(), ref_nat.data_ptr(), M_idx, max_seq_sub, 2048, st
+        ) == 0
+        torch.cuda.synchronize()
+        assert torch.equal(topk_nat, ref_nat)
+
+    sc_65k = torch.randn((M_idx, 65536), dtype=torch.float32, device=dev)
+    sc_65k[:, 40000:] = float("-inf")
+    sc_65k = torch.where((sc_65k < 0.0) & torch.isfinite(sc_65k), torch.zeros_like(sc_65k), sc_65k)
+    sc_65k[0, :5000] = 0.0
+    ref_65k = torch.empty((M_idx, 2048), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_dsa_topk2048_radix_f32(sc_65k.data_ptr(), ref_65k.data_ptr(), M_idx, 65536, 2048, st) == 0
+    m_stub._buf_idx_topk.fill_(-1)
+    torch.topk = _proibir_topk  # type: ignore[assignment]
+    try:
+        ptr_sp = m_stub._dsa_topk_em_buffers(sc_65k, M_idx, 65536)
+    finally:
+        torch.topk = topk_orig  # type: ignore[assignment]
+    torch.cuda.synchronize()
+    assert ptr_sp == m_stub._buf_idx_topk[:M_idx].data_ptr()
+    assert torch.equal(m_stub._buf_idx_topk[:M_idx], ref_65k)
+
+    # 5) Prefill v4: Counting Sort 512 buckets + tile_meta fundido (BM=64 e BM=128) 0-ULP vs torch.argsort + fail-loud
+    cs_hist = torch.empty((64, NUM_ESPECIALISTAS_M5), dtype=torch.int32, device=dev)
+    cs_err = torch.empty((64,), dtype=torch.int32, device=dev)
+    cs_ord = torch.empty((M_tot,), dtype=torch.int32, device=dev)
+    cs_tok = torch.empty((M_tot,), dtype=torch.int32, device=dev)
+    cs_w = torch.empty((M_tot,), dtype=torch.float32, device=dev)
+    d_nt_cs = torch.tensor([999], dtype=torch.int32, device=dev)
+    assert lib.mk_m5_moe_csort_tiles_i32(
+        topk_ids.data_ptr(), topk_w.data_ptr(), cs_hist.data_ptr(), cs_err.data_ptr(),
+        cs_ord.data_ptr(), cs_tok.data_ptr(), cs_w.data_ptr(),
+        tile_meta.data_ptr(), d_nt_cs.data_ptr(), 0, 64, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert int(d_nt_cs[0].item()) == 0
+    # Fail-loud eid fora de [0, 511]
+    topk_bad = topk_ids.clone()
+    topk_bad[0, 3] = 999
+    assert lib.mk_m5_moe_csort_tiles_i32(
+        topk_bad.data_ptr(), topk_w.data_ptr(), cs_hist.data_ptr(), cs_err.data_ptr(),
+        cs_ord.data_ptr(), cs_tok.data_ptr(), cs_w.data_ptr(),
+        tile_meta.data_ptr(), d_nt_cs.data_ptr(), M_tot, 128, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert int(d_nt_cs[0].item()) == -1
+    # 0-ULP bit-idêntico em parcial_f32 tanto em BM=64 quanto em BM=128 (com XCD-swizzle + 3-estágios)!
+    for bm_v4, fn_w1, fn_w2, tm_b, mt_b in (
+        (64, lib.mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16, lib.mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32, tile_meta, max_tiles),
+        (128, lib.mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16, lib.mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32, tile_meta_128, max_tiles_128),
+    ):
+        assert lib.mk_m5_moe_csort_tiles_i32(
+            topk_ids.data_ptr(), topk_w.data_ptr(), cs_hist.data_ptr(), cs_err.data_ptr(),
+            cs_ord.data_ptr(), cs_tok.data_ptr(), cs_w.data_ptr(),
+            tm_b.data_ptr(), d_nt_cs.data_ptr(), M_tot, bm_v4, st,
+        ) == 0
+        h1_cs = torch.empty_like(h1_v1)
+        hs1_cs = torch.empty_like(hs1_v1)
+        p_cs = torch.empty_like(p_v1)
+        assert fn_w1(
+            z_fp8.data_ptr(), z_sc.data_ptr(), cs_tok.data_ptr(),
+            tm_b.data_ptr(), d_nt_cs.data_ptr(),
+            w1_u8.data_ptr(), s1_u8.data_ptr(), h1_cs.data_ptr(), hs1_cs.data_ptr(),
+            16.0, mt_b, M_tot, st,
+        ) == 0
+        assert fn_w2(
+            h1_cs.data_ptr(), hs1_cs.data_ptr(), cs_ord.data_ptr(), cs_w.data_ptr(),
+            tm_b.data_ptr(), d_nt_cs.data_ptr(),
+            w2_u8.data_ptr(), s2_u8.data_ptr(), p_cs.data_ptr(),
+            mt_b, M_tot, st,
+        ) == 0
+        torch.cuda.synchronize()
+        assert int(d_nt_cs[0].item()) > 0
+        assert torch.equal(p_v1, p_cs)
+
+    # 6) Prefill v4: kernels strided/fundidos (MoE router BF16 strided + quant MXFP8 strided para gate_down_w N=2048) -> 0-ULP
+    gd_bf16 = torch.randn((32, 2048), dtype=torch.bfloat16, device=dev)
+    gd_bf16[3, 512 + 7] = float("nan")
+    biases_r = torch.randn((512,), dtype=torch.float32, device=dev)
+    ids_r1 = torch.empty((32, 10), dtype=torch.int32, device=dev)
+    w_r1 = torch.empty((32, 10), dtype=torch.float32, device=dev)
+    ids_r2 = torch.empty_like(ids_r1)
+    w_r2 = torch.empty_like(w_r1)
+    gate_fp32 = gd_bf16[:, :512].float().contiguous()
+    assert lib.mk_m5_moe_rotear_sigmoid_topk10(
+        gate_fp32.data_ptr(), biases_r.data_ptr(), ids_r1.data_ptr(), w_r1.data_ptr(), 1.0, 32, st
+    ) == 0
+    assert lib.mk_m5_moe_rotear_sigmoid_topk10_strided_bf16(
+        gd_bf16.data_ptr(), biases_r.data_ptr(), ids_r2.data_ptr(), w_r2.data_ptr(), 1.0, 32, 2048, st
+    ) == 0
+    z_sep = gd_bf16[:, 512:].contiguous()
+    zq1 = torch.empty((32, 1536), dtype=torch.uint8, device=dev)
+    zs1 = torch.empty((32, 48), dtype=torch.uint8, device=dev)
+    zq2 = torch.empty_like(zq1)
+    zs2 = torch.empty_like(zs1)
+    assert lib.mk_m5_quant_bf16_para_mxfp8(z_sep.data_ptr(), zq1.data_ptr(), zs1.data_ptr(), 32, 1536, st) == 0
+    assert lib.mk_m5_quant_bf16_para_mxfp8_strided(
+        gd_bf16.data_ptr(), zq2.data_ptr(), zs2.data_ptr(), 32, 1536, 512, 2048, st
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(ids_r1, ids_r2)
+    assert torch.equal(w_r1, w_r2)
+    # Linhas finitas 0-ULP; linha 3 com NaN propaga D-R32-1 (0xFF / 0x7F) no strided
+    assert torch.equal(zq1[:3], zq2[:3]) and torch.equal(zs1[:3], zs2[:3])
+    assert torch.equal(zq1[4:], zq2[4:]) and torch.equal(zs1[4:], zs2[4:])
+    assert int(zs2[3, 0].item()) == 0xFF and int(zq2[3, 7].item()) == 0x7F
+
+    # 7) Prefill v4: Multi-CTA Split-Pos Top-K 2048 (n_splits=4 em L=64, max_pos=65536) 100% bit-idêntico ao 1-passe!
+    sc_big = torch.randn((64, 65536), dtype=torch.float32, device=dev)
+    sc_big[:, 40000:] = float("-inf")
+    sc_big = torch.where((sc_big < 0.0) & torch.isfinite(sc_big), torch.zeros_like(sc_big), sc_big)
+    sc_big[0, :5000] = 0.0  # empates maciços em 0.0f
+    sc_big[1, 12345] = float("nan")  # D-R32-1 NaN
+    out_1p = torch.empty((64, 2048), dtype=torch.int32, device=dev)
+    out_sp = torch.empty((64, 2048), dtype=torch.int32, device=dev)
+    c_sc = torch.empty((64, 4 * 2048), dtype=torch.float32, device=dev)
+    c_ix = torch.empty((64, 4 * 2048), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_dsa_topk2048_radix_f32(sc_big.data_ptr(), out_1p.data_ptr(), 64, 65536, 2048, st) == 0
+    assert lib.mk_m5_dsa_topk2048_split_f32(
+        sc_big.data_ptr(), c_sc.data_ptr(), c_ix.data_ptr(), out_sp.data_ptr(), 64, 65536, 2048, 4, st
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(out_1p, out_sp)
+
+    # 8) Decode T>0 GPU: `mk_m5_poda2_amostrar_leviathan_bf16` (greedy bit-exato + Leviathan δ=0 + NaN + overflow)
+    import math as _math
+    import struct as _struct
+    from redline.engine.mistral5_engine import MotorMistral5MI350 as _M5Cls
+
+    V_p = 4096
+    max_cands_p = 4096
+    torch.manual_seed(1234)
+    W_p_bf16 = (torch.randn((V_p, 5632), dtype=torch.bfloat16, device=dev) * 0.05)
+    W_p_i8 = torch.empty((V_p, 5632), dtype=torch.int8, device=dev)
+    r_sc = torch.empty((V_p,), dtype=torch.float32, device=dev)
+    r_em = torch.empty((V_p,), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_poda2_construir_sombra_i8(
+        W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(), V_p, st
+    ) == 0
+
+    B_p, T_p = 2, 4
+    M_p = B_p * T_p
+    X_p = torch.randn((M_p, 5632), dtype=torch.bfloat16, device=dev)
+    # Impõe 4 linhas destacadas para o slot 1 (estocástico) garantindo distribuição concentrada e limpa
+    X_p[4] = W_p_bf16[10] * 1.2 + W_p_bf16[20] * 1.1 + W_p_bf16[30] * 1.0
+    n1_p = torch.empty((M_p,), dtype=torch.float32, device=dev)
+    mlo_p = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    hi_p = torch.empty((M_p, V_p), dtype=torch.float32, device=dev)
+    cids_p = torch.empty((M_p, max_cands_p), dtype=torch.int32, device=dev)
+    ccnt_p = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    err_g = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    tok_g = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    lgt_g = torch.empty((M_p,), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_poda2_greedy_bf16(
+        X_p.data_ptr(), W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(),
+        n1_p.data_ptr(), mlo_p.data_ptr(), hi_p.data_ptr(), cids_p.data_ptr(), ccnt_p.data_ptr(),
+        err_g.data_ptr(), tok_g.data_ptr(), lgt_g.data_ptr(), M_p, V_p, max_cands_p, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert bool((err_g == 0).all().item())
+    # Monta bloco de entrada onde slot 0 aceita os 2 primeiros drafts e rejeita no 3o
+    tok_in_p = torch.zeros((M_p,), dtype=torch.int64, device=dev)
+    tok_in_p[1] = int(tok_g[0].item())
+    tok_in_p[2] = int(tok_g[1].item())
+    tok_in_p[3] = (int(tok_g[2].item()) + 1) % V_p
+    tok_in_p[5] = 10  # draft proposto para slot 1 (linha 4)
+    na_ref = torch.empty((B_p,), dtype=torch.int32, device=dev)
+    em_ref = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_verificar_bloco_greedy(
+        tok_in_p.data_ptr(), tok_g.data_ptr(), na_ref.data_ptr(), em_ref.data_ptr(), B_p, T_p, st
+    ) == 0
+
+    def _f32_bits(v: float) -> int:
+        return _struct.unpack("<i", _struct.pack("<f", float(v)))[0]
+
+    def _u32_bits(v: int) -> int:
+        return _struct.unpack("<i", _struct.pack("<I", int(v) & 0xFFFFFFFF))[0]
+
+    params_p = torch.zeros((B_p, 8), dtype=torch.int32, device=dev)
+    # Slot 0: greedy; Slot 1: T=1.0, top_p=0.95, min_p=0.005, top_k=32
+    margem_s1 = -1.0 * _math.log(0.005) + 1e-4
+    params_p[1, 0] = 1
+    params_p[1, 1] = _f32_bits(1.0)
+    params_p[1, 2] = _f32_bits(0.95)
+    params_p[1, 3] = _f32_bits(0.005)
+    params_p[1, 4] = 32
+    params_p[1, 5] = _f32_bits(margem_s1)
+    params_p[1, 6] = _u32_bits(0x12345678)
+    params_p[1, 7] = _u32_bits(0x9ABCDEF0)
+
+    err_l = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    tok_l = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    lgt_l = torch.empty((M_p,), dtype=torch.float32, device=dev)
+    acc_flag_l = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    na_l = torch.empty((B_p,), dtype=torch.int32, device=dev)
+    em_l = torch.empty((M_p,), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_poda2_amostrar_leviathan_bf16(
+        X_p.data_ptr(), W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(),
+        n1_p.data_ptr(), mlo_p.data_ptr(), hi_p.data_ptr(), cids_p.data_ptr(), ccnt_p.data_ptr(),
+        err_l.data_ptr(), tok_in_p.data_ptr(), params_p.data_ptr(),
+        tok_l.data_ptr(), lgt_l.data_ptr(), acc_flag_l.data_ptr(), na_l.data_ptr(), em_l.data_ptr(),
+        B_p, T_p, V_p, max_cands_p, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert bool((err_l == 0).all().item())
+    # Slot 0 (greedy): 100% bit-idêntico ao caminho greedy legado!
+    assert torch.equal(tok_l[:T_p], tok_g[:T_p])
+    assert int(na_l[0].item()) == int(na_ref[0].item()) == 3
+    assert torch.equal(em_l[:3], em_ref[:3])
+
+    # Prova empírica Leviathan δ=0 sobre 1600 sementes em distribuição de 3 picos (linha 4, draft=10):
+    logits_ex4 = torch.nn.functional.linear(X_p[4:5], W_p_bf16).float()[0]
+    p_ex4 = _M5Cls._probabilidades_de_logits(logits_ex4, temperatura=1.0, top_p=0.95, top_k=32, min_p=0.005)
+    suporte4 = set(torch.nonzero(p_ex4 > 0.0, as_tuple=False).view(-1).tolist())
+    cont_emp: dict[int, int] = {}
+    n_ensaios = 1600
+    params_1 = params_p[1:2].clone()
+    tok_in_2 = torch.tensor([0, 10], dtype=torch.int64, device=dev)
+    X_2 = X_p[4:6].contiguous()
+    for ens in range(n_ensaios):
+        params_1[0, 6] = _u32_bits(0xA5A50000 + ens)
+        params_1[0, 7] = _u32_bits(0x5A5A0000 ^ (ens * 2654435761))
+        assert lib.mk_m5_poda2_amostrar_leviathan_bf16(
+            X_2.data_ptr(), W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(),
+            n1_p[:2].data_ptr(), mlo_p[:2].data_ptr(), hi_p[:2].data_ptr(), cids_p[:2].data_ptr(), ccnt_p[:2].data_ptr(),
+            err_l[:2].data_ptr(), tok_in_2.data_ptr(), params_1.data_ptr(),
+            tok_l[:2].data_ptr(), lgt_l[:2].data_ptr(), acc_flag_l[:2].data_ptr(), na_l[:1].data_ptr(), em_l[:2].data_ptr(),
+            1, 2, V_p, max_cands_p, st,
+        ) == 0
+        t_out = int(tok_l[0].item())
+        assert t_out in suporte4
+        cont_emp[t_out] = cont_emp.get(t_out, 0) + 1
+    for vid_chk in (10, 20, 30):
+        p_teor = float(p_ex4[vid_chk].item())
+        p_obs = cont_emp.get(vid_chk, 0) / n_ensaios
+        assert abs(p_obs - p_teor) < 0.035, f"Leviathan δ=0 mismatch vid={vid_chk}: obs={p_obs:.4f} teor={p_teor:.4f}"
+
+    # D-R32-1 NaN fail-loud + overflow recuperável (max_cands=2 -> err==2):
+    X_nan = X_2.clone()
+    X_nan[0, 17] = float("nan")
+    assert lib.mk_m5_poda2_amostrar_leviathan_bf16(
+        X_nan.data_ptr(), W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(),
+        n1_p[:2].data_ptr(), mlo_p[:2].data_ptr(), hi_p[:2].data_ptr(), cids_p[:2].data_ptr(), ccnt_p[:2].data_ptr(),
+        err_l[:2].data_ptr(), tok_in_2.data_ptr(), params_1.data_ptr(),
+        tok_l[:2].data_ptr(), lgt_l[:2].data_ptr(), acc_flag_l[:2].data_ptr(), na_l[:1].data_ptr(), em_l[:2].data_ptr(),
+        1, 2, V_p, max_cands_p, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert int(err_l[0].item()) in (1, 3) and int(tok_l[0].item()) == -1
+    assert lib.mk_m5_poda2_amostrar_leviathan_bf16(
+        X_2.data_ptr(), W_p_bf16.data_ptr(), W_p_i8.data_ptr(), r_sc.data_ptr(), r_em.data_ptr(),
+        n1_p[:2].data_ptr(), mlo_p[:2].data_ptr(), hi_p[:2].data_ptr(), cids_p[:2, :2].contiguous().data_ptr(), ccnt_p[:2].data_ptr(),
+        err_l[:2].data_ptr(), tok_in_2.data_ptr(), params_1.data_ptr(),
+        tok_l[:2].data_ptr(), lgt_l[:2].data_ptr(), acc_flag_l[:2].data_ptr(), na_l[:1].data_ptr(), em_l[:2].data_ptr(),
+        1, 2, V_p, 2, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert int(err_l[0].item()) == 2
+
+    # 9) `mk_m5_gdp_commit_spec_all` 0-ULP bit-idêntico a `num_camadas` chamadas de `mk_m5_gdp_commit_spec`
+    n_lay_c = 4
+    B_c, T_c, n_slots_c = 2, 4, 4
+    conv_rings = [torch.randn((B_c, 28160, 3 + T_c), dtype=torch.bfloat16, device=dev) for _ in range(n_lay_c)]
+    conv_st_ref = [torch.zeros((n_slots_c, 28160, 3), dtype=torch.bfloat16, device=dev) for _ in range(n_lay_c)]
+    conv_st_all = [torch.zeros_like(t) for t in conv_st_ref]
+    S_snaps = [torch.randn((B_c * T_c, 40, 64, 128), dtype=torch.float32, device=dev) for _ in range(n_lay_c)]
+    S_pool_ref = [torch.zeros((n_slots_c, 40, 64, 128), dtype=torch.float32, device=dev) for _ in range(n_lay_c)]
+    S_pool_all = [torch.zeros_like(t) for t in S_pool_ref]
+    sl_c = torch.tensor([1, 3], dtype=torch.int32, device=dev)
+    na_c = torch.tensor([2, 4], dtype=torch.int32, device=dev)
+    for gi in range(n_lay_c):
+        assert lib.mk_m5_gdp_commit_spec(
+            conv_rings[gi].data_ptr(), conv_st_ref[gi].data_ptr(),
+            S_snaps[gi].data_ptr(), S_pool_ref[gi].data_ptr(),
+            sl_c.data_ptr(), na_c.data_ptr(), B_c, T_c, st,
+        ) == 0
+    p_cr = torch.tensor([t.data_ptr() for t in conv_rings], dtype=torch.int64, device=dev)
+    p_cs = torch.tensor([t.data_ptr() for t in conv_st_all], dtype=torch.int64, device=dev)
+    p_ss = torch.tensor([t.data_ptr() for t in S_snaps], dtype=torch.int64, device=dev)
+    p_sp = torch.tensor([t.data_ptr() for t in S_pool_all], dtype=torch.int64, device=dev)
+    assert lib.mk_m5_gdp_commit_spec_all(
+        p_cr.data_ptr(), p_cs.data_ptr(), p_ss.data_ptr(), p_sp.data_ptr(),
+        sl_c.data_ptr(), na_c.data_ptr(), n_lay_c, B_c, T_c, st,
+    ) == 0
+    torch.cuda.synchronize()
+    for gi in range(n_lay_c):
+        assert torch.equal(conv_st_ref[gi], conv_st_all[gi])
+        assert torch.equal(S_pool_ref[gi], S_pool_all[gi])
+
+    # 10) `mk_m5_gemm_bf16_gate_down_decode_nt` (M=1 0-ULP, M=4 e M=24 <= 1 ULP BF16 / < 1e-3 FP32)
+    W_gd = torch.randn((2048, 5632), dtype=torch.bfloat16, device=dev) * 0.05
+    W_g_sep = W_gd[:512].contiguous()
+    W_d_sep = W_gd[512:].contiguous()
+    for M_gd in (1, 4, 24):
+        X_gd = torch.randn((M_gd, 5632), dtype=torch.bfloat16, device=dev)
+        g_fus = torch.empty((M_gd, 512), dtype=torch.float32, device=dev)
+        z_fus = torch.empty((M_gd, 1536), dtype=torch.bfloat16, device=dev)
+        assert lib.mk_m5_gemm_bf16_gate_down_decode_nt(
+            X_gd.data_ptr(), W_gd.data_ptr(), g_fus.data_ptr(), z_fus.data_ptr(), M_gd, st
+        ) == 0
+        torch.cuda.synchronize()
+        if M_gd == 1:
+            g_ref = torch.empty_like(g_fus)
+            z_ref = torch.empty_like(z_fus)
+            assert lib.mk_m5_gate_f32(X_gd.data_ptr(), W_g_sep.data_ptr(), g_ref.data_ptr(), 1, st) == 0
+            assert lib.mk_m5_gemv_bf16_nt(X_gd.data_ptr(), W_d_sep.data_ptr(), z_ref.data_ptr(), 1, 1536, 5632, 0, 16.0, st) == 0
+            torch.cuda.synchronize()
+            assert torch.equal(g_fus, g_ref)
+            assert torch.equal(z_fus, z_ref)
+        else:
+            g_ref = torch.matmul(X_gd.float(), W_g_sep.float().t())
+            z_ref = torch.matmul(X_gd.float(), W_d_sep.float().t()).to(torch.bfloat16)
+            assert float((g_fus - g_ref).abs().max().item()) < 5e-3
+            assert float((z_fus.float() - z_ref.float()).abs().max().item()) <= 5e-2
+
+
+def test_mistral5_lookup_hysteresis_e_telemetria_painel(tmp_path: Path) -> None:
+    """Valida histerese/cooldown do Lookup T=8, telemetria `_metricas_cache_radix` e probe `{"acao":"estado"}` do painel.
+
+    @param tmp_path Diretório temporário do pytest para socket Unix efêmero.
+    @return None
+    @llmdoc Garante que `Resident weights` (PID real) e `Prefix cache (KV)` fiquem ativos no painel desde o boot
+            e após restart do worker sem precisar aguardar o primeiro pedido, e que Lookup falso recue exponencialmente.
+    """
+    import queue as _queue
+    import socket as _socket
+    import threading as _threading
+    import time as _time
+    from redline.engine.mistral5_engine import MotorMistral5MI350, _TrabalhoM5
+    from redline.server.backend.mi300_worker import MotorMI300
+
+    # 1) Histerese/cooldown do Lookup T=8 em `_publicar_passo_trabalho_m5`
+    m = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m._lock = _threading.RLock()
+    m.vagas = 4
+    m._posicoes_vagas = [0, 0, 0, 0]
+    m._paginas_livres = list(range(100))
+    m._metricas_radix = {
+        "paginas_totais": 128,
+        "paginas_livres": 100,
+        "acertos_radix": 3,
+        "acertos_tier2": 2,
+        "acertos_prefixo": 5,
+        "tokens_reaproveitados_total": 12288,
+    }
+    m._radix_prefixos = {"k1": {"tokens": list(range(16))}}
+    m._radix_bytes_atuais = 1024
+    m._radix_max_bytes = 4096
+    m.tam_pagina = 64
+    m.contexto_maximo = 1048576
+    m.tokenizador = types.SimpleNamespace(eos_token_id=2, _especial_por_str={})
+    m._atualizar_prof_mtp_trabalho = lambda *args, **kwargs: None
+
+    trab = _TrabalhoM5(
+        req_id=1, ids_entrada=[10, 11], max_tokens=64, temperatura=1.0, top_p=1.0,
+        top_k=0, presence_penalty=0.0, modo_spec="auto", parar_em_eos=True,
+        mtp_profundidade=3, usar_radix=True, min_p=0.005,
+        fila_saida=_queue.Queue(), cancelado=_threading.Event(),
+    )
+    trab.vaga = 1
+    trab.pos_cur = 10
+    trab.gerados = [10]
+    trab.t_dec0 = _time.perf_counter()
+
+    # Falha 1 de Lookup (<= 2 aceitos) -> cooldown = 4
+    m._publicar_passo_trabalho_m5(trab, [20, 21], "lookup", drafts_propostos=7)
+    assert trab.lookup_falhas_consec == 1 and trab.lookup_cooldown == 4
+    # Passo normal decrementa cooldown
+    m._publicar_passo_trabalho_m5(trab, [22, 23, 24], "mtp3", drafts_propostos=3)
+    assert trab.lookup_cooldown == 3
+    # Falha 2 de Lookup -> cooldown = 8
+    m._publicar_passo_trabalho_m5(trab, [25], "lookup", drafts_propostos=7)
+    assert trab.lookup_falhas_consec == 2 and trab.lookup_cooldown == 8
+    # Sucesso forte de Lookup (>= 4 aceitos) -> reseta ambos para 0
+    m._publicar_passo_trabalho_m5(trab, [26, 27, 28, 29], "lookup", drafts_propostos=7)
+    assert trab.lookup_falhas_consec == 0 and trab.lookup_cooldown == 0
+
+    # 2) `_metricas_cache_radix()` completo
+    met = m._metricas_cache_radix()
+    assert met["pid_worker"] == os.getpid()
+    assert met["habilitado"] is True and met["ativo"] is True
+    assert met["acertos_prefixo"] == 5
+    assert met["tokens_reaproveitados_total"] == 12288
+    assert met["tokens_em_cache"] > 0
+    assert met["posicoes_por_vaga"][1] == trab.pos_cur
+
+    # 3) Probe real `{"acao": "estado"}` em `MotorMI300.start_engine()` e `state()` via Unix socket
+    sock_path = tmp_path / "worker_estado.sock"
+    pid_atual = [os.getpid()]
+    chamadas_estado = [0]
+    parar_srv = _threading.Event()
+    srv_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    srv_sock.bind(str(sock_path))
+    srv_sock.listen(8)
+    srv_sock.settimeout(0.1)
+
+    def _servir() -> None:
+        while not parar_srv.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                linha = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                if not linha:
+                    continue
+                req = json.loads(linha)
+                if req.get("acao") == "estado":
+                    chamadas_estado[0] += 1
+                    resp_obj = {
+                        "tipo": "estado",
+                        "ok": True,
+                        "cache_radix": {
+                            "pid_worker": pid_atual[0],
+                            "habilitado": True,
+                            "ativo": True,
+                            "acertos_prefixo": 7,
+                            "tokens_reaproveitados_total": 32768,
+                            "tokens_em_cache": 65536,
+                            "posicoes_por_vaga": [1024, 0, 0, 0, 0, 0, 0, 0],
+                        },
+                    }
+                    conn.sendall((json.dumps(resp_obj) + "\n").encode("utf-8"))
+
+    th = _threading.Thread(target=_servir, daemon=True)
+    th.start()
+    try:
+        relogio_val = [100.0]
+        motor_http = MotorMI300(
+            config_mi300={
+                "modelo": "Mistral5-Flash-422B",
+                "alvo": "gfx950",
+                "arquitetura": "CDNA4 MI350X",
+                "vram_gb": 288,
+                "contexto_maximo": 1048576,
+                "vagas": 8,
+                "endpoint": f"unix://{sock_path}",
+            },
+            relogio=lambda: relogio_val[0],
+        )
+        ret_start = motor_http.start_engine()
+        assert ret_start["phase"] == "deferred"
+        assert chamadas_estado[0] == 1
+
+        st_boot = motor_http.state()
+        assert st_boot["real_engine"]["resident_pid"] == os.getpid()
+        assert st_boot["real_engine"]["contaminated"] is False
+        assert st_boot["prefix_cache"]["available"] is True
+        assert st_boot["prefix_cache"]["origin"] == "MI350X HBM3E + Tier 2 RAM"
+        assert st_boot["prefix_cache"]["reuses"] == 7
+        assert st_boot["prefix_cache"]["reused_tokens"] == 32768
+        assert st_boot["prefix_cache"]["saved_position"] == 65536
+
+        # Simula worker reiniciado (PID antigo morto -> avança relógio -> state() re-sonda e recupera novo PID)
+        with motor_http._trava_estado:
+            assert motor_http._cache_radix is not None
+            motor_http._cache_radix["pid_worker"] = 99999999
+        relogio_val[0] += 5.0
+        st_rec = motor_http.state()
+        assert chamadas_estado[0] >= 2
+        assert st_rec["real_engine"]["resident_pid"] == os.getpid()
+        assert st_rec["prefix_cache"]["available"] is True
+    finally:
+        parar_srv.set()
+        srv_sock.close()
+        th.join(timeout=2.0)
+
+    # 4) A7: TCP mock server trocando `pid_worker` de 100 -> 200 na mesma porta -> `state()` apos 2.1s atualiza para 200
+    pid_tcp = [100]
+    parar_tcp = _threading.Event()
+    srv_tcp = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_tcp.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv_tcp.bind(("127.0.0.1", 0))
+    porta_tcp = srv_tcp.getsockname()[1]
+    srv_tcp.listen(8)
+    srv_tcp.settimeout(0.1)
+
+    def _servir_tcp() -> None:
+        while not parar_tcp.is_set():
+            try:
+                conn, _ = srv_tcp.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.2)
+                try:
+                    linha = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                if not linha:
+                    continue
+                req = json.loads(linha)
+                if req.get("acao") == "estado":
+                    resp_obj = {
+                        "tipo": "estado",
+                        "ok": True,
+                        "cache_radix": {
+                            "pid_worker": pid_tcp[0],
+                            "habilitado": True,
+                            "ativo": True,
+                            "acertos_prefixo": 2,
+                            "tokens_reaproveitados_total": 4096,
+                            "tokens_em_cache": 8192,
+                            "posicoes_por_vaga": [0, 0, 0, 0],
+                        },
+                    }
+                    conn.sendall((json.dumps(resp_obj) + "\n").encode("utf-8"))
+
+    th_tcp = _threading.Thread(target=_servir_tcp, daemon=True)
+    th_tcp.start()
+    try:
+        relogio_tcp = [200.0]
+        motor_tcp = MotorMI300(
+            config_mi300={
+                "modelo": "Mistral5-Flash-422B",
+                "alvo": "gfx950",
+                "arquitetura": "CDNA4 MI350X",
+                "vram_gb": 288,
+                "contexto_maximo": 1048576,
+                "vagas": 4,
+                "endpoint": f"tcp://127.0.0.1:{porta_tcp}",
+            },
+            relogio=lambda: relogio_tcp[0],
+        )
+        motor_tcp.start_engine()
+        st_tcp1 = motor_tcp.state()
+        assert st_tcp1["real_engine"]["resident_pid"] == 100
+        pid_tcp[0] = 200
+        relogio_tcp[0] += 2.1
+        st_tcp2 = motor_tcp.state()
+        assert st_tcp2["real_engine"]["resident_pid"] == 200
+        assert st_tcp2["prefix_cache"]["available"] is True
+    finally:
+        parar_tcp.set()
+        srv_tcp.close()
+        th_tcp.join(timeout=2.0)
+
+    # 5) A9: HTTP mock server retornando lixo (`NOT_HTTP\r\n` -> `http.client.BadStatusLine`) nao derruba start_engine/state
+    from redline.server.backend.mi300_worker import ErroMotorMI300, TransporteIPCWorkerMI300
+
+    parar_bad = _threading.Event()
+    srv_bad = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_bad.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv_bad.bind(("127.0.0.1", 0))
+    porta_bad = srv_bad.getsockname()[1]
+    srv_bad.listen(8)
+    srv_bad.settimeout(0.1)
+
+    def _servir_bad_http() -> None:
+        while not parar_bad.is_set():
+            try:
+                conn, _ = srv_bad.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.2)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                try:
+                    conn.sendall(b"NOT_HTTP\r\n")
+                except OSError:
+                    pass
+
+    th_bad = _threading.Thread(target=_servir_bad_http, daemon=True)
+    th_bad.start()
+    try:
+        ep_bad = f"http://127.0.0.1:{porta_bad}/ipc"
+        with pytest.raises(ErroMotorMI300):
+            list(TransporteIPCWorkerMI300(endpoint=ep_bad, prazo_s=1.0).executar({"acao": "estado"}))
+        motor_bad = MotorMI300(
+            config_mi300={
+                "modelo": "Mistral5-Flash-422B",
+                "alvo": "gfx950",
+                "arquitetura": "CDNA4 MI350X",
+                "vram_gb": 288,
+                "contexto_maximo": 262144,
+                "vagas": 4,
+                "endpoint": ep_bad,
+            },
+        )
+        assert motor_bad.start_engine()["phase"] == "deferred"
+        st_bad = motor_bad.state()
+        assert st_bad["real_engine"]["resident_pid"] is None
+    finally:
+        parar_bad.set()
+        srv_bad.close()
+        th_bad.join(timeout=2.0)
+
+    # 6) A10: incremento concorrente de `_geracao_cache_radix` durante sonda descarta snapshot obsoleto
+    sonda_em_voo = _threading.Event()
+    liberar_sonda = _threading.Event()
+    parar_a10 = _threading.Event()
+    srv_a10 = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv_a10.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv_a10.bind(("127.0.0.1", 0))
+    porta_a10 = srv_a10.getsockname()[1]
+    srv_a10.listen(4)
+    srv_a10.settimeout(0.1)
+
+    def _servir_a10() -> None:
+        while not parar_a10.is_set():
+            try:
+                conn, _ = srv_a10.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(1.0)
+                linha = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                if not linha:
+                    continue
+                sonda_em_voo.set()
+                liberar_sonda.wait(timeout=2.0)
+                resp_velho = {
+                    "tipo": "estado",
+                    "ok": True,
+                    "cache_radix": {
+                        "pid_worker": 111,
+                        "habilitado": True,
+                        "ativo": True,
+                        "acertos_prefixo": 1,
+                        "tokens_reaproveitados_total": 64,
+                    },
+                }
+                conn.sendall((json.dumps(resp_velho) + "\n").encode("utf-8"))
+
+    th_a10 = _threading.Thread(target=_servir_a10, daemon=True)
+    th_a10.start()
+    try:
+        motor_a10 = MotorMI300(
+            config_mi300={
+                "modelo": "Mistral5-Flash-422B",
+                "alvo": "gfx950",
+                "arquitetura": "CDNA4 MI350X",
+                "vram_gb": 288,
+                "contexto_maximo": 262144,
+                "vagas": 4,
+                "endpoint": f"tcp://127.0.0.1:{porta_a10}",
+            },
+        )
+        ret_sonda: list[dict[str, Any] | None] = []
+        th_call = _threading.Thread(target=lambda: ret_sonda.append(motor_a10._sondar_estado_worker(forcar=True)))
+        th_call.start()
+        assert sonda_em_voo.wait(timeout=2.0)
+        chave_live = motor_a10._registrar_inicio_requisicao("req_live", 10)
+        motor_a10._atualizar_requisicao(
+            chave_live,
+            cache_radix={
+                "pid_worker": 777,
+                "habilitado": True,
+                "ativo": True,
+                "acertos_prefixo": 99,
+                "tokens_reaproveitados_total": 99999,
+            },
+        )
+        motor_a10._finalizar_requisicao(chave_live)
+        liberar_sonda.set()
+        th_call.join(timeout=2.0)
+        assert len(ret_sonda) == 1 and ret_sonda[0] is not None
+        assert ret_sonda[0]["pid_worker"] == 777
+        assert ret_sonda[0]["acertos_prefixo"] == 99
+        with motor_a10._trava_estado:
+            assert motor_a10._cache_radix is not None
+            assert motor_a10._cache_radix["pid_worker"] == 777
+            assert motor_a10._cache_radix["acertos_prefixo"] == 99
+    finally:
+        liberar_sonda.set()
+        parar_a10.set()
+        srv_a10.close()
+        th_a10.join(timeout=2.0)
+
+    # 7) A5: `gerar_streaming_requisicao` com `stop=["</fim>"]` + cauda UTF-8 parcial + `[THINK]` drena
+    # `buf_texto` estritamente antes de `buf_bytes` e antes de `[THINK]` (e tambem no fim do stream)
+    mapa_bytes_a5 = {
+        100: b"abc",
+        101: b"\xc3",
+        102: b"pensando",
+        103: b"fim",
+        104: b"\xe2\x82",
+    }
+
+    class _TokA5:
+        eos_token_id = 2
+        _especial_por_str = {
+            "[THINK]": 34,
+            "[/THINK]": 35,
+            "[TOOL_CALLS]": 9,
+            "[CALL_ID]": 37,
+            "[ARGS]": 36,
+        }
+
+        def decodificar_bytes(self, ids: list[int], skip_special_tokens: bool = True) -> bytes:
+            return b"".join(mapa_bytes_a5.get(int(i), b"") for i in ids)
+
+    m_a5 = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m_a5._lock = _threading.RLock()
+    m_a5.vagas = 1
+    m_a5._posicoes_vagas = [0]
+    m_a5._paginas_livres = [0]
+    m_a5._metricas_radix = {
+        "paginas_totais": 1,
+        "paginas_livres": 1,
+        "acertos_radix": 0,
+        "acertos_tier2": 0,
+        "acertos_prefixo": 0,
+        "tokens_reaproveitados_total": 0,
+    }
+    m_a5._radix_prefixos = {}
+    m_a5._radix_bytes_atuais = 0
+    m_a5._radix_max_bytes = 0
+    m_a5.tam_pagina = 64
+    m_a5.contexto_maximo = 4096
+    m_a5.tokenizador = _TokA5()
+
+    def _gen_a5(_ids_in: list[int], **_kw: Any):
+        yield {"tipo": "tokens", "ids": [100, 101, 34, 102, 35, 103, 104, 2]}
+        yield {"tipo": "resumo", "tokens_entrada": 4, "tokens_reaproveitados": 0, "tokens_saida": 8}
+
+    m_a5._gerar_ids_iter = _gen_a5  # type: ignore[method-assign]
+    evs_a5 = list(
+        m_a5.gerar_streaming_requisicao({"ids_entrada": [1, 2, 3, 4], "max_tokens": 32, "stop": ["</fim>"]})
+    )
+    deltas_a5 = [(e["tipo"], e["delta"]) for e in evs_a5 if e["tipo"] in ("texto", "raciocinio")]
+    assert deltas_a5 == [
+        ("texto", "abc"),
+        ("texto", "\ufffd"),
+        ("raciocinio", "pensando"),
+        ("texto", "fim"),
+        ("texto", "\ufffd"),
+    ]
+
+
+def test_claude_wrapper_sh_e_ps1_paridade_e_seguranca(tmp_path: Path) -> None:
+    """Valida A6/A8/A11/A13 em `claude-wrapper.sh` (execucao real) e paridade estrutural em `claude-wrapper.ps1`.
+
+    @param tmp_path Diretorio temporario do pytest para o binario falso `claude`.
+    @return None
+    @llmdoc Garante auto-deteccao de `max_context` via `/api/state`, override por `--context-tokens`,
+            preservacao literal de `--`, stripping de credenciais/provedores de nuvem e repasse de stdin no PS1.
+    """
+    import http.server as _http_server
+    import subprocess as _subprocess
+    import threading as _threading
+
+    raiz_repo = Path(__file__).resolve().parents[1]
+    sh_path = raiz_repo / "claude-wrapper.sh"
+    ps1_path = raiz_repo / "claude-wrapper.ps1"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}))\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    class _Handler(_http_server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/state":
+                corpo = json.dumps({"model": "Mistral5-Flash-422B", "max_context": 524288}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(corpo)))
+                self.end_headers()
+                self.wfile.write(corpo)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    srv = _http_server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    porta = srv.server_address[1]
+    th_srv = _threading.Thread(target=srv.serve_forever, daemon=True)
+    th_srv.start()
+    try:
+        env_poluido = dict(os.environ)
+        env_poluido["PATH"] = f"{bin_dir}:{env_poluido.get('PATH', '')}"
+        credenciais_nuvem = {
+            "ANTHROPIC_API_KEY": "sk-ant-leaked",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-leaked",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "CLAUDE_CODE_USE_VERTEX": "1",
+            "CLAUDE_CODE_USE_FOUNDRY": "1",
+            "ANTHROPIC_CUSTOM_HEADERS": "X-Secret: 1",
+            "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.invalid",
+            "ANTHROPIC_VERTEX_BASE_URL": "https://vertex.invalid",
+        }
+        env_poluido.update(credenciais_nuvem)
+
+        # 1) Auto-deteccao A6 (524288), stripping de credenciais e preservacao de `--` (A11)
+        proc = _subprocess.run(
+            [str(sh_path), "--url", f"http://127.0.0.1:{porta}", "-p", "--", "--verbose teste"],
+            env=env_poluido,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        env_cap = res["env"]
+        for chave_proibida in credenciais_nuvem:
+            assert chave_proibida not in env_cap, f"{chave_proibida} vazou no ambiente filho"
+        assert env_cap["ANTHROPIC_AUTH_TOKEN"] == "redline"
+        assert env_cap["ANTHROPIC_BASE_URL"] == f"http://127.0.0.1:{porta}"
+        assert env_cap["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "524288"
+        assert env_cap["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "524288"
+        assert env_cap["MAX_THINKING_TOKENS"] == "0"
+        assert env_cap["CLAUDE_CODE_DISABLE_THINKING"] == "1"
+        assert res["argv"] == ["--model", "Mistral5-Flash-422B", "-p", "--", "--verbose teste"]
+
+        # 2) `--context-tokens 1048576` sobrepoe auto-deteccao e `--thinking` limpa flags de desabilitacao
+        proc2 = _subprocess.run(
+            [
+                str(sh_path),
+                "--url",
+                f"http://127.0.0.1:{porta}",
+                "--context-tokens",
+                "1048576",
+                "--thinking",
+            ],
+            env=env_poluido,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res2 = json.loads(proc2.stdout)
+        env_cap2 = res2["env"]
+        assert env_cap2["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1048576"
+        assert env_cap2["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1048576"
+        assert "MAX_THINKING_TOKENS" not in env_cap2
+        assert "CLAUDE_CODE_DISABLE_THINKING" not in env_cap2
+
+        # 2b) A14: `json.py` malicioso/local no diretório atual NÃO é importado (`python3 -I` isola sys.path!)
+        dir_veneno = tmp_path / "repo_com_json_py"
+        dir_veneno.mkdir()
+        (dir_veneno / "json.py").write_text(
+            "raise RuntimeError('poisoned local json.py must never be imported')\n",
+            encoding="utf-8",
+        )
+        proc_iso = _subprocess.run(
+            [str(sh_path), "--url", f"http://127.0.0.1:{porta}"],
+            cwd=str(dir_veneno),
+            env=env_poluido,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res_iso = json.loads(proc_iso.stdout)
+        assert res_iso["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "524288"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th_srv.join(timeout=2.0)
+
+    # 3) Fallback offline seguro (`262144`) quando servidor nao responde
+    proc_off = _subprocess.run(
+        [str(sh_path), "--url", f"http://127.0.0.1:{porta}"],
+        env=env_poluido,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res_off = json.loads(proc_off.stdout)
+    assert res_off["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144"
+
+    # 4) Paridade estrutural rigorosa de `claude-wrapper.ps1` (A6, A8, A11, A13: bloco exato de limpeza Remove-Item)
+    import re as _re
+
+    ps1_txt = ps1_path.read_text(encoding="utf-8")
+    for trecho in (
+        "$MyInvocation.ExpectingInput",
+        "$input | &",
+        "Restaurar-SeparadorDuploHifen",
+        "Parser]::ParseInput",
+        "Add('--')",
+        "/api/state",
+        "$contextoMaximo = 262144",
+        "ANTHROPIC_AUTH_TOKEN = 'redline'",
+    ):
+        assert trecho in ps1_txt, f"Trecho obrigatorio ausente em claude-wrapper.ps1: {trecho!r}"
+    # A13: valida especificamente o bloco `foreach ($chaveLimpar in @(...)) { Remove-Item -Path "Env:$chaveLimpar" ... }`
+    # (nao confundir com `$chavesAmbiente`, que apenas salva/restaura).
+    m_limp = _re.search(
+        r"foreach\s*\(\s*\$chaveLimpar\s+in\s+@\((.*?)\)\s*\)\s*\{[^}]*Remove-Item\s+-Path\s+\"Env:\$chaveLimpar\"",
+        ps1_txt,
+        flags=_re.DOTALL,
+    )
+    assert m_limp is not None, "Bloco foreach ($chaveLimpar in @(...)) { Remove-Item ... } ausente em claude-wrapper.ps1"
+    bloco_limpeza = m_limp.group(1)
+    for chave_proibida in credenciais_nuvem:
+        assert f"'{chave_proibida}'" in bloco_limpeza, (
+            f"Credencial {chave_proibida!r} ausente do bloco de remocao Remove-Item em claude-wrapper.ps1"
+        )
+
