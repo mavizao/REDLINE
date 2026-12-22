@@ -6,6 +6,7 @@
 # Then install these runtime dependencies:
 #   pip install -r requirements.txt
 
+llm-http-server>=1.1,<2
 numpy>=1.26
 safetensors>=0.4.5
 tokenizers>=0.20

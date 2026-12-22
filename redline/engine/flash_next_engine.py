@@ -960,7 +960,7 @@ class AlocadorPaginasQSA:
         """Quantidade atual de páginas físicas livres no pool QSA.
 
         @return Inteiro `>= 0`.
-        @llmdoc Usado na telemetria de `/api/estado` e `cache_radix`.
+        @llmdoc Usado na telemetria de `/api/state` e `cache_radix`.
         """
         return len(self._livres)
 

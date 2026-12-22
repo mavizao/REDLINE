@@ -1,7 +1,7 @@
-"""Pure-CPU unit tests for the REDLINE zero-to-serving CLI, deployment templates, and English/PT flag aliases.
+"""Pure-CPU unit tests for the REDLINE zero-to-serving CLI, deployment templates, and server options.
 
 @package tests.test_cli_zero_to_serving
-@llmdoc Valida `redline.__main__`, aliases de CLI em `redline.server.__main__` e `redline.engine.worker_daemon`,
+@llmdoc Valida `redline.__main__`, as opções de `redline.server.__main__` e o comando que um passa ao outro,
         e integridade estrutural de `pyproject.toml`, `requirements.txt` e `deploy/` sem exigir GPU ou PyTorch.
 """
 
@@ -10,10 +10,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from redline.__main__ import (
     REPO_ROOT,
     build_parser,
     build_serve_config,
+    build_server_cmd,
     build_worker_env,
     detect_model_family,
 )
@@ -94,7 +97,7 @@ def test_build_serve_config_and_worker_env(tmp_path: Path) -> None:
     assert env_auto["DFLASH2_RAZAO_MTP3"] == "1.15"
 
 
-def test_unified_cli_parser_english_and_portuguese_aliases() -> None:
+def test_unified_cli_parser_english_options(capsys) -> None:
     parser = build_parser()
     ns_en = parser.parse_args([
         "serve", "--model", "/tmp/m", "--core", "/tmp/c",
@@ -108,6 +111,15 @@ def test_unified_cli_parser_english_and_portuguese_aliases() -> None:
     assert ns_en.port == 9090
     assert ns_en.allow_external is True
     assert ns_en.allow_no_token is True
+
+    # What `redline serve` hands to the server is what the server reads.
+    ns_server = ler_argumentos(build_server_cmd(ns_en, Path("/tmp/config.json"))[3:])
+    assert (ns_server.engine, ns_server.config) == ("mi300", "/tmp/config.json")
+    assert (ns_server.host, ns_server.port, ns_server.allow_external, ns_server.allow_no_token) == ("0.0.0.0", 9090, True, True)
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["serve", "--model", "/tmp/m", "--porta", "9090"])
+    assert "--porta" in capsys.readouterr().err
 
     ns_build = parser.parse_args(["build", "--build-dir", "/tmp/b"])
     assert ns_build.command == "build"
@@ -141,25 +153,21 @@ def test_run_serve_requires_model_decode_so_before_boot(tmp_path: Path, capsys) 
     assert "qwen4_decode.so" in capsys.readouterr().err
 
 
-def test_server_cli_accepts_english_and_legacy_portuguese_flags() -> None:
+def test_server_cli_accepts_english_and_refuses_portuguese_flags(capsys) -> None:
     ns_en = ler_argumentos([
         "--engine", "mi300", "--config", "/etc/redline/config.json",
         "--host", "127.0.0.1", "--port", "8081", "--quiet",
     ])
-    assert ns_en.motor == "mi300"
-    assert ns_en.mi300_config == "/etc/redline/config.json"
-    assert ns_en.endereco == "127.0.0.1"
-    assert ns_en.porta == 8081
-    assert ns_en.silencioso is True
+    assert ns_en.engine == "mi300"
+    assert ns_en.config == "/etc/redline/config.json"
+    assert ns_en.host == "127.0.0.1"
+    assert ns_en.port == 8081
+    assert ns_en.quiet is True
 
-    ns_pt = ler_argumentos([
-        "--motor", "mi300", "--mi300-config", "/etc/megakernel/mi300-config.json",
-        "--endereco", "0.0.0.0", "--porta", "8080", "--permitir-externo", "--permitir-sem-token",
-    ])
-    assert ns_pt.motor == "mi300"
-    assert ns_pt.mi300_config == "/etc/megakernel/mi300-config.json"
-    assert ns_pt.permitir_externo is True
-    assert ns_pt.permitir_sem_token is True
+    for argumentos in (["--motor", "mi300"], ["--porta", "8080"], ["--mi300-config", "/etc/megakernel/mi300-config.json"]):
+        with pytest.raises(SystemExit):
+            ler_argumentos(argumentos)
+        assert argumentos[0] in capsys.readouterr().err
 
 
 def test_deploy_artifacts_and_templates_exist_and_valid() -> None:
@@ -195,28 +203,29 @@ def test_deploy_artifacts_and_templates_exist_and_valid() -> None:
 
 
 def test_http_server_boot_and_endpoints_smoke(tmp_path: Path) -> None:
-    """Boot a real ephemeral ServidorREDLINE (mock backend) and verify all 7 core endpoints return HTTP 200."""
+    """Boot a real ephemeral server (simulated engine, REDLINE catalogue) and verify the core endpoints return HTTP 200."""
     import threading
     import urllib.request
 
-    from redline.server.backend import criar_motor
-    from redline.server.core import routes as rotas
-    from redline.server.core.server import criar_servidor
-    from redline.server.metrics.registry import Registro
-    from redline.server.translators import anthropic, openai
+    from llm_http_server.core.security import Policy
+    from llm_http_server.core.server import create_server
+    from llm_http_server.metrics.registry import Registry
+    from llm_http_server.mock import SimulatedEngine
 
-    motor = criar_motor("simulado", None)
-    registro = Registro(str(tmp_path / "metrics.sqlite"))
-    tabela = rotas.Rotas()
-    anthropic.registrar_rotas(tabela)
-    openai.registrar_rotas(tabela)
-    servidor = criar_servidor("127.0.0.1", 0, motor, registro, tabela, silencioso=True)
+    from redline.server.__main__ import MARCA
+    from redline.server.core.model_catalog import ControladorTrocaModelo
+
+    registro = Registry(str(tmp_path / "metrics.sqlite"))
+    servidor = create_server(
+        "127.0.0.1", 0, engine=SimulatedEngine(), registry=registro, brand=MARCA, policy=Policy.create("127.0.0.1"),
+        switch=ControladorTrocaModelo(caminho_estado=tmp_path / "model-switch-state.json"), quiet=True,
+    )
     porta = servidor.server_address[1]
     t = threading.Thread(target=servidor.serve_forever, daemon=True)
     t.start()
     try:
         for ep in (
-            "/", "/chat", "/v1/models", "/api/modelos", "/api/modelo/troca", "/api/estado", "/health",
+            "/", "/chat", "/v1/models", "/api/models", "/api/model/switch", "/api/state", "/health",
             "/static/dashboard/style.css", "/static/dashboard/dashboard.js",
             "/static/common/modal.js", "/static/chat/chat.js",
         ):
@@ -224,21 +233,22 @@ def test_http_server_boot_and_endpoints_smoke(tmp_path: Path) -> None:
                 assert resp.status == 200, f"GET {ep} returned {resp.status}"
                 body = resp.read()
                 assert len(body) > 0
-        with urllib.request.urlopen(f"http://127.0.0.1:{porta}/api/estado", timeout=5) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{porta}/api/state", timeout=5) as resp:
             estado = json.loads(resp.read().decode("utf-8"))
             assert "active_profile" in estado
             assert "model_switch" in estado
     finally:
         servidor.shutdown()
         servidor.server_close()
+        registro.close()
         t.join(timeout=5)
 
 
 def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Path, monkeypatch) -> None:
     """Verify ControladorTrocaModelo builds valid model_switcher.py CLI args and never sticks in false 409."""
-    import pytest
+    from llm_http_server.contract import ModelSwitchError
 
-    from redline.server.core.model_catalog import ControladorTrocaModelo, ErroTrocaModelo
+    from redline.server.core.model_catalog import ControladorTrocaModelo
     from redline.tools import model_switcher
 
     monkeypatch.setenv("REDLINE_MODELS_DIR", "/srv/models")
@@ -292,13 +302,13 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
     monkeypatch.setattr("redline.server.core.model_catalog.subprocess.run", _fail_run)
     monkeypatch.setattr("redline.server.core.model_catalog.subprocess.Popen", _fail_popen)
 
-    with pytest.raises(ErroTrocaModelo) as exc1:
+    with pytest.raises(ModelSwitchError) as exc1:
         ctrl.iniciar_troca("Qwen4-35B-A3B", "8x262144")
     assert exc1.value.status == 500
     assert ctrl._troca_em_andamento_real() is False
 
     # Second attempt must NOT get stuck with false 409
-    with pytest.raises(ErroTrocaModelo) as exc2:
+    with pytest.raises(ModelSwitchError) as exc2:
         ctrl.iniciar_troca("Qwen4-35B-A3B", "8x262144")
     assert exc2.value.status == 500
 
@@ -309,6 +319,6 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
         "modelo": "Qwen4-35B-A3B",
         "atualizado_em": "2099-01-01T00:00:00+00:00",
     }))
-    with pytest.raises(ErroTrocaModelo) as exc3:
+    with pytest.raises(ModelSwitchError) as exc3:
         ctrl.iniciar_troca("Qwen4-35B-A3B", "8x262144")
     assert exc3.value.status == 409

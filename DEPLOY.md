@@ -80,6 +80,36 @@ By default `redline.server` binds exclusively to `127.0.0.1:8080`. To expose ext
   --token-file /etc/redline/api.token
 ```
 
+Listening outside loopback without a token is refused unless you pass `--allow-no-token`. Keep `127.0.0.1` in `--allowed-hosts`: the model switcher checks the server at that address. The dashboard and the chat ask for the token on a login page. The HTTP options (`--port`, `--host`, `--metrics-db`, `--quiet`, ...) are the ones of the `llm-http-server` package and are the same in `redline serve` and `redline.server`; run either with `--help` to see them all.
+
+---
+
+## Updating
+
+Stop REDLINE before updating: the installer rebuilds the native libraries the worker has loaded.
+
+```bash
+# Option A: stop `redline serve` with Ctrl+C first
+cd /opt/redline
+git pull
+./deploy/install.sh --models-dir /srv/redline/models
+
+# Option B: systemd (rewrites the units and keeps /etc/redline/config.json and worker.env)
+cd /opt/redline
+sudo systemctl stop redline-server.service redline-worker.service
+sudo git pull
+sudo ./deploy/install.sh --models-dir /srv/redline/models --install-systemd
+sudo systemctl start redline-worker.service redline-server.service
+```
+
+Pass the same `--venv`, `--build-dir` and `--models-dir` you used in the first installation. If the server says that the `llm-http-server` package is not installed, the dependencies were not installed after `git pull`. To install only them, without rebuilding the libraries:
+
+```bash
+/opt/redline/.venv/bin/python -m pip install -r /opt/redline/requirements.txt
+```
+
+[CHANGELOG.md](CHANGELOG.md) lists what changes in each version.
+
 ---
 
 ## Rebuilding Native Kernels & Auditing the ELF/ISA Gate

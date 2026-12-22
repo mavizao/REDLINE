@@ -11,7 +11,7 @@ Cobertura sem GPU (`CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_
     host levanta `RuntimeError`);
   * Prova estatística Leviathan `δ = 0` Monte Carlo em lote heterogêneo `B=4` (TV dentro do erro padrão).
 - Paridade exata de rollback/estado entre caminho 2-grafos vs Mega-Grafo lote `temp > 0` (em `B=3` e `B=4` misto),
-  overlap Host-GPU (`modo="lote_temp"`) com drenagem segura e telemetria `/api/estado`.
+  overlap Host-GPU (`modo="lote_temp"`) com drenagem segura e telemetria `/api/state`.
 
 @package megakernel.tests
 @llmdoc Testes determinísticos CPU puros (zero acesso à GPU local ou MI300X).
@@ -776,7 +776,7 @@ def test_prova_monte_carlo_leviathan_delta_zero_lote_heterogeneo_b4() -> None:
 
 
 # =================================================================================================
-# 4. INTEGRAÇÃO RUNTIME: BUCKETS `B=3/5/6/7`, ROLLBACK 2-GRAFOS VS MEGA-GRAFO, OVERLAP E `/api/estado`
+# 4. INTEGRAÇÃO RUNTIME: BUCKETS `B=3/5/6/7`, ROLLBACK 2-GRAFOS VS MEGA-GRAFO, OVERLAP E `/api/state`
 # =================================================================================================
 
 
@@ -1186,7 +1186,7 @@ def test_paridade_rollback_2_grafos_vs_megagrafo_lote_temp_misto_b3_e_b4(B: int)
 
 
 def test_overlap_host_gpu_megagrafo_lote_temp_e_telemetria_api_estado() -> None:
-    """Valida Overlap Host-GPU (`modo='lote_temp'`), renovação de seeds, dreno limpo e `/api/estado`."""
+    """Valida Overlap Host-GPU (`modo='lote_temp'`), renovação de seeds, dreno limpo e `/api/state`."""
     m, bufs, _ = _montar_motor_lote_temp_cpu(overlap=True)
     trabs = [
         _criar_trabalho_teste(0, 10, [11, 12, 13], temp=0.7, top_p=0.9),
@@ -1253,7 +1253,7 @@ def test_overlap_host_gpu_megagrafo_lote_temp_e_telemetria_api_estado() -> None:
     assert m._passos_megagrafo_lote_temp == 3
     assert idx_replay[0] == 3
 
-    # Telemetria `/api/estado` (`_metricas_cache_radix`)
+    # Telemetria `/api/state` (`_metricas_cache_radix`)
     snap = m._metricas_cache_radix()
     assert snap["buckets_lote"] == [1, 2, 3, 4, 5, 6, 7, 8]
     hg = snap["hipgraph_occ4"]

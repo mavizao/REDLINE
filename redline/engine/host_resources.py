@@ -21,7 +21,7 @@ Responsabilidades:
 @package megakernel.runtime
 @llmdoc Módulo 100% autocontido e dinâmico para aproveitamento de CPU e RAM do host no servidor MI300X (`gfx942`),
         sem constantes fixas de máquina, sem macros experimentais e sem SHA gate. Toda a telemetria é exportada em
-        dicionários JSON-compatíveis para `/api/estado`.
+        dicionários JSON-compatíveis para `/api/state`.
 """
 
 from __future__ import annotations
@@ -356,7 +356,7 @@ class PerfilRecursosHost:
         )
 
     def para_dict(self) -> dict[str, Any]:
-        """Serializa o perfil de recursos em dicionário JSON-compatível para `/api/estado`.
+        """Serializa o perfil de recursos em dicionário JSON-compatível para `/api/state`.
 
         @return Dicionário com métricas brutas (bytes) e derivadas (GiB) para telemetria.
         @llmdoc Contrato estável consumido pelos endpoints de observabilidade do servidor MI300X.
@@ -3277,7 +3277,7 @@ class CachePrefixoTier2RAM:
                 self._liberar_cache_host_pinned()
 
     def metricas(self) -> dict[str, Any]:
-        """Retorna telemetria completa do cache Tier 2 (incluindo deduplicação KV e slabs pré-aquecidos) para `/api/estado`.
+        """Retorna telemetria completa do cache Tier 2 (incluindo deduplicação KV e slabs pré-aquecidos) para `/api/state`.
 
         @return Dicionário com `habilitado`, `orcamento_bytes`, `bytes_usados`, `bytes_pool_pinned`,
                 `blocos_reusados_pool`, `blocos_compartilhados`, `blocos_unicos_dedup`, `dedup_hits`,
@@ -3530,7 +3530,7 @@ class CarregadorShardsParalelo:
         """Retorna métricas operacionais do carregador paralelo de shards.
 
         @return Dicionário com `max_workers`, `shards_carregados`, `falhas`, `ultimo_tempo_s` e `usar_buffer_pinned`.
-        @llmdoc Usado na telemetria de inicialização e `/api/estado`.
+        @llmdoc Usado na telemetria de inicialização e `/api/state`.
         """
         with self._trava_metricas:
             return {
@@ -3921,7 +3921,7 @@ class PoolPreprocessamentoCPU:
 
         @return Dicionário com `max_workers`, `fechado`, `tarefas_submetidas`, `tarefas_concluidas`,
                 `textos_longos_divididos` e `ultimo_tempo_ms`.
-        @llmdoc Compatível com serialização JSON em `/api/estado`.
+        @llmdoc Compatível com serialização JSON em `/api/state`.
         """
         with self._trava:
             return {
@@ -4881,7 +4881,7 @@ class IndiceLookupCompartilhadoCPU:
                 self._handle_nativo = None
 
     def metricas(self) -> dict[str, Any]:
-        """Retorna telemetria completa do índice compartilhado para `/api/estado`.
+        """Retorna telemetria completa do índice compartilhado para `/api/state`.
 
         @return Dicionário com backend ativo, ocupação do anel, trigramas indexados, ingestões, hits/misses e latência.
         @llmdoc Quando o backend nativo (`spec_arvore_mi300.so`) está ativo e exporta

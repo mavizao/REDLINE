@@ -1,10 +1,10 @@
-"""Testes CPU de `presence_penalty`, defaults por modo (Thinking vs Non-thinking) e telemetria em `/api/requisicoes`.
+"""Testes CPU de `presence_penalty`, defaults por modo (Thinking vs Non-thinking) e telemetria em `/api/requests`.
 
 Responsabilidades:
 - Validar resolução de defaults oficiais Qwen por modo (`Thinking` vs `Non-thinking`) e overrides via variáveis de
   ambiente (`REDLINE_PRESENCE_PENALTY`, `REDLINE_PRESENCE_PENALTY_THINKING`, `REDLINE_PRESENCE_PENALTY_NON_THINKING`).
-- Validar tradutores HTTP Anthropic (`/v1/messages`) e OpenAI (`/v1/chat/completions`), além de `MotorMI300` e `Fila`
-  (registro de `temperatura`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requisicoes`).
+- Validar tradutores HTTP Anthropic (`/v1/messages`) e OpenAI (`/v1/chat/completions`), além de `MotorMI300` e da fila
+  (registro de `temperature`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requests`).
 - Validar aplicação matemática exata de `presence_penalty` (1× por token único, sem dupla contagem em drafts repetidos,
   greedy e Leviathan especulativo, D-R32-1 fail-loud, e roteamento bypass de DFlash2) em `MotorQwen4MI300` e
   `MotorStandaloneMI300` (Flash-Next).
@@ -17,24 +17,19 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-import pytest
+from typing import Any
 
-from redline.server.backend.base import (
-    PRESENCE_PENALTY_PADRAO_NON_THINKING,
-    PRESENCE_PENALTY_PADRAO_THINKING,
-    TEMPERATURA_PADRAO_NON_THINKING,
-    TEMPERATURA_PADRAO_THINKING,
-    TOP_K_PADRAO_NON_THINKING,
-    TOP_K_PADRAO_THINKING,
-    TOP_P_PADRAO_NON_THINKING,
-    TOP_P_PADRAO_THINKING,
-    padroes_amostragem_modo,
-    validar_presence_penalty,
-)
-from redline.server.core.queue import FilaMultiplexada
-from redline.server.metrics.registry import Registro
-from redline.server.translators import anthropic as trad_anthropic
-from redline.server.translators import openai as trad_openai
+import pytest
+from llm_http_server.contract import InvalidRequest
+from llm_http_server.core.queue import MultiplexedQueue
+from llm_http_server.metrics.registry import Registry
+from llm_http_server.translators import anthropic as trad_anthropic
+from llm_http_server.translators import openai as trad_openai
+
+from redline.server.__main__ import MARCA
+from redline.server.backend.mi300_worker import MotorMI300
+from redline.server.backend.sampling import padroes_amostragem_modo, validar_presence_penalty
+from redline.server.core.model_catalog import ControladorTrocaModelo
 
 
 def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -47,25 +42,13 @@ def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.Mon
         monkeypatch.delenv(var, raising=False)
 
     assert padroes_amostragem_modo(True) == {
-        "temperatura": TEMPERATURA_PADRAO_THINKING,
-        "top_p": TOP_P_PADRAO_THINKING,
-        "top_k": TOP_K_PADRAO_THINKING,
-        "presence_penalty": PRESENCE_PENALTY_PADRAO_THINKING,
-    }
-    assert padroes_amostragem_modo(True) == {
-        "temperatura": 1.0,
+        "temperature": 1.0,
         "top_p": 0.95,
         "top_k": 20,
         "presence_penalty": 0.0,
     }
     assert padroes_amostragem_modo(False) == {
-        "temperatura": TEMPERATURA_PADRAO_NON_THINKING,
-        "top_p": TOP_P_PADRAO_NON_THINKING,
-        "top_k": TOP_K_PADRAO_NON_THINKING,
-        "presence_penalty": PRESENCE_PENALTY_PADRAO_NON_THINKING,
-    }
-    assert padroes_amostragem_modo(False) == {
-        "temperatura": 0.7,
+        "temperature": 0.7,
         "top_p": 0.80,
         "top_k": 20,
         "presence_penalty": 1.5,
@@ -99,7 +82,45 @@ def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.Mon
             validar_presence_penalty(invalido)
 
 
-def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
+MENSAGENS = [{"role": "user", "content": "oi"}]
+EVENTOS_OK = (
+    {"tipo": "inicio", "tokens_entrada": 10, "tokens_reaproveitados": 0},
+    {"tipo": "texto", "delta": "ok"},
+    {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 1},
+)
+
+
+def _motor_mi300(eventos=(), recebidas: list | None = None, **config):
+    """Monta um `MotorMI300` sem worker.
+
+    @param eventos Eventos que o transporte devolve em cada geração.
+    @param recebidas Lista que guarda as requisições enviadas ao worker, ou None.
+    @param config Campos a mais da configuração.
+    @return Motor pronto para os tradutores e para a fila.
+    """
+
+    def transporte(requisicao: dict):
+        if recebidas is not None:
+            recebidas.append(requisicao)
+        return iter(eventos)
+
+    return MotorMI300(config_mi300={"modelo": "Qwen4-35B-A3B", **config}, transporte=transporte)
+
+
+def _chamar(rota, corpo: dict, motor: MotorMI300, troca: ControladorTrocaModelo) -> dict:
+    """Chama uma rota do pacote com o contexto do servidor e devolve a resposta."""
+    return rota({"body": corpo, "headers": {}, "query": {}, "engine": motor, "registry": None, "switch": troca,
+                 "brand": MARCA})
+
+
+def _amostragem(requisicao: dict) -> tuple:
+    """Lê os quatro campos de amostragem da requisição enviada ao worker."""
+    return tuple(requisicao[campo] for campo in ("temperatura", "top_p", "top_k", "presence_penalty"))
+
+
+def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Valida separação Thinking vs Non-thinking e validação de `presence_penalty` nos dois tradutores HTTP."""
     for var in (
         "REDLINE_PRESENCE_PENALTY",
@@ -108,45 +129,50 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(monkeypatc
     ):
         monkeypatch.delenv(var, raising=False)
 
+    motor = _motor_mi300()
+
     # Anthropic Non-thinking (padrão quando `thinking` omitido ou `thinking.type == "disabled"`)
-    p_an_padrao = trad_anthropic.converter_corpo(
+    p_an_padrao = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
             "messages": [{"role": "user", "content": "oi"}],
-        }
+        },
+        motor,
     )
-    assert (p_an_padrao["temperatura"], p_an_padrao["top_p"], p_an_padrao["top_k"], p_an_padrao["presence_penalty"]) == (
+    assert (p_an_padrao["temperature"], p_an_padrao["top_p"], p_an_padrao["top_k"], p_an_padrao["presence_penalty"]) == (
         0.7,
         0.80,
         20,
         1.5,
     )
 
-    p_an_th = trad_anthropic.converter_corpo(
+    p_an_th = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
             "thinking": {"type": "enabled", "budget_tokens": 1024},
             "messages": [{"role": "user", "content": "oi"}],
-        }
+        },
+        motor,
     )
-    assert (p_an_th["temperatura"], p_an_th["top_p"], p_an_th["top_k"], p_an_th["presence_penalty"]) == (
+    assert (p_an_th["temperature"], p_an_th["top_p"], p_an_th["top_k"], p_an_th["presence_penalty"]) == (
         1.0,
         0.95,
         20,
         0.0,
     )
 
-    p_an_nt = trad_anthropic.converter_corpo(
+    p_an_nt = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
             "thinking": {"type": "disabled"},
             "messages": [{"role": "user", "content": "oi"}],
-        }
+        },
+        motor,
     )
-    assert (p_an_nt["temperatura"], p_an_nt["top_p"], p_an_nt["top_k"], p_an_nt["presence_penalty"]) == (
+    assert (p_an_nt["temperature"], p_an_nt["top_p"], p_an_nt["top_k"], p_an_nt["presence_penalty"]) == (
         0.7,
         0.80,
         20,
@@ -155,76 +181,72 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(monkeypatc
 
     # Anthropic override explícito de presence_penalty=0.5 em Non-thinking (default 1.5) e em Thinking (default 0.0),
     # além de recusa 400 fora de [-2, 2]
-    p_an_ov = trad_anthropic.converter_corpo(
+    p_an_ov = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
             "presence_penalty": 0.5,
             "messages": [{"role": "user", "content": "oi"}],
-        }
+        },
+        motor,
     )
     assert p_an_ov["presence_penalty"] == 0.5
 
-    p_an_ov_th = trad_anthropic.converter_corpo(
+    p_an_ov_th = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
             "thinking": {"type": "enabled", "budget_tokens": 1024},
             "presence_penalty": 0.5,
             "messages": [{"role": "user", "content": "oi"}],
-        }
+        },
+        motor,
     )
     assert (
-        p_an_ov_th["temperatura"],
+        p_an_ov_th["temperature"],
         p_an_ov_th["top_p"],
         p_an_ov_th["top_k"],
         p_an_ov_th["presence_penalty"],
     ) == (1.0, 0.95, 20, 0.5)
     for pp_bad in (True, 2.5, -2.5, float("nan"), float("inf"), 10**400):
-        with pytest.raises(trad_anthropic.ErroAnthropic):
-            trad_anthropic.converter_corpo(
+        with pytest.raises(trad_anthropic.AnthropicError):
+            trad_anthropic.convert_body(
                 {
                     "model": "Qwen4-35B-A3B",
                     "max_tokens": 64,
                     "presence_penalty": pp_bad,
                     "messages": [{"role": "user", "content": "oi"}],
-                }
+                },
+                motor,
             )
-    # Overflow em temperature / top_p também devolve 400 ErroAnthropic (A3)
-    with pytest.raises(trad_anthropic.ErroAnthropic):
-        trad_anthropic.converter_corpo(
-            {"model": "Qwen4-35B-A3B", "max_tokens": 64, "temperature": 10**400, "messages": [{"role": "user", "content": "oi"}]}
+    # Overflow em temperature / top_p também devolve 400 AnthropicError (A3)
+    with pytest.raises(trad_anthropic.AnthropicError):
+        trad_anthropic.convert_body(
+            {"model": "Qwen4-35B-A3B", "max_tokens": 64, "temperature": 10**400, "messages": [{"role": "user", "content": "oi"}]},
+            motor,
         )
 
-    # OpenAI: Thinking vs Non-thinking (`enable_thinking=False` e `reasoning_effort="none"`)
-    par_oa_th = trad_openai._parametros_comuns({"messages": [{"role": "user", "content": "oi"}]}, raciocinio_ativo=True)
-    assert (par_oa_th["temperatura"], par_oa_th["top_p"], par_oa_th["top_k"], par_oa_th["presence_penalty"]) == (
-        1.0,
-        0.95,
-        20,
-        0.0,
-    )
-    par_oa_nt = trad_openai._parametros_comuns(
-        {"messages": [{"role": "user", "content": "oi"}]}, raciocinio_ativo=False
-    )
-    assert (par_oa_nt["temperatura"], par_oa_nt["top_p"], par_oa_nt["top_k"], par_oa_nt["presence_penalty"]) == (
-        0.7,
-        0.80,
-        20,
-        1.5,
-    )
-    for pp_bad in (True, 2.1, -2.1, float("nan"), float("inf"), 10**400):
-        with pytest.raises(trad_openai.ErroOpenAI):
-            trad_openai._parametros_comuns({"presence_penalty": pp_bad})
-    with pytest.raises(trad_openai.ErroOpenAI):
-        trad_openai._parametros_comuns({"temperature": 10**400})
+    # OpenAI: Thinking vs Non-thinking (`enable_thinking` e `reasoning_effort="none"`), pelo pedido que chega ao worker
+    recebidas: list[dict] = []
+    motor = _motor_mi300(EVENTOS_OK, recebidas)
+    troca = ControladorTrocaModelo(caminho_estado=tmp_path / "troca.json")
+    for extra, esperado in (
+        ({"enable_thinking": True}, (1.0, 0.95, 20, 0.0)),
+        ({"reasoning_effort": "none"}, (0.7, 0.80, 20, 1.5)),
+    ):
+        assert _chamar(trad_openai.chat_completions, {"messages": MENSAGENS, **extra}, motor, troca)["status"] == 200
+        assert _amostragem(recebidas[-1]) == esperado
+    recebidas.clear()
+    for extra in (
+        *({"presence_penalty": pp_bad} for pp_bad in (True, 2.1, -2.1, float("nan"), float("inf"), 10**400)),
+        {"temperature": 10**400},
+    ):
+        assert _chamar(trad_openai.chat_completions, {"messages": MENSAGENS, **extra}, motor, troca)["status"] == 400
+    assert recebidas == []
 
 
-def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida A1/A2/A4: coerência entre `raciocinio_padrao=False` do motor, tradutores HTTP (`/v1/messages`, `/v1/chat/completions`, `/v1/completions`) e `MotorMI300`."""
-    from redline.server.backend.base import PedidoInvalido, motor_raciocinio_padrao
-    from redline.server.backend.mi300_worker import MotorMI300
-
+def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Valida A1/A2/A4: coerência entre `raciocinio_padrao` do motor, tradutores HTTP (`/v1/messages`, `/v1/chat/completions`, `/v1/completions`) e o pedido que chega ao worker."""
     for var in (
         "REDLINE_PRESENCE_PENALTY",
         "REDLINE_PRESENCE_PENALTY_THINKING",
@@ -232,126 +254,63 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
     ):
         monkeypatch.delenv(var, raising=False)
 
-    class _MotorComModo:
-        def __init__(self, raciocinio_padrao: bool) -> None:
-            self.raciocinio_padrao = raciocinio_padrao
-            self.suporta_multimodal = False
-            self.ultimo_pedido: dict | None = None
+    recebidas: list[dict] = []
+    m_nt = _motor_mi300(EVENTOS_OK, recebidas, raciocinio_padrao=False)
+    m_th = _motor_mi300(EVENTOS_OK, recebidas, raciocinio_padrao=True)
+    with Registry(str(tmp_path / "metricas.sqlite"), automatic_writes=False) as registro:
+        assert MultiplexedQueue(m_nt, registro).capabilities.default_thinking is False
+        assert MultiplexedQueue(m_th, registro).capabilities.default_thinking is True
 
-        def conferir_pedido(self, pedido: dict) -> None:
-            self.ultimo_pedido = pedido
-
-        def gerar(self, pedido: dict):
-            self.ultimo_pedido = pedido
-            yield {"tipo": "inicio", "id": pedido["id"], "tokens_prompt": 10, "tokens_reaproveitados": 0}
-            yield {"tipo": "texto", "delta": "ok"}
-            yield {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 1, "metricas": {}}
-
-    m_nt = _MotorComModo(raciocinio_padrao=False)
-    m_th = _MotorComModo(raciocinio_padrao=True)
-    assert motor_raciocinio_padrao(m_nt) is False
-    assert motor_raciocinio_padrao(m_th) is True
-    assert motor_raciocinio_padrao(FilaMultiplexada(m_nt, Registro())) is False
-
-    # Anthropic respeita raciocinio_padrao=False do motor quando `thinking` é omitido
-    resp_an = trad_anthropic.tratar_mensagens(
-        {
-            "corpo": {"model": "Qwen4-35B-A3B", "max_tokens": 32, "messages": [{"role": "user", "content": "oi"}]},
-            "cabecalhos": {},
-            "consulta": {},
-            "motor": m_nt,
-            "registro": Registro(),
-        }
-    )
-    assert resp_an["status"] == 200
-    assert m_nt.ultimo_pedido is not None
-    assert (
-        m_nt.ultimo_pedido["temperatura"],
-        m_nt.ultimo_pedido["top_p"],
-        m_nt.ultimo_pedido["top_k"],
-        m_nt.ultimo_pedido["presence_penalty"],
-    ) == (0.7, 0.80, 20, 1.5)
-
-    # OpenAI chat + completions legado respeitam raciocinio_padrao=False do motor
-    resp_chat = trad_openai.chat_completions(
-        {
-            "corpo": {"messages": [{"role": "user", "content": "oi"}]},
-            "cabecalhos": {},
-            "consulta": {},
-            "motor": m_nt,
-            "registro": Registro(),
-        }
-    )
-    assert resp_chat["status"] == 200
-    assert (
-        m_nt.ultimo_pedido["temperatura"],
-        m_nt.ultimo_pedido["top_p"],
-        m_nt.ultimo_pedido["top_k"],
-        m_nt.ultimo_pedido["presence_penalty"],
-    ) == (0.7, 0.80, 20, 1.5)
-
-    resp_cmpl = trad_openai.completions(
-        {
-            "corpo": {"prompt": "oi"},
-            "cabecalhos": {},
-            "consulta": {},
-            "motor": m_nt,
-            "registro": Registro(),
-        }
-    )
-    assert resp_cmpl["status"] == 200
-    assert (
-        m_nt.ultimo_pedido["temperatura"],
-        m_nt.ultimo_pedido["top_p"],
-        m_nt.ultimo_pedido["top_k"],
-        m_nt.ultimo_pedido["presence_penalty"],
-    ) == (0.7, 0.80, 20, 1.5)
+    # As três rotas respeitam o `raciocinio_padrao` do motor quando o pedido não fala de raciocínio.
+    troca = ControladorTrocaModelo(caminho_estado=tmp_path / "troca.json")
+    for motor, esperado in ((m_nt, (0.7, 0.80, 20, 1.5)), (m_th, (1.0, 0.95, 20, 0.0))):
+        for rota, corpo in (
+            (trad_anthropic.handle_messages, {"model": "Qwen4-35B-A3B", "max_tokens": 32, "messages": MENSAGENS}),
+            (trad_openai.chat_completions, {"messages": MENSAGENS}),
+            (trad_openai.completions, {"prompt": "oi"}),
+        ):
+            recebidas.clear()
+            resposta = _chamar(rota, corpo, motor, troca)
+            assert resposta["status"] == 200, resposta
+            assert [_amostragem(enviada) for enviada in recebidas] == [esperado]
 
     # A2: MotorMI300._resolver_amostragem_pedido não lê env inválida se o pedido já trouxe os 4 campos,
-    #     e converte presence_penalty inválido em PedidoInvalido (HTTP 400).
+    #     e converte presence_penalty inválido em InvalidRequest (HTTP 400).
     worker = object.__new__(MotorMI300)
+    worker.modelo = "Qwen4-35B-A3B"
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_THINKING", "invalido")
     assert worker._resolver_amostragem_pedido(
-        {"temperatura": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}, True
+        {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}, True
     ) == (1.0, 0.95, 20, 0.0)
-    with pytest.raises(PedidoInvalido):
+    with pytest.raises(InvalidRequest):
         worker._resolver_amostragem_pedido(
-            {"temperatura": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": "1"}, True
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": "1"}, True
         )
-    with pytest.raises(PedidoInvalido):
-        worker._resolver_amostragem_pedido({"temperatura": 1.0, "top_p": 0.95, "top_k": 20}, True)
+    with pytest.raises(InvalidRequest):
+        worker._resolver_amostragem_pedido({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, True)
 
 
 def test_fila_registra_parametros_amostragem_em_api_requisicoes(tmp_path: Path) -> None:
-    """Confirma que `Fila` grava `temperatura`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requisicoes`
-    (que sai com as chaves em inglês: `temperature`, `top_p`, `top_k`, `presence_penalty`)."""
-
-    class _MotorFake:
-        capacidade = 1
-
-        def gerar(self, pedido: dict):
-            yield {"tipo": "inicio", "id": pedido["id"], "tokens_prompt": 120, "tokens_reaproveitados": 64}
-            yield {"tipo": "texto", "delta": "ok"}
-            yield {
-                "tipo": "fim",
-                "motivo": "fim_turno",
-                "tokens_saida": 5,
-                "metricas": {"decode_tok_s": 500.0, "ttft_ms": 20.0, "duracao_ms": 30.0},
-            }
-
-    reg = Registro(caminho=str(tmp_path / "metricas_teste.sqlite"), gravacao_automatica=False)
+    """Confirma que a fila grava `temperature`, `top_p`, `top_k` e `presence_penalty` do pedido na tabela de requisições."""
+    motor = _motor_mi300((
+        {"tipo": "inicio", "tokens_entrada": 120, "tokens_reaproveitados": 64},
+        {"tipo": "texto", "delta": "ok"},
+        {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 5,
+         "metricas": {"decode_tok_s": 500.0, "ttft_ms": 20.0, "duracao_ms": 30.0}},
+    ))
+    reg = Registry(path=str(tmp_path / "metricas_teste.sqlite"), automatic_writes=False)
     try:
-        fila = FilaMultiplexada(_MotorFake(), reg)
+        fila = MultiplexedQueue(motor, reg)
         pedido = {
             "id": "msg_teste_amostragem",
-            "mensagens": [{"papel": "user", "conteudo": "oi"}],
-            "temperatura": 0.7,
+            "messages": [{"role": "user", "content": "oi"}],
+            "temperature": 0.7,
             "top_p": 0.80,
             "top_k": 20,
             "presence_penalty": 1.5,
         }
-        list(fila.gerar(pedido))
-        linhas = reg.requisicoes()
+        list(fila.generate(pedido))
+        linhas = reg.requests()
         assert len(linhas) == 1
         assert linhas[0]["id"] == "msg_teste_amostragem"
         assert linhas[0]["temperature"] == 0.7
@@ -359,7 +318,7 @@ def test_fila_registra_parametros_amostragem_em_api_requisicoes(tmp_path: Path) 
         assert linhas[0]["top_k"] == 20
         assert linhas[0]["presence_penalty"] == 1.5
     finally:
-        reg.fechar()
+        reg.close()
 
 
 def test_presence_penalty_matematica_exata_qwen4_e_flash_next() -> None:
@@ -1306,14 +1265,11 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
     @return None
     @llmdoc Verifica sem GPU que `_formatar_prompt_ids_sanitizado` propaga `reasoning_effort` somente com raciocínio
             ativo e não engole `TypeError` descartando `enable_thinking`/`tools`, que `gerar_streaming_requisicao`
-            aplica `top_k=20` quando omitido nos dois motores e que `MotorMI300.contar_tokens` normaliza
-            `variaveis_template` pelo `raciocinio_padrao` efetivo do motor.
+            aplica `top_k=20` quando omitido nos dois motores e que `MotorMI300.count_tokens` normaliza
+            `template_variables` pelo `raciocinio_padrao` efetivo do motor.
     """
-    from typing import Any
-
     from redline.engine.flash_next_engine import MotorStandaloneMI300, _formatar_prompt_ids_sanitizado
     from redline.engine.qwen4_engine import MotorQwen4MI300
-    from redline.server.backend.mi300_worker import MotorMI300
 
     class _TokenizadorEspiao:
         def __init__(self, falhar_type_error: bool = False) -> None:
@@ -1401,6 +1357,6 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
         transporte=lambda _req: [{"tipo": "fim", "motivo": "fim_turno", "tokens_entrada": 10, "tokens_saida": 1}],
         tokenizador=espiao_cnt,
     )
-    assert motor_th.estado()["default_reasoning"] is True
-    assert motor_th.contar_tokens([{"papel": "user", "conteudo": "oi"}]) == 10
+    assert motor_th.state()["default_reasoning"] is True
+    assert motor_th.count_tokens({"messages": [{"role": "user", "content": "oi"}]}) == 10
     assert espiao_cnt.ultimas_variaveis == {"enable_thinking": True}
