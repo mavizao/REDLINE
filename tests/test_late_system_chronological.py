@@ -347,7 +347,7 @@ def test_templates_jinja_reais_qwen4_e_flash_next_se_disponiveis() -> None:
     pasta_q4 = raiz_modelos / "qwen4-35b-a3b-fp8" / "tokenizer-compat"
     pasta_fn = raiz_modelos / "qwen3.8-flash-next-fp8"
     if not ((pasta_q4 / "chat_template.jinja").is_file() and (pasta_fn / "chat_template.jinja").is_file()):
-        pytest.skip("Checkpoints Qwen4/Flash-Next ausentes neste host (validado na MI300X).")
+        pytest.skip("Qwen4/Flash-Next checkpoints missing on this host (validated on the MI300X).")
 
     tok_q4 = transformers.AutoTokenizer.from_pretrained(str(pasta_q4), local_files_only=True)
     tok_fn = transformers.AutoTokenizer.from_pretrained(str(pasta_fn), local_files_only=True)

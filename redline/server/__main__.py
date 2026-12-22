@@ -56,7 +56,7 @@ def carregar_token_api(token_arquivo: str | None = None) -> str | None:
         caminho = Path(token_arquivo)
         conteudo = caminho.read_text(encoding="utf-8").strip()
         if not conteudo:
-            raise ValueError(f"arquivo de token vazio: {caminho}")
+            raise ValueError(f"empty token file: {caminho}")
         return conteudo
     for nome_env in ENVS_TOKEN_API:
         valor = os.environ.get(nome_env, "").strip()
@@ -104,11 +104,11 @@ def ler_argumentos(argumentos: list[str] | None = None) -> argparse.Namespace:
                             help="Allow external bind without API token on firewall-isolated hosts")
     opcoes = analisador.parse_args(argumentos)
     if opcoes.motor == "real" and not opcoes.motor_configuracao:
-        analisador.error("--motor real exige --motor-configuracao")
+        analisador.error("--motor real requires --motor-configuracao")
     if opcoes.motor != "real" and opcoes.motor_configuracao is not None:
-        analisador.error("--motor-configuracao só pode ser usado com --motor real")
+        analisador.error("--motor-configuracao can only be used with --motor real")
     if opcoes.motor != "mi300" and opcoes.mi300_config is not None:
-        analisador.error("--mi300-config só pode ser usado com --motor mi300")
+        analisador.error("--mi300-config can only be used with --motor mi300")
     return opcoes
 
 
@@ -150,7 +150,7 @@ def principal(argumentos: list[str] | None = None) -> int:
         permitir_sem_token=opcoes.permitir_sem_token,
     )
     coletor.iniciar()
-    print(f"redline.server em http://{opcoes.endereco}:{servidor.server_address[1]}/ (motor {opcoes.motor})",
+    print(f"redline.server at http://{opcoes.endereco}:{servidor.server_address[1]}/ (engine {opcoes.motor})",
           flush=True)
     try:
         servidor.serve_forever()

@@ -962,7 +962,7 @@ def test_histerese_adaptativa_revisao_a1_a2_a4_a5() -> None:
         if passo_s >= 8:
             assert st_long.draft_pendente_h == []
             assert st_long.draft_pendente_pos is None
-    assert flushes == [], "Regime estacionário saudável não pode disparar flushes nem quebrar overlap (A9)"
+    assert flushes == [], "Healthy steady state must not trigger flushes or break overlap (A9)"
 
 
 

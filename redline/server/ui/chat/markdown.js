@@ -40,24 +40,30 @@
    *
    * @param {string} texto Trecho cru de uma linha ou parágrafo.
    * @return {string} HTML seguro do trecho.
-   * @llmdoc O código em linha e os links são trocados antes por marcadores para que a ênfase não atue dentro deles.
+   * @llmdoc O código em linha e os links são trocados antes por marcadores separados (`\u0000C…\u0000` e
+   *         `\u0000L…\u0000`) para que a ênfase não atue dentro deles; na restauração, links voltam primeiro
+   *         e o código em linha depois, permitindo código no rótulo de links sem risco de XSS.
    */
   function renderizarEmLinha(texto) {
     const trechosCodigo = [];
-    let html = escaparHTML(texto).replace(/`([^`]+)`/g, function (_, conteudo) {
+    const trechosLinks = [];
+    let html = escaparHTML(texto).replace(/\u0000/g, '').replace(/`([^`]+)`/g, function (_, conteudo) {
       trechosCodigo.push('<code>' + conteudo + '</code>');
-      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+      return '\u0000C' + (trechosCodigo.length - 1) + '\u0000';
     });
-    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, rotulo, endereco) {
-      trechosCodigo.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
-      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, function (_, rotulo, endereco) {
+      trechosLinks.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
+      return '\u0000L' + (trechosLinks.length - 1) + '\u0000';
     });
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>');
     html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
     html = html.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
     html = html.replace(/(^|[^\w_])_([^_\s][^_]*)_(?!\w)/g, '$1<em>$2</em>');
-    return html.replace(/\u0000(\d+)\u0000/g, function (_, indice) {
+    html = html.replace(/\u0000L(\d+)\u0000/g, function (_, indice) {
+      return trechosLinks[Number(indice)];
+    });
+    return html.replace(/\u0000C(\d+)\u0000/g, function (_, indice) {
       return trechosCodigo[Number(indice)];
     });
   }
@@ -152,11 +158,14 @@
      * Emite a lista acumulada, se houver.
      *
      * @return {void}
-     * @llmdoc Gera `<ul>` ou `<ol>` conforme o tipo do primeiro item da sequência.
+     * @llmdoc Gera `<ul>` ou `<ol>` (preservando `start="N"` quando o primeiro item não começa em 1).
      */
     function fecharLista() {
       if (lista) {
-        saida.push('<' + lista.tipo + '>' + lista.itens.map(function (item) {
+        const abertura = lista.tipo === 'ol' && lista.inicio !== 1
+          ? '<ol start="' + lista.inicio + '">'
+          : '<' + lista.tipo + '>';
+        saida.push(abertura + lista.itens.map(function (item) {
           return '<li>' + renderizarEmLinha(item) + '</li>';
         }).join('') + '</' + lista.tipo + '>');
         lista = null;
@@ -220,7 +229,7 @@
         continue;
       }
       const itemNaoOrdenado = linha.match(/^\s*[-*+]\s+(.*)$/);
-      const itemOrdenado = linha.match(/^\s*\d+[.)]\s+(.*)$/);
+      const itemOrdenado = linha.match(/^\s*(\d+)[.)]\s+(.*)$/);
       if (itemNaoOrdenado || itemOrdenado) {
         fecharParagrafo();
         const tipo = itemOrdenado ? 'ol' : 'ul';
@@ -228,9 +237,10 @@
           fecharLista();
         }
         if (!lista) {
-          lista = { tipo: tipo, itens: [] };
+          const inicio = itemOrdenado ? parseInt(itemOrdenado[1], 10) : 1;
+          lista = { tipo: tipo, inicio: Number.isFinite(inicio) ? inicio : 1, itens: [] };
         }
-        lista.itens.push((itemOrdenado || itemNaoOrdenado)[1]);
+        lista.itens.push(itemOrdenado ? itemOrdenado[2] : itemNaoOrdenado[1]);
         continue;
       }
       if (lista && /^\s{2,}\S/.test(linha)) {
@@ -245,5 +255,69 @@
     return saida.join('');
   }
 
-  window.RenderizadorMarkdown = { renderizar: renderizar, escaparHTML: escaparHTML };
+  /**
+   * Divide um texto Markdown em blocos completos fechados (prefixo imutável) e uma cauda ativa em crescimento.
+   *
+   * @param {string} texto Texto Markdown acumulado durante o streaming.
+   * @return {{blocos: Array<string>, cauda: string}} Lista de trechos de blocos completos já fechados e o bloco
+   *         final ainda aberto (que muda a cada quadro).
+   * @llmdoc Permite renderização incremental `O(1)` amortizada durante o streaming em `chat.js`: blocos já fechados
+   *         (fora de cercas ` ``` `/`~~~` e fora de tabelas) não são reparseados nem removidos do DOM.
+   */
+  function dividirBlocos(texto) {
+    const linhas = String(texto || '').replace(/\r\n?/g, '\n').split('\n');
+    const blocos = [];
+    let inicioBloco = 0;
+    let cercaAberta = null;
+
+    for (let i = 0; i < linhas.length; i++) {
+      const linha = linhas[i];
+      if (cercaAberta !== null) {
+        if (new RegExp('^\\s*' + cercaAberta + '\\s*$').test(linha)) {
+          cercaAberta = null;
+          // Se há pelo menos uma linha depois da cerca fechada, este bloco já é imutável.
+          if (i + 1 < linhas.length) {
+            const trecho = linhas.slice(inicioBloco, i + 1).join('\n');
+            if (trecho.trim()) blocos.push(trecho);
+            inicioBloco = i + 1;
+          }
+        }
+        continue;
+      }
+      const mCerca = linha.match(/^\s*(```|~~~)\s*([\w+#.-]*)\s*$/);
+      if (mCerca) {
+        // Só fecha o bloco anterior e abre a cerca quando a linha da cerca já terminou com '\n',
+        // evitando fechamento prematuro caso cheguem tokens na mesma linha parcial.
+        if (i + 1 < linhas.length) {
+          if (i > inicioBloco) {
+            const antes = linhas.slice(inicioBloco, i).join('\n');
+            if (antes.trim()) blocos.push(antes);
+            inicioBloco = i;
+          }
+          cercaAberta = mCerca[1];
+        }
+        continue;
+      }
+      if (/^\s*$/.test(linha)) {
+        // Linha em branco só fecha o bloco quando há pelo menos uma linha seguinte (`i + 1 < linhas.length`):
+        // um texto parcial terminado em '\n' gera uma última linha vazia ainda em formação no streaming.
+        if (i + 1 < linhas.length) {
+          if (i > inicioBloco) {
+            const trecho = linhas.slice(inicioBloco, i).join('\n');
+            if (trecho.trim()) blocos.push(trecho);
+          }
+          inicioBloco = i + 1;
+        }
+      }
+    }
+
+    const cauda = inicioBloco < linhas.length ? linhas.slice(inicioBloco).join('\n') : '';
+    return { blocos: blocos, cauda: cauda };
+  }
+
+  window.RenderizadorMarkdown = {
+    renderizar: renderizar,
+    dividirBlocos: dividirBlocos,
+    escaparHTML: escaparHTML
+  };
 })();

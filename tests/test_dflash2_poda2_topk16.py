@@ -86,9 +86,9 @@ def _remover_comentarios_cpp(texto: str) -> str:
 
 def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     pos = fonte.find(assinatura_inicio)
-    assert pos >= 0, f"Assinatura ausente em dflash2_mi300.hip: {assinatura_inicio}"
+    assert pos >= 0, f"Signature missing in dflash2_mi300.hip: {assinatura_inicio}"
     abre = fonte.find("{", pos)
-    assert abre >= 0, f"Chave de abertura ausente para: {assinatura_inicio}"
+    assert abre >= 0, f"Opening brace missing for: {assinatura_inicio}"
     nivel = 0
     for idx in range(abre, len(fonte)):
         ch = fonte[idx]
@@ -98,7 +98,7 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
             nivel -= 1
             if nivel == 0:
                 return fonte[pos : idx + 1]
-    raise AssertionError(f"Chaves desbalanceadas para: {assinatura_inicio}")
+    raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
 def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
@@ -139,13 +139,13 @@ def _carregar_lib_poda2() -> tuple[ctypes.CDLL, Path]:
     if caminho_env:
         caminho = Path(caminho_env)
         if not caminho.is_file():
-            raise FileNotFoundError(f"Biblioteca DFlash2 não encontrada em MK_DFLASH2_SO={caminho}")
+            raise FileNotFoundError(f"DFlash2 library not found at MK_DFLASH2_SO={caminho}")
     else:
         caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
         if not caminho.is_file():
             pytest.skip(
-                "MK_DFLASH2_SO não definido e native/gfx942/dflash2_mi300.so ausente; "
-                "pulando testes de biblioteca compilada."
+                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
+                "skipping compiled-library tests."
             )
     lib = ctypes.CDLL(str(caminho))
     vp = ctypes.c_void_p
@@ -445,10 +445,10 @@ def test_ancoragem_estatica_poda2_topk16_abi_v6() -> None:
         "void kernel_dflash2_lm_head_poda2_q4_l16_fase1_i8(",
     ):
         corpo = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_f1))
-        assert "carregar_u4_nt" in corpo, f"NT ausente em {ass_f1}"
-        assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in corpo, f"MFMA ausente em {ass_f1}"
-        assert "kPoda2MaxFinitoBf16" in corpo, f"Guarda anti-overflow BF16 ausente em {ass_f1}"
-        assert "extrair_top16_lds_wave64" in corpo, f"Epílogo Top-16 ausente em {ass_f1}"
+        assert "carregar_u4_nt" in corpo, f"NT missing in {ass_f1}"
+        assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in corpo, f"MFMA missing in {ass_f1}"
+        assert "kPoda2MaxFinitoBf16" in corpo, f"BF16 anti-overflow guard missing in {ass_f1}"
+        assert "extrair_top16_lds_wave64" in corpo, f"Top-16 epilogue missing in {ass_f1}"
 
     # Fase 2 usa varredura DPP (zero atomicAdd) e aplica pós-transformação monotônica em tau_16 e sup
     f2 = _remover_comentarios_cpp(
@@ -485,7 +485,7 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
     _, caminho_so = _carregar_lib_poda2()
     ferr = _localizar_ferramentas_llvm()
     if ferr is None:
-        pytest.skip("Ferramentas LLVM ROCm não disponíveis neste host.")
+        pytest.skip("ROCm LLVM tools not available on this host.")
     objcopy, bundler, readelf, objdump = ferr
 
     with tempfile.TemporaryDirectory() as td:
@@ -494,7 +494,7 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
         subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
         lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
         alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"Alvo gfx942 ausente no fatbin de {caminho_so}"
+        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
         subprocess.run(
             [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
             check=True,
@@ -517,7 +517,7 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
     if cur:
         kernels.append(cur)
 
-    assert len(kernels) == 45, f"Esperados 45 kernels no ELF gfx942 (ABI v6), encontrados {len(kernels)}"
+    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF (ABI v6), found {len(kernels)}"
     campos_obrigatorios = (
         ".name",
         ".vgpr_count",
@@ -527,7 +527,7 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
     )
     for k in kernels:
         for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Metadado ELF obrigatório ausente ({campo}) em {k}"
+            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
 
     esperados_poda2 = (
         "kernel_dflash2_lm_head_poda2_fn_l8_fase1_i8",
@@ -541,21 +541,21 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
     mapa = {k[".name"]: k for k in kernels}
     for alvo in esperados_poda2:
         achados = [n for n in mapa if alvo in n]
-        assert len(achados) == 1, f"Kernel poda2 esperado ausente/duplicado no ELF: {alvo}"
+        assert len(achados) == 1, f"Expected poda2 kernel missing/duplicated in the ELF: {alvo}"
         k = mapa[achados[0]]
-        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 em {alvo}: {k['.vgpr_count']}"
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 em {alvo}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 em {alvo}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 em {alvo}"
+        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 in {alvo}: {k['.vgpr_count']}"
+        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {alvo}"
+        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {alvo}"
+        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {alvo}"
 
     # Zero spill/private_seg/ds_bpermute/scratch global
     for k in kernels:
         nome = k[".name"]
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 em {nome}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 em {nome}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 em {nome}"
-    assert re.findall(r"ds_bpermute\S*", dis) == [], "ds_bpermute encontrado no ELF!"
-    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "scratch_load/store encontrado no ELF!"
+        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {nome}"
+        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {nome}"
+        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {nome}"
+    assert re.findall(r"ds_bpermute\S*", dis) == [], "ds_bpermute found in the ELF!"
+    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "scratch_load/store found in the ELF!"
 
 
 # ---------------------------------------------------------------------------
@@ -577,13 +577,13 @@ def test_negativos_poda2_topk16_ctypes_cpu() -> None:
     for idx in (0, 1, 9, 10, 11, 12):
         a = _args_base()
         a[idx] = PTR_NULO
-        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Esperado -1 para ptr idx={idx}"
+        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Expected -1 for ptr idx={idx}"
 
     # 2) Scratch poda2 nulo quando poda2 está ativo -> -1
     for idx in (5, 6, 7, 8):
         a = _args_base()
         a[idx] = PTR_NULO
-        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Esperado -1 para scratch idx={idx}"
+        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Expected -1 for scratch idx={idx}"
 
     # 3) Dimensões e hiperparâmetros inválidos -> -1
     casos_invalidos = [
@@ -604,7 +604,7 @@ def test_negativos_poda2_topk16_ctypes_cpu() -> None:
     for pos, val in casos_invalidos:
         a = _args_base()
         a[pos] = val
-        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Esperado -1 para arg[{pos}]={val}"
+        assert lib.mk_dflash2_lm_head_poda2_topk16_bf16(*a) == -1, f"Expected -1 for arg[{pos}]={val}"
 
 
 # ---------------------------------------------------------------------------
@@ -650,7 +650,7 @@ def test_prova_matematica_paridade_bit_a_bit_pontuda_e_plana(
     assert ids_p == ids_ref
     assert vals_p == vals_ref
     n_tiles = (v_size + 15) // 16
-    assert n_cands[0] < n_tiles, f"Esperava poda efetiva na distribuição pontuda: {n_cands[0]}/{n_tiles}"
+    assert n_cands[0] < n_tiles, f"Expected effective pruning on the peaked distribution: {n_cands[0]}/{n_tiles}"
 
     # 2) Distribuição quase plana (todos os pesos próximos -> muitos tiles sobrevivem): contrato Fase 1-3 exato em CPU!
     w_plano = (torch.randn((v_size, k_dim), generator=gen, dtype=torch.float32) * 1e-4 + 0.01).to(torch.bfloat16).contiguous()
@@ -690,8 +690,8 @@ def test_prova_matematica_empates_softcap_output_multiplier_e_adversariais() -> 
             oculto, w_lm, poda2, output_multiplier=out_mult, softcap=softcap
         )
         assert err_p == err_ref == 0
-        assert ids_p == ids_ref, f"Divergência de IDs para out_mult={out_mult}, softcap={softcap}"
-        assert vals_p == vals_ref, f"Divergência de valores para out_mult={out_mult}, softcap={softcap}"
+        assert ids_p == ids_ref, f"ID mismatch for out_mult={out_mult}, softcap={softcap}"
+        assert vals_p == vals_ref, f"Value mismatch for out_mult={out_mult}, softcap={softcap}"
 
 
 def test_prova_matematica_fail_loud_nan_inf_e_overflow_bf16() -> None:
@@ -836,11 +836,11 @@ def test_runtime_dflash2_despacho_poda2_e_fallbacks(h_dim: int, layout_q8: int) 
     # E) Rebind de `peso_lm_head` diferente invalida `poda2` até nova chamada de `vincular_poda2_lm_head` (A1).
     lib_com.chamadas.clear()
     mot_com.vincular_tabelas_alvo(emb, lm)
-    assert mot_com.poda2_vinculado is not None, "Rebind com o mesmo peso_lm_head deve preservar poda2."
+    assert mot_com.poda2_vinculado is not None, "Rebind with the same peso_lm_head must preserve poda2."
 
     lm_novo = lm.clone().contiguous()
     mot_com.vincular_tabelas_alvo(emb, lm_novo)
-    assert mot_com.poda2_vinculado is None, "Rebind com novo peso_lm_head deve invalidar poda2."
+    assert mot_com.poda2_vinculado is None, "Rebind with a new peso_lm_head must invalidate poda2."
     mot_com.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
     assert "mk_dflash2_lm_head_topk16_bf16" in lib_com.chamadas
     assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_com.chamadas
@@ -891,7 +891,7 @@ def test_orcamento_vram_scratch_poda2_vocab_producao() -> None:
             t.numel() * t.element_size()
             for t in (buf.lm_poda_tile_sup, buf.lm_poda_blk_ltop16, buf.lm_poda_cand_tiles, buf.lm_poda_cand_cnt)
         )
-        assert nbytes <= int(limite_mib * 1024 * 1024), f"Scratch poda2 acima de {limite_mib} MiB: {nbytes}"
+        assert nbytes <= int(limite_mib * 1024 * 1024), f"poda2 scratch above {limite_mib} MiB: {nbytes}"
     buf_b3 = mot.obter_buffers_grafo(3, 8)
     assert buf_b3.lm_poda_tile_sup is None
 
@@ -1084,7 +1084,7 @@ def test_a3_copiar_entradas_valida_pos_ctx_antes_de_mutar_buffers() -> None:
     snap_greedy = buf.greedy_mask_dev.clone()
     snap_unif = buf.uniforms_dev.clone()
 
-    with pytest.raises(ValueError, match="pos_ctx_dev é obrigatório"):
+    with pytest.raises(ValueError, match="pos_ctx_dev is required"):
         mot._copiar_entradas_para_buffer(
             buf,
             ids_ancora_dev=torch.tensor([1, 2], dtype=torch.int32),
@@ -1133,7 +1133,7 @@ def test_a6_mutacao_inplace_version_e_rebind_invalidam_poda2_e_grafos() -> None:
     lm.copy_((lm.float() + 0.01).to(torch.bfloat16))
 
     # 1) Replay de grafo capturado falha alto por divergência de versão/identidade!
-    with pytest.raises(RuntimeError, match="Tabelas alvo divergentes"):
+    with pytest.raises(RuntimeError, match="Target tables diverge"):
         mot.executar_passo_rascunho_hip(1, 8, usar_grafo=True, copiar_entradas=False, atualizar_ctx=True)
 
     # 2) Execução eager sem chamar `vincular_tabelas_alvo` já desliga `poda2` automaticamente (fallback BF16)!
@@ -1155,7 +1155,7 @@ def test_a6_mutacao_inplace_version_e_rebind_invalidam_poda2_e_grafos() -> None:
     emb.copy_((emb.float() + 0.01).to(torch.bfloat16))
     mot.vincular_tabelas_alvo(emb, lm)
     assert not mot.tem_grafo_capturado(1, 8)
-    assert mot.poda2_vinculado is not None, "Mutação apenas em embed_tokens não deve invalidar poda2 de lm_head."
+    assert mot.poda2_vinculado is not None, "Mutation only in embed_tokens must not invalidate the lm_head poda2."
 
 
 def test_r3_qwen4_inicializar_dflash2_revincula_tabelas_e_poda2_motor_injetado() -> None:

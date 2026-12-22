@@ -532,7 +532,7 @@ def test_equivalencia_fluxo_moe_4em1_e_hc_mfma_cpu(L: int) -> None:
 
     assert torch.isfinite(x_fus_out).all()
     max_diff_moe = (x_fus_out.float() - x_ref_out.float()).abs().max().item()
-    assert max_diff_moe <= 2e-2, f"Divergência inesperada no epílogo MoE 4-em-1 (L={L}): {max_diff_moe}"
+    assert max_diff_moe <= 2e-2, f"Unexpected mismatch in the 4-in-1 MoE epilogue (L={L}): {max_diff_moe}"
 
     # --- B. Fluxo HC K1/K2 MFMA Split-K=4 com `parcial_down [16, L, 256]` (4 ramos × 4 fatias K=512) + `raw_inject` paralelo ---
     w_norm = (torch.randn((HC_LARGURA_QWEN4,), generator=gen) * 0.05).to(torch.bfloat16)
@@ -579,9 +579,9 @@ def test_equivalencia_fluxo_moe_4em1_e_hc_mfma_cpu(L: int) -> None:
             raw_inj_par[l_idx, b_idx] = tot_ib.to(torch.bfloat16)
 
     max_diff_hc = (mixed_mfma.float() - mixed_ref.float()).abs().max().item()
-    assert max_diff_hc <= 2e-2, f"Divergência inesperada em HC K1/K2 MFMA Split-K=4 (L={L}): {max_diff_hc}"
+    assert max_diff_hc <= 2e-2, f"Unexpected mismatch in HC K1/K2 MFMA Split-K=4 (L={L}): {max_diff_hc}"
     max_diff_inj = (raw_inj_par.float() - raw_inj_ref.float()).abs().max().item()
-    assert max_diff_inj <= 2e-2, f"Divergência inesperada em HC K2 raw_inject paralelo (L={L}): {max_diff_inj}"
+    assert max_diff_inj <= 2e-2, f"Unexpected mismatch in parallel HC K2 raw_inject (L={L}): {max_diff_inj}"
 
 
 def test_despacho_moe_fusao_shared_silu_e_quant_a_cpu() -> None:
@@ -1407,7 +1407,7 @@ def test_gemm_skinny_bf16_equivalencia_splitk4_cpu(L: int, N: int, K: int) -> No
     assert hip.shape == (L, N)
     assert torch.isfinite(hip).all()
     max_diff = (hip.float() - ref.float()).abs().max().item()
-    assert max_diff <= 2e-2, f"Divergência inesperada em gemm_skinny (L={L}, N={N}, K={K}): {max_diff}"
+    assert max_diff <= 2e-2, f"Unexpected mismatch in gemm_skinny (L={L}, N={N}, K={K}): {max_diff}"
 
 
 def test_despacho_gemm_skinny_bf16_nos_4_pontos_quentes_e_ab() -> None:
@@ -1914,7 +1914,7 @@ def test_leviathan_t4_paridade_distribuicao_exata_delta_zero(top_p: float) -> No
             p_emp = contagens[k][tok_i] / totais[k]
             p_teo = float(p_refs[k][tok_i].item())
             assert abs(p_emp - p_teo) < tol, (
-                f"Desvio na posição k={k}, tok={tok_i} (top_p={top_p}, n={totais[k]}): emp={p_emp:.4f} vs ref={p_teo:.4f}"
+                f"Deviation at position k={k}, tok={tok_i} (top_p={top_p}, n={totais[k]}): emp={p_emp:.4f} vs ref={p_teo:.4f}"
             )
 
     # Draft fora do vocabulário não levanta IndexError e nunca é aceito.
@@ -2495,7 +2495,7 @@ def test_frente_d_quant_fp8_nan_e_contrato_roteador_l8_cpu() -> None:
         assert (
             "quantizar_par_fp8_fnuz_1x128(" in trecho_k
             or "quantizar_par_fp8_fnuz_1x128_u16(" in trecho_k
-        ), f"Falta helper FP8 em {inicio_k}"
+        ), f"Missing FP8 helper in {inicio_k}"
 
     # 4. Caminho rápido `L <= 8` sem `atomicOr` no roteador heterogêneo.
     ini_rs = codigo.index("void kernel_q4_moe_rotear_silu_quant_a(")
@@ -3687,7 +3687,7 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
     # PY #3a: `_materializar_estado_b1_se_pendente` rejeita `aceitos` fora de `1..4`.
     for ac_bad in (0, -2, 5):
         motor._estado_megagrafo_b1_pendente = (motor._slots[0], ac_bad)
-        with pytest.raises(RuntimeError, match="aceitos inválido"):
+        with pytest.raises(RuntimeError, match="invalid aceitos"):
             motor._materializar_estado_b1_se_pendente()
         assert motor._estado_megagrafo_b1_pendente is None
 
@@ -3697,7 +3697,7 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
             motor._buf_saida_megagrafo_b1_gpu.copy_(torch.tensor([1, 2, 3, 4, _ac, 5, 6, 7], dtype=torch.int32)),
             True,
         )[1]
-        with pytest.raises(RuntimeError, match="aceitos inválido"):
+        with pytest.raises(RuntimeError, match="invalid aceitos"):
             motor._executar_passo_decode_mtp3(
                 motor._slots[0], tok_atual=10, drafts=[1, 2, 3], pos_atual=100, temperatura=0.0, top_p=0.95
             )
@@ -3729,7 +3729,7 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
     motor._megagrafo_b1_regimes_falhos = set()
     motor._sincronizar_ptrs_slot_b1 = lambda _s: None  # type: ignore[method-assign]
     restaurou = [0]
-    motor._backup_slots_gdn_ple = lambda _slots: (_ for _ in ()).throw(RuntimeError("falha simulada longo=True"))  # type: ignore[method-assign]
+    motor._backup_slots_gdn_ple = lambda _slots: (_ for _ in ()).throw(RuntimeError("simulated failure longo=True"))  # type: ignore[method-assign]
     chamadas_3g: list[tuple[int, bool]] = []
     motor._executar_target_decode_rapido = lambda s_id, L, eh_longo, _salva: (  # type: ignore[method-assign]
         chamadas_3g.append((s_id, eh_longo)),
@@ -4017,7 +4017,7 @@ def test_v19_compactacao_h2d_b1_e_paginas_incrementais_sem_vazamento() -> None:
     class _AlocFail:
         def obter_paginas_gpu(self, _st: Any) -> Any:
             chamadas_obter.append(1)
-            raise AssertionError("obter_paginas_gpu não deve ser chamado com buffer pinned ativo")
+            raise AssertionError("obter_paginas_gpu must not be called with an active pinned buffer")
 
     motor._alocador_qsa = _AlocFail()
 
@@ -4530,7 +4530,7 @@ def test_v22_swizzle_xcd8_linear_e_involucao_xor_lds_hc_moe() -> None:
         prox = codigo.find("void kernel_", ini + len(nome_k))
         fim = prox if prox != -1 else len(codigo)
         trecho = codigo[ini:fim]
-        assert marcador in trecho, f"{marcador} ausente em {nome_k}"
+        assert marcador in trecho, f"{marcador} missing in {nome_k}"
     for nome_moe in (
         "kernel_q4_moe_decode_gate_up_sk4_fp8(",
         "kernel_q4_moe_decode_down_scatter_fp8(",
@@ -4586,7 +4586,7 @@ def test_v23_wave8a_contratos_gdn_gemm_out_proj_e_roteador() -> None:
                     for x_i in range(32):
                         xcd_hw = (x_i + 32 * y_i + 32 * b_v * z_i) & 7
                         xcds_por_h[x_i].add(xcd_hw)
-            assert all(len(s) == 1 for s in xcds_por_h.values()), f"splitdv={sdv_v} B={b_v} espalhou cabeça entre XCDs"
+            assert all(len(s) == 1 for s in xcds_por_h.values()), f"splitdv={sdv_v} B={b_v} spread a head across XCDs"
 
     # 2. `out_proj` e GEMMs skinny v23.
     for nome_k, marcador in (
@@ -4601,7 +4601,7 @@ def test_v23_wave8a_contratos_gdn_gemm_out_proj_e_roteador() -> None:
         ini = codigo.index(nome_k)
         prox = codigo.find("void kernel_", ini + len(nome_k))
         fim = prox if prox != -1 else len(codigo)
-        assert marcador in codigo[ini:fim], f"{marcador} ausente em {nome_k}"
+        assert marcador in codigo[ini:fim], f"{marcador} missing in {nome_k}"
 
     # 3. Equivalência bit-exata branchless de `bf16_para_chave_topk_u32` e `chave_topk_u32_para_f32` em todos 65.536 BF16.
     for b in range(65536):

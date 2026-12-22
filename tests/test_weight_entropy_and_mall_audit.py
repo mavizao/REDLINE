@@ -230,7 +230,7 @@ def test_roundtrip_0ulp_gaussiano_e_compressao_bf16_fp8() -> None:
     bp_zs_top7_gauss = (len(blob_zs_bf16) * 8.0) / float(n_pesos)
 
     # DFloat11 atinge ~10.74 bits/peso (~32.9% de compressão lossless, amplamente < 12.0 b/p e > 25%).
-    assert bp_df11_gauss < 12.0, f"DFloat11 BF16 Gaussiano excedeu 12.0 b/p: {bp_df11_gauss:.4f}"
+    assert bp_df11_gauss < 12.0, f"DFloat11 BF16 Gaussian exceeded 12.0 b/p: {bp_df11_gauss:.4f}"
     economia_df11_pct = 100.0 * (1.0 - bp_df11_gauss / 16.0)
     assert economia_df11_pct > 25.0
 
@@ -248,7 +248,7 @@ def test_roundtrip_0ulp_gaussiano_e_compressao_bf16_fp8() -> None:
     bp_df11_kaiming = (len(blob_df11_kaiming) * 8.0) / float(pesos_kaiming_bf16.size)
     bp_zs_kaiming = (len(blob_zs_top3_kaiming) * 8.0) / float(pesos_kaiming_bf16.size)
     assert bp_df11_kaiming < 12.0
-    assert bp_zs_kaiming < 12.0, f"ZipServ Top-3 BF16 excedeu 12.0 b/p: {bp_zs_kaiming:.4f}"
+    assert bp_zs_kaiming < 12.0, f"ZipServ Top-3 BF16 exceeded 12.0 b/p: {bp_zs_kaiming:.4f}"
 
     # 2. Distribuição Gaussiana realista quantizada para FP8 E4M3FNUZ em 2D (256, 512) e 3D (4, 32, 64).
     pesos_fp8_2d = _quantizar_f32_para_fp8_e4m3fnuz_bruto(pesos_f32_2d)
@@ -367,18 +367,18 @@ def test_entropias_teoricas_e_erros_validacao_codecs() -> None:
     """
     # Tensor vazio e tensores degenerados +0.0 vs -0.0.
     ent_vazio = calcular_entropias_teoricas(np.empty(0, dtype=np.uint16), "BF16")
-    assert ent_vazio["bits_brutos"] == 16.0
+    assert ent_vazio["raw_bits"] == 16.0
     assert ent_vazio["shannon_h0"] == 0.0
-    assert ent_vazio["dfloat11_teorico"] == 0.0
+    assert ent_vazio["dfloat11_theoretical"] == 0.0
 
     ent_zero_pos = calcular_entropias_teoricas(np.zeros(64, dtype=np.uint16), "BF16")
-    assert ent_zero_pos["fracao_zero_exato"] == 1.0
-    assert ent_zero_pos["dfloat11_teorico"] == 0.0
+    assert ent_zero_pos["exact_zero_fraction"] == 1.0
+    assert ent_zero_pos["dfloat11_theoretical"] == 0.0
 
     ent_zero_neg = calcular_entropias_teoricas(np.full(64, 0x8000, dtype=np.uint16), "BF16")
-    assert ent_zero_neg["fracao_zero_exato"] == 0.0
-    assert ent_zero_neg["h0_expoente"] == 0.0
-    assert ent_zero_neg["dfloat11_teorico"] == 8.0
+    assert ent_zero_neg["exact_zero_fraction"] == 0.0
+    assert ent_zero_neg["h0_exponent"] == 0.0
+    assert ent_zero_neg["dfloat11_theoretical"] == 8.0
 
     # Sequência de frequências tipo Fibonacci em 18 expoentes BF16 para forçar profundidade bruta > 15
     # e exercitar o reequilíbrio exato de Kraft-McMillan <= 15 bits no codec DFloat11.
@@ -504,33 +504,33 @@ def test_leitor_safetensors_zero_copy_auditoria_e_cli_main(tmp_path: Path) -> No
 
     # 2. Executa auditar_safetensors sobre o diretório do modelo e valida famílias e métricas B=1 / B=8.
     rel_pesos = auditar_safetensors([pasta_modelo], blocos_amostra=0)
-    assert rel_pesos["arquivos_auditados"] == 1
-    assert rel_pesos["tensores_auditados"] == 5
+    assert rel_pesos["audited_files"] == 1
+    assert rel_pesos["audited_tensors"] == 5
     soma_pesos_esperada = sum(arr.size for _, _, arr in lista_tensores)
-    assert rel_pesos["pesos_totais"] == soma_pesos_esperada
-    assert rel_pesos["parametros_moe_decode"] == {"num_experts": 256, "top_k": 8}
+    assert rel_pesos["total_weights"] == soma_pesos_esperada
+    assert rel_pesos["moe_decode_parameters"] == {"num_experts": 256, "top_k": 8}
 
-    familias_obtidas = rel_pesos["familias"]
+    familias_obtidas = rel_pesos["families"]
     familias_esperadas = {"MoE_FP8", "GDN_FP8", "OutProj_BF16", "LMHead_BF16", "PLE_FP8"}
     assert set(familias_obtidas.keys()) == familias_esperadas
     assert set(familias_obtidas.keys()).issubset(set(FAMILIAS_CANONICAS))
 
     # Em MoE_FP8 (E=256, K=8) e PLE_FP8 (16*B*160 B), o tráfego B=8 cresce estritamente sobre B=1;
     # nas projeções densas (GDN_FP8, OutProj_BF16, LMHead_BF16), o tráfego de pesos é 100% em B=1 e B=8.
-    assert familias_obtidas["MoE_FP8"]["trafego_decode_b8_bruto_mib"] > familias_obtidas["MoE_FP8"]["trafego_decode_b1_bruto_mib"]
+    assert familias_obtidas["MoE_FP8"]["traffic_decode_b8_raw_mib"] > familias_obtidas["MoE_FP8"]["traffic_decode_b1_raw_mib"]
     assert pytest.approx(
-        familias_obtidas["PLE_FP8"]["trafego_decode_b8_bruto_mib"], rel=1e-6
-    ) == 8.0 * familias_obtidas["PLE_FP8"]["trafego_decode_b1_bruto_mib"]
+        familias_obtidas["PLE_FP8"]["traffic_decode_b8_raw_mib"], rel=1e-6
+    ) == 8.0 * familias_obtidas["PLE_FP8"]["traffic_decode_b1_raw_mib"]
     assert pytest.approx(
-        familias_obtidas["LMHead_BF16"]["trafego_decode_b1_bruto_mib"], rel=1e-6
-    ) == familias_obtidas["LMHead_BF16"]["trafego_decode_b8_bruto_mib"]
+        familias_obtidas["LMHead_BF16"]["traffic_decode_b1_raw_mib"], rel=1e-6
+    ) == familias_obtidas["LMHead_BF16"]["traffic_decode_b8_raw_mib"]
 
-    resumo_hbm3 = rel_pesos["resumo_hbm3"]
-    assert resumo_hbm3["economia_vram_dfloat11_pct"] > 15.0
-    assert resumo_hbm3["economia_vram_zipserv_pct"] > 10.0
-    assert 0.0 < resumo_hbm3["decode_b1_dfloat11_mib"] < resumo_hbm3["decode_b1_bruto_mib"]
-    assert 0.0 < resumo_hbm3["decode_b8_dfloat11_mib"] < resumo_hbm3["decode_b8_bruto_mib"]
-    assert resumo_hbm3["decode_b8_bruto_mib"] > resumo_hbm3["decode_b1_bruto_mib"]
+    resumo_hbm3 = rel_pesos["hbm3_summary"]
+    assert resumo_hbm3["savings_vram_dfloat11_pct"] > 15.0
+    assert resumo_hbm3["savings_vram_zipserv_pct"] > 10.0
+    assert 0.0 < resumo_hbm3["decode_b1_dfloat11_mib"] < resumo_hbm3["decode_b1_raw_mib"]
+    assert 0.0 < resumo_hbm3["decode_b8_dfloat11_mib"] < resumo_hbm3["decode_b8_raw_mib"]
+    assert resumo_hbm3["decode_b8_raw_mib"] > resumo_hbm3["decode_b1_raw_mib"]
 
     # 3. Executa a CLI main() combinando --hip-dir real, --models-dir sintético e --json-out.
     caminho_json = tmp_path / "saida_relatorio" / "auditoria_redline.json"
@@ -552,15 +552,15 @@ def test_leitor_safetensors_zero_copy_auditoria_e_cli_main(tmp_path: Path) -> No
     assert caminho_json.is_file()
 
     carga_json = json.loads(caminho_json.read_text(encoding="utf-8"))
-    assert carga_json["mall_audit"]["aprovado_sem_violacoes"] is True
-    assert carga_json["mall_audit"]["total_violacoes_graves"] == 0
-    assert carga_json["weight_entropy"]["tensores_auditados"] == 5
-    assert set(carga_json["weight_entropy"]["familias"].keys()) == familias_esperadas
+    assert carga_json["mall_audit"]["passed_without_violations"] is True
+    assert carga_json["mall_audit"]["total_severe_violations"] == 0
+    assert carga_json["weight_entropy"]["audited_tensors"] == 5
+    assert set(carga_json["weight_entropy"]["families"].keys()) == familias_esperadas
 
     texto_md = formatar_relatorio_markdown(carga_json["mall_audit"], carga_json["weight_entropy"])
-    assert "APROVADO (`0` violações)" in texto_md
-    assert "Tráfego Decode `B=1`" in texto_md
-    assert "Tráfego Decode `B=8`" in texto_md
+    assert "PASSED (`0` violations)" in texto_md
+    assert "Decode Traffic `B=1`" in texto_md
+    assert "Decode Traffic `B=8`" in texto_md
     for fam in familias_esperadas:
         assert f"`{fam}`" in texto_md
 
@@ -588,34 +588,34 @@ def test_auditoria_mall_real_cinco_arquivos_hip_gfx942() -> None:
             (`STREAMING_PESO_NT_OK`), e que os 3 kernels `kernel_moe_grouped_*` permanecem blindados como
             `TEMPORAL_REUSO_INTER_CTA_OK` sem qualquer bypass de L2/MALL.
     """
-    assert DIRETORIO_KERNELS_GFX942.is_dir(), f"Diretório HIP não encontrado: {DIRETORIO_KERNELS_GFX942}"
+    assert DIRETORIO_KERNELS_GFX942.is_dir(), f"HIP directory not found: {DIRETORIO_KERNELS_GFX942}"
     resultado = auditar_kernels_hip_mall(DIRETORIO_KERNELS_GFX942)
 
-    assert resultado["arquivos_hip_auditados"] == 5
-    assert resultado["aprovado_sem_violacoes"] is True
-    assert resultado["total_violacoes_graves"] == 0
-    assert resultado["violacoes_graves"] == []
-    assert resultado["total_kernels_globais"] > 20
-    assert "prefill.hip" in resultado["por_arquivo"]
+    assert resultado["audited_hip_files"] == 5
+    assert resultado["passed_without_violations"] is True
+    assert resultado["total_severe_violations"] == 0
+    assert resultado["severe_violations"] == []
+    assert resultado["total_global_kernels"] > 20
+    assert "prefill.hip" in resultado["per_file"]
 
     kernels_prefill = {
-        info["nome"]: info
+        info["name"]: info
         for info in resultado["kernels"]
-        if info["arquivo"] == "prefill.hip"
+        if info["file"] == "prefill.hip"
     }
 
     # 1. Kernels grid_m == 1 com streaming Non-Temporal de pesos/tabelas gigantes em prefill.hip.
     unshuffle = kernels_prefill["kernel_unshuffle_dequant_fnuz_bf16"]
-    assert "w_banco" in unshuffle["pesos_streaming"]
-    assert "w_banco" in unshuffle["loads_nt_em"]
-    assert unshuffle["stores_nt_em"] == []
-    assert unshuffle["regime_mall"] == "STREAMING_PESO_NT_OK"
+    assert "w_banco" in unshuffle["streaming_weights"]
+    assert "w_banco" in unshuffle["loads_nt_in"]
+    assert unshuffle["stores_nt_in"] == []
+    assert unshuffle["mall_regime"] == "STREAMING_PESO_NT_OK"
 
     ple_gather = kernels_prefill["kernel_ple_hash_gather_dequant_bf16"]
-    assert "tabela_ple_dev" in ple_gather["pesos_streaming"]
-    assert "tabela_ple_dev" in ple_gather["loads_nt_em"]
-    assert ple_gather["stores_nt_em"] == []
-    assert ple_gather["regime_mall"] == "STREAMING_PESO_NT_OK"
+    assert "tabela_ple_dev" in ple_gather["streaming_weights"]
+    assert "tabela_ple_dev" in ple_gather["loads_nt_in"]
+    assert ple_gather["stores_nt_in"] == []
+    assert ple_gather["mall_regime"] == "STREAMING_PESO_NT_OK"
 
     # 2. Os 3 kernels MoE Grouped GEMM FP8 BM=64 (grid_m > 1) devem permanecer 100% temporais para reuso L2/MALL.
     nomes_moe_grouped = (
@@ -624,12 +624,12 @@ def test_auditoria_mall_real_cinco_arquivos_hip_gfx942() -> None:
         "kernel_moe_grouped_down_scatter_fp8_mfma",
     )
     for nome_moe in nomes_moe_grouped:
-        assert nome_moe in kernels_prefill, f"Kernel {nome_moe} ausente na extração de prefill.hip"
+        assert nome_moe in kernels_prefill, f"Kernel {nome_moe} missing in the prefill.hip extraction"
         info_moe = kernels_prefill[nome_moe]
-        assert info_moe["reuso_peso_inter_cta"] is True
-        assert info_moe["loads_nt_em"] == []
-        assert info_moe["stores_nt_em"] == []
-        assert info_moe["regime_mall"] == "TEMPORAL_REUSO_INTER_CTA_OK"
+        assert info_moe["inter_cta_weight_reuse"] is True
+        assert info_moe["loads_nt_in"] == []
+        assert info_moe["stores_nt_in"] == []
+        assert info_moe["mall_regime"] == "TEMPORAL_REUSO_INTER_CTA_OK"
 
 
 def test_auditoria_mall_detecta_tres_violacoes_sinteticas_fail_loud(tmp_path: Path) -> None:
@@ -668,10 +668,10 @@ def test_auditoria_mall_detecta_tres_violacoes_sinteticas_fail_loud(tmp_path: Pa
         encoding="utf-8",
     )
     res_a = auditar_kernels_hip_mall(arq_store_ativ)
-    assert res_a["aprovado_sem_violacoes"] is False
-    assert res_a["total_violacoes_graves"] == 1
-    assert res_a["violacoes_graves"][0]["codigo"] == "VIOLACAO_NT_STORE_ATIVACAO"
-    assert res_a["violacoes_graves"][0]["parametro"] == "out"
+    assert res_a["passed_without_violations"] is False
+    assert res_a["total_severe_violations"] == 1
+    assert res_a["severe_violations"][0]["code"] == "VIOLACAO_NT_STORE_ATIVACAO"
+    assert res_a["severe_violations"][0]["parameter"] == "out"
 
     # (b) Violação 2: carregar_u4_nt aplicado à ativação de entrada produtor->consumidor `x`.
     arq_load_ativ = pasta_negativos / "neg_b_nt_load_ativacao.hip"
@@ -696,10 +696,10 @@ def test_auditoria_mall_detecta_tres_violacoes_sinteticas_fail_loud(tmp_path: Pa
         encoding="utf-8",
     )
     res_b = auditar_kernels_hip_mall(arq_load_ativ)
-    assert res_b["aprovado_sem_violacoes"] is False
-    assert res_b["total_violacoes_graves"] == 1
-    assert res_b["violacoes_graves"][0]["codigo"] == "VIOLACAO_NT_LOAD_ATIVACAO"
-    assert res_b["violacoes_graves"][0]["parametro"] == "x"
+    assert res_b["passed_without_violations"] is False
+    assert res_b["total_severe_violations"] == 1
+    assert res_b["severe_violations"][0]["code"] == "VIOLACAO_NT_LOAD_ATIVACAO"
+    assert res_b["severe_violations"][0]["parameter"] == "x"
 
     # (c) Violação 3: carregar_u4_nt aplicado ao peso de kernel_moe_grouped_* / GEMM 2D com grid_m > 1.
     arq_peso_gemm2d = pasta_negativos / "neg_c_nt_peso_reuso_inter_cta.hip"
@@ -725,17 +725,17 @@ def test_auditoria_mall_detecta_tres_violacoes_sinteticas_fail_loud(tmp_path: Pa
         encoding="utf-8",
     )
     res_c = auditar_kernels_hip_mall(arq_peso_gemm2d)
-    assert res_c["aprovado_sem_violacoes"] is False
-    assert res_c["total_violacoes_graves"] == 1
-    assert res_c["violacoes_graves"][0]["codigo"] == "VIOLACAO_NT_PESO_REUSO_INTER_CTA"
-    assert res_c["violacoes_graves"][0]["parametro"] == "w13_banco"
-    assert res_c["kernels"][0]["regime_mall"] == "VIOLACAO_GEMM2D_NT"
+    assert res_c["passed_without_violations"] is False
+    assert res_c["total_severe_violations"] == 1
+    assert res_c["severe_violations"][0]["code"] == "VIOLACAO_NT_PESO_REUSO_INTER_CTA"
+    assert res_c["severe_violations"][0]["parameter"] == "w13_banco"
+    assert res_c["kernels"][0]["mall_regime"] == "VIOLACAO_GEMM2D_NT"
 
     # Auditar a pasta inteira com os 3 snippets negativos deve acusar exatamente as 3 violações e fazer main() retornar 1.
     res_todos = auditar_kernels_hip_mall(pasta_negativos)
-    assert res_todos["aprovado_sem_violacoes"] is False
-    assert res_todos["total_violacoes_graves"] == 3
-    codigos_detectados = {v["codigo"] for v in res_todos["violacoes_graves"]}
+    assert res_todos["passed_without_violations"] is False
+    assert res_todos["total_severe_violations"] == 3
+    codigos_detectados = {v["code"] for v in res_todos["severe_violations"]}
     assert codigos_detectados == {
         "VIOLACAO_NT_STORE_ATIVACAO",
         "VIOLACAO_NT_LOAD_ATIVACAO",
@@ -807,12 +807,12 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
         encoding="utf-8",
     )
     res_11 = auditar_kernels_hip_mall(arq_a11_a14)
-    assert res_11["aprovado_sem_violacoes"] is False
-    pares_v = {(v["codigo"], v["parametro"]) for v in res_11["violacoes_graves"]}
+    assert res_11["passed_without_violations"] is False
+    pares_v = {(v["code"], v["parameter"]) for v in res_11["severe_violations"]}
     assert ("VIOLACAO_NT_LOAD_ATIVACAO", "scores_in") in pares_v
     assert ("VIOLACAO_NT_STORE_ATIVACAO", "scores_out") in pares_v
-    assert "s_in" in res_11["kernels"][0]["estados"]
-    assert "s_out" in res_11["kernels"][0]["estados"]
+    assert "s_in" in res_11["kernels"][0]["states"]
+    assert "s_out" in res_11["kernels"][0]["states"]
 
     # 2. A12: GEMM 2D multi-linha sem `moe_grouped_` no nome (`bloco_linha = blockIdx.y; ... m0 = bloco_linha * 64u;`).
     arq_a12 = tmp_path / "neg_a12_gemm2d_multilinha.hip"
@@ -837,9 +837,9 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
         encoding="utf-8",
     )
     res_12 = auditar_kernels_hip_mall(arq_a12)
-    assert res_12["aprovado_sem_violacoes"] is False
-    assert res_12["violacoes_graves"][0]["codigo"] == "VIOLACAO_NT_PESO_REUSO_INTER_CTA"
-    assert res_12["violacoes_graves"][0]["parametro"] == "w_proj"
+    assert res_12["passed_without_violations"] is False
+    assert res_12["severe_violations"][0]["code"] == "VIOLACAO_NT_PESO_REUSO_INTER_CTA"
+    assert res_12["severe_violations"][0]["parameter"] == "w_proj"
 
     # 3. A15 + A16: fail-loud em pasta HIP vazia, `.hip` sem kernel, `--models-dir` ausente, `--exigir-modelos` e sufixo inválido.
     pasta_vazia = tmp_path / "vazia"
@@ -868,10 +868,10 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
     assert classificar_familia_tensor("lm_head.weight", "F16") == "Outros"
 
     ent_f16 = calcular_entropias_teoricas(np.full(32, 0x3C00, dtype=np.uint16), "F16")
-    assert ent_f16["bits_brutos"] == 16.0
-    assert ent_f16["dfloat11_teorico"] == 11.0  # 1b sinal + 10b mantissa com 1 único expoente F16 (5 bits)
+    assert ent_f16["raw_bits"] == 16.0
+    assert ent_f16["dfloat11_theoretical"] == 11.0  # 1b sinal + 10b mantissa com 1 único expoente F16 (5 bits)
     ent_u8 = calcular_entropias_teoricas(np.arange(32, dtype=np.uint8), "U8")
-    assert ent_u8["h0_expoente"] == ent_u8["shannon_h0"]
+    assert ent_u8["h0_exponent"] == ent_u8["shannon_h0"]
 
     dir_q4 = tmp_path / "m_q4"
     (dir_q4 / "shards").mkdir(parents=True)
@@ -904,9 +904,9 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
         [("model.layers.0.mlp.experts.w13_weight", "F8_E4M3FNUZ", np.full((32, 32), 0x40, dtype=np.uint8))],
     )
     rel_multi = auditar_safetensors([dir_q4, dir_fn], blocos_amostra=0)
-    assert rel_multi["pesos_totais"] == arr_sh.size + 2 * arr_ple.size + arr_f64.size + arr_bool.size + (32 * 32)
+    assert rel_multi["total_weights"] == arr_sh.size + 2 * arr_ple.size + arr_f64.size + arr_bool.size + (32 * 32)
     # 2 tabelas PLE * 16 * 160 B = 5120 B em B=1 (e shared_expert lido 100% em B=1).
-    bytes_ple_b1 = rel_multi["familias"]["PLE_FP8"]["trafego_decode_b1_bruto_mib"] * (1024.0**2)
+    bytes_ple_b1 = rel_multi["families"]["PLE_FP8"]["traffic_decode_b1_raw_mib"] * (1024.0**2)
     assert pytest.approx(bytes_ple_b1, rel=1e-6) == 2.0 * 16.0 * 160.0
 
     # 5. A21/A30: rejeição determinística ValueError para árvore Huffman violando Kraft e ZipServ com rank/expoente fora de faixa.
@@ -918,7 +918,7 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
     blob_df_kraft[9] = 0x11
     blob_df_kraft[10] = 0x10
     blob_df_kraft[11:18] = b"\x00" * 7
-    with pytest.raises(ValueError, match="igualdade de Kraft"):
+    with pytest.raises(ValueError, match="Kraft equality"):
         decodificar_dfloat11_bloco(bytes(blob_df_kraft))
 
     blob_zs_rank = bytearray(
@@ -927,28 +927,28 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
     # Em 1D BF16 top_k=3: [0:4]='ZS32', [4]=flags, [5:9]=shape(4), [9:12]=tabela_top(3), [12:16]=bitmap(0x0F -> 4 hits), [16]=ranks(1 B).
     # Injeta rank=3 (0b11 >= top_k=3) no byte de hits.
     blob_zs_rank[16] = 0xFF
-    with pytest.raises(ValueError, match="Índice de rank Top-K fora de faixa"):
+    with pytest.raises(ValueError, match="Top-K rank index out of range"):
         decodificar_zipserv_bitmap32(bytes(blob_zs_rank))
 
     blob_zs_exp_fp8 = bytearray(
         codificar_zipserv_bitmap32(np.array([0x40, 0x48, 0x50, 0x40], dtype=np.uint8), top_k=3)
     )
     blob_zs_exp_fp8[9] = 20  # expoente >= 16 inválido em FP8 E4M3
-    with pytest.raises(ValueError, match="expoente FP8 fora de faixa"):
+    with pytest.raises(ValueError, match="FP8 exponent entry out of range"):
         decodificar_zipserv_bitmap32(bytes(blob_zs_exp_fp8))
 
     # 6. A16: `por_modelo` separa VRAM e tráfego B=1/B=8 de cada modelo com seus próprios E/Top-K sem misturar modelos,
     #    e `resumo_hbm3` reporta o pico de 1 único modelo residente (nunca a soma de modelos mutuamente exclusivos).
-    assert rel_multi["modelos_auditados"] == 2
-    assert rel_multi["parametros_moe_decode"]["multiplos_modelos"] is True
-    assert set(rel_multi["por_modelo"].keys()) == {"m_q4", "m_fn"}
-    assert rel_multi["por_modelo"]["m_q4"]["parametros_moe_decode"]["num_experts"] == 256
-    assert rel_multi["por_modelo"]["m_fn"]["parametros_moe_decode"]["num_experts"] == 512
-    assert rel_multi["resumo_hbm3"]["escopo_residente"] == "pico_modelo_unico"
-    vram_q4 = rel_multi["por_modelo"]["m_q4"]["resumo_hbm3"]["vram_residente_bruta_gib"]
-    vram_fn = rel_multi["por_modelo"]["m_fn"]["resumo_hbm3"]["vram_residente_bruta_gib"]
-    assert pytest.approx(rel_multi["resumo_hbm3"]["vram_residente_bruta_gib"], rel=1e-9) == max(vram_q4, vram_fn)
-    assert pytest.approx(rel_multi["resumo_hbm3"]["disco_total_checkpoints_bruto_gib"], rel=1e-9) == (vram_q4 + vram_fn)
+    assert rel_multi["audited_models"] == 2
+    assert rel_multi["moe_decode_parameters"]["multiple_models"] is True
+    assert set(rel_multi["per_model"].keys()) == {"m_q4", "m_fn"}
+    assert rel_multi["per_model"]["m_q4"]["moe_decode_parameters"]["num_experts"] == 256
+    assert rel_multi["per_model"]["m_fn"]["moe_decode_parameters"]["num_experts"] == 512
+    assert rel_multi["hbm3_summary"]["resident_scope"] == "peak_single_model"
+    vram_q4 = rel_multi["per_model"]["m_q4"]["hbm3_summary"]["vram_resident_raw_gib"]
+    vram_fn = rel_multi["per_model"]["m_fn"]["hbm3_summary"]["vram_resident_raw_gib"]
+    assert pytest.approx(rel_multi["hbm3_summary"]["vram_resident_raw_gib"], rel=1e-9) == max(vram_q4, vram_fn)
+    assert pytest.approx(rel_multi["hbm3_summary"]["disk_total_checkpoints_raw_gib"], rel=1e-9) == (vram_q4 + vram_fn)
 
     # 7. A12 & A15: portão MALL falha alto quando GEMV `grid_m=1` omite load NT no peso, rastreia lambda com `uint4 (&dst)[2]`
     #    e detecta GEMM 2D `grid_m > 1` tanto pós-swizzle (`wg_lin -> swz -> m_tile = swz / gx`) quanto com `_sk4` no nome.
@@ -993,11 +993,11 @@ def test_blindagens_auditoria_a11_a21_regressao_completa(tmp_path: Path) -> None
         encoding="utf-8",
     )
     rel_a12 = auditar_kernels_hip_mall(hip_a12_a15)
-    assert rel_a12["aprovado_sem_violacoes"] is False
-    por_k = {rk["nome"]: rk for rk in rel_a12["kernels"]}
-    assert por_k["kernel_gemv_lambda_ref_array_ok"]["regime_mall"] == "STREAMING_PESO_NT_OK"
-    assert por_k["kernel_gemv_lambda_ref_array_ok"]["loads_nt_em"] == ["w13_banco"]
-    codigos_por_k = {(v["kernel"], v["codigo"]) for v in rel_a12["violacoes_graves"]}
+    assert rel_a12["passed_without_violations"] is False
+    por_k = {rk["name"]: rk for rk in rel_a12["kernels"]}
+    assert por_k["kernel_gemv_lambda_ref_array_ok"]["mall_regime"] == "STREAMING_PESO_NT_OK"
+    assert por_k["kernel_gemv_lambda_ref_array_ok"]["loads_nt_in"] == ["w13_banco"]
+    codigos_por_k = {(v["kernel"], v["code"]) for v in rel_a12["severe_violations"]}
     assert ("kernel_gemv_sem_nt_regressao", "VIOLACAO_PESO_STREAMING_SEM_NT") in codigos_por_k
     assert ("kernel_gemm2d_swizzle_nt_invalido", "VIOLACAO_NT_PESO_REUSO_INTER_CTA") in codigos_por_k
     assert ("kernel_falso_sk4_gemm2d_nt_invalido", "VIOLACAO_NT_PESO_REUSO_INTER_CTA") in codigos_por_k

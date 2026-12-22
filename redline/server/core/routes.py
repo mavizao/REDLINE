@@ -48,18 +48,18 @@ class Rotas:
         """
         metodo = metodo.upper()
         if not caminho.startswith("/"):
-            raise ValueError(f"caminho de rota precisa começar com '/': {caminho!r}")
+            raise ValueError(f"route path must start with '/': {caminho!r}")
         with self._trava:
             if caminho.endswith("*"):
                 prefixo = caminho[:-1]
                 if any(m == metodo and p == prefixo for m, p, _ in self._prefixos):
-                    raise ValueError(f"rota já registrada: {metodo} {caminho}")
+                    raise ValueError(f"route already registered: {metodo} {caminho}")
                 self._prefixos.append((metodo, prefixo, funcao))
                 self._prefixos.sort(key=lambda item: len(item[1]), reverse=True)
             else:
                 chave = (metodo, caminho)
                 if chave in self._exatas:
-                    raise ValueError(f"rota já registrada: {metodo} {caminho}")
+                    raise ValueError(f"route already registered: {metodo} {caminho}")
                 self._exatas[chave] = funcao
 
     def resolver(self, metodo: str, caminho: str) -> tuple[Callable | None, bool]:

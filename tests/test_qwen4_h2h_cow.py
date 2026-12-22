@@ -122,7 +122,7 @@ class _MonitorTensorCopia:
         """Registra a cópia e dispara erro sintético quando `falhar_na_chamada` é atingido."""
         self._cnt[0] += 1
         if self._falhar is not None and self._cnt[0] == self._falhar:
-            raise RuntimeError("falha simulada em .copy_()")
+            raise RuntimeError("simulated failure in .copy_()")
         self._reg.append((self._item, int(self._t.numel())))
         self._t.copy_(src._t if isinstance(src, _MonitorTensorCopia) else src, non_blocking=non_blocking)
         return self
@@ -346,7 +346,7 @@ def test_qwen4_alocador_cow_4x138k_zero_paginas_extras_e_refcount_exato() -> Non
     pag_livre = aloc._livres[0]
     with pytest.raises(ValueError, match="refcount=0"):
         aloc.compartilhar_paginas_cow(slots[1], [pag_livre])
-    with pytest.raises(ValueError, match="fora do intervalo"):
+    with pytest.raises(ValueError, match="out of valid range"):
         aloc.compartilhar_paginas_cow(slots[1], [total_pool])
 
 
@@ -404,11 +404,11 @@ def test_qwen4_isolar_pagina_cow_copia_tensores_kv_reais_sem_corromper_origem() 
         is_cuda = False
 
         def __getitem__(self, _idx: Any) -> Any:
-            return SimpleNamespace(copy_=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("erro DMA simulado")))
+            return SimpleNamespace(copy_=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated DMA error")))
 
     livres_err = aloc.paginas_livres
     p_orig_0 = st_dst.paginas[0]
-    with pytest.raises(RuntimeError, match="erro DMA simulado"):
+    with pytest.raises(RuntimeError, match="simulated DMA error"):
         aloc.isolar_pagina_cow(st_dst, 0, [_KvFalha()], m._slots, m._resetar_estado_slot)
     assert aloc.paginas_livres == livres_err
     assert st_dst.paginas[0] == p_orig_0
@@ -504,7 +504,7 @@ def test_qwen4_liberacao_truncar_quarentena_d2h_e_evictar_lru() -> None:
     a1.ultimo_acesso = 0.5
     aloc2.compartilhar_paginas_cow(a1, pags_a0[:8])
     a4 = EstadoSlotQwen4(slot_id=4, ocupado=True)
-    with pytest.raises(RuntimeError, match="Pool paginado QSA Qwen4 esgotado"):
+    with pytest.raises(RuntimeError, match="Qwen4 QSA paged pool exhausted"):
         aloc2.garantir_paginas(a4, 6 * PAGINA_QSA, [a0, a1, a3, a4], _reset_a)
     assert a0.paginas == pags_a0
 
@@ -541,7 +541,7 @@ def test_qwen4_atomicidade_refcount_lote_cenarios_a_b_quarentena_e_drenar_e1() -
     p_valida = st1.paginas[1]
     rc_antes = aloc.refcount_pagina(p_valida)
     assert aloc._decrementar_refcount(p_nova) is True
-    with pytest.raises(RuntimeError, match="liberação dupla / underflow"):
+    with pytest.raises(RuntimeError, match="double free / refcount underflow"):
         aloc._decrementar_refcount_lote([p_valida, p_nova])
     assert aloc.refcount_pagina(p_valida) == rc_antes
     # Página fora do pool (ex.: `_pagina_pad`) é ignorada sem underflow.
@@ -549,7 +549,7 @@ def test_qwen4_atomicidade_refcount_lote_cenarios_a_b_quarentena_e_drenar_e1() -
 
     # 4) `liberar_paginas_slot` valida fail-loud ANTES de enfileirar na quarentena D2H!
     ev_pend = _EventoFakeD2H(concluido=False)
-    with pytest.raises(RuntimeError, match="liberação dupla / underflow"):
+    with pytest.raises(RuntimeError, match="double free / refcount underflow"):
         aloc.liberar_paginas_slot(st1, evento_d2h=ev_pend)
     assert len(aloc._paginas_em_voo_d2h) == 0
     assert aloc.paginas_em_quarentena == 0
@@ -563,7 +563,7 @@ def test_qwen4_atomicidade_refcount_lote_cenarios_a_b_quarentena_e_drenar_e1() -
     # 5) `compartilhar_paginas_cow`: Cenário A (página antiga com rc=0) -> 0 vazamento na origem!
     rc_src_antes = {p: aloc.refcount_pagina(p) for p in st0.paginas}
     st1.paginas = [p_nova]
-    with pytest.raises(RuntimeError, match="liberação dupla / underflow"):
+    with pytest.raises(RuntimeError, match="double free / refcount underflow"):
         aloc.compartilhar_paginas_cow(st1, st0.paginas)
     assert {p: aloc.refcount_pagina(p) for p in st0.paginas} == rc_src_antes
     assert st1.paginas == [p_nova]
@@ -571,7 +571,7 @@ def test_qwen4_atomicidade_refcount_lote_cenarios_a_b_quarentena_e_drenar_e1() -
     # 6) `compartilhar_paginas_cow`: Cenário B (página em comum com rc=1) -> fail-loud sem mascarar por +1/-1!
     st1.paginas = [st0.paginas[0]]
     assert aloc.refcount_pagina(st0.paginas[0]) == 1
-    with pytest.raises(RuntimeError, match="refcount insuficiente"):
+    with pytest.raises(RuntimeError, match="insufficient refcount"):
         aloc.compartilhar_paginas_cow(st1, st0.paginas)
     assert {p: aloc.refcount_pagina(p) for p in st0.paginas} == rc_src_antes
     st1.paginas.clear()
@@ -584,7 +584,7 @@ def test_qwen4_atomicidade_refcount_lote_cenarios_a_b_quarentena_e_drenar_e1() -
     aloc._paginas_em_voo_d2h.append((ev1, [p_q1]))
     aloc._paginas_em_voo_d2h.append((ev2, [p_q2]))
     aloc._total_paginas_quarentena = 2
-    with pytest.raises(RuntimeError, match="liberação dupla / underflow"):
+    with pytest.raises(RuntimeError, match="double free / refcount underflow"):
         aloc.drenar_quarentena()
     assert len(aloc._paginas_em_voo_d2h) == 2
     assert aloc._paginas_em_voo_d2h[0] == (ev1, [p_q1])
@@ -648,7 +648,7 @@ def test_qwen4_bt_versao_prefixo_e_commit_pos_copy_hip_graph_b1_e_lote() -> None
     # Falha em `.copy_()` NÃO commita `_buf_paginas_chave` nem `_buf_paginas_prefixo_versao_hg`!
     m._buf_paginas_gpu = _MonitorTensorCopia(raw_b1, reg_b1, falhar_na_chamada=1)
     st1.bt_versao_prefixo += 1
-    with pytest.raises(RuntimeError, match="falha simulada"):
+    with pytest.raises(RuntimeError, match="simulated failure"):
         m._sincronizar_buf_paginas_slot(st1)
     assert m._buf_paginas_chave is None
     assert m._buf_paginas_prefixo_versao_hg == -1
@@ -687,7 +687,7 @@ def test_qwen4_bt_versao_prefixo_e_commit_pos_copy_hip_graph_b1_e_lote() -> None
     st0.bt_versao_prefixo += 1
     st1.bt_versao_prefixo += 1
     m._buf_paginas_lote_gpu = _MonitorTensorCopia(raw_lote, reg_lote, falhar_na_chamada=2)
-    with pytest.raises(RuntimeError, match="falha simulada"):
+    with pytest.raises(RuntimeError, match="simulated failure"):
         m._sincronizar_paginas_lote_em_bloco([(0, st0), (1, st1)])
     assert m._buf_paginas_lote_chaves[0] is not None
     assert m._buf_paginas_lote_prefixo_versao_hg[0] == st0.bt_versao_prefixo
@@ -763,7 +763,7 @@ def test_qwen4_fork_h2h_cow_padrao_zero_copias_prefixo_e_isolamento_ultima_pagin
         monkeypatch.setattr(
             torch.cuda,
             "synchronize",
-            lambda: (_ for _ in ()).throw(AssertionError("cuda.synchronize proibido no Fork H2H CoW!")),
+            lambda: (_ for _ in ()).throw(AssertionError("cuda.synchronize forbidden in the H2H CoW Fork!")),
         )
 
     chamadas_compartilhado: list[int] = []
@@ -805,7 +805,7 @@ def test_qwen4_fork_h2h_cow_padrao_zero_copias_prefixo_e_isolamento_ultima_pagin
 
     # Fail-loud para valor inválido de `QWEN4_FORK_H2H_COW`.
     monkeypatch.setenv("QWEN4_FORK_H2H_COW", "talvez")
-    with pytest.raises(ValueError, match="QWEN4_FORK_H2H_COW inválido"):
+    with pytest.raises(ValueError, match="QWEN4_FORK_H2H_COW invalid"):
         m._fork_h2h_cow_ativo()
 
 
@@ -844,7 +844,7 @@ def test_qwen4_fork_h2h_protege_slot_src_ocupado_e_restaura_em_finally(
     assert m._alocador_qsa.paginas_livres == 0
     st_src.ocupado = False
     st_dst2.ocupado = True
-    with pytest.raises(RuntimeError, match="Pool paginado QSA Qwen4 esgotado"):
+    with pytest.raises(RuntimeError, match="Qwen4 QSA paged pool exhausted"):
         m._copiar_fork_h2h_slot(st_dst2, plano)
     assert st_src.ocupado is False
     assert st_dst2.paginas == []
@@ -1131,7 +1131,7 @@ def test_qwen4_coalescencia_sufixo_liquido_4x128k_e_preservacao_a6(
         th.join(timeout=5.0)
 
     assert len(prefills_admitidos) == 4
-    assert tamanhos_decode[0] == 4, f"Esperava coalescência direta para B=4, obtido {tamanhos_decode}"
+    assert tamanhos_decode[0] == 4, f"Expected direct coalescing for B=4, got {tamanhos_decode}"
 
     # 3) Proteção A6: 1 curta + 1 longa fria (> 2048 novos) NÃO coalesce a longa antes do 1º decode da curta!
     m_a6 = _criar_motor_qwen4_cpu(vagas=2, total_paginas=64, kv_shape=(1,))
@@ -1233,7 +1233,7 @@ def test_qwen4_coalescencia_sufixo_liquido_4x128k_e_preservacao_a6(
 
     idx_dec1 = ordem_eventos.index("decode:1")
     idx_chunk_longa = ordem_eventos.index("chunk:longa_fria")
-    assert idx_dec1 < idx_chunk_longa, f"A6 violado: {ordem_eventos}"
+    assert idx_dec1 < idx_chunk_longa, f"A6 violated: {ordem_eventos}"
 
 
 # ---------------------------------------------------------------------------
@@ -1267,7 +1267,7 @@ def test_qwen4_pool_pressao_lote_b2_nunca_corta_folga_ocupado_e_paginas_min_uso_
     bt_v_a_antes = st_a.bt_versao
     bt_pref_a_antes = st_a.bt_versao_prefixo
 
-    with pytest.raises(RuntimeError, match="Pool paginado QSA Qwen4 esgotado"):
+    with pytest.raises(RuntimeError, match="Qwen4 QSA paged pool exhausted"):
         m._garantir_paginas_decode(st_b, 9 * PAGINA_QSA)
 
     assert st_a.paginas == pags_a_antes

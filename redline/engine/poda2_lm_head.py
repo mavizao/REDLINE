@@ -86,14 +86,14 @@ def desempacotar(t, b):
 def gerar(t, W, *, bloco=8192):
     """lm_head BF16 [V, K] -> {q8 empacotado (uint8), escala f32 [V], cota f32 [V]} em float64 (CPU ou GPU)."""
     if tuple(W.shape) != (VOCAB, HIDDEN) or W.dtype != t.bfloat16:
-        raise ValueError('CABECA-PODA: lm_head fora de 248320 x 2560 BF16')
+        raise ValueError('CABECA-PODA: lm_head is not 248320 x 2560 BF16')
     q8 = t.empty((VOCAB, HIDDEN), dtype=t.int8, device=W.device)
     esc = t.empty(VOCAB, dtype=t.float32, device=W.device)
     cota = t.empty(VOCAB, dtype=t.float32, device=W.device)
     for i in range(0, VOCAB, bloco):
         w = W[i:i + bloco].to(t.float64)
         if not bool(t.isfinite(w).all()):
-            raise ValueError('CABECA-PODA: lm_head com valor não finito')
+            raise ValueError('CABECA-PODA: lm_head has a non-finite value')
         s = (w.abs().amax(dim=1) / 127.0).to(t.float32)  # escala FP32 (qualquer valor serve: a cota mede o erro real)
         s64 = s.to(t.float64)
         q = t.where(s64[:, None] > 0, (w / s64.clamp_min(1e-300)[:, None]).round().clamp(-127, 127), t.zeros_like(w))
@@ -160,7 +160,7 @@ def _dtype_esperado(t, tag):
         return t.uint8
     if tag == 'f32':
         return t.float32
-    raise ValueError('CABECA-PODA: dtype desconhecido em FORMAS: %r' % (tag,))
+    raise ValueError('CABECA-PODA: unknown dtype in FORMAS: %r' % (tag,))
 
 
 def _extrair_linha_q8(t, q8_empacotado, linha):
@@ -192,33 +192,33 @@ def validar_amostra_residente(t, W, poda, *, linhas=None):
     """
     idx = [int(j) for j in (LINHAS_AMOSTRA if linhas is None else linhas)]
     if not idx or any(not 0 <= j < VOCAB for j in idx):
-        raise ValueError('CABECA-PODA: linhas de amostra inválidas')
+        raise ValueError('CABECA-PODA: invalid sample rows')
     for n in NOMES:
         forma_canonica, tag_dtype = FORMAS[n]
         dtype_canonico = _dtype_esperado(t, tag_dtype)
         v = poda[n]
         if tuple(v.shape) != forma_canonica or v.dtype != dtype_canonico:
-            raise ValueError('CABECA-PODA: tensor %s incompatível (%s, %s) != (%s, %s)'
+            raise ValueError('CABECA-PODA: tensor %s incompatible (%s, %s) != (%s, %s)'
                              % (n, tuple(v.shape), v.dtype, forma_canonica, dtype_canonico))
     idx_t = t.tensor(idx, dtype=t.long)
     w = W[idx_t.to(W.device)].detach().cpu().to(t.float64)
     if not bool(t.isfinite(w).all()):
-        raise ValueError('CABECA-PODA: lm_head residente com valor não finito na amostra')
+        raise ValueError('CABECA-PODA: resident lm_head has a non-finite value in the sample')
     q_lido = t.stack([_extrair_linha_q8(t, poda['lm_head.poda.q8'].cpu(), j) for j in idx], dim=0)
     s_lido = poda['lm_head.poda.escala'].cpu()[idx_t]
     cota_lido = poda['lm_head.poda.cota'].cpu()[idx_t]
     if not bool(t.isfinite(s_lido).all()) or not bool(t.isfinite(cota_lido).all()):
-        raise ValueError('CABECA-PODA: escala ou cota não finita na amostra')
+        raise ValueError('CABECA-PODA: non-finite scale or bound in the sample')
     if not bool((s_lido >= 0).all()) or not bool((cota_lido >= 0).all()):
-        raise ValueError('CABECA-PODA: escala ou cota negativa na amostra')
+        raise ValueError('CABECA-PODA: negative scale or bound in the sample')
     s_ref = (w.abs().amax(dim=1) / 127.0).to(t.float32)
     s64 = s_ref.to(t.float64)
     q_ref = t.where(s64[:, None] > 0, (w / s64.clamp_min(1e-300)[:, None]).round().clamp(-127, 127),
                     t.zeros_like(w)).to(t.int8)
     if not bool(t.equal(s_lido, s_ref)):
-        raise ValueError('CABECA-PODA: escala de poda.safetensors diverge do lm_head residente na amostra')
+        raise ValueError('CABECA-PODA: poda.safetensors scale differs from the resident lm_head in the sample')
     if not bool(t.equal(q_lido, q_ref)):
-        raise ValueError('CABECA-PODA: q8 de poda.safetensors diverge do lm_head residente na amostra')
+        raise ValueError('CABECA-PODA: poda.safetensors q8 differs from the resident lm_head in the sample')
     q64 = q_lido.to(t.float64)
     erro = (w - s64[:, None] * q64).norm(dim=1)
     nw, nq = w.norm(dim=1), q64.norm(dim=1)
@@ -226,9 +226,9 @@ def validar_amostra_residente(t, W, poda, *, linhas=None):
     c_ref = _f32_acima(t, (erro + GAMMA * (nw + s64 * nq)) * FOLGA_COTA * (1 + 1e-9) + PISO_COTA)
     c64 = cota_lido.to(t.float64)
     if not bool((erro <= c64).all()) or not bool((c64 >= c_min).all()):
-        raise ValueError('CABECA-PODA: cota de poda.safetensors abaixo do limite rigoroso para o lm_head residente')
+        raise ValueError('CABECA-PODA: poda.safetensors bound is below the strict limit for the resident lm_head')
     if not bool((c64 <= c_ref.to(t.float64) * 1.001 + PISO_COTA * 2.0).all()):
-        raise ValueError('CABECA-PODA: cota de poda.safetensors incompatível com o lm_head residente')
+        raise ValueError('CABECA-PODA: poda.safetensors bound is incompatible with the resident lm_head')
 
 
 def carregar(t, tag_modelo='qwen38-flash-next', *, diretorio=None):
@@ -245,7 +245,7 @@ def carregar(t, tag_modelo='qwen38-flash-next', *, diretorio=None):
     d = Path(diretorio) if diretorio is not None else caminho(tag_modelo)
     man = json.loads((d / 'manifesto.json').read_text())
     if man.get('versao') != VERSAO or man.get('vocab') != VOCAB or man.get('hidden') != HIDDEN:
-        raise ValueError('CABECA-PODA: cópia int8 incompatível com (versao=%s, V=%d, H=%d): %s' % (VERSAO, VOCAB, HIDDEN, d))
+        raise ValueError('CABECA-PODA: int8 copy incompatible with (versao=%s, V=%d, H=%d): %s' % (VERSAO, VOCAB, HIDDEN, d))
     out = {}
     with safe_open(str(d / 'poda.safetensors'), framework='pt', device='cpu') as f:
         for n in NOMES:
@@ -254,15 +254,15 @@ def carregar(t, tag_modelo='qwen38-flash-next', *, diretorio=None):
             dtype_canonico = _dtype_esperado(t, tag_dtype)
             meta_t = man.get('tensores', {}).get(n)
             if not isinstance(meta_t, dict) or meta_t.get('forma') != list(forma_canonica):
-                raise ValueError('CABECA-PODA: manifesto com forma inválida para %s: %r != %r'
+                raise ValueError('CABECA-PODA: manifest has an invalid shape for %s: %r != %r'
                                  % (n, None if not isinstance(meta_t, dict) else meta_t.get('forma'), list(forma_canonica)))
             if 'dtype' in meta_t and meta_t['dtype'] != str(dtype_canonico):
-                raise ValueError('CABECA-PODA: manifesto com dtype inválido para %s: %r != %s'
+                raise ValueError('CABECA-PODA: manifest has an invalid dtype for %s: %r != %s'
                                  % (n, meta_t['dtype'], dtype_canonico))
             if tuple(v.shape) != forma_canonica:
-                raise ValueError('CABECA-PODA: tensor %s com forma %s != %s' % (n, list(v.shape), list(forma_canonica)))
+                raise ValueError('CABECA-PODA: tensor %s has shape %s != %s' % (n, list(v.shape), list(forma_canonica)))
             if v.dtype != dtype_canonico:
-                raise ValueError('CABECA-PODA: tensor %s com dtype %s != %s' % (n, v.dtype, dtype_canonico))
+                raise ValueError('CABECA-PODA: tensor %s has dtype %s != %s' % (n, v.dtype, dtype_canonico))
             out[n] = v
     return out
 
@@ -280,13 +280,13 @@ def validar_residente_completo(t, W, poda, *, bloco=8192):
             toda a matriz `float64` de uma só vez.
     """
     if bloco <= 0 or (bloco % TILE) != 0:
-        raise ValueError('CABECA-PODA: bloco de validação deve ser múltiplo positivo de %d' % TILE)
+        raise ValueError('CABECA-PODA: validation block must be a positive multiple of %d' % TILE)
     for n in NOMES:
         forma_canonica, tag_dtype = FORMAS[n]
         dtype_canonico = _dtype_esperado(t, tag_dtype)
         v = poda[n]
         if tuple(v.shape) != forma_canonica or v.dtype != dtype_canonico:
-            raise ValueError('CABECA-PODA: tensor %s incompatível (%s, %s) != (%s, %s)'
+            raise ValueError('CABECA-PODA: tensor %s incompatible (%s, %s) != (%s, %s)'
                              % (n, tuple(v.shape), v.dtype, forma_canonica, dtype_canonico))
     disp = W.device
     q8_all = poda['lm_head.poda.q8']
@@ -298,7 +298,7 @@ def validar_residente_completo(t, W, poda, *, bloco=8192):
         n_tiles_b = n_lin // TILE
         w = W[ini:fim].detach().to(device=disp, dtype=t.float64)
         if not bool(t.isfinite(w).all()):
-            raise ValueError('CABECA-PODA: lm_head residente com valor não finito nas linhas [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: resident lm_head has a non-finite value in rows [%d, %d)' % (ini, fim))
         tile0 = ini // TILE
         tile1 = fim // TILE
         q_raw = q8_all[tile0 * BYTES_TILE:tile1 * BYTES_TILE].to(device=disp)
@@ -311,9 +311,9 @@ def validar_residente_completo(t, W, poda, *, bloco=8192):
         s_lido = s_all[ini:fim].to(device=disp)
         cota_lido = c_all[ini:fim].to(device=disp)
         if not bool(t.isfinite(s_lido).all()) or not bool(t.isfinite(cota_lido).all()):
-            raise ValueError('CABECA-PODA: escala ou cota não finita nas linhas [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: non-finite scale or bound in rows [%d, %d)' % (ini, fim))
         if not bool((s_lido >= 0).all()) or not bool((cota_lido >= 0).all()):
-            raise ValueError('CABECA-PODA: escala ou cota negativa nas linhas [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: negative scale or bound in rows [%d, %d)' % (ini, fim))
         s_ref = (w.abs().amax(dim=1) / 127.0).to(t.float32)
         s64 = s_ref.to(t.float64)
         q_ref = t.where(
@@ -322,9 +322,9 @@ def validar_residente_completo(t, W, poda, *, bloco=8192):
             t.zeros_like(w),
         ).to(t.int8)
         if not bool(t.equal(s_lido, s_ref)):
-            raise ValueError('CABECA-PODA: escala de poda.safetensors diverge do lm_head residente em [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: poda.safetensors scale differs from the resident lm_head in [%d, %d)' % (ini, fim))
         if not bool(t.equal(q_lido, q_ref)):
-            raise ValueError('CABECA-PODA: q8 de poda.safetensors diverge do lm_head residente em [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: poda.safetensors q8 differs from the resident lm_head in [%d, %d)' % (ini, fim))
         q64 = q_lido.to(t.float64)
         erro = (w - s64[:, None] * q64).norm(dim=1)
         nw, nq = w.norm(dim=1), q64.norm(dim=1)
@@ -332,9 +332,9 @@ def validar_residente_completo(t, W, poda, *, bloco=8192):
         c_ref = _f32_acima(t, (erro + GAMMA * (nw + s64 * nq)) * FOLGA_COTA * (1 + 1e-9) + PISO_COTA)
         c64 = cota_lido.to(t.float64)
         if not bool((erro <= c64).all()) or not bool((c64 >= c_min).all()):
-            raise ValueError('CABECA-PODA: cota de poda.safetensors abaixo do limite rigoroso em [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: poda.safetensors bound is below the strict limit in [%d, %d)' % (ini, fim))
         if not bool((c64 <= c_ref.to(t.float64) * 1.001 + PISO_COTA * 2.0).all()):
-            raise ValueError('CABECA-PODA: cota de poda.safetensors incompatível com o lm_head residente em [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: poda.safetensors bound is incompatible with the resident lm_head in [%d, %d)' % (ini, fim))
 
 
 def carregar_residente(t, W, *, tag_modelo='qwen38-flash-next', diretorio=None):
@@ -352,13 +352,13 @@ def carregar_residente(t, W, *, tag_modelo='qwen38-flash-next', diretorio=None):
     """
     cuda = getattr(t, 'cuda', None)
     if cuda is not None and cuda.is_current_stream_capturing():
-        raise RuntimeError('CABECA-PODA: carga da cópia int8 durante captura (deve ocorrer na instalação)')
+        raise RuntimeError('CABECA-PODA: int8 copy loaded during capture (must happen at install time)')
     if tuple(W.shape) != (VOCAB, HIDDEN) or W.dtype != t.bfloat16:
-        raise ValueError('CABECA-PODA: lm_head residente fora de 248320 x 2560 BF16')
+        raise ValueError('CABECA-PODA: resident lm_head is not 248320 x 2560 BF16')
     d = Path(diretorio) if diretorio is not None else caminho(tag_modelo)
     if not (d / 'manifesto.json').is_file() or not (d / 'poda.safetensors').is_file():
         raise FileNotFoundError(
-            'CABECA-PODA: cópia int8 ausente em %s; gerar com `python -m redline.engine.poda2_lm_head gerar --model-dir <checkpoint>`' % d
+            'CABECA-PODA: int8 copy missing in %s; generate it with `python -m redline.engine.poda2_lm_head gerar --model-dir <checkpoint>`' % d
         )
     cpu = carregar(t, tag_modelo, diretorio=d)
     dev = {n: v.to(W.device) for n, v in cpu.items()}
@@ -392,13 +392,13 @@ def montar_podada3_cauda_privada(ids_base_publica, ids_contexto, *,
     @llmdoc Portado do contrato podada3 do APU (cabeca_podada.h) para MI300X (B1/B2/B4 draft e target).
     """
     if limite_base <= 0 or limite_cauda < 0 or limite_base + limite_cauda > vocab:
-        raise ValueError('podada3: limites inválidos base=%d cauda=%d vocab=%d' % (limite_base, limite_cauda, vocab))
+        raise ValueError('podada3: invalid limits base=%d cauda=%d vocab=%d' % (limite_base, limite_cauda, vocab))
     vistos = set()
     base = []
     for tok in ids_base_publica:
         ti = int(tok)
         if not 0 <= ti < vocab:
-            raise ValueError('podada3: token da base fora de [0, %d): %d' % (vocab, ti))
+            raise ValueError('podada3: base token outside [0, %d): %d' % (vocab, ti))
         if ti not in vistos:
             vistos.add(ti)
             base.append(ti)
@@ -408,7 +408,7 @@ def montar_podada3_cauda_privada(ids_base_publica, ids_contexto, *,
     for tok in ids_contexto:
         ti = int(tok)
         if not 0 <= ti < vocab:
-            raise ValueError('podada3: token de contexto fora de [0, %d): %d' % (vocab, ti))
+            raise ValueError('podada3: context token outside [0, %d): %d' % (vocab, ti))
         if ti not in vistos:
             vistos.add(ti)
             cauda.append(ti)
@@ -462,6 +462,17 @@ def argmax_bf16(t, logits_bf16):
 MAX_TOPK_PODA2 = 64
 WAVES_POR_CTA_PODA2 = 16
 MAX_BLKS_PODA2 = 304
+MAX_BLKS_PODA2_GFX950 = 256
+
+
+def _max_blks_poda2_alvo():
+    """Retorna o limite de CTAs da Fase 1 CABECA-PODA conforme o silício ativo (`256` em `gfx950`, `304` em `gfx942`).
+
+    @return: inteiro `256` na MI350X (`gfx950`) ou `304` na MI300X (`gfx942`) / CPU padrão.
+    @llmdoc Alinha automaticamente o stride de `max_vals_out`/`blk_lmax`/`wave_lmax_out` com a grade do `.hip` ativo.
+    """
+    from .gpu_arch import detectar_alvo_gpu
+    return MAX_BLKS_PODA2_GFX950 if detectar_alvo_gpu() == 'gfx950' else MAX_BLKS_PODA2
 
 
 def _rne_bf16_f32_torch(t, x):
@@ -485,7 +496,7 @@ def _particoes_waves_poda2(n_tiles, n_blks, *, modo_particao='flash', n_linhas=1
     """Gera os intervalos/listas disjuntos de tiles atribuídos a cada uma das `n_blks * 16` waves da Fase 1.
 
     @param n_tiles: total de tiles de 16 colunas (`ceil(V / 16)`)
-    @param n_blks: número de CTAs lançados na Fase 1 (`1 <= n_blks <= 304`)
+    @param n_blks: número de CTAs lançados na Fase 1 (`1 <= n_blks <= 256` em `gfx950`, `<= 304` em `gfx942`)
     @param modo_particao: `'flash'` (Flash-Next `H=2560`), `'qwen4'` (Qwen4 `H=2048`) ou `'linear'`
     @param n_linhas: número de linhas `L` processadas no passo (`1..32`)
     @return: lista de `n_blks * 16` objetos `slice` ou `range` estritamente disjuntos cobrindo `[0, n_tiles)`
@@ -493,7 +504,7 @@ def _particoes_waves_poda2(n_tiles, n_blks, *, modo_particao='flash', n_linhas=1
     @llmdoc Espelha exatamente o particionamento de waves de `qwen4_decode.hip` e `flash_decode.hip`.
     """
     if n_tiles <= 0 or n_blks <= 0:
-        raise ValueError('CABECA-PODA Top-K: n_tiles=%d e n_blks=%d devem ser positivos' % (n_tiles, n_blks))
+        raise ValueError('CABECA-PODA Top-K: n_tiles=%d and n_blks=%d must be positive' % (n_tiles, n_blks))
     partes = []
     if modo_particao == 'linear' or (modo_particao == 'flash' and n_linhas <= 8):
         tot_w = n_blks * WAVES_POR_CTA_PODA2
@@ -528,7 +539,7 @@ def _particoes_waves_poda2(n_tiles, n_blks, *, modo_particao='flash', n_linhas=1
                     w_fim = c_ini + (c_n * (w + 1)) // WAVES_POR_CTA_PODA2
                     partes.append(slice(w_ini, w_fim))
         return partes
-    raise ValueError('CABECA-PODA Top-K: modo_particao inválido: %r' % (modo_particao,))
+    raise ValueError('CABECA-PODA Top-K: invalid modo_particao: %r' % (modo_particao,))
 
 
 def corte_topk_pp(t, h, q8, esc, cota, top_k, presence_penalty=0.0, *, n_blks=None, modo_particao='flash'):
@@ -541,7 +552,7 @@ def corte_topk_pp(t, h, q8, esc, cota, top_k, presence_penalty=0.0, *, n_blks=No
     @param cota: cotas rigorosas `float32 [V]` arredondadas para cima
     @param top_k: inteiro escalar ou sequência/tensor `[R]` (`1..64` podado; `<=0` ou `>64` ativa fallback `manter_tudo`)
     @param presence_penalty: float escalar ou sequência/tensor `[R]` de penalidade de presença (`NaN`/`Inf` mantém tudo)
-    @param n_blks: número de CTAs da Fase 1 (padrão `min(n_tiles, 304)` em Flash e `min(ceil(V/512), 304)` em Qwen4)
+    @param n_blks: número de CTAs da Fase 1 (padrão `min(n_tiles, max_blks_alvo)` em Flash e `min(ceil(V/512), max_blks_alvo)` em Qwen4, onde `max_blks_alvo` é `256` em `gfx950` e `304` em `gfx942`)
     @param modo_particao: `'flash'`, `'qwen4'` ou `'linear'`
     @return: tupla `(mascara_tiles [R, n_tiles] bool, lcut_bf [R] float32, inf_k [R] float32)`
     @throws ValueError: se dimensões de `h`, `q8`, `esc` ou `cota` forem incompatíveis
@@ -550,17 +561,18 @@ def corte_topk_pp(t, h, q8, esc, cota, top_k, presence_penalty=0.0, *, n_blks=No
         sse `manter_tudo or isnan(sup_m) or not isfinite(inf_K) or rne_chave(rne(rne(sup_m) + max(-pp, 0))) >= rne_chave(lcut_bf)`.
     """
     if h.ndim != 2 or q8.ndim != 2 or h.shape[1] != q8.shape[1]:
-        raise ValueError('CABECA-PODA Top-K: formas incompatíveis h=%s q8=%s' % (tuple(h.shape), tuple(q8.shape)))
+        raise ValueError('CABECA-PODA Top-K: incompatible shapes h=%s q8=%s' % (tuple(h.shape), tuple(q8.shape)))
     r_tot = int(h.shape[0])
     vocab = int(q8.shape[0])
     if tuple(esc.shape) != (vocab,) or tuple(cota.shape) != (vocab,):
-        raise ValueError('CABECA-PODA Top-K: esc/cota incompatíveis com V=%d' % (vocab,))
+        raise ValueError('CABECA-PODA Top-K: esc/cota incompatible with V=%d' % (vocab,))
     n_tiles = (vocab + TILE - 1) // TILE
     if n_blks is None:
+        max_blks_ef = _max_blks_poda2_alvo()
         if modo_particao == 'qwen4':
-            n_blks_ef = min(max(1, (vocab + 511) // 512), MAX_BLKS_PODA2)
+            n_blks_ef = min(max(1, (vocab + 511) // 512), max_blks_ef)
         else:
-            n_blks_ef = min(max(1, n_tiles), MAX_BLKS_PODA2)
+            n_blks_ef = min(max(1, n_tiles), max_blks_ef)
     else:
         n_blks_ef = int(n_blks)
 
@@ -613,7 +625,7 @@ def corte_topk_pp(t, h, q8, esc, cota, top_k, presence_penalty=0.0, *, n_blks=No
     if len(k_vec) == 1 and r_tot > 1:
         k_vec = k_vec * r_tot
     if len(k_vec) != r_tot:
-        raise ValueError('CABECA-PODA Top-K: tamanho de top_k (%d) != R (%d)' % (len(k_vec), r_tot))
+        raise ValueError('CABECA-PODA Top-K: top_k size (%d) != R (%d)' % (len(k_vec), r_tot))
 
     if isinstance(presence_penalty, (int, float)):
         pp_vec = [float(presence_penalty)] * r_tot
@@ -625,7 +637,7 @@ def corte_topk_pp(t, h, q8, esc, cota, top_k, presence_penalty=0.0, *, n_blks=No
     if len(pp_vec) == 1 and r_tot > 1:
         pp_vec = pp_vec * r_tot
     if len(pp_vec) != r_tot:
-        raise ValueError('CABECA-PODA Top-K: tamanho de presence_penalty (%d) != R (%d)' % (len(pp_vec), r_tot))
+        raise ValueError('CABECA-PODA Top-K: presence_penalty size (%d) != R (%d)' % (len(pp_vec), r_tot))
 
     wave_fin = t.where(t.isfinite(wave_lmax), wave_lmax, t.full_like(wave_lmax, float('-inf')))
     wave_ord = t.sort(wave_fin, dim=1, descending=True).values
@@ -743,7 +755,7 @@ def empacotar_q8_np(q8_i8):
     import numpy as np
     q = np.asarray(q8_i8, dtype=np.int8)
     if q.ndim != 2 or (q.shape[0] % TILE) != 0 or (q.shape[1] % 128) != 0:
-        raise ValueError('CABECA-PODA: empacotar_q8_np exige [V%%16==0, K%%128==0], recebido %s' % (q.shape,))
+        raise ValueError('CABECA-PODA: empacotar_q8_np requires [V%%16==0, K%%128==0], got %s' % (q.shape,))
     v, k = q.shape
     janelas = k // 128
     x = q.reshape(v // TILE, TILE, janelas, 2, 2, 4, 8)
@@ -765,7 +777,7 @@ def gerar_poda2_np(w_bf16, *, empacotar_layout=False, bloco=8192):
     import numpy as np
     arr = np.asarray(w_bf16)
     if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
-        raise ValueError('CABECA-PODA: w_bf16 deve ser matriz 2D não vazia, recebido %s' % (arr.shape,))
+        raise ValueError('CABECA-PODA: w_bf16 must be a non-empty 2D matrix, got %s' % (arr.shape,))
     vocab, k_hid = int(arr.shape[0]), int(arr.shape[1])
     if arr.dtype == np.uint16:
         w_f32 = (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
@@ -783,7 +795,7 @@ def gerar_poda2_np(w_bf16, *, empacotar_layout=False, bloco=8192):
         fim = min(vocab, ini + max(1, int(bloco)))
         w64 = w_f32[ini:fim].astype(np.float64)
         if not bool(np.isfinite(w64).all()):
-            raise ValueError('CABECA-PODA: w_bf16 contém valor não finito nas linhas [%d, %d)' % (ini, fim))
+            raise ValueError('CABECA-PODA: w_bf16 contains a non-finite value in rows [%d, %d)' % (ini, fim))
         s32 = (np.max(np.abs(w64), axis=1) / 127.0).astype(np.float32)
         s64 = s32.astype(np.float64)
         denom = np.maximum(s64, 1e-300)[:, None]
@@ -827,11 +839,11 @@ def corte_topk_pp_np(h_bf16, q8_i8, escala_f32, cota_f32, top_k, presence_penalt
     esc = np.asarray(escala_f32, dtype=np.float32)
     cot = np.asarray(cota_f32, dtype=np.float32)
     if h_arr.ndim != 2 or q8.ndim != 2 or h_arr.shape[1] != q8.shape[1]:
-        raise ValueError('CABECA-PODA Top-K NP: formas incompatíveis h=%s q8=%s' % (h_arr.shape, q8.shape))
+        raise ValueError('CABECA-PODA Top-K NP: incompatible shapes h=%s q8=%s' % (h_arr.shape, q8.shape))
     n_linhas = int(h_arr.shape[0])
     vocab = int(q8.shape[0])
     if esc.shape != (vocab,) or cot.shape != (vocab,):
-        raise ValueError('CABECA-PODA Top-K NP: escala/cota incompatíveis com V=%d' % (vocab,))
+        raise ValueError('CABECA-PODA Top-K NP: scale/bound incompatible with V=%d' % (vocab,))
 
     if h_arr.dtype == np.uint16:
         h_f32 = (h_arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
@@ -840,10 +852,11 @@ def corte_topk_pp_np(h_bf16, q8_i8, escala_f32, cota_f32, top_k, presence_penalt
 
     n_tiles = (vocab + TILE - 1) // TILE
     if n_blks is None:
+        max_blks_ef = _max_blks_poda2_alvo()
         if modo_particao == 'qwen4':
-            n_blks_ef = min(max(1, (vocab + 511) // 512), MAX_BLKS_PODA2)
+            n_blks_ef = min(max(1, (vocab + 511) // 512), max_blks_ef)
         else:
-            n_blks_ef = min(max(1, n_tiles), MAX_BLKS_PODA2)
+            n_blks_ef = min(max(1, n_tiles), max_blks_ef)
     else:
         n_blks_ef = int(n_blks)
 
@@ -941,7 +954,7 @@ def logits_bf16_arvore_wave64_np(h_bf16_f32, w_bf16_f32):
     h = np.asarray(h_bf16_f32, dtype=np.float32)
     w = np.asarray(w_bf16_f32, dtype=np.float32)
     if h.ndim != 2 or w.ndim != 2 or h.shape[1] != w.shape[1]:
-        raise ValueError('CABECA-PODA: formas incompatíveis em logits_bf16_arvore_wave64_np: %s vs %s' % (h.shape, w.shape))
+        raise ValueError('CABECA-PODA: incompatible shapes in logits_bf16_arvore_wave64_np: %s vs %s' % (h.shape, w.shape))
     r_tot, k_hid = int(h.shape[0]), int(h.shape[1])
     m_tot = int(w.shape[0])
     if m_tot == 0 or r_tot == 0:
@@ -1028,7 +1041,7 @@ def logits_esparsos_poda2_topk_pp_np(
         `False` quando `ids_spec_por_req[b, 0]` já é o 1º rascunho (`j in [0, l_local - 1]`)
     @param n_blks: blocos da Fase 1 (opcional)
     @param n_split: splits da Fase 3 (`1 <= n_split <= n_blks_lev`)
-    @param n_blks_lev: colunas de `max_vals_blks` (padrão `min(ceil(V / 512), 304)`)
+    @param n_blks_lev: colunas de `max_vals_blks` (padrão `min(ceil(V / 512), max_blks_alvo)` — `256` em `gfx950`, `304` em `gfx942`)
     @param modo_particao: `'flash'`, `'qwen4'` ou `'linear'`
     @return: dicionário com `'logits_u16'` (`uint16 [L, V]`), `'logits_f32'` (`float32 [L, V]`),
         `'max_vals_blks'` (`float32 [L, n_blks_lev]`), `'mascara_tiles'` (`bool [L, n_tiles]`) e `'cand_cnt'` (`int32 [L]`)
@@ -1040,12 +1053,12 @@ def logits_esparsos_poda2_topk_pp_np(
     h_arr = np.asarray(h_bf16)
     w_arr = np.asarray(w_bf16)
     if h_arr.ndim != 2 or w_arr.ndim != 2 or h_arr.shape[1] != w_arr.shape[1]:
-        raise ValueError('CABECA-PODA Top-K: formas incompatíveis h=%s w=%s' % (h_arr.shape, w_arr.shape))
+        raise ValueError('CABECA-PODA Top-K: incompatible shapes h=%s w=%s' % (h_arr.shape, w_arr.shape))
     l_tot, _ = int(h_arr.shape[0]), int(h_arr.shape[1])
     vocab = int(w_arr.shape[0])
     t_p = int(t_passo)
     if t_p <= 0 or (l_tot % t_p) != 0:
-        raise ValueError('CABECA-PODA Top-K: L=%d não é múltiplo de t_passo=%d' % (l_tot, t_p))
+        raise ValueError('CABECA-PODA Top-K: L=%d is not a multiple of t_passo=%d' % (l_tot, t_p))
     b_lote = l_tot // t_p
 
     h_f32 = (h_arr.astype(np.uint32) << np.uint32(16)).view(np.float32) if h_arr.dtype == np.uint16 else rne_bf16_f32_np(h_arr)
@@ -1083,7 +1096,7 @@ def logits_esparsos_poda2_topk_pp_np(
     )
 
     if n_blks_lev is None:
-        n_blks_lev_ef = min(max(1, (vocab + 511) // 512), MAX_BLKS_PODA2)
+        n_blks_lev_ef = min(max(1, (vocab + 511) // 512), _max_blks_poda2_alvo())
     else:
         n_blks_lev_ef = int(n_blks_lev)
     n_split_ef = max(1, min(int(n_split), n_blks_lev_ef))
@@ -1264,7 +1277,7 @@ def _lm_head_checkpoint(t, modelo_dir=None):
     elif (raiz / 'model.safetensors').is_file():
         shard = raiz / 'model.safetensors'
     else:
-        raise FileNotFoundError(f'CABECA-PODA: checkpoint safetensors não encontrado em {raiz}')
+        raise FileNotFoundError(f'CABECA-PODA: safetensors checkpoint not found in {raiz}')
     with safe_open(str(shard), framework='pt', device='cpu') as f:
         return f.get_tensor('lm_head.weight')
 
@@ -1272,10 +1285,10 @@ def _lm_head_checkpoint(t, modelo_dir=None):
 if __name__ == '__main__':
     import argparse
     import torch
-    ap = argparse.ArgumentParser(description='CABECA-PODA: cópia int8 da lm_head e prova CPU de ids iguais')
+    ap = argparse.ArgumentParser(description='CABECA-PODA: int8 copy of the lm_head and CPU proof of identical ids')
     ap.add_argument('acao', choices=('gerar', 'provar-cpu'))
-    ap.add_argument('--model-dir', default=None, help='Diretório do checkpoint safetensors contendo lm_head.weight')
-    ap.add_argument('--destino', default=None, help='Diretório de saída/leitura para poda.safetensors')
+    ap.add_argument('--model-dir', default=None, help='safetensors checkpoint directory containing lm_head.weight')
+    ap.add_argument('--destino', default=None, help='Output/read directory for poda.safetensors')
     ap.add_argument('--tag-modelo', default='qwen38-flash-next')
     ap.add_argument('--frames', default=FRAMES_PADRAO)
     ap.add_argument('--saida')

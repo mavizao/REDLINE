@@ -552,7 +552,7 @@ def test_resolver_verificador_dflash2_fail_loud(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("MK_DFLASH2_VERIFICADOR", "LEVIATHAN")
     assert resolver_verificador_dflash2() == "leviathan"
     monkeypatch.setenv("MK_DFLASH2_VERIFICADOR", "invalido")
-    with pytest.raises(ValueError, match="MK_DFLASH2_VERIFICADOR inválido"):
+    with pytest.raises(ValueError, match="Invalid MK_DFLASH2_VERIFICADOR"):
         resolver_verificador_dflash2()
 
 
@@ -1008,7 +1008,7 @@ def test_verificar_bloco_dflash2_estocastico_lossless_delta_zero(verificador: st
 
     p_emp = (contagens / n_amostras).to(torch.float32)
     tv = 0.5 * float(torch.abs(p_emp - p0_ref).sum().item())
-    assert tv < 0.025, f"Verificador {verificador} apresentou TV={tv:.4f} acima da tolerância estatística"
+    assert tv < 0.025, f"Verifier {verificador} showed TV={tv:.4f} above the statistical tolerance"
 
 
 # ---------------------------------------------------------------------------
@@ -1078,13 +1078,13 @@ def test_a21_bench_dflash2_fail_loud_ausencia_ids_reais() -> None:
             yield from self._eventos
 
     # 1) gerar_ids_brutos sem chave de IDs -> RuntimeError (não converte silenciosamente para []).
-    with pytest.raises(RuntimeError, match="não retornou lista real de IDs"):
+    with pytest.raises(RuntimeError, match="did not return a real list of IDs"):
         bench_mod._executar_requisicao_ids(
             _MotorBrutoFake({"tokens_saida": 8}), "ola", max_tokens=8, temperatura=0.0, top_p=1.0
         )
 
     # 2) gerar_ids_brutos com lista vazia em geração > 0 -> RuntimeError.
-    with pytest.raises(RuntimeError, match="lista vazia de IDs reais"):
+    with pytest.raises(RuntimeError, match="empty list of real IDs"):
         bench_mod._executar_requisicao_ids(
             _MotorBrutoFake({"tokens_saida_ids": [], "tokens_saida": 8}),
             "ola",
@@ -1094,7 +1094,7 @@ def test_a21_bench_dflash2_fail_loud_ausencia_ids_reais() -> None:
         )
 
     # 3) streaming com evento fim sem tokens_gerados (antigo fallback list(range(n_toks))) -> RuntimeError.
-    with pytest.raises(RuntimeError, match="não retornou lista real de IDs"):
+    with pytest.raises(RuntimeError, match="did not return a real list of IDs"):
         bench_mod._executar_requisicao_ids(
             _MotorStreamFake([{"tipo": "token"}, {"tipo": "fim", "tokens_saida": 8}]),
             "ola",
@@ -1104,7 +1104,7 @@ def test_a21_bench_dflash2_fail_loud_ausencia_ids_reais() -> None:
         )
 
     # 4) streaming com evento fim tendo tokens_gerados=[] e max_tokens > 0 -> RuntimeError.
-    with pytest.raises(RuntimeError, match="lista vazia de IDs reais"):
+    with pytest.raises(RuntimeError, match="empty list of real IDs"):
         bench_mod._executar_requisicao_ids(
             _MotorStreamFake([{"tipo": "fim", "tokens_gerados": [], "tokens_saida": 4}]),
             "ola",
@@ -1114,7 +1114,7 @@ def test_a21_bench_dflash2_fail_loud_ausencia_ids_reais() -> None:
         )
 
     # 5) streaming encerrado sem evento fim -> RuntimeError.
-    with pytest.raises(RuntimeError, match="sem evento 'fim'"):
+    with pytest.raises(RuntimeError, match="without a 'fim' event"):
         bench_mod._executar_requisicao_ids(
             _MotorStreamFake([{"tipo": "token"}]), "ola", max_tokens=4, temperatura=0.0, top_p=1.0
         )
@@ -1152,7 +1152,7 @@ def test_a21_bench_dflash2_fail_loud_ausencia_ids_reais() -> None:
     for caso_invalido in ({}, {"ids_greedy": []}, {"ids_greedy": [[]]}):
         d_m = {"resultados": [{**base_reg, **caso_invalido}]}
         d_d = {"resultados": [{**base_reg, **caso_invalido}]}
-        with pytest.raises(RuntimeError, match="Comparação greedy"):
+        with pytest.raises(RuntimeError, match="Greedy comparison"):
             bench_mod.comparar_lados(d_m, d_d)
 
     # Divergência real em IDs marca paridade_greedy=False.
@@ -1237,24 +1237,24 @@ def test_a14_a15_a16_bench_dflash2_so_chaves_e_contagem_ids(monkeypatch: pytest.
         "ids_greedy": [[1, 2, 3]],
     }
     reg_b = {**reg_a, "categoria": "prosa"}
-    with pytest.raises(RuntimeError, match="Conjunto vazio"):
+    with pytest.raises(RuntimeError, match="Empty result set"):
         bench_mod.comparar_lados({"resultados": []}, {"resultados": []})
-    with pytest.raises(RuntimeError, match="Conjunto vazio"):
+    with pytest.raises(RuntimeError, match="Empty result set"):
         bench_mod.comparar_lados({"resultados": [reg_a]}, {"resultados": []})
-    with pytest.raises(RuntimeError, match="Conjunto de chaves divergente"):
+    with pytest.raises(RuntimeError, match="Key set differs"):
         bench_mod.comparar_lados({"resultados": [reg_a, reg_b]}, {"resultados": [reg_a]})
-    with pytest.raises(RuntimeError, match="Conjunto de chaves divergente"):
+    with pytest.raises(RuntimeError, match="Key set differs"):
         bench_mod.comparar_lados({"resultados": [reg_a]}, {"resultados": [reg_a, reg_b]})
 
     # A16: `_extrair_ids_reais_ou_falhar` falha alto quando `len(ids) != tokens_saida_relatados` (> 0).
-    with pytest.raises(RuntimeError, match="contagem divergente"):
+    with pytest.raises(RuntimeError, match="mismatched count"):
         bench_mod._extrair_ids_reais_ou_falhar(
             {"tokens_saida_ids": [10, 20, 30]},
             origem="teste_a16_menor",
             max_tokens=8,
             tokens_saida_relatados=5,
         )
-    with pytest.raises(RuntimeError, match="contagem divergente"):
+    with pytest.raises(RuntimeError, match="mismatched count"):
         bench_mod._extrair_ids_reais_ou_falhar(
             {"tokens_gerados": [10, 20, 30, 40]},
             origem="teste_a16_maior",
@@ -1375,7 +1375,7 @@ def test_megagrafo_unico_dflash2_qwen4_b1_e_b4_t8_sem_python_verif(monkeypatch: 
     import redline.engine.dflash2_draft as df_mod
 
     def _proibido_python(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("verificar_bloco_dflash2 Python NÃO deve ser chamado no caminho Mega-Grafo GPU!")
+        raise AssertionError("Python verificar_bloco_dflash2 must NOT be called on the GPU Mega-Graph path!")
 
     monkeypatch.setattr(df_mod, "verificar_bloco_dflash2", _proibido_python)
     monkeypatch.setenv("MK_DFLASH2_VERIFICADOR", "bloco")
@@ -1541,7 +1541,7 @@ def test_megagrafo_unico_dflash2_flash_next_b4_t8_sem_python_verif(monkeypatch: 
     import redline.engine.dflash2_draft as df_mod
 
     def _proibido_python(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("verificar_bloco_dflash2 Python NÃO deve ser chamado no caminho Mega-Grafo GPU!")
+        raise AssertionError("Python verificar_bloco_dflash2 must NOT be called on the GPU Mega-Graph path!")
 
     monkeypatch.setattr(df_mod, "verificar_bloco_dflash2", _proibido_python)
     monkeypatch.setenv("MK_DFLASH2_VERIFICADOR", "leviathan")
@@ -2769,7 +2769,7 @@ def test_dflash2_e_gdn_replay_c5a_simultaneos_flash_e_qwen4(monkeypatch: pytest.
     chamadas_flush_fn: list[int] = []
 
     def _proibido_commit_snap_fn(*_a: Any) -> int:
-        raise AssertionError("mk_fn_commit_rollback_batched NÃO deve ser chamado com FLASH_GDN_REPLAY=1!")
+        raise AssertionError("mk_fn_commit_rollback_batched must NOT be called with FLASH_GDN_REPLAY=1!")
 
     def _commit_replay_fn(*args: Any) -> int:
         # args: ..., n_vagas(13), B(14), T(15), stream(16)
@@ -2843,7 +2843,7 @@ def test_dflash2_e_gdn_replay_c5a_simultaneos_flash_e_qwen4(monkeypatch: pytest.
     chamadas_flush_q4: list[int] = []
 
     def _proibido_commit_snap_q4(*_a: Any) -> int:
-        raise AssertionError("mk_q4_commit_rollback_batched NÃO deve ser chamado com MK_QWEN4_GDN_REPLAY=1!")
+        raise AssertionError("mk_q4_commit_rollback_batched must NOT be called with MK_QWEN4_GDN_REPLAY=1!")
 
     def _commit_replay_q4(*args: Any) -> int:
         # args: ..., n_vagas(11), B(12), T(13), stream(14)

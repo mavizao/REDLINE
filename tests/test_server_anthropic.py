@@ -111,7 +111,7 @@ class MotorStub:
         @return dict Estado do contrato.
         @llmdoc Não usado pelo tradutor; existe para cumprir a interface.
         """
-        return {"estado": "ocioso", "fila": 0, "contexto_usado": 0, "contexto_max": 131072, "modelo": "redline"}
+        return {"state": "ocioso", "queue": 0, "context_used": 0, "max_context": 131072, "model": "redline"}
 
     def contar_tokens(self, mensagens, sistema="", ferramentas=None, escolha_ferramenta=None,
                       variaveis_template=None):
@@ -1409,7 +1409,7 @@ class TesteFioHTTP(unittest.TestCase):
         try:
             import anthropic
         except ImportError:
-            self.skipTest("pacote 'anthropic' ausente neste Python; teste com o SDK oficial pulado")
+            self.skipTest("package 'anthropic' missing in this Python; official SDK test skipped")
         cliente = anthropic.Anthropic(base_url=self.url, api_key="qualquer")
         mensagem = cliente.messages.create(**CORPO)
         self.assertEqual(mensagem.content[0].text, "Olá, mundo")
@@ -1559,10 +1559,10 @@ class TesteCompatibilidadeClaudeCodeF4(unittest.TestCase):
         """
         class _MotorValueError(MotorStub):
             def conferir_pedido(self, pedido):
-                raise ValueError("variavel de template invalida")
+                raise ValueError("invalid template variable")
 
             def contar_tokens(self, mensagens, sistema=None, ferramentas=None, escolha_ferramenta=None, variaveis_template=None, midias=None):
-                raise ValueError("historico invalido para contagem")
+                raise ValueError("invalid history for counting")
 
         motor_ve = _MotorValueError()
         resp_msg = self.mensagens(_contexto(dict(CORPO), motor_ve))

@@ -40,30 +40,30 @@ def extrair_sequencias(estado: dict) -> list[dict]:
 
     @param estado dicionário `estado()` do motor (já passado pela fila do núcleo ou não).
     @return list[dict] com `chave`, `id`, `vaga`, `fase` (`prefill`, `decode` ou None), `prefill` (tokens calculados
-            no prefill, ou None sem `consumidos`/`base`) e `decode` (tokens gerados, ou None sem `tokens_saida`).
-    @llmdoc No lote a fase vem do `estado` da sequência; com uma vaga, do estado global (`lendo` = prefill,
-            `gerando` = decode; `fila`, o preparo da troca, não é fase de nenhum dos dois). Com uma vaga, em `lendo`
-            ou `fila` sem `tokens_saida`, o decode conta 0 (nenhum token gerado ainda).
+            no prefill, ou None sem `consumed`/`base`) e `decode` (tokens gerados, ou None sem `output_tokens`).
+    @llmdoc No lote (`sequences`) a fase vem do `state` da sequência; com uma vaga, do `state` global (`lendo` =
+            prefill, `gerando` = decode; `fila`, o preparo da troca, não é fase de nenhum dos dois). Com uma vaga, em
+            `lendo` ou `fila` sem `output_tokens` em `current_request`, o decode conta 0 (nenhum token gerado ainda).
     """
     saida = []
-    sequencias = estado.get("sequencias")
+    sequencias = estado.get("sequences")
     if isinstance(sequencias, list):
         for s in sequencias:
-            estado_s = s.get("estado")
+            estado_s = s.get("state")
             fase = ("prefill" if estado_s in FASES_PREFILL_LOTE else
                     "decode" if estado_s in FASES_DECODE_LOTE else None)
-            decode = _inteiro(s.get("tokens_saida"))
+            decode = _inteiro(s.get("output_tokens"))
             if decode is None and estado_s in FASES_PREFILL_LOTE:
                 decode = 0
-            saida.append({"chave": "%s|%s" % (s.get("vaga"), s.get("id")), "id": s.get("id"), "vaga": s.get("vaga"),
+            saida.append({"chave": "%s|%s" % (s.get("slot"), s.get("id")), "id": s.get("id"), "vaga": s.get("slot"),
                           "fase": fase, "prefill": _calculados(s), "decode": decode})
         return saida
-    req = estado.get("requisicao_atual")
+    req = estado.get("current_request")
     if not isinstance(req, dict) or req.get("id") is None:
         return saida
-    nome = estado.get("estado")
+    nome = estado.get("state")
     fase = "prefill" if nome == "lendo" else "decode" if nome == "gerando" else None
-    decode = _inteiro(req.get("tokens_saida"))
+    decode = _inteiro(req.get("output_tokens"))
     if decode is None and nome in ("lendo", "fila"):
         # Antes do decode o motor de uma vaga ainda não publica `tokens_saida`, mas nenhum token foi gerado: o zero é
         # medido, e dá ao primeiro segundo do decode a referência certa.
@@ -101,13 +101,13 @@ def _taxa_positiva(valor) -> float | None:
 
 
 def _calculados(dados: dict) -> int | None:
-    """Tokens de prompt calculados no prefill: `consumidos − base`.
+    """Tokens de prompt calculados no prefill: `consumed − base`.
 
-    @param dados `requisicao_atual` ou uma sequência do lote.
+    @param dados `current_request` ou uma sequência do lote.
     @return int, ou None sem os dois campos.
     @llmdoc A base é o prefixo reaproveitado do cache (KV); ele não passa pelo prefill e não entra na vazão.
     """
-    consumidos, base = _inteiro(dados.get("consumidos")), _inteiro(dados.get("base"))
+    consumidos, base = _inteiro(dados.get("consumed")), _inteiro(dados.get("base"))
     if consumidos is None or base is None:
         return None
     return consumidos - base
@@ -243,7 +243,7 @@ class AmostradorVazao:
         @llmdoc Nenhuma leitura acontece aqui.
         """
         if intervalo_s <= 0 or janela_ticks < 1 or pontos_por_pedido < 1 or concluidos < 0:
-            raise ValueError("amostrador de vazão exige intervalo, janela e limites positivos")
+            raise ValueError("throughput sampler requires a positive interval, window and limits")
         self._ler_estado = ler_estado
         self.intervalo_s = intervalo_s
         self._pontos_por_pedido = pontos_por_pedido
@@ -433,8 +433,8 @@ class AmostradorVazao:
     def retrato(self) -> dict:
         """Retrato publicado no SSE do painel.
 
-        @return dict `{"intervalo_s", "total": [[t, prefill, decode, ativos]], "pedidos": [...]}`. Cada pedido traz
-                `id`, `vaga`, `ativo`, `fase`, `inicio`, `fim`, `prefill_tokens`, `decode_tokens` e `serie`
+        @return dict `{"interval_s", "total": [[t, prefill, decode, ativos]], "requests": [...]}`. Cada pedido traz
+                `id`, `slot`, `active`, `phase`, `start`, `end`, `prefill_tokens`, `decode_tokens` e `series`
                 (`[[t, prefill, decode]]`). O total cobre os segundos desde o início do pedido mais antigo do retrato;
                 sem pedido, a lista vem vazia.
         @llmdoc Taxas em tok/s com uma casa; `t` em segundos Unix. `prefill_tokens` conta só os tokens calculados
@@ -464,10 +464,10 @@ class AmostradorVazao:
             for p in pedidos:
                 serie = [[round(horarios[t], 3), _arredondar(v[0]), _arredondar(v[1])]
                          for t, v in sorted(p.pontos.items()) if t in horarios]
-                saida.append({"id": p.id, "vaga": p.vaga, "ativo": p.fim is None, "fase": p.fase,
-                              "inicio": round(p.inicio, 3), "fim": None if p.fim is None else round(p.fim, 3),
-                              "prefill_tokens": p.prefill.valor, "decode_tokens": p.decode.valor, "serie": serie})
-            return {"intervalo_s": self.intervalo_s, "total": total, "pedidos": saida}
+                saida.append({"id": p.id, "slot": p.vaga, "active": p.fim is None, "phase": p.fase,
+                              "start": round(p.inicio, 3), "end": None if p.fim is None else round(p.fim, 3),
+                              "prefill_tokens": p.prefill.valor, "decode_tokens": p.decode.valor, "series": serie})
+            return {"interval_s": self.intervalo_s, "total": total, "requests": saida}
 
 
 def _arredondar(valor: float | None) -> float | None:

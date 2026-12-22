@@ -131,12 +131,12 @@ def test_auditoria_estatica_correcoes_hip_a1_a2_a3_e_elf_a4() -> None:
     raiz = Path(__file__).resolve().parents[1]
     for rel in ("kernels/gfx942/qwen4_decode.hip", "kernels/gfx942/flash_decode.hip"):
         src = (raiz / rel).read_text(encoding="utf-8")
-        assert "if (s_cnt[s] > 512u) erro_shard = true;" in src, f"Falta guarda A1 em {rel}"
-        assert "(uint32_t(V) & 7u) == 0u" in src, f"Falta guarda A2 em {rel}"
+        assert "if (s_cnt[s] > 512u) erro_shard = true;" in src, f"Missing A1 guard in {rel}"
+        assert "(uint32_t(V) & 7u) == 0u" in src, f"Missing A2 guard in {rel}"
         assert (
             "somar_prefixo_16_dpp(s_wave_tot, lane, wave_s, off_eq_w, dummy_tot);\n"
             "        __syncthreads();"
-        ) in src, f"Falta barreira A3 em {rel}"
+        ) in src, f"Missing A3 barrier in {rel}"
 
     # A4: regex de `elf_audit.py` deve casar `ds_bpermute_b32` e `ds_permute_b32` reais do gfx942.
     assert elf_audit._RE_DS_BPERMUTE.findall("    ds_bpermute_b32 v1, v2, v3\n    ds_permute_b32 v4, v5, v6\n") == [
@@ -340,7 +340,7 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
     """
     build_dir = _diretorio_build_gpu()
     if build_dir is None:
-        pytest.skip("GPU ROCm ou binários .so ausentes neste ambiente CPU-only")
+        pytest.skip("ROCm GPU or .so binaries missing in this CPU-only environment")
 
     # Audita ELF dinâmico de todos os 5 binários da pasta (incluindo speculative_tree.so, A14).
     proc_elf = subprocess.run(
@@ -349,7 +349,7 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
         text=True,
         check=False,
     )
-    assert proc_elf.returncode == 0, f"ELF gate falhou: {proc_elf.stdout}\n{proc_elf.stderr}"
+    assert proc_elf.returncode == 0, f"ELF gate failed: {proc_elf.stdout}\n{proc_elf.stderr}"
     assert "[ELF GATE PASS]" in proc_elf.stdout
     elf_rows = [
         json.loads(ln)
@@ -365,7 +365,7 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
         "speculative_tree.so",
     }
     total_k = sum(row["kernels"] for row in elf_rows)
-    assert total_k == 455, f"Esperados exatamente 455 kernels ELF nos 5 binários, obtidos {total_k}: {por_bin}"
+    assert total_k == 455, f"Expected exactly 455 ELF kernels across the 5 binaries, got {total_k}: {por_bin}"
     for dec_bin in ("flash_decode.so", "qwen4_decode.so", "dflash2_draft.so"):
         assert por_bin[dec_bin]["ds_bpermute"] == 0
         assert por_bin[dec_bin]["max_vgpr"] <= 128
@@ -416,19 +416,19 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
                 tar_e.data_ptr(), tar_m0.data_ptr(), tar_cnt.data_ptr(), n_tar.data_ptr(),
                 L, stride_p, sptr,
             )
-            assert rc == 0, f"{nome} L={L} retornou rc={rc}"
+            assert rc == 0, f"{nome} L={L} returned rc={rc}"
             torch.cuda.synchronize()
 
             # A14 + R2-A7: valida nt (permitindo split `c > 16` em até 2 tarefas por expert), soma exata de contagens,
             # ausência total de pares duplicados (tok, expert) e pesos <= 1e-6.
             nt = int(n_tar.item())
-            assert 1 <= nt <= max_tar, f"{nome} L={L}: nt fora da faixa ({nt})"
+            assert 1 <= nt <= max_tar, f"{nome} L={L}: nt out of range ({nt})"
             te_cpu = tar_e[:nt].cpu().tolist()
             tm_cpu = tar_m0[:nt].cpu().tolist()
             tc_cpu = tar_cnt[:nt].cpu().tolist()
             assert sum(tc_cpu) == L * top_k, f"{nome} L={L}: sum(tar_cnt)={sum(tc_cpu)} != {L * top_k}"
             if nome == "qwen4" and L >= 24:
-                assert te_cpu.count(7) == 2, f"qwen4 L={L}: esperado split c>16 em 2 tarefas para expert 7"
+                assert te_cpu.count(7) == 2, f"qwen4 L={L}: expected split c>16 into 2 tasks for expert 7"
             to_cpu = tok_ord.cpu().tolist()
             wo_cpu = w_ord.cpu().tolist()
 
@@ -442,19 +442,19 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
                 for off in range(cnt):
                     t_id = to_cpu[m0 + off]
                     assert 0 <= t_id < L
-                    assert e_id not in gpu_por_tok[t_id], f"{nome} L={L}: par duplicado (tok={t_id}, e={e_id})"
+                    assert e_id not in gpu_por_tok[t_id], f"{nome} L={L}: duplicate pair (tok={t_id}, e={e_id})"
                     gpu_por_tok[t_id][e_id] = wo_cpu[m0 + off]
                     contagem_por_tok[t_id] += 1
-            assert all(c == top_k for c in contagem_por_tok), f"{nome} L={L}: contagem por token={contagem_por_tok}"
+            assert all(c == top_k for c in contagem_por_tok), f"{nome} L={L}: count per token={contagem_por_tok}"
 
             ref_idx, ref_w = _referencia_moe_topk_cpu(proj[:, :E].cpu(), top_k)
             for l in range(L):
                 esp_es = set(ref_idx[l].tolist())
-                assert set(gpu_por_tok[l].keys()) == esp_es, f"{nome} L={L} tok={l}: experts divergiram!"
+                assert set(gpu_por_tok[l].keys()) == esp_es, f"{nome} L={L} tok={l}: experts diverged!"
                 for k_i in range(top_k):
                     e_id = int(ref_idx[l, k_i].item())
                     assert abs(gpu_por_tok[l][e_id] - float(ref_w[l, k_i].item())) <= 1e-6, (
-                        f"{nome} L={L} tok={l} e={e_id}: peso divergiu ({gpu_por_tok[l][e_id]} vs {float(ref_w[l, k_i].item())})"
+                        f"{nome} L={L} tok={l} e={e_id}: weight diverged ({gpu_por_tok[l][e_id]} vs {float(ref_w[l, k_i].item())})"
                     )
 
     # 2) Qwen4 `mk_q4_out_proj_hc_injetar_bf16` 1-Pass (`L=17, 24, 32`) — TODOS os 4 ramos `0..8192` + `raw_in`/`xhc_in` não-nulos (A12)
@@ -486,8 +486,8 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
         torch.cuda.synchronize()
 
         # 100% dos `L * 8192` elementos (todos os 4 ramos, sem máscara de magnitude!): <= 1 ULP vs referência GPU `sk16`
-        assert torch.isfinite(xhc_out).all(), f"L={L}: NaN/Inf detectado na saída 1-pass!"
-        assert _bf16_ulp_diff(ref_gpu, xhc_out) <= 1, f"L={L}: >1 ULP vs sk16 nos 4 ramos (0..8192)!"
+        assert torch.isfinite(xhc_out).all(), f"L={L}: NaN/Inf detected in the 1-pass output!"
+        assert _bf16_ulp_diff(ref_gpu, xhc_out) <= 1, f"L={L}: >1 ULP vs sk16 across the 4 branches (0..8192)!"
 
         # Conferência independente contra PyTorch FP32 em todos os 4 ramos (R2-A10):
         # - Elementos sem cancelamento (`|ref| >= 0.5 * (|gemm| + |x|)`): <= 2 ULP BF16 em QUALQUER magnitude!
@@ -505,10 +505,10 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
         mask_nc = ref_todos.float().abs() >= (0.5 * escala_soma)
         assert mask_nc.any()
         assert _bf16_ulp_diff(ref_todos[mask_nc], xhc_out[mask_nc]) <= 2, (
-            f"L={L}: >2 ULP vs FP32 independente em elementos sem cancelamento!"
+            f"L={L}: >2 ULP vs independent FP32 on elements without cancellation!"
         )
         erro_abs = (xhc_out.float() - ref_todos.float()).abs()
         tol_abs = torch.clamp(escala_soma * 0.016, min=1e-3)
         assert bool((erro_abs <= tol_abs).all().item()), (
-            f"L={L}: erro FP32 excedeu tolerância nos 4 ramos (max={(erro_abs - tol_abs).max().item()})"
+            f"L={L}: FP32 error exceeded tolerance across the 4 branches (max={(erro_abs - tol_abs).max().item()})"
         )

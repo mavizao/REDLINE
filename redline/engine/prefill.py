@@ -40,6 +40,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from redline.engine.gpu_arch import detectar_alvo_gpu, fp8_hardware_eh_fnuz, pasta_core_padrao_gpu
 from redline.engine.vision_tower import (
     ConfigVisaoQwen,
     MidiaProcessada,
@@ -80,6 +81,7 @@ ENV_PREAQUECER_ROCPRIM = "PREFILL_PREAQUECER_ROCPRIM"
 
 _LIB_PREFILL_AUX: Any | None = None
 _LIB_PREFILL_AUX_ORIGEM: Path | None = None
+_LIB_PREFILL_AUX_ALVO: str | None = None
 _FN_UNSHUFFLE_DEQUANT: Any | None = None
 _AUX_TENTADO: bool = False
 _SCRATCH_W13_BF16: Any | None = None
@@ -220,7 +222,7 @@ def preaquecer_roteamento_moe_prefill(
                     _ = F_nn.linear(x_hc_up, w_hc_up)
                     del x_hc_up, w_hc_up
     except Exception as exc:
-        _LOGGER.warning("Falha não fatal ao preaquecer roteamento MoE/GEMM do prefill em %s: %s", chave_dev, exc)
+        _LOGGER.warning("Non-fatal failure while prewarming prefill MoE/GEMM routing on %s: %s", chave_dev, exc)
         return False
 
     _ROCPRIM_PREAQUECIDO_DEVICES.add(chave_dev)
@@ -374,10 +376,10 @@ def _obter_w_qkv_idx_cache(torch: Any, w_qkv: Any, w_idx: Any, *, contexto: str 
         _RECUSAS_CACHE_W_QKV_IDX_INFERENCIA += 1
         if not _AVISO_RECUSA_CACHE_W_QKV_IDX_EMITIDO:
             _AVISO_RECUSA_CACHE_W_QKV_IDX_EMITIDO = True
-            sufixo_ctx = f" (camada={contexto})" if contexto else ""
+            sufixo_ctx = f" (layer={contexto})" if contexto else ""
             _LOGGER.warning(
-                "%s=1 recusado para pesos sem versionamento (inference tensor ou ausência de _version)%s: "
-                "recuando para 2 GEMMs separados (qkv_proj + index_qk_proj).",
+                "%s=1 rejected for unversioned weights (inference tensor or missing _version)%s: "
+                "falling back to 2 separate GEMMs (qkv_proj + index_qk_proj).",
                 ENV_QSA_FUNDIR_QKV_IDX,
                 sufixo_ctx,
             )
@@ -568,16 +570,16 @@ def selecionar_midias_cauda_prefill(
                 return tuple(lista[idx + 1 :])
             if acum > tokens_antes:
                 raise ValueError(
-                    f"inicio_pos={pos} corta mídia de {rotulo} #{idx} ao meio "
-                    f"(tokens_antes={tokens_antes}, acumulado={acum})"
+                    f"inicio_pos={pos} splits {rotulo} media #{idx} in the middle "
+                    f"(tokens_antes={tokens_antes}, accumulated={acum})"
                 )
         raise ValueError(
-            f"Prefixo [0:{pos}) contém {tokens_antes} tokens de {rotulo}, acima do total ({acum}) em midias"
+            f"Prefix [0:{pos}) contains {tokens_antes} {rotulo} tokens, above the total ({acum}) in midias"
         )
 
     return (
-        _fatiar(midias_imagens, n_img_antes, "imagem"),
-        _fatiar(midias_videos, n_vid_antes, "vídeo"),
+        _fatiar(midias_imagens, n_img_antes, "image"),
+        _fatiar(midias_videos, n_vid_antes, "video"),
     )
 
 
@@ -647,7 +649,7 @@ def carregar_torre_visual_opcional(
         return None, None, None
     if not isinstance(bruto.get("vision_config"), dict):
         if log is not None:
-            log(f"[visao] Checkpoint em {pasta} sem 'vision_config': operando em modo texto-only.")
+            log(f"[vision] Checkpoint in {pasta} has no 'vision_config': running in text-only mode.")
         return None, None, None
 
     import torch as _torch
@@ -659,8 +661,8 @@ def carregar_torre_visual_opcional(
     if log is not None:
         nbytes = sum(p.numel() * p.element_size() for p in torre.parameters())
         log(
-            f"[visao] Torre visual standalone carregada (depth={cfg_v.depth}, "
-            f"out_hidden={cfg_v.out_hidden_size}, memoria={nbytes / 1024**3:.2f} GiB em {device})."
+            f"[vision] Standalone vision tower loaded (depth={cfg_v.depth}, "
+            f"out_hidden={cfg_v.out_hidden_size}, memory={nbytes / 1024**3:.2f} GiB on {device})."
         )
     return cfg_v, torre, prep
 
@@ -696,15 +698,15 @@ def expandir_marcadores_pdf_em_ids(
 
     for idx_m, npg in enumerate(paginas_por_marcador_imagem):
         if int(npg) < 1:
-            raise ValueError(f"Contagem de páginas inválida ({int(npg)}) no marcador #{idx_m}")
+            raise ValueError(f"Invalid page count ({int(npg)}) at marker #{idx_m}")
 
     if pos_imgs.size > n_pags_esperados:
         raise ValueError(
-            f"Mais marcadores de imagem/PDF em prompt_ids do que itens fornecidos ({n_pags_esperados})"
+            f"More image/PDF markers in prompt_ids than items provided ({n_pags_esperados})"
         )
     if pos_imgs.size != n_pags_esperados:
         raise ValueError(
-            f"Marcadores de imagem/PDF em prompt_ids ({int(pos_imgs.size)}) divergem da lista de mídias "
+            f"Image/PDF markers in prompt_ids ({int(pos_imgs.size)}) do not match the media list "
             f"({n_pags_esperados})"
         )
 
@@ -777,12 +779,12 @@ def _obter_ou_processar_midia_lru(
     elif tipo == "pdf":
         pags = prep_visao.processar_pdf_bytes(bruto)
         if not pags:
-            raise ValueError("PDF não produziu páginas após rasterização")
+            raise ValueError("PDF produced no pages after rasterization")
         valor = tuple(pags)
     elif tipo == "video":
         valor = prep_visao.processar_video_bytes(bruto)
     else:
-        raise ValueError(f"tipo inválido ({tipo!r}): esperado 'imagem', 'video' ou 'pdf'")
+        raise ValueError(f"invalid tipo ({tipo!r}): expected 'imagem', 'video' or 'pdf'")
 
     if trava is not None and cache is not None:
         with trava:
@@ -809,7 +811,7 @@ def preparar_entrada_multimodal(
     @llmdoc Executa 100% em CPU (sem tocar GPU), podendo rodar no `PoolPreprocessamentoCPU` fora da trava GPU.
     """
     if not midias:
-        raise ValueError("preparar_entrada_multimodal exige lista 'midias' não vazia")
+        raise ValueError("preparar_entrada_multimodal requires a non-empty 'midias' list")
 
     cfg = prep_visao.cfg
     midias_imagens: list[MidiaProcessada] = []
@@ -819,22 +821,22 @@ def preparar_entrada_multimodal(
 
     for idx, item in enumerate(midias):
         if not isinstance(item, dict):
-            raise ValueError(f"midias[{idx}] deve ser um objeto JSON")
+            raise ValueError(f"midias[{idx}] must be a JSON object")
         tipo = str(item.get("tipo") or "").strip().lower()
         mime = str(item.get("mime") or "").strip().lower()
         if tipo.startswith("audio") or mime.startswith("audio/"):
-            raise ValueError("Entradas de áudio não são suportadas por este modelo")
+            raise ValueError("Audio inputs are not supported by this model")
 
         if tipo not in ("imagem", "pdf", "video"):
             raise ValueError(
-                f"midias[{idx}].tipo inválido ({tipo!r}): esperado 'imagem', 'video' ou 'pdf'"
+                f"invalid midias[{idx}].tipo ({tipo!r}): expected 'imagem', 'video' or 'pdf'"
             )
 
         valor_proc: Any = None
         if isinstance(item.get("dados_bytes"), (bytes, bytearray, memoryview)):
             bruto = bytes(item["dados_bytes"])
             if not bruto:
-                raise ValueError(f"midias[{idx}] decodificou para payload vazio")
+                raise ValueError(f"midias[{idx}] decoded to an empty payload")
             try:
                 valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto)
             except ValueError as exc:
@@ -842,7 +844,7 @@ def preparar_entrada_multimodal(
         else:
             dados_b64 = item.get("dados_b64")
             if not isinstance(dados_b64, str) or not dados_b64.strip():
-                raise ValueError(f"midias[{idx}].dados_b64 deve ser string base64 não vazia")
+                raise ValueError(f"midias[{idx}].dados_b64 must be a non-empty base64 string")
             # Fast-path por BLAKE2b da string base64 validada previamente: evita re-executar
             # base64.b64decode em turnos seguintes para imagens já cacheadas (0 alteração no contrato).
             trava_b64 = getattr(prep_visao, "_trava_cache_midias_lru", None)
@@ -867,9 +869,9 @@ def preparar_entrada_multimodal(
                 try:
                     bruto = base64.b64decode(b64_limpo, validate=True)
                 except Exception as exc:
-                    raise ValueError(f"midias[{idx}].dados_b64 inválido: {exc}") from exc
+                    raise ValueError(f"invalid midias[{idx}].dados_b64: {exc}") from exc
                 if not bruto:
-                    raise ValueError(f"midias[{idx}] decodificou para payload vazio")
+                    raise ValueError(f"midias[{idx}] decoded to an empty payload")
                 try:
                     valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto)
                 except ValueError as exc:
@@ -933,20 +935,23 @@ def _obter_lib_prefill_hip(pasta_core: Path | None = None, *, exigir: bool = Tru
     @throws FileNotFoundError Se `exigir=True` e nenhum `prefill.so` for encontrado nos caminhos candidatos.
     @throws RuntimeError Se um `prefill.so` encontrado tiver ABI incompatível ou símbolos obrigatórios ausentes.
     @llmdoc Busca em `pasta_core/prefill.so` (prioritário quando fornecido),
-            `REDLINE_BUILD_DIR/prefill.so` (`./build/gfx942/prefill.so`) e `kernels/gfx942/prefill.so`.
+            `pasta_core_padrao_gpu()/prefill.so` (`REDLINE_BUILD_DIR` ou `./build/<alvo>/prefill.so`) e
+            `kernels/<alvo>/prefill.so`, nunca fazendo fallback silencioso para `gfx942` quando o alvo é `gfx950`.
             Aceita `PREFILL_AUX_ABI_MINIMA <= mk_prefill_aux_abi_versao() <= PREFILL_AUX_ABI_VERSAO` (5..7),
             exigindo os 44 símbolos ABI v5 sempre, `mk_qsa_prefill_norm_rope_scatter_strided_bf16` quando ABI >= 6
             e os 3 símbolos de roteamento MoE fundido (`mk_moe_prefill_topk_softmax_hist_bf16`,
             `mk_moe_prefill_mapear_ordem_fp32`, `mk_moe_construir_tarefas_hist_i32_gpu`) quando ABI >= 7.
     """
-    global _LIB_PREFILL_AUX, _LIB_PREFILL_AUX_ORIGEM, _FN_UNSHUFFLE_DEQUANT, _AUX_TENTADO
+    global _LIB_PREFILL_AUX, _LIB_PREFILL_AUX_ORIGEM, _LIB_PREFILL_AUX_ALVO, _FN_UNSHUFFLE_DEQUANT, _AUX_TENTADO
+    alvo = detectar_alvo_gpu()
+    pasta_padrao = pasta_core_padrao_gpu()
     if pasta_core is not None:
         alvo_core = (Path(pasta_core) / "prefill.so").resolve()
         if _LIB_PREFILL_AUX is not None and _LIB_PREFILL_AUX_ORIGEM == alvo_core:
             return _LIB_PREFILL_AUX
-    elif _LIB_PREFILL_AUX is not None:
+    elif _LIB_PREFILL_AUX is not None and _LIB_PREFILL_AUX_ALVO == alvo:
         return _LIB_PREFILL_AUX
-    elif _AUX_TENTADO and not exigir:
+    elif _AUX_TENTADO and not exigir and _LIB_PREFILL_AUX_ALVO == alvo:
         return None
 
     u64, u32, i32, i64, vp = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int, ctypes.c_int64, ctypes.c_void_p
@@ -1008,12 +1013,12 @@ def _obter_lib_prefill_hip(pasta_core: Path | None = None, *, exigir: bool = Tru
     candidatos: list[Path] = []
     if pasta_core is not None:
         candidatos.append(Path(pasta_core) / "prefill.so")
-    candidatos.extend(
-        [
-            Path(os.environ.get("REDLINE_BUILD_DIR", "./build/gfx942")) / "prefill.so",
-            Path(__file__).resolve().parents[2] / "kernels" / "gfx942" / "prefill.so",
-        ]
-    )
+    for cand_padrao in (
+        pasta_padrao / "prefill.so",
+        Path(__file__).resolve().parents[2] / "kernels" / alvo / "prefill.so",
+    ):
+        if cand_padrao not in candidatos:
+            candidatos.append(cand_padrao)
 
     for arq in candidatos:
         if arq.is_file():
@@ -1023,19 +1028,19 @@ def _obter_lib_prefill_hip(pasta_core: Path | None = None, *, exigir: bool = Tru
             lib = ctypes.CDLL(str(arq_res))
             if not hasattr(lib, "mk_prefill_aux_abi_versao"):
                 raise RuntimeError(
-                    f"prefill.so incompatível ({arq_res}): símbolo obrigatório "
-                    f"'mk_prefill_aux_abi_versao' ausente "
-                    f"(ABI esperada={PREFILL_AUX_ABI_MINIMA}..{PREFILL_AUX_ABI_VERSAO}). "
-                    "Recompile kernels/gfx942/prefill.hip."
+                    f"incompatible prefill.so ({arq_res}) for GPU target {alvo}: required symbol "
+                    f"'mk_prefill_aux_abi_versao' missing "
+                    f"(expected ABI={PREFILL_AUX_ABI_MINIMA}..{PREFILL_AUX_ABI_VERSAO}). "
+                    f"Recompile kernels/{alvo}/prefill.hip."
                 )
             lib.mk_prefill_aux_abi_versao.argtypes = []
             lib.mk_prefill_aux_abi_versao.restype = u32
             abi = int(lib.mk_prefill_aux_abi_versao())
             if abi < PREFILL_AUX_ABI_MINIMA or abi > PREFILL_AUX_ABI_VERSAO:
                 raise RuntimeError(
-                    f"prefill.so incompatível ({arq_res}): ABI={abi}, "
-                    f"esperada={PREFILL_AUX_ABI_MINIMA}..{PREFILL_AUX_ABI_VERSAO}. "
-                    "Recompile kernels/gfx942/prefill.hip."
+                    f"incompatible prefill.so ({arq_res}) for GPU target {alvo}: ABI={abi}, "
+                    f"expected={PREFILL_AUX_ABI_MINIMA}..{PREFILL_AUX_ABI_VERSAO}. "
+                    f"Recompile kernels/{alvo}/prefill.hip."
                 )
             assinaturas_efetivas = dict(assinaturas)
             if abi >= 6:
@@ -1045,7 +1050,7 @@ def _obter_lib_prefill_hip(pasta_core: Path | None = None, *, exigir: bool = Tru
             ausentes = [nome for nome in assinaturas_efetivas if not hasattr(lib, nome)]
             if ausentes:
                 raise RuntimeError(
-                    f"prefill.so incompleto ({arq_res}): símbolos obrigatórios ausentes: "
+                    f"incomplete prefill.so ({arq_res}): missing required symbols: "
                     f"{', '.join(ausentes)}."
                 )
             for nome, (argtypes, restype) in assinaturas_efetivas.items():
@@ -1080,15 +1085,17 @@ def _obter_lib_prefill_hip(pasta_core: Path | None = None, *, exigir: bool = Tru
                 fn_pool_cauda.restype = i32
             _LIB_PREFILL_AUX = lib
             _LIB_PREFILL_AUX_ORIGEM = arq_res
+            _LIB_PREFILL_AUX_ALVO = alvo
             _FN_UNSHUFFLE_DEQUANT = lib.mk_unshuffle_dequant_fnuz_bf16
             _AUX_TENTADO = True
             return lib
     if exigir:
         locais = ", ".join(str(c) for c in candidatos)
         raise FileNotFoundError(
-            f"prefill.so ausente em todos os caminhos candidatos ({locais}). "
-            "Compile kernels/gfx942/prefill.hip para gfx942."
+            f"prefill.so missing for GPU target {alvo} from all candidate paths ({locais}). "
+            f"Expected at {pasta_padrao / 'prefill.so'}; compile kernels/{alvo}/prefill.hip for {alvo}."
         )
+    _LIB_PREFILL_AUX_ALVO = alvo
     _AUX_TENTADO = True
     return None
 
@@ -1140,7 +1147,7 @@ def _unshuffle_dequant_experts(
             stream,
         )
         if rc != 0:
-            raise RuntimeError(f"mk_unshuffle_dequant_fnuz_bf16 falhou com código HIP {rc}")
+            raise RuntimeError(f"mk_unshuffle_dequant_fnuz_bf16 failed with HIP code {rc}")
         return out
     return _desembaralhar_dequant_bloco_fp8(torch, w_banco[e_lote], s_banco[e_lote])
 
@@ -1285,7 +1292,7 @@ def _hc_misturar(
             w_norm_c = _garantir_contiguo(w_norm)
             normed_flat = torch.empty_like(x_c)
             if lib.mk_hc_norm_bf16(x_c.data_ptr(), w_norm_c.data_ptr(), normed_flat.data_ptr(), L, stream) != 0:
-                raise RuntimeError("mk_hc_norm_bf16 falhou")
+                raise RuntimeError("mk_hc_norm_bf16 failed")
         if fundir_down_inject:
             n_down = int(w_down.shape[0])
             w_cat = torch.cat([w_down, w_inject], dim=0)
@@ -1301,7 +1308,7 @@ def _hc_misturar(
             raw_inject = None
         if hasattr(lib, "mk_hc_silu_div4_inplace_bf16"):
             if lib.mk_hc_silu_div4_inplace_bf16(down.data_ptr(), int(down.numel()), stream) != 0:
-                raise RuntimeError("mk_hc_silu_div4_inplace_bf16 falhou")
+                raise RuntimeError("mk_hc_silu_div4_inplace_bf16 failed")
             silu_down = down
         else:
             down_div = (down.float() * 0.25).to(dtype=torch.bfloat16)
@@ -1309,7 +1316,7 @@ def _hc_misturar(
         up = _garantir_contiguo(F.linear(silu_down, w_up))
         mixed = torch.empty((L, OCULTO_QWEN38), dtype=torch.bfloat16, device=x.device)
         if lib.mk_hc_mix_bf16(normed_flat.data_ptr(), up.data_ptr(), mixed.data_ptr(), L, stream) != 0:
-            raise RuntimeError("mk_hc_mix_bf16 falhou")
+            raise RuntimeError("mk_hc_mix_bf16 failed")
         if not fundir_down_inject and w_inject is not None:
             raw_inject = F.linear(normed_flat, w_inject)
         return mixed, raw_inject
@@ -1356,7 +1363,7 @@ def _hc_injetar(torch: Any, x: Any, saida_bloco: Any, raw_inject: Any) -> Any:
         sb_c = _garantir_contiguo(saida_bloco)
         rw_c = _garantir_contiguo(raw_inject)
         if lib.mk_hc_injetar_inplace_bf16(x_c.data_ptr(), sb_c.data_ptr(), rw_c.data_ptr(), L, stream) != 0:
-            raise RuntimeError("mk_hc_injetar_inplace_bf16 falhou")
+            raise RuntimeError("mk_hc_injetar_inplace_bf16 failed")
         return x_c
 
     r_div = (raw_inject.float() * 0.25).to(dtype=torch.bfloat16).float()
@@ -1406,7 +1413,7 @@ def _hc_injetar_e_norm(
             )
             != 0
         ):
-            raise RuntimeError("mk_hc_injetar_norm_bf16 falhou")
+            raise RuntimeError("mk_hc_injetar_norm_bf16 failed")
         return x_c, normed_prox
 
     x_novo = _hc_injetar(torch, x, saida_bloco, raw_inject)
@@ -1529,8 +1536,8 @@ def _aplicar_ple_camada1(
             or not hasattr(lib, "mk_ple_hash_gather_hibrido_dequant_bf16")
         ):
             raise RuntimeError(
-                "PLE híbrida ativa (linhas_ple_hbm3 > 0) exige tensor CUDA, ptr_ple_hbm3 != 0 e "
-                "prefill.so com mk_ple_hash_gather_hibrido_dequant_bf16"
+                "Active hybrid PLE (linhas_ple_hbm3 > 0) requires a CUDA tensor, ptr_ple_hbm3 != 0 and "
+                "prefill.so with mk_ple_hash_gather_hibrido_dequant_bf16"
             )
         tok_m2 = prompt_ids[inicio_pos - 2] if inicio_pos >= 2 else EOS_PLE
         tok_m1 = prompt_ids[inicio_pos - 1] if inicio_pos >= 1 else EOS_PLE
@@ -1545,7 +1552,7 @@ def _aplicar_ple_camada1(
             else (int(tabela_ple_u8.shape[0]) if tabela_ple_u8 is not None else 0)
         )
         if tot_lin <= 0:
-            raise ValueError("total_linhas_ple deve ser > 0 quando linhas_ple_hbm3 > 0")
+            raise ValueError("total_linhas_ple must be > 0 when linhas_ple_hbm3 > 0")
         if (
             lib.mk_ple_hash_gather_hibrido_dequant_bf16(
                 ids_ext.data_ptr(),
@@ -1563,7 +1570,7 @@ def _aplicar_ple_camada1(
             )
             != 0
         ):
-            raise RuntimeError("mk_ple_hash_gather_hibrido_dequant_bf16 falhou")
+            raise RuntimeError("mk_ple_hash_gather_hibrido_dequant_bf16 failed")
     elif lib is not None and ptr_ple_device and x.is_cuda and hasattr(lib, "mk_ple_hash_gather_dequant_bf16"):
         tok_m2 = prompt_ids[inicio_pos - 2] if inicio_pos >= 2 else EOS_PLE
         tok_m1 = prompt_ids[inicio_pos - 1] if inicio_pos >= 1 else EOS_PLE
@@ -1586,10 +1593,10 @@ def _aplicar_ple_camada1(
             )
             != 0
         ):
-            raise RuntimeError("mk_ple_hash_gather_dequant_bf16 falhou")
+            raise RuntimeError("mk_ple_hash_gather_dequant_bf16 failed")
     else:
         if tabela_ple_u8 is None:
-            raise RuntimeError("Fallback CPU de PLE indisponível: tabela_ple_u8 não fornecida (modo híbrido ativo?)")
+            raise RuntimeError("PLE CPU fallback unavailable: tabela_ple_u8 not provided (hybrid mode active?)")
         ids_hash = _hash_ple_numpy(prompt_ids, inicio_pos, fim_pos, mult_u64, sizes_i64, offs_i64)
         linhas_u8 = np.ascontiguousarray(tabela_ple_u8[ids_hash])  # [L, 16, 160] uint8
         u8_gpu = torch.from_numpy(linhas_u8).to(device=x.device, non_blocking=False)
@@ -1806,7 +1813,7 @@ def _recorrencia_gdn_wy_f32(
         T_inv = torch.empty_like(A_c)
         stream = torch.cuda.current_stream().cuda_stream
         if lib.mk_gdn_wy_inv64_f32(A_c.data_ptr(), T_inv.data_ptr(), N, CS, stream) != 0:
-            raise RuntimeError("mk_gdn_wy_inv64_f32 falhou")
+            raise RuntimeError("mk_gdn_wy_inv64_f32 failed")
     else:
         M_mat = identidade + A
         T_inv = _inverter_triangular_inferior_unitaria_blocos(torch, M_mat)
@@ -1854,7 +1861,7 @@ def _recorrencia_gdn_wy_f32(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma falhou")
+            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
         return core_bf.float(), S
     saidas = torch.empty((num_chunks, H, CS, D), dtype=torch.float32, device=device)
     if lib is not None and S.is_cuda and hasattr(lib, "mk_gdn_wy_interchunk_mfma_f32") and D == 128 and CS <= 64:
@@ -1881,7 +1888,7 @@ def _recorrencia_gdn_wy_f32(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_wy_interchunk_mfma_f32 falhou")
+            raise RuntimeError("mk_gdn_wy_interchunk_mfma_f32 failed")
     else:
         decay_4d = decay_fim_all[:, :, None, None]
         for c_idx in range(num_chunks):
@@ -1975,7 +1982,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_conv1d_silu_bf16 falhou")
+            raise RuntimeError("mk_gdn_conv1d_silu_bf16 failed")
         if (
             lib.mk_gdn_preparar_chunks_bf16(
                 conv_out.data_ptr(),
@@ -1994,7 +2001,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_preparar_chunks_bf16 falhou")
+            raise RuntimeError("mk_gdn_preparar_chunks_bf16 failed")
         del conv_out
 
         kk_bf = _garantir_contiguo(torch.bmm(k_c, k_c.transpose(1, 2)))
@@ -2021,7 +2028,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_wy_prep_inv_attn_bf16 falhou")
+            raise RuntimeError("mk_gdn_wy_prep_inv_attn_bf16 failed")
         del kk_bf, qk_bf, g_c
 
         q_dec_bf = torch.empty_like(q_c)
@@ -2046,7 +2053,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_escalar_wy_bf16 falhou")
+            raise RuntimeError("mk_gdn_escalar_wy_bf16 failed")
         del q_c, k_c, v_c, g_cum, b_c
 
         w_bf = _garantir_contiguo(torch.bmm(t_inv_bf, k_sc_bf))
@@ -2077,7 +2084,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma falhou")
+            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
         del w_bf, u_bf, q_dec_bf, k_dec_bf, att_bf, decay_fim
         core = core_bf
     else:
@@ -2123,7 +2130,7 @@ def _aplicar_bloco_gdn(
             )
             != 0
         ):
-            raise RuntimeError("mk_gdn_gate_rmsnorm_bf16 falhou")
+            raise RuntimeError("mk_gdn_gate_rmsnorm_bf16 failed")
     else:
         z = qkvzba[:, 10240:16384]
         core_bf16 = core.to(dtype=torch.bfloat16)
@@ -2267,7 +2274,7 @@ def _aplicar_bloco_qsa(
     slot_ef = int(slot)
     if usar_raw_cauda and (slot_ef < 0 or slot_ef >= n_slots_raw):
         raise ValueError(
-            f"slot fora do intervalo em raw_key_cache circular ({p}): slot={slot_ef}, n_slots={n_slots_raw}"
+            f"slot out of range in circular raw_key_cache ({p}): slot={slot_ef}, n_slots={n_slots_raw}"
         )
     raw_flat = None if usar_raw_cauda else raw_cache.view(-1, 128)
     comp_cache = buffers_gpu[f"{p}.compressed_key_cache"]
@@ -2283,8 +2290,8 @@ def _aplicar_bloco_qsa(
     if paginas_slot is not None:
         if int(paginas_slot.shape[0]) < n_pags_uso:
             raise ValueError(
-                f"paginas_slot insuficiente para fim_pos={fim_pos}: "
-                f"recebido={int(paginas_slot.shape[0])}, exigido>={n_pags_uso}"
+                f"paginas_slot insufficient for fim_pos={fim_pos}: "
+                f"got={int(paginas_slot.shape[0])}, required>={n_pags_uso}"
             )
         pags_i64 = (
             paginas_slot
@@ -2311,7 +2318,7 @@ def _aplicar_bloco_qsa(
         # + scatter direto de K/V/(raw paginado) + idx_q em 1 único kernel de 0-spill, seguido por `pool_comp`.
         if int(cos_chunk.shape[0]) < L or int(sin_chunk.shape[0]) < L:
             raise ValueError(
-                f"cos_chunk/sin_chunk insuficiente para L={L}: "
+                f"cos_chunk/sin_chunk insufficient for L={L}: "
                 f"cos={tuple(cos_chunk.shape)}, sin={tuple(sin_chunk.shape)}"
             )
         stream = torch.cuda.current_stream().cuda_stream
@@ -2365,7 +2372,7 @@ def _aplicar_bloco_qsa(
             )
             if rc_pre != 0:
                 raise RuntimeError(
-                    f"mk_qsa_prefill_norm_rope_scatter_strided_bf16 falhou com código HIP {rc_pre}"
+                    f"mk_qsa_prefill_norm_rope_scatter_strided_bf16 failed with HIP code {rc_pre}"
                 )
             qkv_c = qkv_idx_c
             idx_qk_ref_vivo = qkv_idx_c
@@ -2396,7 +2403,7 @@ def _aplicar_bloco_qsa(
                 stream,
             )
             if rc_pre != 0:
-                raise RuntimeError(f"mk_qsa_prefill_norm_rope_scatter_bf16 falhou com código HIP {rc_pre}")
+                raise RuntimeError(f"mk_qsa_prefill_norm_rope_scatter_bf16 failed with HIP code {rc_pre}")
             idx_qk_ref_vivo = idx_qk_c if usar_raw_cauda else None
             del idx_qk, idx_qk_c
 
@@ -2413,7 +2420,7 @@ def _aplicar_bloco_qsa(
                 max_pos_comp = max(0, (g_fim - 1) * RATIO_QSA + int(rope_deslocamento))
                 if int(cos_cache.shape[0]) <= max_pos_comp or int(sin_cache.shape[0]) <= max_pos_comp:
                     raise ValueError(
-                        f"cos_cache/sin_cache insuficiente para pool_comp (max_pos={max_pos_comp}): "
+                        f"cos_cache/sin_cache insufficient for pool_comp (max_pos={max_pos_comp}): "
                         f"cos={tuple(cos_cache.shape)}, sin={tuple(sin_cache.shape)}"
                     )
                 cos_pc = _garantir_bf16_contiguo(torch, cos_cache)
@@ -2433,7 +2440,7 @@ def _aplicar_bloco_qsa(
                 )
                 if int(cos_pc_raw.shape[0]) < (g_fim - g_ini) or int(sin_pc_raw.shape[0]) < (g_fim - g_ini):
                     raise ValueError(
-                        f"cos_pc/sin_pc 3D insuficiente para n_grupos={g_fim - g_ini}: "
+                        f"3D cos_pc/sin_pc insufficient for n_grupos={g_fim - g_ini}: "
                         f"cos={tuple(cos_pc_raw.shape)}, sin={tuple(sin_pc_raw.shape)}"
                     )
                 cos_pc = _garantir_bf16_contiguo(torch, cos_pc_raw)
@@ -2465,7 +2472,7 @@ def _aplicar_bloco_qsa(
                 stream,
             )
             if rc_pc != 0:
-                raise RuntimeError(f"mk_qsa_prefill_pool_comp_cauda_bf16 falhou com código HIP {rc_pc}")
+                raise RuntimeError(f"mk_qsa_prefill_pool_comp_cauda_bf16 failed with HIP code {rc_pc}")
         elif g_fim > g_ini:
             rc_pc = lib.mk_qsa_prefill_pool_comp_bf16(
                 raw_cache.data_ptr(),
@@ -2482,7 +2489,7 @@ def _aplicar_bloco_qsa(
                 stream,
             )
             if rc_pc != 0:
-                raise RuntimeError(f"mk_qsa_prefill_pool_comp_bf16 falhou com código HIP {rc_pc}")
+                raise RuntimeError(f"mk_qsa_prefill_pool_comp_bf16 failed with HIP code {rc_pc}")
         del idx_qk_ref_vivo
     else:
         idx_q = idx_qk[:, 0:512].view(L, 4, 128)
@@ -2719,7 +2726,7 @@ def _aplicar_bloco_qsa(
                         stream,
                     )
                     if rc_idx != 0:
-                        raise RuntimeError(f"mk_qsa_indexer_radix_top512 falhou com código HIP {rc_idx}")
+                        raise RuntimeError(f"mk_qsa_indexer_radix_top512 failed with HIP code {rc_idx}")
                 del scores_scratch
                 # Passada 2: Atenção Esparsa em 1 único lançamento para todo o chunk `L` (`nb = L`),
                 # usando Split-KV MFMA (Campanha K2, 3,3x–12,1x mais rápido em sufixos curtos L <= 256 @ 128k).
@@ -2745,7 +2752,7 @@ def _aplicar_bloco_qsa(
                     )
                     del tmp_o_skv, tmp_ml_skv
                     if rc != 0:
-                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_splitkv_bf16 falhou com código HIP {rc}")
+                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_splitkv_bf16 failed with HIP code {rc}")
                 else:
                     rc = lib.mk_qsa_atencao_esparsa_prefill_bf16(
                         q_c.data_ptr(),
@@ -2763,7 +2770,7 @@ def _aplicar_bloco_qsa(
                         stream,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 falhou com código HIP {rc}")
+                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 failed with HIP code {rc}")
                 del top_g_all
             else:
                 iq_c = _garantir_contiguo(iq_rope)
@@ -2794,7 +2801,7 @@ def _aplicar_bloco_qsa(
                             stream,
                         )
                         if rc_idx != 0:
-                            raise RuntimeError(f"mk_qsa_indexer_radix_top512 falhou com código HIP {rc_idx}")
+                            raise RuntimeError(f"mk_qsa_indexer_radix_top512 failed with HIP code {rc_idx}")
                     elif k_top > 0:
                         pos_q = torch.arange(inicio_pos + q0, inicio_pos + q1, device=device)
                         iq_sub = iq_c[q0:q1]  # [nb, 4, 128]
@@ -2824,7 +2831,7 @@ def _aplicar_bloco_qsa(
                         stream,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 falhou com código HIP {rc}")
+                        raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 failed with HIP code {rc}")
         else:
             # Fallback PyTorch: sub-blocos de 64 queries para manter o scratch de gather KV pequeno (< 64 MB).
             SUB_Q = 64
@@ -2838,19 +2845,26 @@ def _aplicar_bloco_qsa(
                 iq_sub = iq_rope[q0:q1]  # [nb, 4, 128]
                 scores = torch.einsum("qhd,gd->qg", iq_sub.float(), comp_all.float()) * (128.0 ** -0.5)
                 # Mascara grupos futuros ou incompletos para cada query q (grupo g válido sse 4*g + 3 <= pos_q).
-                max_g_valido = (pos_q + 1) // RATIO_QSA  # exclusivo
+                max_g_valido = (pos_q + 1) // RATIO_QSA  # exclusivo (num_grupos_completos)
                 scores = scores.masked_fill(g_idx_all[None, :] >= max_g_valido[:, None], float("-inf"))
                 k_top = min(BUDGET_QSA_GRUPOS, n_comp_total)
                 top_g = torch.topk(scores, k=k_top, dim=-1, largest=True, sorted=False).indices  # [nb, k_top]
-                # Expande cada grupo em 4 posições de token + inclui a cauda não comprimida (até 3 tokens).
-                tok_sel = (top_g.unsqueeze(-1) * RATIO_QSA + offs4).view(nb, k_top * RATIO_QSA)
+                # Mascara grupos inválidos/incompletos (`-inf`) também pós-topk para nunca duplicar `cauda_pos`.
+                grupo_val = top_g < max_g_valido[:, None]  # [nb, k_top]
+                top_g_seg = torch.where(grupo_val, top_g, torch.zeros_like(top_g))
+                # Expande cada grupo completo em 4 posições de token + inclui a cauda não comprimida (até 3 tokens).
+                tok_sel = (top_g_seg.unsqueeze(-1) * RATIO_QSA + offs4).view(nb, k_top * RATIO_QSA)
                 cauda_ini = max_g_valido * RATIO_QSA  # [nb]
+                tok_sel_val = (
+                    grupo_val.unsqueeze(-1).expand(nb, k_top, RATIO_QSA).reshape(nb, k_top * RATIO_QSA)
+                    & (tok_sel < cauda_ini[:, None])
+                )
                 cauda_pos = cauda_ini[:, None] + torch.arange(3, device=device)[None, :]  # [nb, 3]
                 cauda_val = cauda_pos <= pos_q[:, None]
                 cauda_pos_seg = torch.where(cauda_val, cauda_pos, torch.zeros_like(cauda_pos))
                 tok_todos = torch.cat([tok_sel, cauda_pos_seg], dim=-1)  # [nb, K_sel]
                 mascara_sel = torch.cat(
-                    [tok_sel <= pos_q[:, None], cauda_val],
+                    [tok_sel_val, cauda_val],
                     dim=-1,
                 )  # [nb, K_sel]
                 tok_todos_clamp = tok_todos.clamp(0, fim_pos - 1)
@@ -2887,7 +2901,7 @@ def _aplicar_bloco_qsa(
             stream,
         )
         if rc_gate != 0:
-            raise RuntimeError(f"mk_qsa_prefill_attn_gate_bf16 falhou com código HIP {rc_gate}")
+            raise RuntimeError(f"mk_qsa_prefill_attn_gate_bf16 failed with HIP code {rc_gate}")
     else:
         gate = qkv[:, 0:6144]
         gated = (attn_out.view(L, 6144).float() * torch.sigmoid(gate.float())).to(dtype=torch.bfloat16)
@@ -2915,7 +2929,8 @@ def _desembaralhar_dequant_bloco_fp8(
         .contiguous()
         .view(B, N, K)
     )
-    w_bf16 = w_unshuf.view(torch.float8_e4m3fnuz).to(dtype=torch.bfloat16)
+    dtype_fp8 = torch.float8_e4m3fnuz if fp8_hardware_eh_fnuz(torch) else torch.float8_e4m3fn
+    w_bf16 = w_unshuf.view(dtype_fp8).to(dtype=torch.bfloat16)
     # Multiplica por blocos 128x128 via reshape [B, N//128, 128, K//128, 128] sem materializar repeat_interleave!
     n_blk = N // 128
     k_blk = K // 128
@@ -3029,7 +3044,7 @@ def _aplicar_bloco_moe(
             )
             != 0
         ):
-            raise RuntimeError("mk_moe_prefill_topk_softmax_hist_bf16 falhou")
+            raise RuntimeError("mk_moe_prefill_topk_softmax_hist_bf16 failed")
         flat_e = topk_ids_v.reshape(-1)  # [L * 10] int32
         flat_w = topk_w_v.reshape(-1)  # [L * 10] float32
     else:
@@ -3054,7 +3069,7 @@ def _aplicar_bloco_moe(
             stream,
         )
         if rc_silu != 0:
-            raise RuntimeError(f"mk_moe_prefill_shared_silu_mul_bf16 falhou com código HIP {rc_silu}")
+            raise RuntimeError(f"mk_moe_prefill_shared_silu_mul_bf16 failed with HIP code {rc_silu}")
         sh_down = F.linear(sh_act, pesos_gpu[f"{p}.shared_expert.down_proj.weight"])
         del sh_gu, sh_gu_c, sh_act
         saida_acc: Any = None
@@ -3091,7 +3106,7 @@ def _aplicar_bloco_moe(
             )
             != 0
         ):
-            raise RuntimeError("mk_moe_prefill_mapear_ordem_fp32 falhou")
+            raise RuntimeError("mk_moe_prefill_mapear_ordem_fp32 failed")
     else:
         # Como `flat_e` achata `[L, TOPK_MOE_QWEN38]` em row-major, `tok = idx // TOPK_MOE_QWEN38` equivale exatamente a
         # `flat_tok[ordem_e]` sem alocar `[L * TOPK_MOE_QWEN38]` nem executar gather aleatório em HBM3.
@@ -3115,7 +3130,7 @@ def _aplicar_bloco_moe(
             )
             != 0
         ):
-            raise RuntimeError("mk_moe_quant_a_1x128_fnuz falhou")
+            raise RuntimeError("mk_moe_quant_a_1x128_fnuz failed")
 
         if usar_hip_router:
             if (
@@ -3130,7 +3145,7 @@ def _aplicar_bloco_moe(
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_construir_tarefas_hist_i32_gpu falhou")
+                raise RuntimeError("mk_moe_construir_tarefas_hist_i32_gpu failed")
         else:
             cnts_512 = _garantir_contiguo(torch.bincount(flat_e, minlength=EXPERTS_QWEN38))
             inis_512 = _garantir_contiguo(torch.cumsum(cnts_512, dim=0) - cnts_512)
@@ -3149,7 +3164,7 @@ def _aplicar_bloco_moe(
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_construir_tarefas_gpu falhou")
+                raise RuntimeError("mk_moe_construir_tarefas_gpu failed")
 
         if (
             lib.mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto(
@@ -3169,7 +3184,7 @@ def _aplicar_bloco_moe(
             )
             != 0
         ):
-            raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto falhou")
+            raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto failed")
 
         if usar_hip_shared:
             sh_down_c = _garantir_bf16_contiguo(torch, sh_down)
@@ -3196,7 +3211,7 @@ def _aplicar_bloco_moe(
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_grouped_down_scatter_fp8_mfma falhou")
+                raise RuntimeError("mk_moe_grouped_down_scatter_fp8_mfma failed")
 
             if usar_hip_shared:
                 rc_acc = lib.mk_moe_prefill_shared_gate_accum_bf16(
@@ -3212,7 +3227,7 @@ def _aplicar_bloco_moe(
                     stream,
                 )
                 if rc_acc != 0:
-                    raise RuntimeError(f"mk_moe_prefill_shared_gate_accum_bf16 falhou com código HIP {rc_acc}")
+                    raise RuntimeError(f"mk_moe_prefill_shared_gate_accum_bf16 failed with HIP code {rc_acc}")
                 return out_bf16
         except Exception:
             if usar_hip_shared:
@@ -3357,7 +3372,7 @@ def _executar_camada_draft_mtp(
     if inputs_embeds is not None:
         emb = inputs_embeds.to(device=x_hidden.device, dtype=torch.bfloat16)
     else:
-        emb = pesos_gpu["model.embed_tokens.weight"][ids_entrada]  # [L, 2560]
+        emb = torch.index_select(pesos_gpu["model.embed_tokens.weight"], 0, ids_entrada)  # [L, 2560]
     e_n = _gemma_rmsnorm(torch, emb, pesos_gpu["draft::mtp.pre_fc_norm_embedding.weight"])
     e_fc = F.linear(e_n, pesos_gpu["draft::mtp.fc_embedding.weight"])  # [L, 2560]
 
@@ -3500,6 +3515,7 @@ class ContextoPrefillMatricial:
     linhas_ple_hbm3: int = 0
     total_linhas_ple: int = 0
     callback_checkpoint_draft: Callable[[int], None] | None = None
+    fn_argmax_draft: Callable[[Any], Any] | None = None
 
 
 def preparar_prefill_matricial(
@@ -3542,6 +3558,7 @@ def preparar_prefill_matricial(
     capturar_taps_dflash2: Callable[[int, Any, int, int], None] | None = None,
     camadas_taps_dflash2: Sequence[int] = (5, 15, 25, 35, 45),
     janela_taps_dflash2: int = 2048,
+    fn_argmax_draft: Callable[[Any], Any] | None = None,
 ) -> ContextoPrefillMatricial:
     """Valida entradas, inicializa estados recorrentes em GPU e prepara `ContextoPrefillMatricial`.
 
@@ -3578,9 +3595,9 @@ def preparar_prefill_matricial(
     """
     total_prompt = len(prompt_ids)
     if total_prompt <= 0 or inicio_pos < 0 or inicio_pos >= total_prompt:
-        raise ValueError(f"Intervalo de prefill inválido: inicio_pos={inicio_pos}, total={total_prompt}")
+        raise ValueError(f"Invalid prefill range: inicio_pos={inicio_pos}, total={total_prompt}")
     if int(chunk_tamanho) <= 0:
-        raise ValueError(f"chunk_tamanho deve ser positivo, recebido {chunk_tamanho}")
+        raise ValueError(f"chunk_tamanho must be positive, got {chunk_tamanho}")
 
     cos_cache = pesos_gpu["model.layers.3.self_attn.rotary_emb.cos_cache"]
     sin_cache = pesos_gpu["model.layers.3.self_attn.rotary_emb.sin_cache"]
@@ -3591,13 +3608,13 @@ def preparar_prefill_matricial(
     if inputs_embeds is not None:
         if emb_offset < 0 or emb_offset > inicio_pos:
             raise ValueError(
-                f"inputs_embeds_offset inválido ({emb_offset}) para inicio_pos={inicio_pos}"
+                f"invalid inputs_embeds_offset ({emb_offset}) for inicio_pos={inicio_pos}"
             )
         comp_emb_esp = total_prompt - emb_offset
         if inputs_embeds.ndim != 2 or int(inputs_embeds.shape[0]) != comp_emb_esp or int(inputs_embeds.shape[1]) != OCULTO_QWEN38:
             raise ValueError(
-                f"inputs_embeds deve ter shape [{comp_emb_esp}, {OCULTO_QWEN38}] "
-                f"(offset={emb_offset}), recebido {tuple(inputs_embeds.shape)}"
+                f"inputs_embeds must have shape [{comp_emb_esp}, {OCULTO_QWEN38}] "
+                f"(offset={emb_offset}), got {tuple(inputs_embeds.shape)}"
             )
 
     pos_mrope_t: Any = None
@@ -3609,7 +3626,7 @@ def preparar_prefill_matricial(
             pos_mrope_t = torch.as_tensor(posicoes_mrope_3d, dtype=torch.long, device=device)
         if pos_mrope_t.ndim != 2 or int(pos_mrope_t.shape[0]) != 3 or int(pos_mrope_t.shape[1]) != total_prompt:
             raise ValueError(
-                f"posicoes_mrope_3d deve ter shape [3, {total_prompt}], recebido {tuple(pos_mrope_t.shape)}"
+                f"posicoes_mrope_3d must have shape [3, {total_prompt}], got {tuple(pos_mrope_t.shape)}"
             )
         mrope_delta_pre = int(pos_mrope_t.max().item()) + 1 - total_prompt
 
@@ -3713,6 +3730,7 @@ def preparar_prefill_matricial(
             else (int(tabela_ple_u8.shape[0]) if tabela_ple_u8 is not None else 0)
         ),
         callback_checkpoint_draft=callback_checkpoint_draft,
+        fn_argmax_draft=fn_argmax_draft,
     )
 
 
@@ -3943,7 +3961,7 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
     """
     if ctx.pos_atual < ctx.total_prompt or ctx.mixed_final_ultimo is None:
         raise RuntimeError(
-            f"finalizar_prefill_matricial chamado antes da conclusão dos chunks "
+            f"finalizar_prefill_matricial called before the chunks completed "
             f"(pos_atual={ctx.pos_atual}, total_prompt={ctx.total_prompt})"
         )
 
@@ -3951,11 +3969,14 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
     F = torch.nn.functional
 
     with torch.inference_mode():
-        # Cabeça final do target sobre o último token do prompt.
+        # Cabeça final do target sobre o último token do prompt (argmax direto em BF16: 0-ULP idêntico, sem materializar 1 MiB FP32).
         logits_ultimo = F.linear(ctx.mixed_final_ultimo, ctx.pesos_gpu["lm_head.weight"])  # [1, VOCAB]
-        greedy_tok = int(torch.argmax(logits_ultimo[0].float()).item())
+        toks_4_gpu = torch.empty((4,), dtype=torch.long, device=ctx.device)
+        toks_4_gpu[0:1].copy_(torch.argmax(logits_ultimo, dim=-1).reshape(1).to(dtype=torch.long))
+        tok0_t = toks_4_gpu[0:1]
 
-        # Popula o KV cache do draft MTP em todo o trecho novo e gera os 3 primeiros rascunhos [d1, d2, d3].
+        # Popula o KV cache do draft MTP em todo o trecho novo e gera os 3 primeiros rascunhos [d1, d2, d3]
+        # mantendo `tok0`, `d1`, `d2`, `d3` em tensor GPU `[4]` e fazendo 1 única transferência D2H `.tolist()`.
         # Em continuação de prefixo (`inicio_pos > 0`), recalcula a fronteira `inicio_pos - 1` do draft
         # com o novo `prompt_ids[inicio_pos]` sempre que o hidden `h_alvo` anterior estiver disponível.
         draft_tokens: list[int] = []
@@ -3985,9 +4006,9 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                             h_prev = h_salvo
                 if h_prev is None:
                     raise ValueError(
-                        f"Continuação de prefixo com draft MTP (slot={ctx.slot}, inicio_pos={ctx.inicio_pos}) exige "
-                        "`h_alvo_anterior` (ou entrada de cache exatamente em `inicio_pos`) para recomputar "
-                        "a fronteira `inicio_pos - 1` do draft KV sem estado stale."
+                        f"Prefix continuation with MTP draft (slot={ctx.slot}, inicio_pos={ctx.inicio_pos}) requires "
+                        "`h_alvo_anterior` (or a cache entry exactly at `inicio_pos`) to recompute "
+                        "the `inicio_pos - 1` boundary of the draft KV without stale state."
                     )
                 h_prev_t = h_prev.to(device=ctx.device, dtype=torch.bfloat16).reshape(1, HC_RAMOS * OCULTO_QWEN38)
                 ids_prev = torch.tensor([ctx.prompt_ids[ctx.inicio_pos]], dtype=torch.long, device=ctx.device)
@@ -4015,16 +4036,26 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                     slot=ctx.slot,
                 )
                 draft_pos_anterior_recalculada = True
-            ids_shift_todos = ctx.prompt_ids[ctx.inicio_pos + 1 : ctx.total_prompt] + [greedy_tok]
+            ids_shift_host = ctx.prompt_ids[ctx.inicio_pos + 1 : ctx.total_prompt]
+            n_shift_host = len(ids_shift_host)
             pos_d = ctx.inicio_pos
             x_d_ultimo = None
             mixed_d_ultimo = None
             for parte_x in ctx.partes_x_final:
                 tam_p = int(parte_x.shape[0])
                 off_rel = pos_d - ctx.inicio_pos
-                ids_p = torch.tensor(
-                    ids_shift_todos[off_rel : off_rel + tam_p], dtype=torch.long, device=ctx.device
-                )
+                fim_rel = off_rel + tam_p
+                if fim_rel <= n_shift_host:
+                    ids_p = torch.tensor(
+                        ids_shift_host[off_rel:fim_rel], dtype=torch.long, device=ctx.device
+                    )
+                elif off_rel < n_shift_host:
+                    ids_host_p = torch.tensor(
+                        ids_shift_host[off_rel:n_shift_host], dtype=torch.long, device=ctx.device
+                    )
+                    ids_p = torch.cat([ids_host_p, tok0_t], dim=0)
+                else:
+                    ids_p = tok0_t
                 emb_p: Any = None
                 if ctx.inputs_embeds is not None:
                     ini_e = pos_d + 1 - ctx.inputs_embeds_offset
@@ -4032,7 +4063,9 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                     if fim_e - ini_e == tam_p:
                         emb_p = ctx.inputs_embeds[ini_e:fim_e]
                     else:
-                        emb_greedy = ctx.pesos_gpu["model.embed_tokens.weight"][ids_p[-1:]]
+                        emb_greedy = torch.index_select(
+                            ctx.pesos_gpu["model.embed_tokens.weight"], 0, ids_p[-1:]
+                        )
                         if fim_e > ini_e:
                             emb_p = torch.cat(
                                 [ctx.inputs_embeds[ini_e:fim_e].to(device=ctx.device, dtype=torch.bfloat16), emb_greedy],
@@ -4070,23 +4103,31 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                         ctx.callback_checkpoint_draft(pos_d)
             ctx.partes_x_final.clear()
 
-            # d1 a partir do último token do prefill do draft.
-            logits_d1 = F.linear(mixed_d_ultimo, ctx.pesos_gpu["lm_head.weight"])
-            d1 = int(torch.argmax(logits_d1[0].float()).item())
-            draft_tokens.append(d1)
+            def _gravar_argmax_draft(mixed_t: Any, dest_1: Any) -> Any:
+                if ctx.fn_argmax_draft is not None:
+                    res_d = ctx.fn_argmax_draft(mixed_t)
+                    if isinstance(res_d, torch.Tensor):
+                        dest_1.copy_(res_d.reshape(1).to(device=ctx.device, dtype=torch.long))
+                    else:
+                        dest_1.fill_(int(res_d))
+                    return dest_1
+                logits_d = F.linear(mixed_t, ctx.pesos_gpu["lm_head.weight"])
+                dest_1.copy_(torch.argmax(logits_d, dim=-1).reshape(1).to(dtype=torch.long))
+                return dest_1
+
+            # d1 a partir do último token do prefill do draft (mantém o token na GPU sem sync D2H).
+            tok_cur_t = _gravar_argmax_draft(mixed_d_ultimo, toks_4_gpu[1:2])
 
             # d2 e d3 via 2 passos M=1 do draft (posições total_prompt e total_prompt+1; o 1º passo T=4
             # sobrescreverá essas posições no KV cache do draft com as posições verificadas reais).
             x_cur = x_d_ultimo
-            tok_cur = d1
             pos_spec = ctx.total_prompt
             rope_desl_spec = 1 + ctx.mrope_delta_pre
-            for _ in range(2):
-                ids_1 = torch.tensor([tok_cur], dtype=torch.long, device=ctx.device)
+            for passo_d in range(2):
                 x_cur, mixed_cur = _executar_camada_draft_mtp(
                     torch,
                     x_cur,
-                    ids_1,
+                    tok_cur_t,
                     inicio_pos=pos_spec,
                     pagina_base=ctx.pagina_base,
                     pesos_gpu=ctx.pesos_gpu,
@@ -4097,10 +4138,15 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                     rope_deslocamento=rope_desl_spec,
                     slot=ctx.slot,
                 )
-                logits_dk = F.linear(mixed_cur, ctx.pesos_gpu["lm_head.weight"])
-                tok_cur = int(torch.argmax(logits_dk[0].float()).item())
-                draft_tokens.append(tok_cur)
+                tok_cur_t = _gravar_argmax_draft(mixed_cur, toks_4_gpu[passo_d + 2 : passo_d + 3])
                 pos_spec += 1
+
+            # Única transferência D2H dos 4 tokens [greedy_tok, d1, d2, d3] (elimina 4 syncs seriais .item()).
+            toks_4 = [int(v) for v in toks_4_gpu.tolist()]
+            greedy_tok = toks_4[0]
+            draft_tokens = toks_4[1:]
+        else:
+            greedy_tok = int(tok0_t.item())
 
         if ctx.h_alvo_ultimo is not None:
             dig_midia_fim = _digest_midia_cache_h(
@@ -4172,6 +4218,7 @@ def executar_prefill_matricial(
     capturar_taps_dflash2: Callable[[int, Any, int, int], None] | None = None,
     camadas_taps_dflash2: Sequence[int] = (5, 15, 25, 35, 45),
     janela_taps_dflash2: int = 2048,
+    fn_argmax_draft: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """Executa o prefill matricial completo do trecho `[inicio_pos, len(prompt_ids))` no `slot`.
 
@@ -4257,6 +4304,7 @@ def executar_prefill_matricial(
         capturar_taps_dflash2=capturar_taps_dflash2,
         camadas_taps_dflash2=camadas_taps_dflash2,
         janela_taps_dflash2=janela_taps_dflash2,
+        fn_argmax_draft=fn_argmax_draft,
     )
     while executar_um_chunk_prefill_matricial(ctx):
         pass

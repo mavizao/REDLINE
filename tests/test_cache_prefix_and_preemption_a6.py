@@ -381,7 +381,7 @@ def test_fix_b_fork_h2h_herda_ckpts_prefixo_sem_aliasing_e_respeita_lru(
     assert m._executar_fork_h2h_slot(slot_dst2, plano2) is True
     plano2.ckpt.em_uso_fork = max(0, plano2.ckpt.em_uso_fork - 1)
     assert 8192 in slot_dst2.ckpts_prefixo
-    assert 4096 in st_ocioso.ckpts_prefixo, "Herança zero-copy (A1) não deve expulsar checkpoint único de slot ocioso"
+    assert 4096 in st_ocioso.ckpts_prefixo, "Zero-copy inheritance (A1) must not evict the single checkpoint of an idle slot"
     unicos_depois, _, _ = m._contar_ckpts_multi_unicos_e_bytes()
     assert unicos_depois == unicos_antes
 
@@ -834,7 +834,7 @@ def test_fix_e_overlap_autorizado_na_rajada_preemptiva_e_dreno_no_ultimo_passo()
     def _chunk_stub(pre: flash_mod._PrefillEmCursoMI300) -> bool:
         # Ao retomar um chunk de prefill, o voo de megagrafo DEVE estar 100% drenado (`None`)!
         try:
-            assert m._passo_megagrafo_em_voo is None, "Voo de megagrafo não foi drenado antes do próximo chunk A6"
+            assert m._passo_megagrafo_em_voo is None, "Megagraph flight was not drained before the next A6 chunk"
         except BaseException as exc:
             _registrar_erro_th(exc, [pre.trab])
             raise
@@ -856,7 +856,7 @@ def test_fix_e_overlap_autorizado_na_rajada_preemptiva_e_dreno_no_ultimo_passo()
             ids = [tr.id_req for tr in trabs]
             if "ativo" in ids and not ev_ativo_rodou.is_set():
                 ev_ativo_rodou.set()
-                assert ev_novo_enfileirado.wait(timeout=10.0), "Timeout aguardando enfileiramento de t_novo"
+                assert ev_novo_enfileirado.wait(timeout=10.0), "Timeout waiting for t_novo to be enqueued"
                 ov_flag = False  # passo inicial antes da chegada do novo prefill
             elif ev_novo_enfileirado.is_set():
                 eventos.append(("decode_voo" if voo is not None else "decode_dir", ov_flag))
@@ -897,7 +897,7 @@ def test_fix_e_overlap_autorizado_na_rajada_preemptiva_e_dreno_no_ultimo_passo()
                 if ev is None:
                     break
                 evts.append(ev)
-            assert not erros_thread, f"Falha capturada na thread do escalonador: {erros_thread[0]!r}"
+            assert not erros_thread, f"Failure captured in the scheduler thread: {erros_thread[0]!r}"
             assert any(e.get("tipo") == "fim" for e in evts)
 
         # Após `chunk1`: exatamente 4 passos de decode — 3 primeiros com overlap=True (1º direto lança voo,

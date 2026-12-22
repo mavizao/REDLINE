@@ -2,25 +2,25 @@
   <img alt="REDLINE — ROCm Engine for Direct, Lossless Inference and Native Execution" src="brand/redline.svg" width="520">
 </p>
 
-<h3 align="center">Bare-Metal, 100% Lossless LLM Inference Engine for AMD Instinct MI300X</h3>
+<h3 align="center">Bare-Metal, 100% Lossless LLM Inference Engine for AMD Instinct MI300X &amp; MI350X</h3>
 
 <p align="center">
-  <strong>Native HIP Kernels · Single-Launch Full-Step HIP Graphs · 100% Lossless FP8 / BF16 · Exact δ = 0 Speculative Decoding</strong><br>
-  <em>Zero vLLM · Zero SGLang · Zero aiter · Zero 4-bit or Lossy Shortcuts</em>
+  <strong>Native CDNA3 / CDNA4 HIP Kernels · Single-Launch Full-Step HIP Graphs · 100% Lossless FP8 / MXFP4 / BF16 · Exact δ = 0 Speculative Decoding</strong><br>
+  <em>Zero vLLM · Zero SGLang · Zero aiter · Zero Lossy Re-Quantization Shortcuts</em>
 </p>
 
 ---
 
 ## Overview
 
-**REDLINE** is a standalone, bare-metal LLM inference engine written from scratch in native HIP for **AMD Instinct MI300X (`gfx942` CDNA3, 192 GiB HBM3, 5.3 TB/s)** on **ROCm 10.2**. Instead of layering generic serving frameworks over multi-library dispatchers, REDLINE executes the entire decode step — target verification, speculative drafting (`DFlash2` / `MTP3` / `Lookup T=8`), exact INT8 `CABECA-PODA` Top-K vocabulary pruning (`0-ULP`), native GPU `presence_penalty`, exact `δ = 0` sampling, and state commit/rollback — inside **single-launch Full-Step HIP Graphs**, keeping the GPU saturated with zero per-step Python overhead.
+**REDLINE** is a standalone, bare-metal LLM inference engine written from scratch in native HIP for **AMD Instinct MI300X (`gfx942` CDNA3, 192 GiB HBM3, 5.3 TB/s)** and **AMD Instinct MI350X (`gfx950` CDNA4, 256 CUs, 288 GiB HBM3E, 160 KiB LDS/CU)** on **ROCm 10.2**. Instead of layering generic serving frameworks over multi-library dispatchers, REDLINE executes the entire decode step — target verification, speculative drafting (`DFlash2` / `MTP1..3` / `Lookup T=8`), exact INT8 `CABECA-PODA` Top-K vocabulary pruning (`0-ULP`), native GPU `presence_penalty`, exact `δ = 0` sampling, and state commit/rollback — inside **single-launch Full-Step HIP Graphs**, keeping the GPU saturated with zero per-step Python overhead.
 
-Built for **high-concurrency, long-context production agents** on a single MI300X (`8` concurrent slots × `262,144` tokens = **`2.1M` active KV capacity**):
+Built for **high-concurrency, long-context production agents** on a single GPU (`8 × 262,144` on MI300X; up to **`8 × 524,288` on Flash-Next** and **`8 × 1,048,576` on Qwen4** on MI350X, plus native **422B-A24B `Mistral5-Flash-422B` MXFP4** on a single MI350X):
 
-- **100% Lossless Checkpoint Precision & Exact `δ = 0` Speculation:** Native **FP8 (E4M3FNUZ)** weights and **BF16** heads/embeddings with mathematically exact **`δ = 0`** speculative verification relative to the executing target forward pass (Leviathan & Sun et al. Block Verification), **`0-ULP`** `CABECA-PODA` Top-K vocabulary pruning at `T > 0`, and GPU-native `presence_penalty` (with Split-K FP32 tree accumulation bounds `D-R28-2` / `D-R29-2` and `QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0` `rocBLAS` fallback documented in [NUMERICAL-CONTRACT.md](NUMERICAL-CONTRACT.md)). Zero 4-bit re-quantization, zero lossy KV compression, and zero speculative distribution drift on coding, tool-calling, or long-horizon reasoning.
-- **Direct MI300X Silicon Saturation:** **455 hand-written HIP kernels** across **5 native `.so` libraries** engineered specifically for CDNA3 — sustaining **`97.4%` GPU busy time** across all **304 CUs**, **MFMA matrix cores**, **8-XCD L2 cache locality**, **256 MiB MALL non-temporal bypass** (`93` streaming weight kernels audited across `298` `__global__` entry points with `0` violations), and **5.3 TB/s HBM3** bandwidth (with automated ELF/ISA & MALL cache-bypass enforcement audited in [BENCHMARKS.md](BENCHMARKS.md) and [NUMERICAL-CONTRACT.md](NUMERICAL-CONTRACT.md)).
-- **Built for Multi-Agent Long Context (`B = 8`, up to `262k`/slot):** Zero-copy **Copy-on-Write (`CoW`)** KV page sharing across slots paired with zero-eviction CoW fork checkpoints, per-slot circular QSA `raw_key` tail, **Hybrid `HBM3 + RAM` PLE** on Flash-Next, and a **Tier-2 pinned host RAM prefix cache** (`up to 133.5 GiB` with CoW block deduplication) turns repeated `64k–128k` agent turns from multi-second cold prefills into **`34–50 ms` hit TTFT** on `Qwen4-35B-A3B` (`53–123 ms` on `Qwen3.8-Flash-Next`), reaching **`2,132.9–2,166.2 tok/s`** (`B=8` overlap span) on `Qwen4-35B-A3B` and **`1,069.3–1,133.5 tok/s`** (`B=8` overlap span, **`1,440.1 tok/s`** 1-second live SSE burst peak) on `Qwen3.8-Flash-Next` in continuous multi-agent production bursts (`up to 70.6k` prompt tokens, `T=0.7..1.0` + native HIP `presence_penalty`), while sustaining **`1,347–1,746 tok/s`** (`Qwen4`) and **`760–987 tok/s`** (`Flash-Next`) in fixed `64k–128k` full-batch sweeps across **`>1.04M` logical context tokens in flight**.
-- **Drop-In Production Ready:** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) compatible HTTP APIs, HBM3-resident multimodal vision tower (images, PDFs, video frames), live zero-redeploy model switching (`Qwen4-35B-A3B` ↔ `Qwen3.8-Flash-Next`), real-time per-slot telemetry dashboard, and 3-command bare-metal installation.
+- **100% Lossless Checkpoint Precision & Exact `δ = 0` Speculation:** Native **FP8 (`E4M3FNUZ` on CDNA3 / OCP `E4M3FN` on CDNA4)**, native **CDNA4 hardware MXFP4 (`E2M1 + E8M0` via `mfma_scale_f32_16x16x128_f8f6f4` & `v_cvt_scalef32_pk_bf16_fp4`)** for `Mistral5-Flash-422B`, and **BF16** heads/embeddings with mathematically exact **`δ = 0`** speculative verification relative to the executing target forward pass (Leviathan & Sun et al. Block Verification), **`0-ULP`** `CABECA-PODA` Top-K vocabulary pruning at `T > 0`, and GPU-native `presence_penalty` (with Split-K FP32 tree accumulation bounds `D-R28-2` / `D-R29-2` and `QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0` `rocBLAS` fallback documented in [NUMERICAL-CONTRACT.md](NUMERICAL-CONTRACT.md)). Zero additional re-quantization, zero lossy KV compression, and zero speculative distribution drift on coding, tool-calling, or long-horizon reasoning.
+- **Direct CDNA3 & CDNA4 Silicon Saturation:** **455 hand-written HIP kernels** across **5 native `.so` libraries** on `gfx942` and **526 native HIP kernels** across **6 `.so` libraries** on `gfx950` (including **71 native CDNA4 MXFP4/GDP-WY/DSA-MFMA kernels** in `mistral5.so`) — sustaining **`97.4%` GPU busy time**, native **MFMA (`16×16×32_bf16` & `16×16×128_f8f6f4`)**, **8-XCD L2 cache locality**, **256 MiB MALL non-temporal bypass** (`93` streaming weight kernels audited across `298` `__global__` entry points with `0` violations), and automated ELF/ISA enforcement (`0` warnings `-Werror`, `0` spill, `0 B` private segment, `<= 128 VGPR` Occ=4, `0 AGPR`, `0 ds_bpermute` across all decode/draft/tree/Mistral5 binaries on `gfx950`; audited in [BENCHMARKS.md](BENCHMARKS.md) and [NUMERICAL-CONTRACT.md](NUMERICAL-CONTRACT.md)).
+- **Built for Multi-Agent Long Context (`B = 8`, up to `1M`/slot on MI350X):** Zero-copy **Copy-on-Write (`CoW`)** KV page sharing across slots paired with zero-eviction CoW fork checkpoints, per-slot circular QSA `raw_key` tail, configurable **Hybrid `HBM3 + RAM` / `RAM` PLE** on Flash-Next, and a **Tier-2 pinned host RAM prefix cache** (`up to 133.5 GiB` on MI300X, **`139.2 GiB`** on MI350X Mistral 5 with `3.17 ms` bit-exact restore and `0` evictions) turns repeated `64k–128k` agent turns from multi-second cold prefills into **`34–50 ms` hit TTFT** on `Qwen4-35B-A3B` (`53–123 ms` on `Qwen3.8-Flash-Next`, **`56.5 ms`** warm `4k` Radix TTFT on `Mistral5-Flash-422B`), reaching **`2,132.9–2,166.2 tok/s`** (`MI300X` `B=8` overlap span) / **`2,371.9 tok/s`** (`MI350X` `B=8` controlled wall) on `Qwen4-35B-A3B`, **`1,069.3–1,133.5 tok/s`** (`MI300X` span, **`1,440.1 tok/s`** 1s peak) / **`1,789.4 tok/s`** (`MI350X` `B=8` decode, **`+8.9%`** CDNA4 160 KiB LDS) on `Qwen3.8-Flash-Next`, and **`1,023.02 tok/s`** (`MI350X` `B=8` shared, **`126.8×` vs PyTorch**) / **`8,290 tok/s`** `16k` cold prefill (**`3.50×`**) on `Mistral5-Flash-422B` (`422B-A24B`).
+- **Drop-In Production Ready:** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) compatible HTTP APIs, HBM3-resident multimodal vision tower on Qwen models (images, PDFs, video frames), live zero-redeploy model switching (`Qwen4-35B-A3B` ↔ `Qwen3.8-Flash-Next` ↔ `Mistral5-Flash-422B` on MI350X), real-time per-slot telemetry dashboard, and 3-command bare-metal installation.
 
 ---
 
@@ -35,6 +35,18 @@ Measured on quiet **single MI300X silicon** (`gfx942`, 304 CUs, 192 GiB HBM3 @ 5
 
 *¹ Fixed-length (`256`–`512` tok/user) controlled sweeps in Sections 2–4 of [BENCHMARKS.md](BENCHMARKS.md) (`benchmark_mi300x_final_{qwen4,flash}.json`), captured on the pre-upgrade resident layout (`112.04 GiB` on Qwen4, `161.32 GiB` `100%`-RAM PLE on Flash-Next). Greedy `T=0.0` at `64k/128k B=8` measures `1,592.8 / 1,501.5 tok/s` (`50.3 / 48.3 ms` hit TTFT) on Qwen4-35B-A3B and `950.3 / 867.7 tok/s` (`100.0 / 122.9 ms` hit TTFT) on Qwen3.8-Flash-Next.*  
 *² **Post-Structural `0-ULP` Upgrade & Live Multi-Agent `B=8` Continuous Batching (Section 5 of [BENCHMARKS.md](BENCHMARKS.md), `structural_0ulp_and_live_b8_mi300x.json`):** replacing the paged QSA `raw_key_cache` across all QSA layers (`11 × [131,073, 16, 128]` BF16 = **`5.50 GiB`** on Qwen4; `13 × [65,536, 16, 1, 128]` BF16 = **`3.25 GiB`** on Flash-Next) with a per-slot `[slots, 64, 128]` ring (`11 × [9, 64, 128]` = **`1.55 MiB`** on Qwen4; `13 × [11, 64, 128]` = **`2.23 MiB`** on Flash-Next) directly frees **`5.50 GiB` HBM3** on `Qwen4-35B-A3B` (observed `hipMemGetInfo` resident footprint `112.04 → 106.47 GiB`, `+4.12%` `B=4` decode) and **`3.25 GiB` HBM3** on `Qwen3.8-Flash-Next` (`-10.81%` Tier-2 RAM/PCIe per KV page); default `FLASH_PLE_MODO=auto` (`65,533` QSA pages) promotes **`25.49–26.68 GiB` (`53.5%–56.0%`)** of Flash-Next's PLE table into free HBM3 (`+13.0%` `12.5k` [`12,480`-tok] cold prefill `18,108.5 → 20,463.5 tok/s`, releasing promoted Host RAM via `MADV_DONTNEED`), while `FLASH_PLE_MODO=hbm3` (`<= 22,528` QSA pages + Tier-2) promotes **`47.68 GiB` (`100%`)** for an **`11.69×`** PLE prefill kernel speedup and **`+20.8%`** `12.5k` cold prefill (`21,876.0 tok/s`); and `Block=1024` (`n_split=32`) `0-ULP` `CABECA-PODA` Top-K up to `L <= 16` adds **`+9.83%` decode at `B=4`** (`+6.26%` `B=1` on Qwen4, **`+9.46%`** `B=1` on Flash-Next). In live 8-agent continuous batching (`T=0.7..1.0`, `top_k=20`, native HIP `presence_penalty=0.5..1.5`), simultaneous 8-slot request-span overlap in `metrics.sqlite` sustained **`2,132.9` median / `2,166.2 tok/s` peak** across `171 s` on **`Qwen4-35B-A3B`** (`27,197` `B=8` steps, `mtp_tokens_por_passo = 2.928`, `29.2 ms` min `16.5k` hit TTFT, `80.5%` hit rate, `14.39 GiB` Tier-2 CoW RAM saved) and **`1,069.3` median / `1,133.5 tok/s` peak** across `267 s` on **`Qwen3.8-Flash-Next`** — with **`1,350.0–1,440.1 tok/s`** 1-second live SSE burst peaks in `/api/metricas` (`15,356` `B=8` steps, `mtp_tokens_por_passo = 3.042`, `84.3%` hit rate, `120.30 GiB` Tier-2 CoW RAM saved).*
+
+---
+
+## Benchmark Highlights — Single AMD Instinct MI350X (`gfx950` CDNA4 · 288 GiB HBM3E)
+
+Measured on quiet **single MI350X silicon** (`gfx950` CDNA4, 256 CUs, 287.69 GiB HBM3E, 160 KiB LDS/CU, 251.70 GiB Host RAM, ROCm 10.2) with native CDNA4 `MFMA 16×16×32_bf16` + `16×16×128_f8f6f4` (OCP FP8 `E4M3FN` & hardware `MXFP4 E2M1+E8M0`), Chunkwise WY FP32 GDP (`18.2×`), MoE BM64 double-buffered LDS (`4.5×`), DSA MFMA (`13.6×`), Adaptive Deep MTP `3 ↔ 7`, and `139.2 GiB` Tier-2 RAM CoW — see Section 6 of [BENCHMARKS.md](BENCHMARKS.md) for full tables and ELF/ISA attestation (**526 native kernels** across **6 `.so` libraries**, `0` warnings `-Werror`, `0` spill, `0 ds_bpermute`):
+
+| Model (CDNA4 `gfx950`) | `B=1` Code (`T=0.0` / `T=0.7`) | `B=1` Spec Peak (`Auto` / `Math`) | `B=4` Decode (`tok/s`) | `B=8` Decode (`tok/s`) | Cold Prefill (`tok/s` · TTFT) | Warm Radix TTFT | HBM3E Footprint (of `287.69 GiB`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mistral5-Flash-422B (MXFP4)**<br>*(52L Wide-Res · 40 GDP-WY + 12 DSA-MFMA · 512E Top-10 · Adaptive MTP `3↔7` + Lookup `T=8` + `139 GiB` Tier-2)* | **255.6–256.5** *(Adaptive MTP `3↔7`)* / **157.9–166.5** *(QA `T=0.7 δ=0`)* | **340.3 tok/s** *(Edit `al=5.38`, **42.2×**)*<br>**233.1** *(Math, `+5.7%`)* | **468.6 tok/s**<br>*(4 distinct, MTP3 `T=4`, `117.2/u`)* | **752.3** *(4×2)* / **1,023.0** *(shared, **126.8×**)*<br>**417.2** *(CB wall, `206 ms` TTFT)* | **7,585** (`4k`, `540 ms`, **3.20×**)<br>**8,290** (`16k`, `1.98 s`, **3.50×**) | **56.5 ms**<br>*(`4k`, `0.0e+00` bit-exact)* | **~229 GiB**<br>*(`mistral5.so`, `71` kernels)* |
+| **Qwen4-35B-A3B (OCP FP8)**<br>*(40L · 256E Top-8 · DFlash2 + MTP3 + Lookup · `8×1M` capable)* | **731.7** *(3× A/B, `4.89 ms/step`)* / **502.4** | **561.5 tok/s** *(post-64k)*<br>**604.6** *(post-16k)* | **1,857.1** *(controlled)*<br>**1,528.7** *(staggered `1k`)* | **2,371.9** *(controlled wall)*<br>**1,619.1** *(staggered `64k`)* | **42,698** (`8k`, `193 ms`)<br>**51,061** (`64k`, `1,284 ms`) | **~20 ms** *(`B=1`)* | **107.88 GiB**<br>*(`179.80 GiB` free)* |
+| **Qwen3.8-Flash-Next (OCP FP8)**<br>*(48L · 512E Top-10 · `PLE=ram` · Vision · `8×512k` capable)* | **511.5** / **528.8 tok/s** | **449.1 tok/s** *(Prose `T=0.0`)*<br>**455.4** *(post-64k)* | **1,183.8** *(controlled)*<br>**1,041.9** *(staggered `1k`)* | **1,789.4** *(decode, **+8.9%**)*<br>**1,480.5** *(wall, **+7.2%**)* | **23,724** (`12.5k`, `527 ms`)<br>**30,289** (`64k`, `2,165 ms`) | **~29–32 ms** *(`B=1`)* | **191.72 GiB**<br>*(`95.96 GiB` free, `-17.6 GiB` vs auto PLE)* |
 
 ---
 
@@ -87,30 +99,29 @@ Measured on quiet **single MI300X silicon** (`gfx942`, 304 CUs, 192 GiB HBM3 @ 5
 
 ## Requirements & Quickstart
 
-- **GPU:** AMD Instinct MI300X (`gfx942`, 192 GiB HBM3; clean base for future `MI355`/`MI455` ports)
+- **GPU:** AMD Instinct MI300X (`gfx942`, 192 GiB HBM3) or AMD Instinct MI350X (`gfx950`, 288 GiB HBM3E, required for `Mistral5-Flash-422B` MXFP4 and `8×512k`/`8×1M` profiles)
 - **ROCm:** 10.2 (`hipcc`, `llvm-readobj`, `llvm-objdump`, `rocprofv3`)
-- **Host:** Linux x86_64 (Ubuntu 24.04 validated), Python 3.11+, PyTorch (ROCm 10.2), >= 128 GiB Host RAM (236 GiB recommended for Flash-Next 47.7 GiB PLE + Tier-2 RAM cache)
+- **Host:** Linux x86_64 (Ubuntu 24.04 validated), Python 3.11+, PyTorch (ROCm 10.2), >= 128 GiB Host RAM (236–252 GiB recommended for Flash-Next 47.7 GiB PLE + Tier-2 RAM cache)
 
 ```bash
-# 1. Bootstrap venv, install Python deps, compile all 5 native gfx942 libraries, and enforce the ELF/ISA gate
+# 1. Bootstrap venv, install Python deps, compile native gfx942 or gfx950 libraries (auto-detected), and enforce the ELF/ISA gate
 ./deploy/install.sh --models-dir /srv/redline/models
 
 # 2. Download FP8 weights (+ optional DFlash2 draft checkpoint for B <= 2)
 ./deploy/download_models.sh --model flash --dir /srv/redline/models --with-dflash2
 
-# 3. Launch the standalone MI300X worker + OpenAI/Anthropic HTTP API server in one command
+# 3. Launch the standalone worker + OpenAI/Anthropic HTTP API server in one command (--core auto-detects build/gfx942 or build/gfx950)
 ./.venv/bin/python -m redline serve \
   --model /srv/redline/models/qwen3.8-flash-next-fp8 \
-  --core ./build/gfx942 \
   --dflash2-path /srv/redline/models/dflash2/qwen38-flash-next-incoai \
   --slots 8 --max-context 262144 --port 8080
 
 # 4. (Optional) Run the CPU-only server & contract tests (no GPU required)
 CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
-  PYTHONPATH=. pytest -q tests/test_server_anthropic.py tests/test_server_openai.py tests/test_cli_zero_to_serving.py
+  PYTHONPATH=. pytest -q tests/test_server_anthropic.py tests/test_server_openai.py tests/test_cli_zero_to_serving.py tests/test_mistral5_mxfp4_gfx950.py
 ```
 
-For full production `systemd` setup (`redline-clock-gfx`, `redline-worker`, `redline-server`) and live model switching (`Qwen3.8-Flash-Next` ↔ `Qwen4-35B-A3B`), see [**DEPLOY.md**](DEPLOY.md).
+For full production `systemd` setup (`redline-clock-gfx`, `redline-worker`, `redline-server`) and live model switching (`Qwen3.8-Flash-Next` ↔ `Qwen4-35B-A3B` ↔ `Mistral5-Flash-422B` on MI350X), see [**DEPLOY.md**](DEPLOY.md).
 
 ---
 

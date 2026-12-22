@@ -94,30 +94,30 @@ class ConfigVisaoQwen:
 
     def __post_init__(self) -> None:
         if self.depth <= 0:
-            raise ValueError(f"depth deve ser positivo, recebido {self.depth}")
+            raise ValueError(f"depth must be positive, got {self.depth}")
         if self.hidden_size <= 0 or self.num_heads <= 0 or self.hidden_size % self.num_heads != 0:
             raise ValueError(
-                f"hidden_size ({self.hidden_size}) deve ser divisível por num_heads ({self.num_heads})"
+                f"hidden_size ({self.hidden_size}) must be divisible by num_heads ({self.num_heads})"
             )
         if self.head_dim % 4 != 0:
             raise ValueError(
-                f"head_dim ({self.head_dim}) deve ser múltiplo de 4 para RoPE 2D axial"
+                f"head_dim ({self.head_dim}) must be a multiple of 4 for axial 2D RoPE"
             )
         if self.patch_size <= 0 or self.spatial_merge_size <= 0 or self.temporal_patch_size <= 0:
-            raise ValueError("patch_size, spatial_merge_size e temporal_patch_size devem ser positivos")
+            raise ValueError("patch_size, spatial_merge_size and temporal_patch_size must be positive")
         if self.in_channels <= 0 or self.out_hidden_size <= 0:
-            raise ValueError("in_channels e out_hidden_size devem ser positivos")
+            raise ValueError("in_channels and out_hidden_size must be positive")
         lado = math.isqrt(self.num_position_embeddings)
         if lado * lado != self.num_position_embeddings or lado <= 0:
             raise ValueError(
-                f"num_position_embeddings ({self.num_position_embeddings}) deve ser quadrado perfeito positivo"
+                f"num_position_embeddings ({self.num_position_embeddings}) must be a positive perfect square"
             )
         if len(self.mrope_section) != 3 or any(s < 0 for s in self.mrope_section):
-            raise ValueError(f"mrope_section inválido: {self.mrope_section}")
+            raise ValueError(f"invalid mrope_section: {self.mrope_section}")
         if len(self.image_mean) != self.in_channels or len(self.image_std) != self.in_channels:
-            raise ValueError("image_mean e image_std devem ter comprimento igual a in_channels")
+            raise ValueError("image_mean and image_std must have length equal to in_channels")
         if any(s <= 0.0 for s in self.image_std):
-            raise ValueError(f"image_std deve conter apenas valores positivos: {self.image_std}")
+            raise ValueError(f"image_std must contain only positive values: {self.image_std}")
 
     @property
     def fator_espacial(self) -> int:
@@ -164,12 +164,12 @@ class ConfigVisaoQwen:
         pasta = Path(pasta_modelo)
         arq_cfg = pasta / "config.json"
         if not arq_cfg.is_file():
-            raise FileNotFoundError(f"config.json não encontrado em {pasta}")
+            raise FileNotFoundError(f"config.json not found in {pasta}")
         bruto = json.loads(arq_cfg.read_text(encoding="utf-8"))
 
         vcfg = bruto.get("vision_config")
         if not isinstance(vcfg, dict):
-            raise ValueError(f"config.json em {pasta} não contém seção 'vision_config'")
+            raise ValueError(f"config.json in {pasta} has no 'vision_config' section")
 
         tcfg = bruto.get("text_config") if isinstance(bruto.get("text_config"), dict) else bruto
         rope_params = (
@@ -308,7 +308,7 @@ def _recusar_playlist_ou_manifesto(dados: bytes) -> None:
     for prefixo in _PREFIXOS_PLAYLIST_BLOQUEADOS:
         if amostra.startswith(prefixo):
             raise ValueError(
-                "Cabeçalho de playlist ou indireção de mídia não permitido "
+                "Playlist header or media indirection not allowed "
                 f"({prefixo.decode('ascii', errors='replace')})"
             )
 
@@ -348,7 +348,7 @@ def _parsear_cabecalho_ppm_p6(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECO
         while pos < n and dados[pos] in (9, 10, 11, 12, 13, 32):
             pos += 1
         if pos >= n:
-            raise ValueError("Cabeçalho PPM P6 incompleto")
+            raise ValueError("Incomplete PPM P6 header")
         if dados[pos] == 35:  # '#' comentário até fim de linha
             while pos < n and dados[pos] != 10:
                 pos += 1
@@ -359,16 +359,16 @@ def _parsear_cabecalho_ppm_p6(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECO
         tokens.append(dados[ini:pos])
 
     if tokens[0] != b"P6":
-        raise ValueError(f"Esperado cabeçalho PPM P6, recebido {tokens[0]!r}")
+        raise ValueError(f"Expected PPM P6 header, got {tokens[0]!r}")
     largura = int(tokens[1])
     altura = int(tokens[2])
     maxval = int(tokens[3])
     if largura <= 0 or altura <= 0 or maxval != 255:
-        raise ValueError(f"Dimensões ou maxval PPM inválidos: {largura}x{altura}, maxval={maxval}")
+        raise ValueError(f"Invalid PPM dimensions or maxval: {largura}x{altura}, maxval={maxval}")
     if largura * altura > max_pixels:
         raise ValueError("image exceeds maximum allowed pixel count")
     if pos >= n or dados[pos] not in (9, 10, 11, 12, 13, 32):
-        raise ValueError("Separador ausente após cabeçalho PPM P6")
+        raise ValueError("Missing separator after PPM P6 header")
     return altura, largura, pos + 1
 
 
@@ -384,7 +384,7 @@ def _ler_ppm_p6_bytes(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECODIFICACA
     esperado = altura * largura * 3
     restante = len(dados) - offset
     if restante < esperado:
-        raise ValueError(f"Payload PPM P6 truncado: esperado {esperado} bytes, obtido {restante}")
+        raise ValueError(f"Truncated PPM P6 payload: expected {esperado} bytes, got {restante}")
     arr = np.frombuffer(dados, dtype=np.uint8, count=esperado, offset=offset)
     return arr.reshape(altura, largura, 3).copy()
 
@@ -399,7 +399,7 @@ def _ler_ppm_p6_arquivo(caminho: Path, *, max_pixels: int = MAX_PIXELS_DECODIFIC
         payload = f.read(esperado)
     if len(payload) < esperado:
         raise ValueError(
-            f"Payload PPM P6 truncado em {caminho.name}: esperado {esperado} bytes, obtido {len(payload)}"
+            f"Truncated PPM P6 payload in {caminho.name}: expected {esperado} bytes, got {len(payload)}"
         )
     return np.frombuffer(payload, dtype=np.uint8, count=esperado).reshape(altura, largura, 3).copy()
 
@@ -408,7 +408,7 @@ def _escrever_ppm_p6_arquivo(caminho: Path, imagem_rgb: np.ndarray) -> None:
     """Grava array RGB `uint8` `[H, W, 3]` em formato PPM binário (`P6`) para IPC em disco."""
     arr = np.ascontiguousarray(imagem_rgb, dtype=np.uint8)
     if arr.ndim != 3 or arr.shape[2] != 3:
-        raise ValueError(f"Esperada imagem RGB [H, W, 3] para PPM P6, recebido {arr.shape}")
+        raise ValueError(f"Expected RGB image [H, W, 3] for PPM P6, got {arr.shape}")
     altura, largura, _ = arr.shape
     with caminho.open("wb") as f:
         f.write(f"P6\n{largura} {altura}\n255\n".encode("ascii"))
@@ -437,14 +437,14 @@ def redimensionar_inteligente(
     @llmdoc Implementa exatamente a fórmula `smart_resize` oficial dos processadores Qwen2-VL / Qwen3-VL / Qwen3.5.
     """
     if altura <= 0 or largura <= 0:
-        raise ValueError(f"Dimensões inválidas para redimensionar_inteligente: {altura}x{largura}")
+        raise ValueError(f"Invalid dimensions for redimensionar_inteligente: {altura}x{largura}")
     if fator <= 0:
-        raise ValueError(f"fator deve ser positivo, recebido {fator}")
+        raise ValueError(f"fator must be positive, got {fator}")
     if min_pixels <= 0 or max_pixels < min_pixels:
-        raise ValueError(f"Intervalo de pixels inválido: [{min_pixels}, {max_pixels}]")
+        raise ValueError(f"Invalid pixel range: [{min_pixels}, {max_pixels}]")
     if max(altura, largura) / min(altura, largura) > razao_maxima:
         raise ValueError(
-            f"Razão de aspecto extrema ({altura}x{largura}) excede o limite {razao_maxima}"
+            f"Extreme aspect ratio ({altura}x{largura}) exceeds the limit {razao_maxima}"
         )
 
     h_bar = max(fator, round(altura / fator) * fator)
@@ -466,7 +466,7 @@ def _sondar_dimensoes_imagem_ffprobe(dados: bytes) -> tuple[int, int]:
     """Inspeciona `(largura, altura)` de uma imagem via `ffprobe` com whitelist estrita e timeout."""
     ffprobe_bin = shutil.which("ffprobe")
     if ffprobe_bin is None:
-        raise RuntimeError("Binário 'ffprobe' não encontrado no PATH para inspeção segura de imagem")
+        raise RuntimeError("'ffprobe' binary not found in PATH for safe image inspection")
     try:
         proc = subprocess.run(
             [
@@ -493,20 +493,20 @@ def _sondar_dimensoes_imagem_ffprobe(dados: bytes) -> tuple[int, int]:
             timeout=TIMEOUT_FFPROBE_S,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"ffprobe excedeu o timeout de {TIMEOUT_FFPROBE_S:g}s ao inspecionar imagem") from exc
+        raise ValueError(f"ffprobe exceeded the {TIMEOUT_FFPROBE_S:g}s timeout while inspecting image") from exc
 
     if proc.returncode != 0 or not proc.stdout:
         detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"Falha ao inspecionar imagem via ffprobe (rc={proc.returncode}): {detalhe}")
+        raise ValueError(f"Failed to inspect image via ffprobe (rc={proc.returncode}): {detalhe}")
     try:
         meta = json.loads(proc.stdout.decode("utf-8", errors="replace"))
         streams = meta.get("streams") or []
         largura = int(streams[0]["width"])
         altura = int(streams[0]["height"])
     except Exception as exc:
-        raise ValueError("ffprobe não retornou dimensões válidas para a imagem") from exc
+        raise ValueError("ffprobe did not return valid dimensions for the image") from exc
     if largura <= 0 or altura <= 0:
-        raise ValueError(f"Dimensões de imagem inválidas reportadas pelo ffprobe: {largura}x{altura}")
+        raise ValueError(f"Invalid image dimensions reported by ffprobe: {largura}x{altura}")
     return largura, altura
 
 
@@ -567,10 +567,10 @@ def decodificar_imagem_bytes(dados: bytes) -> np.ndarray:
             timeout e limite de stdout.
     """
     if not dados:
-        raise ValueError("Bytes de imagem vazios")
+        raise ValueError("Empty image bytes")
     _recusar_playlist_ou_manifesto(dados)
     if not _cabecalho_imagem_seguro(dados):
-        raise ValueError("Cabeçalho de imagem inválido ou formato não permitido")
+        raise ValueError("Invalid image header or format not allowed")
 
     erro_pil: Exception | None = None
     if Image is not None:
@@ -604,8 +604,8 @@ def decodificar_imagem_bytes(dados: bytes) -> np.ndarray:
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         if erro_pil is not None:
-            raise ValueError(f"Falha ao decodificar imagem via PIL ({erro_pil}) e ffmpeg não encontrado") from erro_pil
-        raise RuntimeError("Nenhum decodificador de imagem disponível: instale Pillow ou ffmpeg")
+            raise ValueError(f"Failed to decode image via PIL ({erro_pil}) and ffmpeg not found") from erro_pil
+        raise RuntimeError("No image decoder available: install Pillow or ffmpeg")
 
     largura, altura = _sondar_dimensoes_imagem_ffprobe(dados)
     if largura * altura > MAX_PIXELS_DECODIFICACAO:
@@ -646,12 +646,12 @@ def decodificar_imagem_bytes(dados: bytes) -> np.ndarray:
         )
     except subprocess.TimeoutExpired as exc:
         raise ValueError(
-            f"ffmpeg excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s ao decodificar imagem"
+            f"ffmpeg exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while decoding image"
         ) from exc
 
     if proc.returncode != 0 or not proc.stdout:
         detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"Falha ao decodificar imagem via ffmpeg (rc={proc.returncode}): {detalhe}")
+        raise ValueError(f"Failed to decode image via ffmpeg (rc={proc.returncode}): {detalhe}")
     if len(proc.stdout) > MAX_BYTES_STDOUT_PPM:
         raise ValueError("image exceeds maximum allowed pixel count")
     return _ler_ppm_p6_bytes(proc.stdout)
@@ -669,9 +669,9 @@ def redimensionar_imagem_rgb(imagem_rgb: np.ndarray, altura: int, largura: int) 
             fallback `torch.nn.functional.interpolate(..., mode='bicubic', antialias=True)`.
     """
     if imagem_rgb.ndim != 3 or imagem_rgb.shape[2] != 3:
-        raise ValueError(f"Esperada imagem RGB [H, W, 3], recebido shape {imagem_rgb.shape}")
+        raise ValueError(f"Expected RGB image [H, W, 3], got shape {imagem_rgb.shape}")
     if altura <= 0 or largura <= 0:
-        raise ValueError(f"Dimensões de destino inválidas: {altura}x{largura}")
+        raise ValueError(f"Invalid target dimensions: {altura}x{largura}")
     if imagem_rgb.shape[0] == altura and imagem_rgb.shape[1] == largura:
         return np.ascontiguousarray(imagem_rgb, dtype=np.uint8)
 
@@ -709,14 +709,14 @@ def patchificar_frames_rgb(
         arr = arr[None, ...]
     if arr.ndim != 4 or arr.shape[0] <= 0 or arr.shape[3] != cfg.in_channels:
         raise ValueError(
-            f"frames_rgb deve ter shape [T, H, W, {cfg.in_channels}] com T>0, recebido {arr.shape}"
+            f"frames_rgb must have shape [T, H, W, {cfg.in_channels}] with T>0, got {arr.shape}"
         )
 
     t_orig, h, w, canais = arr.shape
     fator = cfg.fator_espacial
     if h % fator != 0 or w % fator != 0:
         raise ValueError(
-            f"Altura ({h}) e largura ({w}) devem ser múltiplos de fator_espacial={fator}"
+            f"Height ({h}) and width ({w}) must be multiples of fator_espacial={fator}"
         )
 
     resto_t = t_orig % cfg.temporal_patch_size
@@ -789,11 +789,11 @@ def _sondar_duracao_video_ffprobe(caminho_video: Path) -> float | None:
             timeout=TIMEOUT_FFPROBE_S,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"ffprobe excedeu o timeout de {TIMEOUT_FFPROBE_S:g}s ao sondar vídeo") from exc
+        raise ValueError(f"ffprobe exceeded the {TIMEOUT_FFPROBE_S:g}s timeout while probing video") from exc
 
     if proc.returncode != 0:
         detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"Falha ao sondar vídeo via ffprobe (rc={proc.returncode}): {detalhe}")
+        raise ValueError(f"Failed to probe video via ffprobe (rc={proc.returncode}): {detalhe}")
     if not proc.stdout:
         return None
     try:
@@ -842,21 +842,21 @@ def decodificar_video_bytes(
             max_frames / duracao_s`), escala máxima 2048px, `-pix_fmt rgb24` e timeout em todos os subprocessos.
     """
     if not dados:
-        raise ValueError("Bytes de vídeo vazios")
+        raise ValueError("Empty video bytes")
     if fps_alvo <= 0.0:
-        raise ValueError(f"fps_alvo deve ser positivo, recebido {fps_alvo}")
+        raise ValueError(f"fps_alvo must be positive, got {fps_alvo}")
     if max_frames <= 0:
-        raise ValueError(f"max_frames deve ser positivo, recebido {max_frames}")
+        raise ValueError(f"max_frames must be positive, got {max_frames}")
     if temporal_patch_size <= 0:
-        raise ValueError(f"temporal_patch_size deve ser positivo, recebido {temporal_patch_size}")
+        raise ValueError(f"temporal_patch_size must be positive, got {temporal_patch_size}")
 
     _recusar_playlist_ou_manifesto(dados)
     if not _cabecalho_video_seguro(dados):
-        raise ValueError("Cabeçalho de vídeo inválido ou formato não permitido")
+        raise ValueError("Invalid video header or format not allowed")
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
-        raise RuntimeError("Binário 'ffmpeg' não encontrado no PATH para decodificação de vídeo")
+        raise RuntimeError("'ffmpeg' binary not found in PATH for video decoding")
 
     with tempfile.TemporaryDirectory(prefix="qwen_vid_") as tmpdir:
         tmp = Path(tmpdir)
@@ -909,11 +909,11 @@ def decodificar_video_bytes(
             )
         except subprocess.TimeoutExpired as exc:
             raise ValueError(
-                f"ffmpeg excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s ao extrair frames do vídeo"
+                f"ffmpeg exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while extracting video frames"
             ) from exc
         if proc.returncode != 0:
             detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise ValueError(f"Falha ao extrair frames do vídeo via ffmpeg (rc={proc.returncode}): {detalhe}")
+            raise ValueError(f"Failed to extract video frames via ffmpeg (rc={proc.returncode}): {detalhe}")
 
         arquivos = sorted(tmp.glob("frame_*.ppm"))
         if not arquivos:
@@ -951,15 +951,15 @@ def decodificar_video_bytes(
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError(
-                    f"ffmpeg excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s no fallback de 1 frame"
+                    f"ffmpeg exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout in the 1-frame fallback"
                 ) from exc
             if proc_fb.returncode != 0:
                 detalhe = proc_fb.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"Falha no fallback de 1 frame via ffmpeg: {detalhe}")
+                raise ValueError(f"1-frame fallback via ffmpeg failed: {detalhe}")
             arquivos = sorted(tmp.glob("frame_*.ppm"))
 
         if not arquivos:
-            raise ValueError("Nenhum frame de vídeo pôde ser extraído do payload fornecido")
+            raise ValueError("No video frame could be extracted from the provided payload")
 
         frames = [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_frames]]
 
@@ -986,17 +986,17 @@ def _rasterizar_pdf_pypdfium2_em_processo(
     try:
         import pypdfium2 as pdfium  # type: ignore[import-not-found]
     except Exception as exc:
-        raise RuntimeError("Biblioteca 'pypdfium2' não disponível no processo de rasterização") from exc
+        raise RuntimeError("'pypdfium2' library not available in the rasterization process") from exc
 
     try:
         doc = pdfium.PdfDocument(dados)
     except Exception as exc:
-        raise ValueError(f"pypdfium2 falhou ao abrir PDF: {exc}") from exc
+        raise ValueError(f"pypdfium2 failed to open PDF: {exc}") from exc
 
     try:
         total = min(len(doc), max_paginas)
         if total == 0:
-            raise ValueError("PDF não contém páginas")
+            raise ValueError("PDF contains no pages")
         escala_base = float(dpi) / 72.0
         paginas: list[np.ndarray] = []
         for idx in range(total):
@@ -1045,7 +1045,7 @@ def _rasterizar_pdf_pypdfium2_em_processo(
     except ValueError:
         raise
     except Exception as exc:
-        raise ValueError(f"pypdfium2 falhou ao rasterizar PDF: {exc}") from exc
+        raise ValueError(f"pypdfium2 failed to rasterize PDF: {exc}") from exc
     finally:
         doc.close()
 
@@ -1089,21 +1089,21 @@ def _rasterizar_pdf_pypdfium2_subprocesso(
             )
         except subprocess.TimeoutExpired as exc:
             raise ValueError(
-                f"pypdfium2 excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s ao rasterizar PDF"
+                f"pypdfium2 exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
             ) from exc
         if proc.returncode != 0:
             detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise ValueError(f"pypdfium2 falhou ao rasterizar PDF (rc={proc.returncode}): {detalhe}")
+            raise ValueError(f"pypdfium2 failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
         arquivos = sorted(tmp.glob("pagina_*.ppm"))
         if not arquivos:
-            raise ValueError("pypdfium2 não produziu nenhuma página a partir do PDF")
+            raise ValueError("pypdfium2 produced no pages from the PDF")
         return [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_paginas]]
 
 
 def _cli_worker_pypdfium2(argv: Sequence[str]) -> int:
     """Ponto de entrada interno de subprocesso isolado para rasterização segura de PDF via `pypdfium2`."""
     if len(argv) != 5 or argv[0] != "--worker-pypdfium2":
-        sys.stderr.write("Uso interno: --worker-pypdfium2 <entrada.pdf> <dir_saida> <max_paginas> <dpi>\n")
+        sys.stderr.write("Internal usage: --worker-pypdfium2 <entrada.pdf> <dir_saida> <max_paginas> <dpi>\n")
         return 2
     arq_pdf = Path(argv[1])
     dir_saida = Path(argv[2])
@@ -1140,11 +1140,11 @@ def rasterizar_pdf_bytes(
             se nenhuma ferramenta existir.
     """
     if not dados:
-        raise ValueError("Bytes de PDF vazios")
+        raise ValueError("Empty PDF bytes")
     if max_paginas <= 0:
-        raise ValueError(f"max_paginas deve ser positivo, recebido {max_paginas}")
+        raise ValueError(f"max_paginas must be positive, got {max_paginas}")
     if dpi < 36:
-        raise ValueError(f"dpi inválido (mínimo 36): {dpi}")
+        raise ValueError(f"invalid dpi (minimum 36): {dpi}")
 
     pdftoppm_bin = shutil.which("pdftoppm")
     if pdftoppm_bin is not None:
@@ -1175,14 +1175,14 @@ def rasterizar_pdf_bytes(
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError(
-                    f"pdftoppm excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s ao rasterizar PDF"
+                    f"pdftoppm exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
                 ) from exc
             if proc.returncode != 0:
                 detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"pdftoppm falhou ao rasterizar PDF (rc={proc.returncode}): {detalhe}")
+                raise ValueError(f"pdftoppm failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
             arquivos = sorted(tmp.glob("pagina-*.ppm"))
             if not arquivos:
-                raise ValueError("pdftoppm não produziu nenhuma página a partir do PDF")
+                raise ValueError("pdftoppm produced no pages from the PDF")
             return [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_paginas]]
 
     try:
@@ -1224,14 +1224,14 @@ def rasterizar_pdf_bytes(
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError(
-                    f"Ghostscript (gs) excedeu o timeout de {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s ao rasterizar PDF"
+                    f"Ghostscript (gs) exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
                 ) from exc
             if proc.returncode != 0:
                 detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"Ghostscript (gs) falhou ao rasterizar PDF (rc={proc.returncode}): {detalhe}")
+                raise ValueError(f"Ghostscript (gs) failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
             arquivos = sorted(tmp.glob("pagina_*.ppm"))
             if not arquivos:
-                raise ValueError("Ghostscript (gs) não produziu nenhuma página a partir do PDF")
+                raise ValueError("Ghostscript (gs) produced no pages from the PDF")
             paginas_gs: list[np.ndarray] = []
             for arq in arquivos[:max_paginas]:
                 img = _ler_ppm_p6_arquivo(arq)
@@ -1246,8 +1246,8 @@ def rasterizar_pdf_bytes(
             return paginas_gs
 
     raise RuntimeError(
-        "Nenhuma ferramenta de rasterização de PDF disponível: instale 'pdftoppm' (poppler-utils), "
-        "'pypdfium2' ou Ghostscript ('gs')."
+        "No PDF rasterization tool available: install 'pdftoppm' (poppler-utils), "
+        "'pypdfium2' or Ghostscript ('gs')."
     )
 
 
@@ -1295,7 +1295,7 @@ def hash_midias_blake2b(
             h.update(len(bruto).to_bytes(8, "little", signed=False))
             h.update(bruto.tobytes())
         else:
-            raise TypeError(f"Tipo de mídia não suportado em hash_midias_blake2b: {type(item).__name__}")
+            raise TypeError(f"Unsupported media type in hash_midias_blake2b: {type(item).__name__}")
     return h.digest()
 
 
@@ -1327,7 +1327,7 @@ class PreprocessadorMultimodalQwen:
         """
         if imagem_rgb.ndim != 3 or imagem_rgb.shape[2] != self.cfg.in_channels:
             raise ValueError(
-                f"Imagem RGB esperada [H, W, {self.cfg.in_channels}], recebido {imagem_rgb.shape}"
+                f"Expected RGB image [H, W, {self.cfg.in_channels}], got {imagem_rgb.shape}"
             )
         h_orig, w_orig = int(imagem_rgb.shape[0]), int(imagem_rgb.shape[1])
         h_novo, w_novo = redimensionar_inteligente(
@@ -1399,7 +1399,7 @@ class PreprocessadorMultimodalQwen:
         arr = np.asarray(frames_rgb)
         if arr.ndim != 4 or arr.shape[0] <= 0 or arr.shape[3] != self.cfg.in_channels:
             raise ValueError(
-                f"frames_rgb de vídeo esperado [T, H, W, {self.cfg.in_channels}], recebido {arr.shape}"
+                f"Expected video frames_rgb [T, H, W, {self.cfg.in_channels}], got {arr.shape}"
             )
         t_orig, h_orig, w_orig, _ = arr.shape
         resto = t_orig % self.cfg.temporal_patch_size
@@ -1502,13 +1502,13 @@ class PreprocessadorMultimodalQwen:
 def _validar_grid_thw(grid: tuple[int, int, int], merge: int, rotulo: str) -> tuple[int, int, int]:
     """Valida uma tupla `(t, h, w)` garantindo positividade e divisibilidade espacial por `merge`."""
     if len(grid) != 3:
-        raise ValueError(f"{rotulo}: esperado (t, h, w), recebido {grid}")
+        raise ValueError(f"{rotulo}: expected (t, h, w), got {grid}")
     t, h, w = int(grid[0]), int(grid[1]), int(grid[2])
     if t <= 0 or h <= 0 or w <= 0:
-        raise ValueError(f"{rotulo}: dimensões devem ser positivas, recebido {(t, h, w)}")
+        raise ValueError(f"{rotulo}: dimensions must be positive, got {(t, h, w)}")
     if h % merge != 0 or w % merge != 0:
         raise ValueError(
-            f"{rotulo}: h ({h}) e w ({w}) devem ser múltiplos de spatial_merge_size ({merge})"
+            f"{rotulo}: h ({h}) and w ({w}) must be multiples of spatial_merge_size ({merge})"
         )
     return t, h, w
 
@@ -1542,11 +1542,11 @@ def expandir_tokens_midia(
     if pos_vis.size == 0:
         if grids_imagem:
             raise ValueError(
-                f"grids_imagem excedentes não consumidos: consumidos 0, fornecidos {len(grids_imagem)}"
+                f"Unconsumed surplus grids_imagem: consumed 0, provided {len(grids_imagem)}"
             )
         if grids_video:
             raise ValueError(
-                f"grids_video excedentes não consumidos: consumidos 0, fornecidos {len(grids_video)}"
+                f"Unconsumed surplus grids_video: consumed 0, provided {len(grids_video)}"
             )
         return ids_arr.tolist()
 
@@ -1563,7 +1563,7 @@ def expandir_tokens_midia(
         if tid == img_id:
             if idx_img >= len(grids_imagem):
                 raise ValueError(
-                    f"Mais placeholders de imagem em input_ids do que grids_imagem ({len(grids_imagem)})"
+                    f"More image placeholders in input_ids than grids_imagem ({len(grids_imagem)})"
                 )
             t, h, w = _validar_grid_thw(grids_imagem[idx_img], merge, f"grids_imagem[{idx_img}]")
             idx_img += 1
@@ -1572,7 +1572,7 @@ def expandir_tokens_midia(
         else:
             if idx_vid >= len(grids_video):
                 raise ValueError(
-                    f"Mais placeholders de vídeo em input_ids do que grids_video ({len(grids_video)})"
+                    f"More video placeholders in input_ids than grids_video ({len(grids_video)})"
                 )
             t, h, w = _validar_grid_thw(grids_video[idx_vid], merge, f"grids_video[{idx_vid}]")
             idx_vid += 1
@@ -1585,11 +1585,11 @@ def expandir_tokens_midia(
 
     if idx_img != len(grids_imagem):
         raise ValueError(
-            f"grids_imagem excedentes não consumidos: consumidos {idx_img}, fornecidos {len(grids_imagem)}"
+            f"Unconsumed surplus grids_imagem: consumed {idx_img}, provided {len(grids_imagem)}"
         )
     if idx_vid != len(grids_video):
         raise ValueError(
-            f"grids_video excedentes não consumidos: consumidos {idx_vid}, fornecidos {len(grids_video)}"
+            f"Unconsumed surplus grids_video: consumed {idx_vid}, provided {len(grids_video)}"
         )
     return expandidos
 
@@ -1623,7 +1623,7 @@ def calcular_posicoes_mrope_3d(
               (`proximo_st_idx += max(llm_h, llm_w)`) e com `T`, `H` e `W` ancorados nesse início.
     """
     if inicio_pos_rope < 0:
-        raise ValueError(f"inicio_pos_rope deve ser >= 0, recebido {inicio_pos_rope}")
+        raise ValueError(f"inicio_pos_rope must be >= 0, got {inicio_pos_rope}")
     ids = np.asarray(input_ids_expandidos, dtype=np.int64).reshape(-1)
     comp = int(ids.shape[0])
     lista_img = list(grids_imagem) if grids_imagem is not None else []
@@ -1631,7 +1631,7 @@ def calcular_posicoes_mrope_3d(
 
     if comp == 0:
         if lista_img or lista_vid:
-            raise ValueError("input_ids_expandidos vazio, mas grids de imagem/vídeo foram fornecidos")
+            raise ValueError("input_ids_expandidos is empty, but image/video grids were provided")
         return np.zeros((3, 0), dtype=np.int64), 0
 
     img_id = int(cfg.image_token_id)
@@ -1640,7 +1640,7 @@ def calcular_posicoes_mrope_3d(
     if not lista_img and not lista_vid:
         if pos_vis.size > 0:
             raise ValueError(
-                "input_ids_expandidos contém tokens de imagem/vídeo sem grids_imagem/grids_video correspondentes"
+                "input_ids_expandidos contains image/video tokens without matching grids_imagem/grids_video"
             )
         base = np.arange(comp, dtype=np.int64) + int(inicio_pos_rope)
         pos_3d = np.stack([base, base, base], axis=0)
@@ -1679,7 +1679,7 @@ def calcular_posicoes_mrope_3d(
             if tok == img_id:
                 if idx_img >= len(grids_img_val):
                     raise ValueError(
-                        f"Run de image_token_id na posição {run_start} sem entrada correspondente em grids_imagem"
+                        f"image_token_id run at position {run_start} has no matching entry in grids_imagem"
                     )
                 t, h, w = grids_img_val[idx_img]
                 idx_img += 1
@@ -1687,8 +1687,8 @@ def calcular_posicoes_mrope_3d(
                 esperado = llm_t * llm_h * llm_w
                 if run_len != esperado:
                     raise ValueError(
-                        f"Run de imagem #{idx_img - 1} tem {run_len} tokens, mas grid {(t, h, w)} "
-                        f"exige {esperado} tokens (llm_thw={(llm_t, llm_h, llm_w)})"
+                        f"Image run #{idx_img - 1} has {run_len} tokens, but grid {(t, h, w)} "
+                        f"requires {esperado} tokens (llm_thw={(llm_t, llm_h, llm_w)})"
                     )
                 t_idx = np.repeat(np.arange(llm_t, dtype=np.int64), llm_h * llm_w) + proximo_st_idx
                 h_idx = np.tile(np.repeat(np.arange(llm_h, dtype=np.int64), llm_w), llm_t) + proximo_st_idx
@@ -1701,15 +1701,15 @@ def calcular_posicoes_mrope_3d(
                     esperado_frame = llm_h * llm_w
                     if run_len != esperado_frame:
                         raise ValueError(
-                            f"Bloco por frame de vídeo na posição {run_start} tem {run_len} tokens, "
-                            f"esperado {esperado_frame}"
+                            f"Per-frame video block at position {run_start} has {run_len} tokens, "
+                            f"expected {esperado_frame}"
                         )
                     num_frames_run = 1
                     vid_frames_restantes -= 1
                 else:
                     if idx_vid >= len(grids_vid_val):
                         raise ValueError(
-                            f"Run de video_token_id na posição {run_start} sem entrada correspondente em grids_video"
+                            f"video_token_id run at position {run_start} has no matching entry in grids_video"
                         )
                     t, h, w = grids_vid_val[idx_vid]
                     idx_vid += 1
@@ -1726,8 +1726,8 @@ def calcular_posicoes_mrope_3d(
                         vid_grid_hw_atual = (llm_h, llm_w)
                     else:
                         raise ValueError(
-                            f"Run de vídeo #{idx_vid - 1} tem {run_len} tokens, mas grid {(t, h, w)} "
-                            f"exige {esperado_total} (bloco único) ou {esperado_frame} (por frame)"
+                            f"Video run #{idx_vid - 1} has {run_len} tokens, but grid {(t, h, w)} "
+                            f"requires {esperado_total} (single block) or {esperado_frame} (per frame)"
                         )
 
                 frame_tokens = llm_h * llm_w
@@ -1750,12 +1750,12 @@ def calcular_posicoes_mrope_3d(
 
     if idx_img != len(grids_img_val):
         raise ValueError(
-            f"grids_imagem não consumidos integralmente: usados {idx_img} de {len(grids_img_val)}"
+            f"grids_imagem not fully consumed: used {idx_img} of {len(grids_img_val)}"
         )
     if idx_vid != len(grids_vid_val) or vid_frames_restantes != 0:
         raise ValueError(
-            f"grids_video não consumidos integralmente: usados {idx_vid} de {len(grids_vid_val)}, "
-            f"frames restantes={vid_frames_restantes}"
+            f"grids_video not fully consumed: used {idx_vid} of {len(grids_vid_val)}, "
+            f"remaining frames={vid_frames_restantes}"
         )
 
     pos_3d = np.ascontiguousarray(np.concatenate(blocos, axis=1), dtype=np.int64)
@@ -1786,15 +1786,15 @@ def montar_cos_sin_mrope_3d(
     """
     if cos_cache.ndim != 2 or sin_cache.shape != cos_cache.shape:
         raise ValueError(
-            f"cos_cache e sin_cache devem ser 2D com mesmo shape, recebido {cos_cache.shape} e {sin_cache.shape}"
+            f"cos_cache and sin_cache must be 2D with the same shape, got {cos_cache.shape} and {sin_cache.shape}"
         )
     capacidade, half = int(cos_cache.shape[0]), int(cos_cache.shape[1])
     if len(mrope_section) != 3:
-        raise ValueError(f"mrope_section deve ter 3 elementos, recebido {mrope_section}")
+        raise ValueError(f"mrope_section must have 3 elements, got {mrope_section}")
     sec_t, sec_h, sec_w = int(mrope_section[0]), int(mrope_section[1]), int(mrope_section[2])
     if sec_t < 0 or sec_h < 0 or sec_w < 0 or (sec_t + sec_h + sec_w) != half:
         raise ValueError(
-            f"Soma de mrope_section {mrope_section} ({sec_t + sec_h + sec_w}) deve igualar half={half}"
+            f"Sum of mrope_section {mrope_section} ({sec_t + sec_h + sec_w}) must equal half={half}"
         )
 
     device = cos_cache.device
@@ -1804,7 +1804,7 @@ def montar_cos_sin_mrope_3d(
         pos_t = torch.as_tensor(pos_3d, dtype=torch.long, device=device)
 
     if pos_t.ndim != 2 or pos_t.shape[0] != 3:
-        raise ValueError(f"pos_3d deve ter shape [3, L], recebido {tuple(pos_t.shape)}")
+        raise ValueError(f"pos_3d must have shape [3, L], got {tuple(pos_t.shape)}")
 
     comp = int(pos_t.shape[1])
     if comp == 0:
@@ -1815,7 +1815,7 @@ def montar_cos_sin_mrope_3d(
     max_pos = int(pos_t.max().item())
     if min_pos < 0 or max_pos >= capacidade:
         raise ValueError(
-            f"Posições M-RoPE fora da capacidade da tabela RoPE [0, {capacidade}): min={min_pos}, max={max_pos}"
+            f"M-RoPE positions outside the RoPE table capacity [0, {capacidade}): min={min_pos}, max={max_pos}"
         )
 
     freqs = torch.arange(half, device=device, dtype=torch.long)
@@ -1884,7 +1884,7 @@ def _aplicar_ativacao_visao(x: torch.Tensor, nome: str) -> torch.Tensor:
         return F.gelu(x, approximate="none")
     if nome == "silu":
         return F.silu(x)
-    raise ValueError(f"Função de ativação visual não suportada: {nome!r}")
+    raise ValueError(f"Unsupported visual activation function: {nome!r}")
 
 
 def chaves_esperadas_torre_visual(depth: int) -> list[str]:
@@ -1945,7 +1945,7 @@ def carregar_pesos_visuais_checkpoint(
     try:
         from safetensors import safe_open
     except ImportError as exc:  # pragma: no cover
-        raise RuntimeError("Pacote 'safetensors' obrigatório para carregar pesos do checkpoint") from exc
+        raise RuntimeError("Package 'safetensors' is required to load checkpoint weights") from exc
 
     pasta = Path(pasta_modelo)
     arq_idx = pasta / "model.safetensors.index.json"
@@ -1965,16 +1965,16 @@ def carregar_pesos_visuais_checkpoint(
             por_shard[arq_unico] = chaves_vis
     else:
         raise FileNotFoundError(
-            f"Nenhum model.safetensors.index.json nem model.safetensors encontrado em {pasta}"
+            f"Neither model.safetensors.index.json nor model.safetensors found in {pasta}"
         )
 
     if not por_shard:
-        raise RuntimeError(f"Nenhum tensor 'model.visual.*' encontrado no checkpoint em {pasta}")
+        raise RuntimeError(f"No 'model.visual.*' tensor found in the checkpoint at {pasta}")
 
     pesos: dict[str, torch.Tensor] = {}
     for caminho_shard, lista_chaves in sorted(por_shard.items()):
         if not caminho_shard.is_file():
-            raise FileNotFoundError(f"Shard visual ausente: {caminho_shard}")
+            raise FileNotFoundError(f"Missing visual shard: {caminho_shard}")
         with safe_open(str(caminho_shard), framework="pt", device="cpu") as f:
             for chave in lista_chaves:
                 canon = chave if chave.startswith("model.visual.") else f"model.{chave}"
@@ -2203,7 +2203,7 @@ class TorreVisualQwenMI300(nn.Module):
         faltantes = [k for k in esperadas if k not in mapa]
         if faltantes:
             amostra = ", ".join(faltantes[:6])
-            raise KeyError(f"Faltam {len(faltantes)} tensores visuais obrigatórios (ex.: {amostra})")
+            raise KeyError(f"Missing {len(faltantes)} required visual tensors (e.g.: {amostra})")
 
         def _copiar(param: nn.Parameter, chave: str, *, aceitar_patch_2d: bool = False) -> None:
             src = mapa[chave]
@@ -2211,7 +2211,7 @@ class TorreVisualQwenMI300(nn.Module):
                 src = src.reshape(param.shape)
             if tuple(src.shape) != tuple(param.shape):
                 raise ValueError(
-                    f"Shape incompatível em {chave}: esperado {tuple(param.shape)}, recebido {tuple(src.shape)}"
+                    f"Incompatible shape in {chave}: expected {tuple(param.shape)}, got {tuple(src.shape)}"
                 )
             with torch.no_grad():
                 param.copy_(src.to(device=param.device, dtype=param.dtype))
@@ -2358,7 +2358,7 @@ class TorreVisualQwenMI300(nn.Module):
 
         grid_t = torch.as_tensor(grid_thw, dtype=torch.long, device="cpu")
         if grid_t.ndim != 2 or grid_t.shape[1] != 3 or grid_t.shape[0] == 0:
-            raise ValueError(f"grid_thw deve ter shape [M, 3] com M>0, recebido {tuple(grid_t.shape)}")
+            raise ValueError(f"grid_thw must have shape [M, 3] with M>0, got {tuple(grid_t.shape)}")
 
         total_patches_esperado = 0
         seqlens: list[int] = []
@@ -2375,11 +2375,11 @@ class TorreVisualQwenMI300(nn.Module):
 
         if px.ndim != 2 or px.shape[1] != self.cfg.dim_patch_entrada:
             raise ValueError(
-                f"pixel_values deve ter shape [N_patches, {self.cfg.dim_patch_entrada}], recebido {tuple(px.shape)}"
+                f"pixel_values must have shape [N_patches, {self.cfg.dim_patch_entrada}], got {tuple(px.shape)}"
             )
         if int(px.shape[0]) != total_patches_esperado:
             raise ValueError(
-                f"pixel_values tem {px.shape[0]} patches, mas grid_thw exige {total_patches_esperado}"
+                f"pixel_values has {px.shape[0]} patches, but grid_thw requires {total_patches_esperado}"
             )
 
         # 1. Patch embedding (matematicamente equivalente a Conv3d kernel=stride=(T_p, P, P))
@@ -2468,7 +2468,7 @@ def mesclar_embeddings_multimodais(
             broadcast ou chunking indevido de prefill multimodal.
     """
     if emb_texto.ndim != 2:
-        raise ValueError(f"emb_texto deve ter shape [L, H], recebido {tuple(emb_texto.shape)}")
+        raise ValueError(f"emb_texto must have shape [L, H], got {tuple(emb_texto.shape)}")
     comp, hidden = int(emb_texto.shape[0]), int(emb_texto.shape[1])
 
     if isinstance(input_ids, torch.Tensor):
@@ -2477,7 +2477,7 @@ def mesclar_embeddings_multimodais(
         ids_t = torch.as_tensor(input_ids, dtype=torch.long, device=emb_texto.device).reshape(-1)
     if int(ids_t.shape[0]) != comp:
         raise ValueError(
-            f"Comprimento de input_ids ({ids_t.shape[0]}) diverge de emb_texto ({comp})"
+            f"Length of input_ids ({ids_t.shape[0]}) differs from emb_texto ({comp})"
         )
 
     mask_img = ids_t == cfg.image_token_id
@@ -2490,24 +2490,24 @@ def mesclar_embeddings_multimodais(
 
     if slots_img != n_img:
         raise ValueError(
-            f"Contagem de embeddings de imagem ({n_img}) diverge dos {slots_img} slots "
-            f"image_token_id ({cfg.image_token_id}) em input_ids (L={comp})"
+            f"Image embedding count ({n_img}) differs from the {slots_img} "
+            f"image_token_id ({cfg.image_token_id}) slots in input_ids (L={comp})"
         )
     if slots_vid != n_vid:
         raise ValueError(
-            f"Contagem de embeddings de vídeo ({n_vid}) diverge dos {slots_vid} slots "
-            f"video_token_id ({cfg.video_token_id}) em input_ids (L={comp})"
+            f"Video embedding count ({n_vid}) differs from the {slots_vid} "
+            f"video_token_id ({cfg.video_token_id}) slots in input_ids (L={comp})"
         )
 
     if emb_imagens is not None and n_img > 0:
         if emb_imagens.ndim != 2 or int(emb_imagens.shape[1]) != hidden:
             raise ValueError(
-                f"emb_imagens deve ter shape [{slots_img}, {hidden}], recebido {tuple(emb_imagens.shape)}"
+                f"emb_imagens must have shape [{slots_img}, {hidden}], got {tuple(emb_imagens.shape)}"
             )
     if emb_videos is not None and n_vid > 0:
         if emb_videos.ndim != 2 or int(emb_videos.shape[1]) != hidden:
             raise ValueError(
-                f"emb_videos deve ter shape [{slots_vid}, {hidden}], recebido {tuple(emb_videos.shape)}"
+                f"emb_videos must have shape [{slots_vid}, {hidden}], got {tuple(emb_videos.shape)}"
             )
 
     saida = emb_texto if in_place else emb_texto.clone()

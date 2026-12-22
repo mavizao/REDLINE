@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import threading
 import unittest
@@ -106,7 +107,7 @@ class MotorStub:
         @return Dicionário de estado do contrato.
         @llmdoc Usado por `/health`.
         """
-        return {"estado": "ocioso", "fila": 0, "contexto_usado": 0, "contexto_max": 131072, "modelo": "redline"}
+        return {"state": "ocioso", "queue": 0, "context_used": 0, "max_context": 131072, "model": "redline"}
 
     def contar_tokens(self, mensagens, sistema="", ferramentas=None, escolha_ferramenta=None,
                       variaveis_template=None):
@@ -629,29 +630,36 @@ class TestTradutorOpenAI(unittest.TestCase):
                 self.assertEqual(_chamar(self.rotas, "POST", "/v1/completions", corpo)["status"], 400)
 
     def test_modelos_e_saude(self):
-        """`/v1/models` lista os modelos Qwen reais e `/health` reflete o estado do motor.
+        """`/v1/models` lista os modelos filtrados por arquitetura GPU (`gfx942` vs `gfx950`) e `/health` reflete o motor.
 
         @return None
-        @llmdoc Motor em erro responde 503.
+        @llmdoc Motor em erro responde 503; fixa `REDLINE_GPU_ARCH` em `gfx942` e `gfx950` verificando a lista exata.
         """
-        corpo = _chamar(self.rotas, "GET", "/v1/models")["json"]
-        self.assertEqual(corpo["object"], "list")
-        ids = [item["id"] for item in corpo["data"]]
-        self.assertEqual(
-            ids,
-            ["Qwen3.8-Flash-Next", "Qwen4-35B-A3B"],
-        )
-        self.assertNotIn("redline", ids)
-        self.assertEqual(corpo["data"][0]["object"], "model")
-        self.assertEqual(corpo["data"][0]["owned_by"], "qwen")
-        self.assertTrue(corpo["data"][0]["ativo"])
-        self.assertFalse(corpo["data"][1]["ativo"])
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"REDLINE_GPU_ARCH": "gfx942"}):
+            corpo_942 = _chamar(self.rotas, "GET", "/v1/models")["json"]
+            self.assertEqual(corpo_942["object"], "list")
+            ids_942 = [item["id"] for item in corpo_942["data"]]
+            self.assertEqual(ids_942, ["Qwen3.8-Flash-Next", "Qwen4-35B-A3B"])
+            self.assertNotIn("redline", ids_942)
+            self.assertEqual(corpo_942["data"][0]["object"], "model")
+            self.assertEqual(corpo_942["data"][0]["owned_by"], "qwen")
+            self.assertTrue(corpo_942["data"][0]["active"])
+            self.assertFalse(corpo_942["data"][1]["active"])
+
+        with mock.patch.dict(os.environ, {"REDLINE_GPU_ARCH": "gfx950"}):
+            corpo_950 = _chamar(self.rotas, "GET", "/v1/models")["json"]
+            self.assertEqual(
+                [item["id"] for item in corpo_950["data"]],
+                ["Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Mistral5-Flash-422B"],
+            )
         resposta = _chamar(self.rotas, "GET", "/health")
         self.assertEqual((resposta["status"], resposta["json"]["status"]), (200, "ok"))
 
         class MotorQuebrado(MotorStub):
             def estado(self):
-                return {"estado": "erro"}
+                return {"state": "erro"}
 
         self.assertEqual(_chamar(self.rotas, "GET", "/health", motor=MotorQuebrado())["status"], 503)
 
@@ -708,7 +716,7 @@ class TestTradutorOpenAI(unittest.TestCase):
             self.assertEqual(resposta["json"]["model"], "Qwen3.8-Flash-Next")
 
     def test_metricas_na_extensao_x_redline(self):
-        """As métricas do motor real saem em `x_redline` no chunk final de uso, e não mais em `x_redline`.
+        """As métricas do motor real saem em `x_redline.metrics`, com chaves em inglês, no chunk final de uso.
 
         @return None
         @llmdoc O evento `fim` com `motor_real` faz o tradutor juntar `metricas`, `preparo_ms` e `ttft_com_preparo_ms`.
@@ -725,8 +733,8 @@ class TestTradutorOpenAI(unittest.TestCase):
                                  {"messages": [{"role": "user", "content": "Oi"}], "stream": True,
                                   "stream_options": {"include_usage": True}}, MotorComMetricas()))
         self.assertEqual(blocos[-1], "[DONE]")
-        self.assertEqual(blocos[-2]["x_redline"]["metricas"],
-                         {"decode_tok_s": 31.6, "preparo_ms": 40, "ttft_com_preparo_ms": 250})
+        self.assertEqual(blocos[-2]["x_redline"]["metrics"],
+                         {"decode_tok_s": 31.6, "prep_ms": 40, "ttft_with_prep_ms": 250})
         self.assertNotIn("x_legacy", blocos[-2])
 
 
@@ -1087,7 +1095,7 @@ class _ManipuladorTeste(BaseHTTPRequestHandler):
         """
 
 
-@unittest.skipUnless(importlib.util.find_spec("openai"), "pacote `openai` ausente: teste com o SDK oficial pulado")
+@unittest.skipUnless(importlib.util.find_spec("openai"), "package `openai` missing: official SDK test skipped")
 class TestSDKOficial(unittest.TestCase):
     """Compatibilidade com o SDK oficial da OpenAI.
 
@@ -1128,9 +1136,17 @@ class TestSDKOficial(unittest.TestCase):
         @llmdoc Confere que o SDK interpreta as respostas sem erro de validação.
         """
         import openai as sdk
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
+        esperado_sdk = ["Qwen3.8-Flash-Next", "Qwen4-35B-A3B"]
+        try:
+            if detectar_alvo_gpu() == "gfx950":
+                esperado_sdk.append("Mistral5-Flash-422B")
+        except RuntimeError:
+            pass
         self.assertEqual(
             [m.id for m in self.cliente.models.list()],
-            ["Qwen3.8-Flash-Next", "Qwen4-35B-A3B"],
+            esperado_sdk,
         )
         resposta = self.cliente.chat.completions.create(model="Qwen3.8-Flash-Next", messages=[{"role": "user", "content": "oi"}])
         self.assertEqual(resposta.model, "Qwen3.8-Flash-Next")

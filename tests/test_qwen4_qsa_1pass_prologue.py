@@ -70,7 +70,7 @@ def _extrair_corpo_funcao(codigo: str, assinatura: str) -> str:
             prof -= 1
             if prof == 0:
                 return codigo[ini : pos + 1]
-    raise AssertionError(f"Chave de fechamento não encontrada para {assinatura}")
+    raise AssertionError(f"Closing brace not found for {assinatura}")
 
 
 def _swizzle_xcd8_linear(wg_id: int, total: int) -> int:
@@ -108,12 +108,12 @@ def _assert_paridade_bf16_1ulp(
     for x_u, y_u, x_f, y_f in zip(ua, ub, fa.tolist(), fb.tolist()):
         if max(abs(x_f), abs(y_f)) >= piso_cancelamento:
             assert _dist_ulp_bf16(x_u, y_u) <= 1, (
-                f"Divergência > 1 ULP BF16: {x_f} (0x{x_u:04x}) vs {y_f} (0x{y_u:04x}), "
+                f"Mismatch > 1 BF16 ULP: {x_f} (0x{x_u:04x}) vs {y_f} (0x{y_u:04x}), "
                 f"ulp={_dist_ulp_bf16(x_u, y_u)}"
             )
         else:
             assert abs(x_f - y_f) <= atol_cancelamento, (
-                f"Erro absoluto > {atol_cancelamento} próximo de zero: {x_f} vs {y_f}"
+                f"Absolute error > {atol_cancelamento} near zero: {x_f} vs {y_f}"
             )
 
 
@@ -460,7 +460,7 @@ def test_t6_qwen4_qsa_1pass_ancoragem_estatica_hip() -> None:
         "if (isnan(l_reg) || l_reg > 0.0f)",
     )
     for trecho in trechos_f1:
-        assert trecho in c_core, f"Ausente em qsa_curto_1pass_executar_core: {trecho}"
+        assert trecho in c_core, f"Missing in qsa_curto_1pass_executar_core: {trecho}"
 
     # Mesma redução serial crescente de `l_tot`, redução `o0..o3` em `s=0..15` e `aplicar_gate` de `combinar_gate<16u>`
     trechos_cg = (
@@ -478,8 +478,8 @@ def test_t6_qwen4_qsa_1pass_ancoragem_estatica_hip() -> None:
         "return f32_para_bf16_rne(a_bf * sig);",
     )
     for trecho in trechos_cg:
-        assert trecho in c_cg, f"Ausente em combinar_gate: {trecho}"
-        assert trecho in c_core, f"Ausente em qsa_curto_1pass_executar_core: {trecho}"
+        assert trecho in c_cg, f"Missing in combinar_gate: {trecho}"
+        assert trecho in c_core, f"Missing in qsa_curto_1pass_executar_core: {trecho}"
 
 
 def _emular_prologo_emb_2048_q4(x_bf16: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
@@ -577,8 +577,8 @@ def test_t6_qwen4_prologo_mtp3_fundido_0ulp_cpu() -> None:
         "const float soma_sq = (lds_sq[0] + lds_sq[1]) + (lds_sq[2] + lds_sq[3]);",
         "const float inv_rms = rsqrtf(soma_sq * (1.0f / 2048.0f) + 1e-6f);",
     ):
-        assert trecho in c_emb, f"Ausente em embed_gemma_rmsnorm: {trecho}"
-        assert trecho in c_pro, f"Ausente em draft_prologo_norm (ramo emb): {trecho}"
+        assert trecho in c_emb, f"Missing in embed_gemma_rmsnorm: {trecho}"
+        assert trecho in c_pro, f"Missing in draft_prologo_norm (emb branch): {trecho}"
 
     # Ramo `bid >= L` espelha literalmente `kernel_q4_gemma_rmsnorm_bf16` usando `HC_LARGURA_QWEN4` (`8192`)
     assert f"constexpr uint32_t D_HC = {HC_LARGURA_QWEN4}u;" in c_pro
@@ -591,8 +591,8 @@ def test_t6_qwen4_prologo_mtp3_fundido_0ulp_cpu() -> None:
         "f32_para_bf16_rne(v0 * inv_rms * w0)",
         "f32_para_bf16_rne(v1 * inv_rms * w1)",
     ):
-        assert trecho in c_rms, f"Ausente em gemma_rmsnorm: {trecho}"
-        assert trecho in c_pro, f"Ausente em draft_prologo_norm (ramo hidden): {trecho}"
+        assert trecho in c_rms, f"Missing in gemma_rmsnorm: {trecho}"
+        assert trecho in c_pro, f"Missing in draft_prologo_norm (hidden branch): {trecho}"
     assert "(lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3])" in c_rms
     assert "(lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3])" in c_pro
 

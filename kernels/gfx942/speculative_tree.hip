@@ -105,7 +105,7 @@ struct IndiceLookupCompartilhado {
         : cabeca_ext(IndiceLookupSufixo::TAB_CAP, -1),
           max_tokens_anel(limite_anel == 0u ? kAnelPadraoTokens : std::max(limite_anel, kAnelMinTokens)) {
         if (limite_anel > kAnelMaxTokens) {
-            throw std::invalid_argument("max_tokens_anel excede kAnelMaxTokens");
+            throw std::invalid_argument("max_tokens_anel exceeds kAnelMaxTokens");
         }
         indice.reservar(std::min<size_t>(max_tokens_anel, 65536u));
         prev_ext.reserve(std::min<size_t>(max_tokens_anel, 65536u));
@@ -460,7 +460,7 @@ __device__ __forceinline__ float gate_dpp_row_shr_spec(float v) {
 
 template <int D>
 __device__ __forceinline__ float dpp_row_ror_f32_spec(float x) {
-    static_assert(D > 0 && D < 16, "Deslocamento DPP row_ror deve estar em 1..15");
+    static_assert(D > 0 && D < 16, "DPP row_ror shift must be in 1..15");
     const int bits = __builtin_bit_cast(int, x);
     const int rot = __builtin_amdgcn_mov_dpp(bits, 0x120 + D, 0xf, 0xf, false);
     return __builtin_bit_cast(float, rot);
@@ -682,7 +682,7 @@ __global__ __launch_bounds__(256, 1) void kernel_gdn_arvore_m16_bf16(
     const uint8_t* __restrict__ acao_dfs,
     uint32_t N
 ) {
-    static_assert(HV % HK == 0u, "HV deve ser multiplo de HK");
+    static_assert(HV % HK == 0u, "HV must be a multiple of HK");
     constexpr uint32_t V_POR_QK = HV / HK;
     constexpr uint32_t QK_DIM = HK * 128u;           // 2048
     constexpr uint32_t V_OFF = 2u * QK_DIM;          // 4096

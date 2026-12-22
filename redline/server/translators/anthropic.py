@@ -150,7 +150,7 @@ PRESENCE_PENALTY_PADRAO = PRESENCE_PENALTY_PADRAO_NON_THINKING
 PREFIXO_ID_FERRAMENTA = "toolu_"
 """Prefixo do `id` dos blocos `tool_use` emitidos (o motor gera a parte hexadecimal)."""
 
-PREFIXO_ERRO_FERRAMENTA = "[erro da ferramenta]\n"
+PREFIXO_ERRO_FERRAMENTA = "[tool error]\n"
 """Prefixo do conteúdo de um `tool_result` com `is_error`, já que o template não tem campo de erro."""
 
 ESCOLHAS = {"auto": None, "any": {"tipo": "obrigatoria"}}
@@ -180,7 +180,7 @@ class ErroAnthropic(Exception):
         """
         super().__init__(mensagem)
         if tipo not in STATUS_ERRO:
-            raise ValueError(f"tipo de erro Anthropic desconhecido: {tipo}")
+            raise ValueError(f"unknown Anthropic error type: {tipo}")
         self.tipo = tipo
         self.mensagem = mensagem
 

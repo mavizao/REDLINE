@@ -53,7 +53,7 @@ try:
         from torch import Tensor, nn
         from torch.nn import functional as F
     else:  # pragma: no cover - pacote namespace vazio em estação CPU sem PyTorch
-        raise ImportError("Pacote torch incompleto sem Tensor/bfloat16.")
+        raise ImportError("Incomplete torch package without Tensor/bfloat16.")
 except ImportError:  # pragma: no cover - estação CPU sem PyTorch instalado
     _TEM_TORCH = False
 
@@ -90,8 +90,8 @@ except ImportError:  # pragma: no cover - estação CPU sem PyTorch instalado
 
         def __getattr__(self, nome: str) -> Any:
             raise RuntimeError(
-                f"Operação 'torch.{nome}' indisponível: PyTorch não está instalado neste ambiente CPU. "
-                "Use os helpers CPU/NumPy/ctypes ou execute em estação ROCm/MI300X com PyTorch."
+                f"Operation 'torch.{nome}' unavailable: PyTorch is not installed in this CPU environment. "
+                "Use the CPU/NumPy/ctypes helpers or run on a ROCm/MI300X station with PyTorch."
             )
 
     class _StubNN:
@@ -100,7 +100,7 @@ except ImportError:  # pragma: no cover - estação CPU sem PyTorch instalado
         class Module:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise RuntimeError(
-                    "Instanciação de módulo PyTorch requer 'torch' instalado no ambiente."
+                    "Instantiating a PyTorch module requires 'torch' to be installed in the environment."
                 )
 
     torch = _StubTorchAusente()
@@ -253,66 +253,66 @@ class ConfigDFlash2:
     def __post_init__(self) -> None:
         if self.hidden_size <= 0 or self.intermediate_size <= 0:
             raise ValueError(
-                f"Dimensões ocultas inválidas: hidden_size={self.hidden_size}, "
+                f"Invalid hidden dimensions: hidden_size={self.hidden_size}, "
                 f"intermediate_size={self.intermediate_size}."
             )
         if self.vocab_size <= 0:
-            raise ValueError(f"vocab_size deve ser positivo, recebido {self.vocab_size}.")
+            raise ValueError(f"vocab_size must be positive, got {self.vocab_size}.")
         if self.num_hidden_layers <= 0:
-            raise ValueError(f"num_hidden_layers deve ser positivo, recebido {self.num_hidden_layers}.")
+            raise ValueError(f"num_hidden_layers must be positive, got {self.num_hidden_layers}.")
         if self.num_attention_heads <= 0 or self.num_key_value_heads <= 0:
             raise ValueError(
-                f"Cabeças inválidas: Q={self.num_attention_heads}, KV={self.num_key_value_heads}."
+                f"Invalid heads: Q={self.num_attention_heads}, KV={self.num_key_value_heads}."
             )
         if self.num_attention_heads % self.num_key_value_heads != 0:
             raise ValueError(
-                f"num_attention_heads ({self.num_attention_heads}) deve ser múltiplo de "
+                f"num_attention_heads ({self.num_attention_heads}) must be a multiple of "
                 f"num_key_value_heads ({self.num_key_value_heads})."
             )
         if self.head_dim <= 0 or self.head_dim % 2 != 0:
-            raise ValueError(f"head_dim deve ser par positivo, recebido {self.head_dim}.")
+            raise ValueError(f"head_dim must be a positive even number, got {self.head_dim}.")
         if not (0.0 < self.partial_rotary_factor <= 1.0):
             raise ValueError(
-                f"partial_rotary_factor deve estar em (0, 1], recebido {self.partial_rotary_factor}."
+                f"partial_rotary_factor must be in (0, 1], got {self.partial_rotary_factor}."
             )
         dim_rot = int(round(self.head_dim * self.partial_rotary_factor))
         if dim_rot <= 0 or dim_rot % 2 != 0:
-            raise ValueError(f"Dimensão rotacional inválida: {dim_rot}.")
+            raise ValueError(f"Invalid rotary dimension: {dim_rot}.")
         if self.rope_theta <= 0.0:
-            raise ValueError(f"rope_theta deve ser positivo, recebido {self.rope_theta}.")
+            raise ValueError(f"rope_theta must be positive, got {self.rope_theta}.")
         if self.rms_norm_eps <= 0.0:
-            raise ValueError(f"rms_norm_eps deve ser positivo, recebido {self.rms_norm_eps}.")
+            raise ValueError(f"rms_norm_eps must be positive, got {self.rms_norm_eps}.")
         if self.sliding_window is not None and self.sliding_window <= 0:
-            raise ValueError(f"sliding_window deve ser positivo ou None, recebido {self.sliding_window}.")
+            raise ValueError(f"sliding_window must be positive or None, got {self.sliding_window}.")
         if self.block_size < 2:
-            raise ValueError(f"block_size deve ser >= 2, recebido {self.block_size}.")
+            raise ValueError(f"block_size must be >= 2, got {self.block_size}.")
         if len(self.target_layer_ids) == 0:
-            raise ValueError("target_layer_ids não pode ser vazio.")
+            raise ValueError("target_layer_ids cannot be empty.")
         if any(idx < 0 for idx in self.target_layer_ids):
-            raise ValueError(f"target_layer_ids contém índice negativo: {self.target_layer_ids}.")
+            raise ValueError(f"target_layer_ids contains a negative index: {self.target_layer_ids}.")
         if not (0 <= self.mask_token_id < self.vocab_size):
             raise ValueError(
-                f"mask_token_id ({self.mask_token_id}) fora do vocabulário [0, {self.vocab_size})."
+                f"mask_token_id ({self.mask_token_id}) outside the vocabulary [0, {self.vocab_size})."
             )
         if self.conv_kernel_size <= 0:
-            raise ValueError(f"conv_kernel_size deve ser positivo, recebido {self.conv_kernel_size}.")
+            raise ValueError(f"conv_kernel_size must be positive, got {self.conv_kernel_size}.")
         if self.conv_group_size <= 0 or self.hidden_size % self.conv_group_size != 0:
             raise ValueError(
-                f"hidden_size ({self.hidden_size}) deve ser divisível por "
+                f"hidden_size ({self.hidden_size}) must be divisible by "
                 f"conv_group_size ({self.conv_group_size})."
             )
         if self.selector_rank <= 0 or self.selector_top_k <= 0 or self.selector_top_k > self.vocab_size:
             raise ValueError(
-                f"Parâmetros inválidos no seletor: rank={self.selector_rank}, "
+                f"Invalid selector parameters: rank={self.selector_rank}, "
                 f"top_k={self.selector_top_k}, vocab_size={self.vocab_size}."
             )
         if self.final_logit_softcapping is not None and self.final_logit_softcapping <= 0.0:
             raise ValueError(
-                f"final_logit_softcapping deve ser positivo ou None, recebido {self.final_logit_softcapping}."
+                f"final_logit_softcapping must be positive or None, got {self.final_logit_softcapping}."
             )
         if self.layer_types and len(self.layer_types) != self.num_hidden_layers:
             raise ValueError(
-                f"len(layer_types)={len(self.layer_types)} diverge de num_hidden_layers={self.num_hidden_layers}."
+                f"len(layer_types)={len(self.layer_types)} differs from num_hidden_layers={self.num_hidden_layers}."
             )
 
     @property
@@ -335,7 +335,7 @@ class ConfigDFlash2:
         """Converte `dtype_nome` para `torch.dtype` (padrão `torch.bfloat16`)."""
         chave = self.dtype_nome.lower()
         if chave not in _MAPA_DTYPE_CONFIG:
-            raise ValueError(f"dtype não suportado no config.json: {self.dtype_nome!r}.")
+            raise ValueError(f"Unsupported dtype in config.json: {self.dtype_nome!r}.")
         return _MAPA_DTYPE_CONFIG[chave]
 
     @property
@@ -371,7 +371,7 @@ class ConfigDFlash2:
         modo = ("mixed_a" if alvo_qwen4 else "hc_mean") if modo_tap is None else str(modo_tap)
         if modo not in MODOS_TAP_DFLASH2_VALIDOS:
             raise ValueError(
-                f"modo_tap inválido: {modo!r}. Use um de {MODOS_TAP_DFLASH2_VALIDOS}."
+                f"Invalid modo_tap: {modo!r}. Use one of {MODOS_TAP_DFLASH2_VALIDOS}."
             )
         if alvo_qwen4 and modo == "mixed_a":
             return tuple(int(idx) + 1 for idx in self.target_layer_ids)
@@ -384,7 +384,7 @@ class ConfigDFlash2:
         @return Largura de bloco `T` recomendada (`4` ou `8`, limitada a `self.block_size`).
         """
         if tamanho_lote <= 0:
-            raise ValueError(f"tamanho_lote deve ser positivo, recebido {tamanho_lote}.")
+            raise ValueError(f"tamanho_lote must be positive, got {tamanho_lote}.")
         if self.is_causal and tamanho_lote >= 3:
             return min(4, self.block_size)
         return min(8, self.block_size)
@@ -444,7 +444,7 @@ class ConfigDFlash2:
         """Constrói e valida `ConfigDFlash2` a partir de um dicionário lido de `config.json`."""
         dflash = dados.get("dflash_config") or {}
         if not isinstance(dflash, Mapping):
-            raise ValueError("Campo 'dflash_config' em config.json deve ser um objeto JSON.")
+            raise ValueError("Field 'dflash_config' in config.json must be a JSON object.")
 
         def _obter(chave: str, padrao: Any = None, obrigatorio: bool = False) -> Any:
             if chave in dflash and dflash[chave] is not None:
@@ -452,7 +452,7 @@ class ConfigDFlash2:
             if chave in dados and dados[chave] is not None:
                 return dados[chave]
             if obrigatorio:
-                raise ValueError(f"Campo obrigatório ausente em config.json: {chave!r}.")
+                raise ValueError(f"Required field missing from config.json: {chave!r}.")
             return padrao
 
         rope_params = dados.get("rope_parameters") or dados.get("rope_scaling") or {}
@@ -492,7 +492,7 @@ class ConfigDFlash2:
             num_target_layers = _obter("num_target_layers")
             if num_target_layers is None:
                 raise ValueError(
-                    "config.json precisa informar 'target_layer_ids' ou 'num_target_layers'."
+                    "config.json must specify 'target_layer_ids' or 'num_target_layers'."
                 )
             n_alvo = int(num_target_layers)
             if num_hidden_layers == 1:
@@ -554,29 +554,29 @@ class ConfigDFlash2:
         p = Path(caminho)
         arq_cfg = p / "config.json" if p.is_dir() else p
         if not arq_cfg.is_file():
-            raise FileNotFoundError(f"Arquivo config.json não encontrado: {arq_cfg}")
+            raise FileNotFoundError(f"config.json file not found: {arq_cfg}")
         with arq_cfg.open("r", encoding="utf-8") as arq:
             dados = json.load(arq)
         if not isinstance(dados, Mapping):
-            raise ValueError(f"config.json inválido (esperado objeto JSON): {arq_cfg}")
+            raise ValueError(f"Invalid config.json (expected a JSON object): {arq_cfg}")
         return cls.de_dicionario(dados)
 
 
 def _ler_cabecalho_safetensors(caminho_safetensors: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any], int]:
     """Lê o cabeçalho JSON de um arquivo `.safetensors` em O(1) sem carregar os dados binários."""
     if not caminho_safetensors.is_file():
-        raise FileNotFoundError(f"Arquivo safetensors não encontrado: {caminho_safetensors}")
+        raise FileNotFoundError(f"safetensors file not found: {caminho_safetensors}")
     with caminho_safetensors.open("rb") as arq:
         prefixo = arq.read(8)
         if len(prefixo) != 8:
-            raise ValueError(f"Arquivo safetensors truncado (cabeçalho < 8 bytes): {caminho_safetensors}")
+            raise ValueError(f"Truncated safetensors file (header < 8 bytes): {caminho_safetensors}")
         tam_cabecalho = struct.unpack("<Q", prefixo)[0]
         bruto = arq.read(tam_cabecalho)
         if len(bruto) != tam_cabecalho:
-            raise ValueError(f"Cabeçalho JSON truncado em {caminho_safetensors}")
+            raise ValueError(f"Truncated JSON header in {caminho_safetensors}")
     cabecalho = json.loads(bruto.decode("utf-8"))
     if not isinstance(cabecalho, dict):
-        raise ValueError(f"Cabeçalho safetensors malformado em {caminho_safetensors}")
+        raise ValueError(f"Malformed safetensors header in {caminho_safetensors}")
     metadados = cabecalho.pop("__metadata__", {})
     return cabecalho, metadados, 8 + tam_cabecalho
 
@@ -591,7 +591,7 @@ def _carregar_safetensors_puro(caminho_safetensors: Path) -> dict[str, Tensor]:
             for nome, info in cabecalho.items():
                 dtype_str = str(info["dtype"])
                 if dtype_str not in _MAPA_DTYPE_SAFETENSORS:
-                    raise ValueError(f"dtype safetensors não suportado para {nome!r}: {dtype_str!r}.")
+                    raise ValueError(f"Unsupported safetensors dtype for {nome!r}: {dtype_str!r}.")
                 dtype_t, tam_elem = _MAPA_DTYPE_SAFETENSORS[dtype_str]
                 shape = tuple(int(d) for d in info["shape"])
                 ini, fim = int(info["data_offsets"][0]), int(info["data_offsets"][1])
@@ -599,13 +599,13 @@ def _carregar_safetensors_puro(caminho_safetensors: Path) -> dict[str, Tensor]:
                 abs_fim = inicio_dados + fim
                 if abs_ini < inicio_dados or abs_fim > tam_arq or abs_fim < abs_ini:
                     raise ValueError(
-                        f"Offsets fora dos limites para {nome!r}: [{ini}, {fim}) em arquivo de {tam_arq} bytes."
+                        f"Offsets out of bounds for {nome!r}: [{ini}, {fim}) in a {tam_arq}-byte file."
                     )
                 esperado_bytes = math.prod(shape) * tam_elem if shape else tam_elem
                 if (fim - ini) != esperado_bytes:
                     raise ValueError(
-                        f"Tamanho em bytes incompatível para {nome!r}: "
-                        f"esperado {esperado_bytes}, arquivo traz {fim - ini}."
+                        f"Incompatible byte size for {nome!r}: "
+                        f"expected {esperado_bytes}, file has {fim - ini}."
                     )
                 if esperado_bytes == 0:
                     tensores[nome] = torch.empty(shape, dtype=dtype_t)
@@ -646,7 +646,7 @@ class CarregadorDFlash2:
         for chave_bruta, info in cabecalho.items():
             chave = cls._normalizar_chave(chave_bruta)
             if chave in normalizados:
-                raise ValueError(f"Chave duplicada após normalização em {arq_pesos}: {chave!r}.")
+                raise ValueError(f"Duplicate key after normalization in {arq_pesos}: {chave!r}.")
             shape = tuple(int(d) for d in info["shape"])
             normalizados[chave] = (shape, str(info["dtype"]))
 
@@ -654,8 +654,8 @@ class CarregadorDFlash2:
         extras = sorted(set(normalizados.keys()) - set(esperados.keys()))
         if faltando or extras:
             raise ValueError(
-                f"Divergência de tensores em {arq_pesos}: "
-                f"faltando={faltando[:10]} (total {len(faltando)}), "
+                f"Tensor mismatch in {arq_pesos}: "
+                f"missing={faltando[:10]} (total {len(faltando)}), "
                 f"extras={extras[:10]} (total {len(extras)})."
             )
 
@@ -665,8 +665,8 @@ class CarregadorDFlash2:
             shape_real, dtype_real = normalizados[chave]
             if shape_real != shape_esp:
                 raise ValueError(
-                    f"Shape divergente para {chave!r} em {arq_pesos}: "
-                    f"esperado {shape_esp}, encontrado {shape_real}."
+                    f"Shape mismatch for {chave!r} in {arq_pesos}: "
+                    f"expected {shape_esp}, found {shape_real}."
                 )
             total_params += math.prod(shape_real)
             dtypes_vistos.add(dtype_real)
@@ -710,21 +710,21 @@ class CarregadorDFlash2:
         for chave_bruta, tensor in brutos.items():
             chave = cls._normalizar_chave(chave_bruta)
             if chave not in esperados:
-                raise ValueError(f"Tensor inesperado em {arq_pesos}: {chave_bruta!r}.")
+                raise ValueError(f"Unexpected tensor in {arq_pesos}: {chave_bruta!r}.")
             shape_esp = esperados[chave]
             if tuple(tensor.shape) != shape_esp:
                 raise ValueError(
-                    f"Shape divergente ao carregar {chave!r}: esperado {shape_esp}, obtido {tuple(tensor.shape)}."
+                    f"Shape mismatch while loading {chave!r}: expected {shape_esp}, got {tuple(tensor.shape)}."
                 )
             if dtype is not None and tensor.dtype != dtype:
                 tensor = tensor.to(dtype=dtype)
             if validar_finitude and not bool(torch.isfinite(tensor).all().item()):
-                raise ValueError(f"Tensor não finito (NaN/Inf) detectado em {chave!r} ({arq_pesos}).")
+                raise ValueError(f"Non-finite tensor (NaN/Inf) detected in {chave!r} ({arq_pesos}).")
             pesos[chave] = tensor.contiguous()
 
         faltando = sorted(set(esperados.keys()) - set(pesos.keys()))
         if faltando:
-            raise ValueError(f"Tensores ausentes após carga de {arq_pesos}: {faltando[:10]}.")
+            raise ValueError(f"Tensors missing after loading {arq_pesos}: {faltando[:10]}.")
         return config, pesos
 
     @classmethod
@@ -841,22 +841,22 @@ def extrair_caracteristicas_alvo(
             camadas `[5, 15, 25, 35, 45]` (`AL=2.991` / `codigo=4.356`).
     """
     if len(estados_camadas) == 0:
-        raise ValueError("estados_camadas não pode ser vazio.")
+        raise ValueError("estados_camadas cannot be empty.")
     if modo_tap not in MODOS_TAP_DFLASH2_VALIDOS:
         raise ValueError(
-            f"modo_tap inválido: {modo_tap!r}. Use um de {MODOS_TAP_DFLASH2_VALIDOS}."
+            f"Invalid modo_tap: {modo_tap!r}. Use one of {MODOS_TAP_DFLASH2_VALIDOS}."
         )
 
     reduzidos: list[Tensor] = []
     for t in estados_camadas:
         x = t.unsqueeze(0) if t.ndim == 2 else t
         if x.ndim != 3:
-            raise ValueError(f"Cada estado de camada deve ser 2D [L, D] ou 3D [B, L, D]; recebido {tuple(t.shape)}.")
+            raise ValueError(f"Each layer state must be 2D [L, D] or 3D [B, L, D]; got {tuple(t.shape)}.")
         largura = int(x.shape[-1])
         if modo_tap == "mixed_a":
             if hidden_size is not None and largura != hidden_size:
                 raise ValueError(
-                    f"Largura incompatível no tap 'mixed_a': recebido {largura}, esperado {hidden_size}."
+                    f"Incompatible width in tap 'mixed_a': got {largura}, expected {hidden_size}."
                 )
             reduzidos.append(x)
             continue
@@ -868,7 +868,7 @@ def extrair_caracteristicas_alvo(
                 precisa_reduzir = False
             else:
                 raise ValueError(
-                    f"Largura incompatível no tap alvo: recebido {largura}, esperado {hidden_size} ou {hc_ramos * hidden_size}."
+                    f"Incompatible width in target tap: got {largura}, expected {hidden_size} or {hc_ramos * hidden_size}."
                 )
         elif hc_ramos <= 1:
             precisa_reduzir = False
@@ -878,8 +878,8 @@ def extrair_caracteristicas_alvo(
             precisa_reduzir = False
         else:
             raise ValueError(
-                f"Largura ambígua ({largura}) para modo_tap={modo_tap!r} com hc_ramos={hc_ramos} sem hidden_size explícito; "
-                "informe hidden_size."
+                f"Ambiguous width ({largura}) for modo_tap={modo_tap!r} with hc_ramos={hc_ramos} and no explicit hidden_size; "
+                "provide hidden_size."
             )
 
         if precisa_reduzir:
@@ -897,13 +897,13 @@ def extrair_caracteristicas_alvo(
 
 def _validar_amostragem(temperatura: float, top_p: float, top_k: int, min_p: float = 0.0) -> None:
     if temperatura < 0.0:
-        raise ValueError(f"temperatura deve ser >= 0, recebido {temperatura}.")
+        raise ValueError(f"temperatura must be >= 0, got {temperatura}.")
     if not (0.0 < top_p <= 1.0):
-        raise ValueError(f"top_p deve estar em (0, 1], recebido {top_p}.")
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}.")
     if top_k < 0:
-        raise ValueError(f"top_k deve ser >= 0, recebido {top_k}.")
+        raise ValueError(f"top_k must be >= 0, got {top_k}.")
     if not (0.0 <= min_p < 1.0):
-        raise ValueError(f"min_p deve estar em [0, 1), recebido {min_p}.")
+        raise ValueError(f"min_p must be in [0, 1), got {min_p}.")
 
 
 def probabilidades_amostragem(
@@ -1021,7 +1021,7 @@ class ConvolucaoDinamicaCausalAgrupada(nn.Module):
     ) -> None:
         super().__init__()
         if hidden_size % tamanho_grupo != 0:
-            raise ValueError(f"hidden_size ({hidden_size}) deve ser múltiplo de tamanho_grupo ({tamanho_grupo}).")
+            raise ValueError(f"hidden_size ({hidden_size}) must be a multiple of tamanho_grupo ({tamanho_grupo}).")
         self.hidden_size = hidden_size
         self.tamanho_kernel = tamanho_kernel
         self.tamanho_grupo = tamanho_grupo
@@ -1082,7 +1082,7 @@ class CacheKVCircularDFlash2:
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         if capacidade_janela <= 0:
-            raise ValueError(f"capacidade_janela deve ser positiva, recebido {capacidade_janela}.")
+            raise ValueError(f"capacidade_janela must be positive, got {capacidade_janela}.")
         self.num_camadas = num_camadas
         self.tamanho_lote = tamanho_lote
         self.capacidade_janela = capacidade_janela
@@ -1143,7 +1143,7 @@ class CacheKVCircularDFlash2:
     def avancar(self, n_tokens: int) -> None:
         """Avança `tamanho_logico` após gravar todas as camadas."""
         if n_tokens < 0:
-            raise ValueError(f"n_tokens não pode ser negativo: {n_tokens}.")
+            raise ValueError(f"n_tokens cannot be negative: {n_tokens}.")
         self.tamanho_logico += int(n_tokens)
 
     def obter_contexto_ordenado(
@@ -1503,16 +1503,16 @@ class SeletorCandidatosDFlash2(nn.Module):
     ) -> ResultadoSelecaoDFlash2:
         """Executa o walk sequencial de `T - 1` passos selecionando tokens coerentes e `q_t` top-16."""
         if temperatura < 0.0:
-            raise ValueError(f"temperatura deve ser >= 0, recebido {temperatura}.")
+            raise ValueError(f"temperatura must be >= 0, got {temperatura}.")
         if oculto_mascaras.ndim != 3 or logits_unarios.ndim != 3:
             raise ValueError(
-                f"oculto_mascaras e logits_unarios devem ser 3D; recebidos "
-                f"{tuple(oculto_mascaras.shape)} e {tuple(logits_unarios.shape)}."
+                f"oculto_mascaras and logits_unarios must be 3D; got "
+                f"{tuple(oculto_mascaras.shape)} and {tuple(logits_unarios.shape)}."
             )
         lote, gamma, _ = oculto_mascaras.shape
         if ids_ancora.ndim != 1 or int(ids_ancora.shape[0]) != lote:
             raise ValueError(
-                f"ids_ancora deve ter shape [{lote}], recebido {tuple(ids_ancora.shape)}."
+                f"ids_ancora must have shape [{lote}], got {tuple(ids_ancora.shape)}."
             )
 
         unario, candidatos = torch.topk(logits_unarios, self.top_k, dim=-1, sorted=False)
@@ -1623,7 +1623,7 @@ class ModeloRascunhoDFlash2(nn.Module):
         esperados = self.config.tensores_esperados()
         faltando = sorted(set(esperados.keys()) - set(pesos.keys()))
         if faltando:
-            raise ValueError(f"Tensores ausentes em carregar_pesos_validados: {faltando[:10]}.")
+            raise ValueError(f"Tensors missing in carregar_pesos_validados: {faltando[:10]}.")
 
         with torch.no_grad():
             self.fc.weight.copy_(pesos["fc.weight"])
@@ -1695,14 +1695,14 @@ class ModeloRascunhoDFlash2(nn.Module):
                 janela deslizante circular, obtendo resultado bit-exato com menor custo computacional.
         """
         if target_hidden.ndim != 3:
-            raise ValueError(f"target_hidden deve ser 3D [B, n_acc, D_ctx], recebido {tuple(target_hidden.shape)}.")
+            raise ValueError(f"target_hidden must be 3D [B, n_acc, D_ctx], got {tuple(target_hidden.shape)}.")
         lote, n_acc, dim_ctx = target_hidden.shape
         if dim_ctx != self.config.dim_contexto_alvo:
             raise ValueError(
-                f"Última dimensão de target_hidden ({dim_ctx}) difere do esperado ({self.config.dim_contexto_alvo})."
+                f"Last dimension of target_hidden ({dim_ctx}) differs from the expected ({self.config.dim_contexto_alvo})."
             )
         if lote != cache_kv.tamanho_lote:
-            raise ValueError(f"Lote de target_hidden ({lote}) difere do cache_kv ({cache_kv.tamanho_lote}).")
+            raise ValueError(f"Batch of target_hidden ({lote}) differs from cache_kv ({cache_kv.tamanho_lote}).")
         if n_acc == 0:
             return torch.empty((lote, 0, self.config.hidden_size), device=self.dispositivo, dtype=self.dtype)
 
@@ -1757,12 +1757,12 @@ class ModeloRascunhoDFlash2(nn.Module):
         """
         if embeddings_ruido.ndim != 3:
             raise ValueError(
-                f"embeddings_ruido deve ser 3D [B, T, H], recebido {tuple(embeddings_ruido.shape)}."
+                f"embeddings_ruido must be 3D [B, T, H], got {tuple(embeddings_ruido.shape)}."
             )
         _, comp_t, tam_h = embeddings_ruido.shape
         if tam_h != self.config.hidden_size:
             raise ValueError(
-                f"Hidden size de embeddings_ruido ({tam_h}) difere do esperado ({self.config.hidden_size})."
+                f"Hidden size of embeddings_ruido ({tam_h}) differs from the expected ({self.config.hidden_size})."
             )
         if pos_inicio_bloco is None:
             pos_inicio_bloco = cache_kv.tamanho_logico if cache_kv is not None else 0
@@ -1832,7 +1832,7 @@ class ModeloRascunhoDFlash2(nn.Module):
         """
         t_bloco = self.config.block_size if tamanho_bloco is None else int(tamanho_bloco)
         if t_bloco < 2:
-            raise ValueError(f"tamanho_bloco deve ser >= 2, recebido {t_bloco}.")
+            raise ValueError(f"tamanho_bloco must be >= 2, got {t_bloco}.")
 
         if target_hidden_novo is not None:
             self.atualizar_contexto(target_hidden_novo, cache_kv)
@@ -1906,13 +1906,13 @@ def _garantir_lote_verificacao(
         alvo_tensor = alvo_tensor.unsqueeze(0)
     if tokens_rascunho.ndim != 2 or alvo_tensor.ndim != 3:
         raise ValueError(
-            f"Formas inválidas na verificação: tokens_rascunho={tuple(tokens_rascunho.shape)}, "
+            f"Invalid shapes in verification: tokens_rascunho={tuple(tokens_rascunho.shape)}, "
             f"alvo={tuple(alvo_tensor.shape)}."
         )
     lote, gamma = tokens_rascunho.shape
     if int(alvo_tensor.shape[0]) != lote or int(alvo_tensor.shape[1]) != gamma + 1:
         raise ValueError(
-            f"Esperado alvo com shape [{lote}, {gamma + 1}, V], recebido {tuple(alvo_tensor.shape)}."
+            f"Expected alvo with shape [{lote}, {gamma + 1}, V], got {tuple(alvo_tensor.shape)}."
         )
     return tokens_rascunho.to(torch.long), alvo_tensor, era_sem_lote
 
@@ -2014,7 +2014,7 @@ def verificar_bloco_leviathan_dflash2(
     """
     if probs_alvo is None:
         if logits_alvo is None:
-            raise ValueError("Informe logits_alvo ou probs_alvo para verificar_bloco_leviathan_dflash2.")
+            raise ValueError("Provide logits_alvo or probs_alvo to verificar_bloco_leviathan_dflash2.")
         probs_alvo_t = probabilidades_amostragem(logits_alvo, temperatura, top_p=top_p, top_k=top_k)
     else:
         probs_alvo_t = probs_alvo.to(torch.float32)
@@ -2093,7 +2093,7 @@ def verificar_bloco_conjunto_dflash2(
     """
     if probs_alvo is None:
         if logits_alvo is None:
-            raise ValueError("Informe logits_alvo ou probs_alvo para verificar_bloco_conjunto_dflash2.")
+            raise ValueError("Provide logits_alvo or probs_alvo to verificar_bloco_conjunto_dflash2.")
         probs_alvo_t = probabilidades_amostragem(logits_alvo, temperatura, top_p=top_p, top_k=top_k)
     else:
         probs_alvo_t = probs_alvo.to(torch.float32)
@@ -2185,8 +2185,8 @@ def resolver_verificador_dflash2(valor: str | None = None) -> str:
     norm = str(bruto).strip().lower()
     if norm not in VERIFICADORES_DFLASH2_VALIDOS:
         raise ValueError(
-            f"MK_DFLASH2_VERIFICADOR inválido: {bruto!r}. "
-            f"Valores aceitos: {', '.join(VERIFICADORES_DFLASH2_VALIDOS)}."
+            f"Invalid MK_DFLASH2_VERIFICADOR: {bruto!r}. "
+            f"Accepted values: {', '.join(VERIFICADORES_DFLASH2_VALIDOS)}."
         )
     return norm
 
@@ -2222,7 +2222,7 @@ def verificar_bloco_dflash2(
     if temperatura <= 0.0 or top_p <= 0.0:
         return verificar_bloco_greedy_dflash2(tokens_rascunho, logits_alvo)
     if probs_rascunho is None:
-        raise ValueError("probs_rascunho é obrigatório quando temperatura > 0 e top_p > 0.")
+        raise ValueError("probs_rascunho is required when temperatura > 0 and top_p > 0.")
     modo = resolver_verificador_dflash2(verificador)
     probs_alvo = probabilidades_amostragem(
         logits_alvo,
@@ -2286,7 +2286,7 @@ def resolver_caminho_checkpoint_dflash2(
         subpastas = ("qwen38-flash-next-incoai", "qwen38-flash-next-radixark")
     else:
         raise ValueError(
-            f"Modelo DFlash2 desconhecido: {modelo!r}. Esperado 'qwen4' ou 'flash'."
+            f"Unknown DFlash2 model: {modelo!r}. Expected 'qwen4' or 'flash'."
         )
 
     def _eh_ckpt_completo(pasta_cand: Path) -> bool:
@@ -2300,8 +2300,8 @@ def resolver_caminho_checkpoint_dflash2(
         p_exp = Path(caminho_explicito)
         if not _eh_ckpt_completo(p_exp):
             raise FileNotFoundError(
-                f"Checkpoint DFlash2 explícito ausente ou incompleto (requer config.json e model.safetensors) "
-                f"para {modelo!r}: {p_exp}"
+                f"Explicit DFlash2 checkpoint missing or incomplete (requires config.json and model.safetensors) "
+                f"for {modelo!r}: {p_exp}"
             )
         return p_exp
 
@@ -2310,8 +2310,8 @@ def resolver_caminho_checkpoint_dflash2(
         p_env = Path(bruto_env)
         if not _eh_ckpt_completo(p_env):
             raise FileNotFoundError(
-                f"Checkpoint DFlash2 definido em {var_env} ausente ou incompleto "
-                f"(requer config.json e model.safetensors): {p_env}"
+                f"DFlash2 checkpoint set in {var_env} missing or incomplete "
+                f"(requires config.json and model.safetensors): {p_env}"
             )
         return p_env
 
@@ -2329,8 +2329,8 @@ def resolver_caminho_checkpoint_dflash2(
 
     lista = ", ".join(str(c) for c in candidatos)
     raise FileNotFoundError(
-        f"Nenhum checkpoint DFlash2 completo (config.json + model.safetensors) encontrado para {modelo!r} "
-        f"({var_env} não definida; candidatos verificados em ordem: {lista})."
+        f"No complete DFlash2 checkpoint (config.json + model.safetensors) found for {modelo!r} "
+        f"({var_env} not set; candidates checked in order: {lista})."
     )
 
 
@@ -2354,14 +2354,14 @@ def resolver_caminho_so_dflash2(
     if caminho_so is not None:
         p = Path(caminho_so)
         if not p.is_file():
-            raise FileNotFoundError(f"Biblioteca DFlash2 HIP não encontrada em caminho_so={p}.")
+            raise FileNotFoundError(f"DFlash2 HIP library not found at caminho_so={p}.")
         return p
 
     env_so = os.environ.get("MK_DFLASH2_SO", "").strip()
     if env_so:
         p_env = Path(env_so)
         if not p_env.is_file():
-            raise FileNotFoundError(f"Biblioteca DFlash2 HIP não encontrada em MK_DFLASH2_SO={p_env}.")
+            raise FileNotFoundError(f"DFlash2 HIP library not found at MK_DFLASH2_SO={p_env}.")
         return p_env
 
     if pasta_core is not None:
@@ -2376,7 +2376,7 @@ def resolver_caminho_so_dflash2(
 
     lista = ", ".join(str(x) for x in tentados)
     raise FileNotFoundError(
-        f"Biblioteca nativa dflash2_draft.so não encontrada. Caminhos verificados (além de MK_DFLASH2_SO): {lista}."
+        f"Native library dflash2_draft.so not found. Paths checked (besides MK_DFLASH2_SO): {lista}."
     )
 
 
@@ -2413,9 +2413,9 @@ def configurar_assinaturas_dflash2_hip(
     faltando_alvo = [simb for simb in SIMBOLOS_ABI_DFLASH2_HIP_V6 if not hasattr(lib, simb)]
     if not hasattr(lib, "mk_dflash2_abi_versao"):
         raise RuntimeError(
-            f"Biblioteca DFlash2 HIP incompatível: símbolo obrigatório 'mk_dflash2_abi_versao' ausente "
-            f"(versão ABI esperada {ABI_VERSAO_DFLASH2_HIP}; "
-            f"símbolos ABI v{ABI_VERSAO_DFLASH2_HIP} ausentes: {faltando_alvo})."
+            f"Incompatible DFlash2 HIP library: required symbol 'mk_dflash2_abi_versao' missing "
+            f"(expected ABI version {ABI_VERSAO_DFLASH2_HIP}; "
+            f"missing ABI v{ABI_VERSAO_DFLASH2_HIP} symbols: {faltando_alvo})."
         )
 
     fn_abi = getattr(lib, "mk_dflash2_abi_versao")
@@ -2427,28 +2427,28 @@ def configurar_assinaturas_dflash2_hip(
     if aceitar_abi_legada:
         if versao not in mapa_simbolos_por_versao:
             raise RuntimeError(
-                f"Versão ABI incompatível na biblioteca DFlash2 HIP: obtida {versao}, "
-                f"suportadas 1..{ABI_VERSAO_DFLASH2_HIP}."
+                f"Incompatible ABI version in the DFlash2 HIP library: got {versao}, "
+                f"supported 1..{ABI_VERSAO_DFLASH2_HIP}."
             )
         simbolos_exigidos = mapa_simbolos_por_versao[versao]
     else:
         if versao != ABI_VERSAO_DFLASH2_HIP:
             detalhe_faltando = (
-                f"; símbolos ABI v{ABI_VERSAO_DFLASH2_HIP} ausentes: {faltando_alvo}"
+                f"; missing ABI v{ABI_VERSAO_DFLASH2_HIP} symbols: {faltando_alvo}"
                 if faltando_alvo
                 else ""
             )
             raise RuntimeError(
-                f"Versão ABI incompatível na biblioteca DFlash2 HIP: obtida {versao}, "
-                f"esperada {ABI_VERSAO_DFLASH2_HIP}{detalhe_faltando}."
+                f"Incompatible ABI version in the DFlash2 HIP library: got {versao}, "
+                f"expected {ABI_VERSAO_DFLASH2_HIP}{detalhe_faltando}."
             )
         simbolos_exigidos = SIMBOLOS_ABI_DFLASH2_HIP_V6
 
     faltando = [simb for simb in simbolos_exigidos if not hasattr(lib, simb)]
     if faltando:
         raise RuntimeError(
-            f"Biblioteca DFlash2 HIP incompleta (versão ABI {versao}; "
-            f"símbolos ABI v{versao} ausentes): {faltando}."
+            f"Incomplete DFlash2 HIP library (ABI version {versao}; "
+            f"missing ABI v{versao} symbols): {faltando}."
         )
 
     todas_assinaturas: dict[str, tuple[list[Any], Any]] = {
@@ -2536,7 +2536,7 @@ def carregar_biblioteca_dflash2_hip(
         versao = int(lib_hip.mk_dflash2_abi_versao())
         if versao != ABI_VERSAO_DFLASH2_HIP:
             raise RuntimeError(
-                f"Versão ABI incompatível em lib_hip: obtida {versao}, esperada {ABI_VERSAO_DFLASH2_HIP}."
+                f"Incompatible ABI version in lib_hip: got {versao}, expected {ABI_VERSAO_DFLASH2_HIP}."
             )
         return lib_hip, None
 
@@ -2546,7 +2546,7 @@ def carregar_biblioteca_dflash2_hip(
     versao = int(lib.mk_dflash2_abi_versao())
     if versao != ABI_VERSAO_DFLASH2_HIP:
         raise RuntimeError(
-            f"Versão ABI incompatível em {caminho}: obtida {versao}, esperada {ABI_VERSAO_DFLASH2_HIP}."
+            f"Incompatible ABI version in {caminho}: got {versao}, expected {ABI_VERSAO_DFLASH2_HIP}."
         )
     return lib, caminho
 
@@ -2822,7 +2822,7 @@ class MotorRascunhoDFlash2HIP:
     ) -> None:
         self._validar_config_hip(config)
         if max_vagas <= 0:
-            raise ValueError(f"max_vagas deve ser positivo, recebido {max_vagas}.")
+            raise ValueError(f"max_vagas must be positive, got {max_vagas}.")
 
         self.config = config
         self.dispositivo = torch.device(dispositivo)
@@ -2830,7 +2830,7 @@ class MotorRascunhoDFlash2HIP:
         self.max_vagas = int(max_vagas)
         self.max_taps_passo = int(config.block_size if max_taps_passo is None else max_taps_passo)
         if self.max_taps_passo <= 0:
-            raise ValueError(f"max_taps_passo deve ser positivo, recebido {self.max_taps_passo}.")
+            raise ValueError(f"max_taps_passo must be positive, got {self.max_taps_passo}.")
 
         self.num_camadas = int(config.num_hidden_layers)
         self.H = int(config.hidden_size)
@@ -2898,7 +2898,7 @@ class MotorRascunhoDFlash2HIP:
         self._poda2_lm_head_id: tuple[int, int, tuple[int, ...], int | None] | None = None
         if peso_embed_tokens is not None or peso_lm_head is not None:
             if peso_embed_tokens is None or peso_lm_head is None:
-                raise ValueError("Forneça peso_embed_tokens e peso_lm_head juntos (ou omita ambos).")
+                raise ValueError("Provide peso_embed_tokens and peso_lm_head together (or omit both).")
             self.vincular_tabelas_alvo(peso_embed_tokens, peso_lm_head)
         if poda2_pesos is not None:
             self._vincular_poda2_de_dict(poda2_pesos)
@@ -2906,40 +2906,40 @@ class MotorRascunhoDFlash2HIP:
     @staticmethod
     def _validar_config_hip(config: ConfigDFlash2) -> None:
         if config.head_dim != 128:
-            raise ValueError(f"ABI v1 DFlash2 HIP exige head_dim=128, recebido {config.head_dim}.")
+            raise ValueError(f"ABI v1 DFlash2 HIP requires head_dim=128, got {config.head_dim}.")
         if config.hidden_size % 16 != 0:
-            raise ValueError(f"ABI v1 DFlash2 HIP exige hidden_size múltiplo de 16, recebido {config.hidden_size}.")
+            raise ValueError(f"ABI v1 DFlash2 HIP requires hidden_size to be a multiple of 16, got {config.hidden_size}.")
         if config.intermediate_size % 16 != 0:
             raise ValueError(
-                f"ABI v1 DFlash2 HIP exige intermediate_size múltiplo de 16, recebido {config.intermediate_size}."
+                f"ABI v1 DFlash2 HIP requires intermediate_size to be a multiple of 16, got {config.intermediate_size}."
             )
         if config.conv_kernel_size != 2 or config.conv_group_size != 16:
             raise ValueError(
-                f"ABI v1 DFlash2 HIP exige conv (k=2, g=16), recebido k={config.conv_kernel_size}, "
+                f"ABI v1 DFlash2 HIP requires conv (k=2, g=16), got k={config.conv_kernel_size}, "
                 f"g={config.conv_group_size}."
             )
         if config.selector_rank != 256 or config.selector_top_k != 16:
             raise ValueError(
-                f"ABI v1 DFlash2 HIP exige seletor (rank=256, top_k=16), recebido rank={config.selector_rank}, "
+                f"ABI v1 DFlash2 HIP requires selector (rank=256, top_k=16), got rank={config.selector_rank}, "
                 f"top_k={config.selector_top_k}."
             )
         if config.attention_bias:
-            raise ValueError("ABI v1 DFlash2 HIP não suporta attention_bias=True.")
+            raise ValueError("ABI v1 DFlash2 HIP does not support attention_bias=True.")
         if config.use_gemma_norm:
-            raise ValueError("ABI v1 DFlash2 HIP não suporta use_gemma_norm=True.")
+            raise ValueError("ABI v1 DFlash2 HIP does not support use_gemma_norm=True.")
         if abs(config.partial_rotary_factor - 1.0) > 1e-6 or not config.rope_is_neox_style:
-            raise ValueError("ABI v1 DFlash2 HIP exige RoPE NeoX completo (partial_rotary_factor=1.0).")
+            raise ValueError("DFlash2 HIP ABI v1 requires full NeoX RoPE (partial_rotary_factor=1.0).")
 
     def _mover_bf16(self, tensor: Tensor, shape_esperado: tuple[int, ...], nome: str) -> Tensor:
         if tuple(tensor.shape) != shape_esperado:
-            raise ValueError(f"Shape divergente para {nome!r}: esperado {shape_esperado}, obtido {tuple(tensor.shape)}.")
+            raise ValueError(f"Shape mismatch for {nome!r}: expected {shape_esperado}, got {tuple(tensor.shape)}.")
         return tensor.detach().to(device=self.dispositivo, dtype=self.dtype).contiguous()
 
     def _empacotar_pesos(self, pesos: Mapping[str, Tensor]) -> None:
         esperados = self.config.tensores_esperados()
         faltando = sorted(set(esperados.keys()) - set(pesos.keys()))
         if faltando:
-            raise ValueError(f"Pesos ausentes ao empacotar MotorRascunhoDFlash2HIP: {faltando[:10]}.")
+            raise ValueError(f"Weights missing while packing MotorRascunhoDFlash2HIP: {faltando[:10]}.")
 
         self.w_fc = self._mover_bf16(pesos["fc.weight"], esperados["fc.weight"], "fc.weight")
         self.w_hidden_norm = self._mover_bf16(
@@ -3177,7 +3177,7 @@ class MotorRascunhoDFlash2HIP:
         )
         if w_q8 is None or w_escala is None or w_cota is None:
             raise ValueError(
-                "poda2_pesos deve conter w_q8/q8, w_escala/escala e w_cota/cota (nenhum ausente)."
+                "poda2_pesos must contain w_q8/q8, w_escala/escala and w_cota/cota (none missing)."
             )
         layout_raw = poda2_pesos.get("layout_q8")
         layout = int(layout_raw) if layout_raw is not None else None
@@ -3219,42 +3219,42 @@ class MotorRascunhoDFlash2HIP:
                 layout_ef = 0
             else:
                 raise ValueError(
-                    f"Não foi possível inferir layout_q8 para H={self.H}, shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
+                    f"Could not infer layout_q8 for H={self.H}, shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
                 )
         else:
             layout_ef = int(layout_q8)
             if layout_ef not in (0, 1):
-                raise ValueError(f"layout_q8 deve ser 0 ou 1, recebido {layout_ef}.")
+                raise ValueError(f"layout_q8 must be 0 or 1, got {layout_ef}.")
 
         if layout_ef == 1:
             if self.H != 2560 or (self.V % 16) != 0:
                 raise ValueError(
-                    f"layout_q8=1 (Flash-Next empacotado) exige H=2560 e V múltiplo de 16; recebido H={self.H}, V={self.V}."
+                    f"layout_q8=1 (packed Flash-Next) requires H=2560 and V a multiple of 16; got H={self.H}, V={self.V}."
                 )
             if tuple(w_q8.shape) != (self.V * self.H,) or w_q8.dtype != torch.uint8:
                 raise ValueError(
-                    f"w_q8 (layout_q8=1) deve ter shape {(self.V * self.H,)} e dtype uint8; "
-                    f"recebido shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
+                    f"w_q8 (layout_q8=1) must have shape {(self.V * self.H,)} and dtype uint8; "
+                    f"got shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
                 )
         else:
             if self.H != 2048:
-                raise ValueError(f"layout_q8=0 (Qwen4 row-major) exige H=2048; recebido H={self.H}.")
+                raise ValueError(f"layout_q8=0 (Qwen4 row-major) requires H=2048; got H={self.H}.")
             if tuple(w_q8.shape) != (self.V, self.H) or w_q8.dtype != torch.int8:
                 raise ValueError(
-                    f"w_q8 (layout_q8=0) deve ter shape {(self.V, self.H)} e dtype int8; "
-                    f"recebido shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
+                    f"w_q8 (layout_q8=0) must have shape {(self.V, self.H)} and dtype int8; "
+                    f"got shape={tuple(w_q8.shape)}, dtype={w_q8.dtype}."
                 )
 
         for nome, t in (("w_escala", w_escala), ("w_cota", w_cota)):
             if tuple(t.shape) != (self.V,) or t.dtype != torch.float32:
                 raise ValueError(
-                    f"{nome} deve ter shape {(self.V,)} e dtype float32; recebido shape={tuple(t.shape)}, dtype={t.dtype}."
+                    f"{nome} must have shape {(self.V,)} and dtype float32; got shape={tuple(t.shape)}, dtype={t.dtype}."
                 )
         for nome, t in (("w_q8", w_q8), ("w_escala", w_escala), ("w_cota", w_cota)):
             if t.device != self.dispositivo:
-                raise ValueError(f"{nome} está em {t.device}, esperado {self.dispositivo}.")
+                raise ValueError(f"{nome} is on {t.device}, expected {self.dispositivo}.")
             if not t.is_contiguous():
-                raise ValueError(f"{nome} deve ser contíguo na memória para captura em HIP Graph.")
+                raise ValueError(f"{nome} must be contiguous in memory for HIP Graph capture.")
 
         if peso_lm_head_ref is not None:
             if (
@@ -3264,8 +3264,8 @@ class MotorRascunhoDFlash2HIP:
                 or not peso_lm_head_ref.is_contiguous()
             ):
                 raise ValueError(
-                    f"peso_lm_head_ref inválido: esperado shape {(self.V, self.H)}, dtype {self.dtype}, "
-                    f"device {self.dispositivo} e contíguo; recebido shape={tuple(peso_lm_head_ref.shape)}, "
+                    f"Invalid peso_lm_head_ref: expected shape {(self.V, self.H)}, dtype {self.dtype}, "
+                    f"device {self.dispositivo} and contiguous; got shape={tuple(peso_lm_head_ref.shape)}, "
                     f"dtype={peso_lm_head_ref.dtype}, device={peso_lm_head_ref.device}, "
                     f"contiguous={peso_lm_head_ref.is_contiguous()}."
                 )
@@ -3338,13 +3338,13 @@ class MotorRascunhoDFlash2HIP:
         """
         for nome, t in (("peso_embed_tokens", peso_embed_tokens), ("peso_lm_head", peso_lm_head)):
             if tuple(t.shape) != (self.V, self.H):
-                raise ValueError(f"{nome} deve ter shape {(self.V, self.H)}, recebido {tuple(t.shape)}.")
+                raise ValueError(f"{nome} must have shape {(self.V, self.H)}, got {tuple(t.shape)}.")
             if t.dtype != self.dtype:
-                raise ValueError(f"{nome} deve ser {self.dtype}, recebido {t.dtype}.")
+                raise ValueError(f"{nome} must be {self.dtype}, got {t.dtype}.")
             if t.device != self.dispositivo:
-                raise ValueError(f"{nome} está em {t.device}, esperado {self.dispositivo}.")
+                raise ValueError(f"{nome} is on {t.device}, expected {self.dispositivo}.")
             if not t.is_contiguous():
-                raise ValueError(f"{nome} deve ser contíguo na memória para captura em HIP Graph.")
+                raise ValueError(f"{nome} must be contiguous in memory for HIP Graph capture.")
 
         novo_emb_id = _identidade_tensor_poda2(peso_embed_tokens)
         novo_lm_id = _identidade_tensor_poda2(peso_lm_head)
@@ -3425,9 +3425,9 @@ class MotorRascunhoDFlash2HIP:
                 o draft opere com sombra `CABECA-PODA` gerada a partir de outro `lm_head`.
         """
         if not bool(torch.isfinite(w_escala).all()) or not bool(torch.isfinite(w_cota).all()):
-            raise ValueError("CABECA-PODA DFlash2: w_escala ou w_cota contém valores não finitos.")
+            raise ValueError("CABECA-PODA DFlash2: w_escala or w_cota contains non-finite values.")
         if not bool((w_escala >= 0).all()) or not bool((w_cota >= 0).all()):
-            raise ValueError("CABECA-PODA DFlash2: w_escala ou w_cota contém valores negativos.")
+            raise ValueError("CABECA-PODA DFlash2: w_escala or w_cota contains negative values.")
 
         n_am = min(int(self.V), 64)
         passo = max(1, (int(self.V) - 1) // max(1, n_am - 1))
@@ -3436,7 +3436,7 @@ class MotorRascunhoDFlash2HIP:
 
         w_sub = peso_lm_head.index_select(0, idx_dev).detach().to(torch.float64)
         if not bool(torch.isfinite(w_sub).all()):
-            raise ValueError("CABECA-PODA DFlash2: peso_lm_head contém valor não finito.")
+            raise ValueError("CABECA-PODA DFlash2: peso_lm_head contains a non-finite value.")
         s_sub = w_escala.index_select(0, idx_dev).detach().to(torch.float64)
         c_sub = w_cota.index_select(0, idx_dev).detach().to(torch.float64)
 
@@ -3458,10 +3458,10 @@ class MotorRascunhoDFlash2HIP:
 
         s_ref = (w_sub.abs().amax(dim=1) / 127.0).to(torch.float32).to(torch.float64)
         if not bool(torch.allclose(s_sub, s_ref, rtol=1e-4, atol=1e-6)):
-            raise ValueError("CABECA-PODA DFlash2: w_escala incompatível com peso_lm_head vinculado.")
+            raise ValueError("CABECA-PODA DFlash2: w_escala incompatible with the bound peso_lm_head.")
         erro_l2 = (w_sub - s_sub[:, None] * q_sub).norm(dim=1)
         if not bool((erro_l2 <= c_sub * (1.0 + 1e-5) + 1e-12).all()):
-            raise ValueError("CABECA-PODA DFlash2: w_cota viola limite L2 do erro contra peso_lm_head vinculado.")
+            raise ValueError("CABECA-PODA DFlash2: w_cota violates the L2 error bound against the bound peso_lm_head.")
 
     def bytes_cache_kv(self) -> int:
         """Retorna o total de bytes ocupados pelo pool circular KV SWA-2048 (`k_cache + v_cache`)."""
@@ -3491,12 +3491,12 @@ class MotorRascunhoDFlash2HIP:
 
     def _validar_slot_id(self, slot_id: int) -> None:
         if not (0 <= slot_id < self.max_vagas):
-            raise ValueError(f"slot_id ({slot_id}) fora de [0, {self.max_vagas}).")
+            raise ValueError(f"slot_id ({slot_id}) outside [0, {self.max_vagas}).")
 
     @staticmethod
     def _checar_rc(nome: str, rc: int) -> None:
         if int(rc) != 0:
-            raise RuntimeError(f"Kernel HIP {nome} falhou com código de retorno {int(rc)}.")
+            raise RuntimeError(f"HIP kernel {nome} failed with return code {int(rc)}.")
 
     # -- Extração direta de taps em GPU (ABI v1) ----------------------------
 
@@ -3512,21 +3512,21 @@ class MotorRascunhoDFlash2HIP:
         """Executa `mk_dflash2_extrair_hc_mean_bf16` gravando a média dos `hc_ramos` na fatia `indice_tap`."""
         if entrada_hc.ndim != 2 or taps_cat.ndim != 2:
             raise ValueError(
-                f"entrada_hc e taps_cat devem ser 2D; recebidos {tuple(entrada_hc.shape)} e {tuple(taps_cat.shape)}."
+                f"entrada_hc and taps_cat must be 2D; got {tuple(entrada_hc.shape)} and {tuple(taps_cat.shape)}."
             )
         n_toks = int(entrada_hc.shape[0])
         if int(entrada_hc.shape[1]) != hc_ramos * self.H:
             raise ValueError(
-                f"Largura de entrada_hc ({entrada_hc.shape[1]}) difere de hc_ramos*H ({hc_ramos * self.H})."
+                f"Width of entrada_hc ({entrada_hc.shape[1]}) differs from hc_ramos*H ({hc_ramos * self.H})."
             )
         stride_saida = int(taps_cat.shape[1])
         col_offset = int(indice_tap) * self.H
         if int(taps_cat.shape[0]) < n_toks or col_offset < 0 or col_offset + self.H > stride_saida:
             raise ValueError(
-                f"taps_cat {tuple(taps_cat.shape)} incompatível com N={n_toks}, indice_tap={indice_tap}, H={self.H}."
+                f"taps_cat {tuple(taps_cat.shape)} incompatible with N={n_toks}, indice_tap={indice_tap}, H={self.H}."
             )
         if not (entrada_hc.is_contiguous() and taps_cat.is_contiguous()):
-            raise ValueError("entrada_hc e taps_cat devem ser contíguos.")
+            raise ValueError("entrada_hc and taps_cat must be contiguous.")
         rc = self.lib_hip.mk_dflash2_extrair_hc_mean_bf16(
             _ptr_void(entrada_hc),
             _ptr_void(taps_cat),
@@ -3550,19 +3550,19 @@ class MotorRascunhoDFlash2HIP:
         """Executa `mk_dflash2_copiar_tap_bf16` gravando `mixed_a [N, H]` na fatia `indice_tap` de `taps_cat`."""
         if entrada_tap.ndim != 2 or taps_cat.ndim != 2:
             raise ValueError(
-                f"entrada_tap e taps_cat devem ser 2D; recebidos {tuple(entrada_tap.shape)} e {tuple(taps_cat.shape)}."
+                f"entrada_tap and taps_cat must be 2D; got {tuple(entrada_tap.shape)} and {tuple(taps_cat.shape)}."
             )
         n_toks = int(entrada_tap.shape[0])
         if int(entrada_tap.shape[1]) != self.H:
-            raise ValueError(f"Largura de entrada_tap ({entrada_tap.shape[1]}) difere de H ({self.H}).")
+            raise ValueError(f"Width of entrada_tap ({entrada_tap.shape[1]}) differs from H ({self.H}).")
         stride_saida = int(taps_cat.shape[1])
         col_offset = int(indice_tap) * self.H
         if int(taps_cat.shape[0]) < n_toks or col_offset < 0 or col_offset + self.H > stride_saida:
             raise ValueError(
-                f"taps_cat {tuple(taps_cat.shape)} incompatível com N={n_toks}, indice_tap={indice_tap}, H={self.H}."
+                f"taps_cat {tuple(taps_cat.shape)} incompatible with N={n_toks}, indice_tap={indice_tap}, H={self.H}."
             )
         if not (entrada_tap.is_contiguous() and taps_cat.is_contiguous()):
-            raise ValueError("entrada_tap e taps_cat devem ser contíguos.")
+            raise ValueError("entrada_tap and taps_cat must be contiguous.")
         rc = self.lib_hip.mk_dflash2_copiar_tap_bf16(
             _ptr_void(entrada_tap),
             _ptr_void(taps_cat),
@@ -3596,20 +3596,20 @@ class MotorRascunhoDFlash2HIP:
         """
         self._validar_slot_id(slot_id)
         if pos_inicial < 0:
-            raise ValueError(f"pos_inicial não pode ser negativo: {pos_inicial}.")
+            raise ValueError(f"pos_inicial cannot be negative: {pos_inicial}.")
 
         if taps_cat.ndim == 3:
             if int(taps_cat.shape[0]) != 1:
-                raise ValueError(f"taps_cat 3D em prefill exige lote=1, recebido {tuple(taps_cat.shape)}.")
+                raise ValueError(f"3D taps_cat in prefill requires lote=1, got {tuple(taps_cat.shape)}.")
             taps_2d = taps_cat[0]
         elif taps_cat.ndim == 2:
             taps_2d = taps_cat
         else:
-            raise ValueError(f"taps_cat deve ser 2D [N, D_ctx] ou 3D [1, N, D_ctx], recebido {tuple(taps_cat.shape)}.")
+            raise ValueError(f"taps_cat must be 2D [N, D_ctx] or 3D [1, N, D_ctx], got {tuple(taps_cat.shape)}.")
 
         n_total, dim = int(taps_2d.shape[0]), int(taps_2d.shape[1])
         if dim != self.dim_ctx:
-            raise ValueError(f"Largura de taps_cat ({dim}) difere do esperado ({self.dim_ctx}).")
+            raise ValueError(f"Width of taps_cat ({dim}) differs from the expected ({self.dim_ctx}).")
         if n_total == 0:
             self._tamanhos_logicos[slot_id] = max(self._tamanhos_logicos[slot_id], int(pos_inicial))
             return 0
@@ -3676,9 +3676,9 @@ class MotorRascunhoDFlash2HIP:
 
     def _validar_bucket(self, B: int, T: int) -> None:
         if not (1 <= B <= self.max_vagas):
-            raise ValueError(f"B ({B}) fora do intervalo [1, {self.max_vagas}].")
+            raise ValueError(f"B ({B}) out of range [1, {self.max_vagas}].")
         if not (2 <= T <= 8):
-            raise ValueError(f"T ({T}) fora do intervalo suportado pela ABI v1 [2, 8].")
+            raise ValueError(f"T ({T}) outside the range supported by ABI v1 [2, 8].")
 
     def obter_buffers_grafo(self, B: int, T: int) -> BuffersGrafoDFlash2HIP:
         """Aloca (uma única vez, fora de `inference_mode()`) e devolve os buffers estáticos do bucket `(B, T)`."""
@@ -3795,15 +3795,15 @@ class MotorRascunhoDFlash2HIP:
         lm = self._peso_lm_head if peso_lm_head is None else peso_lm_head
         if emb is None or lm is None:
             raise ValueError(
-                "Tabelas alvo (peso_embed_tokens e peso_lm_head) não vinculadas. "
-                "Chame vincular_tabelas_alvo(...) ou informe-as na chamada."
+                "Target tables (peso_embed_tokens and peso_lm_head) not bound. "
+                "Call vincular_tabelas_alvo(...) or pass them in the call."
             )
         if (emb is not self._peso_embed_tokens) or (lm is not self._peso_lm_head):
             for nome, t in (("peso_embed_tokens", emb), ("peso_lm_head", lm)):
                 if tuple(t.shape) != (self.V, self.H) or t.dtype != self.dtype or t.device != self.dispositivo or not t.is_contiguous():
                     raise ValueError(
-                        f"{nome} inválido: esperado shape {(self.V, self.H)}, dtype {self.dtype}, "
-                        f"device {self.dispositivo} e contíguo; recebido shape={tuple(t.shape)}, "
+                        f"Invalid {nome}: expected shape {(self.V, self.H)}, dtype {self.dtype}, "
+                        f"device {self.dispositivo} and contiguous; got shape={tuple(t.shape)}, "
                         f"dtype={t.dtype}, device={t.device}, contiguous={t.is_contiguous()}."
                     )
         return emb, lm
@@ -4096,8 +4096,8 @@ class MotorRascunhoDFlash2HIP:
                     import warnings
 
                     warnings.warn(
-                        "CABECA-PODA DFlash2 ignorada porque peso_lm_head é tensor de inference_mode sem _version; "
-                        "usando fallback BF16 denso para preservar a guarda contra mutação in-place.",
+                        "CABECA-PODA DFlash2 skipped because peso_lm_head is an inference_mode tensor without _version; "
+                        "using dense BF16 fallback to preserve the guard against in-place mutation.",
                         RuntimeWarning,
                         stacklevel=2,
                     )
@@ -4264,8 +4264,8 @@ class MotorRascunhoDFlash2HIP:
             else:
                 if self.dispositivo.type != "cuda":
                     raise RuntimeError(
-                        "Captura de torch.cuda.CUDAGraph requer dispositivo CUDA/ROCm "
-                        "(ou fabrica_grafo injetada para simulação CPU)."
+                        "torch.cuda.CUDAGraph capture requires a CUDA/ROCm device "
+                        "(or an injected fabrica_grafo for CPU simulation)."
                     )
                 if self._stream_captura is None:
                     self._stream_captura = torch.cuda.Stream(device=self.dispositivo)
@@ -4394,8 +4394,8 @@ class MotorRascunhoDFlash2HIP:
                 ids_cap = self._ptrs_tabelas_capturadas[chave]
                 if (_identidade_tensor_poda2(emb_chk), _identidade_tensor_poda2(lm_chk)) != ids_cap:
                     raise RuntimeError(
-                        f"Tabelas alvo divergentes do HIP Graph capturado para {chave}: "
-                        "chame vincular_tabelas_alvo(...) e recapture os grafos."
+                        f"Target tables diverge from the captured HIP Graph for {chave}: "
+                        "call vincular_tabelas_alvo(...) and recapture the graphs."
                     )
                 grafo.replay()
                 return ResultadoPassoDFlash2HIP(
@@ -4431,7 +4431,7 @@ class MotorRascunhoDFlash2HIP:
         greedy_mask_dev: Tensor | None,
     ) -> None:
         if n_acc_dev is not None and pos_ctx_dev is None:
-            raise ValueError("pos_ctx_dev é obrigatório quando n_acc_dev é informado")
+            raise ValueError("pos_ctx_dev is required when n_acc_dev is provided")
 
         nb = self.dispositivo.type == "cuda"
         B = buf.B
@@ -4451,16 +4451,16 @@ class MotorRascunhoDFlash2HIP:
             if taps_aceitos_dev.ndim == 2:
                 if tuple(taps_aceitos_dev.shape) != (B * t_max, self.dim_ctx):
                     raise ValueError(
-                        f"taps_aceitos_dev 2D deve ter shape {(B * t_max, self.dim_ctx)}, "
-                        f"recebido {tuple(taps_aceitos_dev.shape)}."
+                        f"2D taps_aceitos_dev must have shape {(B * t_max, self.dim_ctx)}, "
+                        f"got {tuple(taps_aceitos_dev.shape)}."
                     )
                 buf.taps_aceitos_dev.copy_(taps_aceitos_dev.to(dtype=self.dtype), non_blocking=nb)
             elif taps_aceitos_dev.ndim == 3:
                 b_in, t_in, d_in = tuple(int(x) for x in taps_aceitos_dev.shape)
                 if b_in != B or t_in > t_max or d_in != self.dim_ctx:
                     raise ValueError(
-                        f"taps_aceitos_dev 3D incompatível: recebido {(b_in, t_in, d_in)}, "
-                        f"esperado ({B}, <= {t_max}, {self.dim_ctx})."
+                        f"Incompatible 3D taps_aceitos_dev: got {(b_in, t_in, d_in)}, "
+                        f"expected ({B}, <= {t_max}, {self.dim_ctx})."
                     )
                 if t_in > 0:
                     buf.taps_aceitos_dev.view(B, t_max, self.dim_ctx)[:, :t_in, :].copy_(
@@ -4468,7 +4468,7 @@ class MotorRascunhoDFlash2HIP:
                     )
             else:
                 raise ValueError(
-                    f"taps_aceitos_dev deve ser 2D ou 3D, recebido shape {tuple(taps_aceitos_dev.shape)}."
+                    f"taps_aceitos_dev must be 2D or 3D, got shape {tuple(taps_aceitos_dev.shape)}."
                 )
 
         if pos_ctx_dev is not None:
@@ -4584,7 +4584,7 @@ class MotorRascunhoDFlash2HIP:
         """
         if logits_alvo_bf16.dtype != torch.bfloat16 or not logits_alvo_bf16.is_contiguous():
             raise ValueError(
-                f"logits_alvo_bf16 deve ser BF16 contíguo; recebido dtype={logits_alvo_bf16.dtype}, "
+                f"logits_alvo_bf16 must be contiguous BF16; got dtype={logits_alvo_bf16.dtype}, "
                 f"contiguous={logits_alvo_bf16.is_contiguous()}."
             )
         if logits_alvo_bf16.ndim == 3:
@@ -4593,34 +4593,34 @@ class MotorRascunhoDFlash2HIP:
             t_ef = t_inf if T is None else int(T)
             if b_ef != b_inf or t_ef != t_inf:
                 raise ValueError(
-                    f"logits_alvo_bf16 3D {tuple(logits_alvo_bf16.shape)} diverge de B={b_ef}, T={t_ef}."
+                    f"3D logits_alvo_bf16 {tuple(logits_alvo_bf16.shape)} differs from B={b_ef}, T={t_ef}."
                 )
         elif logits_alvo_bf16.ndim == 2:
             if B is None:
                 if ids_bloco_draft is not None and ids_bloco_draft.ndim == 2:
                     b_ef, t_ef = int(ids_bloco_draft.shape[0]), int(ids_bloco_draft.shape[1])
                 else:
-                    raise ValueError("Informe B e T (ou logits_alvo_bf16 3D [B, T, V]).")
+                    raise ValueError("Provide B and T (or a 3D logits_alvo_bf16 [B, T, V]).")
             else:
                 b_ef = int(B)
                 t_ef = self.config.tamanho_bloco_adaptativo(b_ef) if T is None else int(T)
             v_inf = int(logits_alvo_bf16.shape[1])
             if int(logits_alvo_bf16.shape[0]) != b_ef * t_ef:
                 raise ValueError(
-                    f"logits_alvo_bf16 2D {tuple(logits_alvo_bf16.shape)} incompatível com B*T={b_ef * t_ef}."
+                    f"2D logits_alvo_bf16 {tuple(logits_alvo_bf16.shape)} incompatible with B*T={b_ef * t_ef}."
                 )
         else:
             raise ValueError(
-                f"logits_alvo_bf16 deve ser 2D [B*T, V] ou 3D [B, T, V]; recebido {tuple(logits_alvo_bf16.shape)}."
+                f"logits_alvo_bf16 must be 2D [B*T, V] or 3D [B, T, V]; got {tuple(logits_alvo_bf16.shape)}."
             )
 
         self._validar_bucket(b_ef, t_ef)
         if int(v_inf) != int(self.V):
             raise ValueError(
-                f"Vocabulário de logits_alvo_bf16 ({v_inf}) diverge de self.V ({self.V})."
+                f"Vocabulary of logits_alvo_bf16 ({v_inf}) differs from self.V ({self.V})."
             )
         if int(modo_verif) not in (0, 1):
-            raise ValueError(f"modo_verif deve ser 0 (Leviathan) ou 1 (Block Verification), recebido {modo_verif}.")
+            raise ValueError(f"modo_verif must be 0 (Leviathan) or 1 (Block Verification), got {modo_verif}.")
 
         vbuf = self.obter_buffers_verificacao(b_ef, t_ef)
         gbuf = self._buffers_grafos.get((b_ef, t_ef))
@@ -4632,8 +4632,8 @@ class MotorRascunhoDFlash2HIP:
         gmask = gbuf.greedy_mask_dev if (greedy_mask_dev is None and gbuf is not None) else greedy_mask_dev
         if ids_blk is None or cands is None or q_pr is None or temps is None or gmask is None:
             raise ValueError(
-                "Forneça ids_bloco_draft, cand_ids_draft, q_probs_draft, temps_dev e greedy_mask_dev "
-                "(ou execute primeiro obter_buffers_grafo(B, T))."
+                "Provide ids_bloco_draft, cand_ids_draft, q_probs_draft, temps_dev and greedy_mask_dev "
+                "(or run obter_buffers_grafo(B, T) first)."
             )
 
         top_p_t = vbuf.top_p_dev if top_p_dev is None else top_p_dev
@@ -4643,7 +4643,7 @@ class MotorRascunhoDFlash2HIP:
 
         k_ef = int(cands.shape[-1])
         if not (1 <= k_ef <= self.selector_top_k):
-            raise ValueError(f"K ({k_ef}) fora do intervalo [1, {self.selector_top_k}].")
+            raise ValueError(f"K ({k_ef}) out of range [1, {self.selector_top_k}].")
 
         toks_out = vbuf.tokens_aceitos_out if tokens_aceitos_out is None else tokens_aceitos_out
         nacc_out = vbuf.num_aceitos_out if num_aceitos_out is None else num_aceitos_out
@@ -4679,20 +4679,20 @@ class MotorRascunhoDFlash2HIP:
             ("erro_verif_out", err_out, torch.int32, 1),
         ):
             if tensor.dtype != dtype_esp:
-                raise ValueError(f"{nome} deve ter dtype {dtype_esp}; recebido {tensor.dtype}.")
+                raise ValueError(f"{nome} must have dtype {dtype_esp}; got {tensor.dtype}.")
             if not tensor.is_contiguous():
-                raise ValueError(f"{nome} deve ser contíguo na memória para captura em HIP Graph.")
+                raise ValueError(f"{nome} must be contiguous in memory for HIP Graph capture.")
             if int(tensor.numel()) < int(min_elems):
                 raise ValueError(
-                    f"{nome} possui numel={int(tensor.numel())} insuficiente (esperado >= {int(min_elems)}, shape={tuple(tensor.shape)})."
+                    f"{nome} has insufficient numel={int(tensor.numel())} (expected >= {int(min_elems)}, shape={tuple(tensor.shape)})."
                 )
         if cands.shape != q_pr.shape:
             raise ValueError(
-                f"cand_ids_draft {tuple(cands.shape)} e q_probs_draft {tuple(q_pr.shape)} devem ter a mesma forma."
+                f"cand_ids_draft {tuple(cands.shape)} and q_probs_draft {tuple(q_pr.shape)} must have the same shape."
             )
         if unifs_t.ndim == 2 and (int(unifs_t.shape[0]) < b_ef or int(unifs_t.shape[1]) < 2 * t_ef):
             raise ValueError(
-                f"uniforms_verif_dev 2D {tuple(unifs_t.shape)} incompatível com [B={b_ef}, 2T={2 * t_ef}]."
+                f"2D uniforms_verif_dev {tuple(unifs_t.shape)} incompatible with [B={b_ef}, 2T={2 * t_ef}]."
             )
         if pos_bloco_atual_dev is not None:
             for nome_p, ten_p in (
@@ -4704,7 +4704,7 @@ class MotorRascunhoDFlash2HIP:
                 assert ten_p is not None
                 if ten_p.dtype != torch.int32 or not ten_p.is_contiguous() or int(ten_p.numel()) < b_ef:
                     raise ValueError(
-                        f"{nome_p} deve ser int32 contíguo com numel >= {b_ef}; recebido dtype={ten_p.dtype}, "
+                        f"{nome_p} must be contiguous int32 with numel >= {b_ef}; got dtype={ten_p.dtype}, "
                         f"contiguous={ten_p.is_contiguous()}, shape={tuple(ten_p.shape)}."
                     )
 
@@ -4780,7 +4780,7 @@ class MotorRascunhoDFlash2HIP:
         """
         if alvos_argmax_dev.dtype != torch.int32 or not alvos_argmax_dev.is_contiguous():
             raise ValueError(
-                f"alvos_argmax_dev deve ser int32 contíguo; recebido dtype={alvos_argmax_dev.dtype}, "
+                f"alvos_argmax_dev must be contiguous int32; got dtype={alvos_argmax_dev.dtype}, "
                 f"contiguous={alvos_argmax_dev.is_contiguous()}."
             )
         if alvos_argmax_dev.ndim == 2:
@@ -4789,24 +4789,24 @@ class MotorRascunhoDFlash2HIP:
             t_ef = t_inf if T is None else int(T)
             if b_ef != b_inf or t_ef != t_inf:
                 raise ValueError(
-                    f"alvos_argmax_dev 2D {tuple(alvos_argmax_dev.shape)} diverge de B={b_ef}, T={t_ef}."
+                    f"2D alvos_argmax_dev {tuple(alvos_argmax_dev.shape)} differs from B={b_ef}, T={t_ef}."
                 )
         elif alvos_argmax_dev.ndim == 1:
             if B is None:
                 if ids_bloco_draft is not None and ids_bloco_draft.ndim == 2:
                     b_ef, t_ef = int(ids_bloco_draft.shape[0]), int(ids_bloco_draft.shape[1])
                 else:
-                    raise ValueError("Informe B e T (ou alvos_argmax_dev 2D [B, T]).")
+                    raise ValueError("Provide B and T (or a 2D alvos_argmax_dev [B, T]).")
             else:
                 b_ef = int(B)
                 t_ef = self.config.tamanho_bloco_adaptativo(b_ef) if T is None else int(T)
             if int(alvos_argmax_dev.shape[0]) != b_ef * t_ef:
                 raise ValueError(
-                    f"alvos_argmax_dev 1D {tuple(alvos_argmax_dev.shape)} incompatível com B*T={b_ef * t_ef}."
+                    f"1D alvos_argmax_dev {tuple(alvos_argmax_dev.shape)} incompatible with B*T={b_ef * t_ef}."
                 )
         else:
             raise ValueError(
-                f"alvos_argmax_dev deve ser 1D [B*T] ou 2D [B, T]; recebido {tuple(alvos_argmax_dev.shape)}."
+                f"alvos_argmax_dev must be 1D [B*T] or 2D [B, T]; got {tuple(alvos_argmax_dev.shape)}."
             )
 
         self._validar_bucket(b_ef, t_ef)
@@ -4814,7 +4814,7 @@ class MotorRascunhoDFlash2HIP:
         gbuf = self._buffers_grafos.get((b_ef, t_ef))
         ids_blk = gbuf.ids_bloco_out if (ids_bloco_draft is None and gbuf is not None) else ids_bloco_draft
         if ids_blk is None:
-            raise ValueError("Forneça ids_bloco_draft (ou execute primeiro obter_buffers_grafo(B, T)).")
+            raise ValueError("Provide ids_bloco_draft (or run obter_buffers_grafo(B, T) first).")
 
         toks_out = vbuf.tokens_aceitos_out if tokens_aceitos_out is None else tokens_aceitos_out
         nacc_out = vbuf.num_aceitos_out if num_aceitos_out is None else num_aceitos_out
@@ -4840,12 +4840,12 @@ class MotorRascunhoDFlash2HIP:
             ("erro_verif_out", err_out, 1),
         ):
             if tensor.dtype != torch.int32:
-                raise ValueError(f"{nome} deve ter dtype torch.int32; recebido {tensor.dtype}.")
+                raise ValueError(f"{nome} must have dtype torch.int32; got {tensor.dtype}.")
             if not tensor.is_contiguous():
-                raise ValueError(f"{nome} deve ser contíguo na memória para captura em HIP Graph.")
+                raise ValueError(f"{nome} must be contiguous in memory for HIP Graph capture.")
             if int(tensor.numel()) < int(min_elems):
                 raise ValueError(
-                    f"{nome} possui numel={int(tensor.numel())} insuficiente (esperado >= {int(min_elems)}, shape={tuple(tensor.shape)})."
+                    f"{nome} has insufficient numel={int(tensor.numel())} (expected >= {int(min_elems)}, shape={tuple(tensor.shape)})."
                 )
         if pos_bloco_atual_dev is not None:
             for nome_p, ten_p in (
@@ -4857,7 +4857,7 @@ class MotorRascunhoDFlash2HIP:
                 assert ten_p is not None
                 if ten_p.dtype != torch.int32 or not ten_p.is_contiguous() or int(ten_p.numel()) < b_ef:
                     raise ValueError(
-                        f"{nome_p} deve ser int32 contíguo com numel >= {b_ef}; recebido dtype={ten_p.dtype}, "
+                        f"{nome_p} must be contiguous int32 with numel >= {b_ef}; got dtype={ten_p.dtype}, "
                         f"contiguous={ten_p.is_contiguous()}, shape={tuple(ten_p.shape)}."
                     )
 

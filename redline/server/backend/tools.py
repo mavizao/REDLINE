@@ -281,7 +281,7 @@ def _tipo_do_valor(valor: Any) -> str:
         return "object"
     if isinstance(valor, list):
         return "array"
-    raise ValueError(f"valor de enum/const fora de JSON: {type(valor).__name__}")
+    raise ValueError(f"enum/const value outside JSON: {type(valor).__name__}")
 
 
 def _valores_permitidos(esquema: Any) -> list | None:
@@ -329,7 +329,7 @@ def _tipos_do_esquema(esquema: Any) -> list[str]:
         if subesquemas is None:
             continue
         if not isinstance(subesquemas, list):
-            raise ErroInterpretacao(f"`{chave}` do schema não é lista")
+            raise ErroInterpretacao(f"schema `{chave}` is not a list")
         for subesquema in subesquemas:
             tipos.extend(item for item in _tipos_do_esquema(subesquema) if item not in tipos)
     return tipos
@@ -399,9 +399,9 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     nao_texto = [tipo for tipo in tipos if tipo != "string"]
     desconhecidos = [tipo for tipo in nao_texto if tipo not in TIPOS_JSON]
     if desconhecidos:
-        raise ErroInterpretacao(f"tipo de schema desconhecido: {', '.join(desconhecidos)}")
+        raise ErroInterpretacao(f"unknown schema type: {', '.join(desconhecidos)}")
     candidatos = []
-    motivo = f"valor não é {' ou '.join(nao_texto)}"
+    motivo = f"value is not {' or '.join(nao_texto)}"
     if nao_texto:
         try:
             valor = json.loads(texto)
@@ -410,7 +410,7 @@ def converter_valor(texto: str, esquema: Any) -> Any:
             pass
         else:
             if not _finito(valor):
-                motivo = "valor com número não finito (NaN ou Infinity)"
+                motivo = "value with a non-finite number (NaN or Infinity)"
             elif any(_tem_tipo(valor, tipo) for tipo in nao_texto):
                 candidatos.append(valor)
     if not nao_texto or "string" in tipos:
@@ -421,7 +421,7 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     for candidato in candidatos:
         if permitidos is None or any(_igual_json(candidato, item) for item in permitidos):
             return candidato
-    raise ErroInterpretacao("valor fora do enum/const do schema")
+    raise ErroInterpretacao("value outside the schema enum/const")
 
 
 def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
@@ -440,10 +440,10 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
     interno = trecho[len(ABERTURA_CHAMADA):len(trecho) - len(FECHAMENTO_CHAMADA)].strip()
     casado = _RE_FUNCAO.fullmatch(interno)
     if casado is None:
-        raise ErroInterpretacao("bloco <function=...>...</function> ausente ou com texto em volta")
+        raise ErroInterpretacao("<function=...>...</function> block missing or surrounded by text")
     nome = casado.group(1).strip()
     if nome not in esquemas:
-        raise ErroInterpretacao(f"função desconhecida: {_nome_curto(nome)}")
+        raise ErroInterpretacao(f"unknown function: {_nome_curto(nome)}")
     esquema = esquemas[nome] or {}
     propriedades = esquema.get("properties")
     adicionais = esquema.get("additionalProperties", False)
@@ -456,19 +456,19 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
         if posicao == len(corpo):
             return nome, argumentos
         if not corpo.startswith(ABERTURA_PARAMETRO, posicao):
-            raise ErroInterpretacao(f"texto fora de <parameter=...> na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"text outside <parameter=...> in function {_nome_curto(nome)}")
         fim_nome = corpo.find(">", posicao)
         if fim_nome < 0:
-            raise ErroInterpretacao(f"<parameter= sem '>' na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"<parameter= without '>' in function {_nome_curto(nome)}")
         parametro = corpo[posicao + len(ABERTURA_PARAMETRO):fim_nome].strip()
         if not parametro or "\n" in parametro:
-            raise ErroInterpretacao(f"parâmetro sem nome válido na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"parameter without a valid name in function {_nome_curto(nome)}")
         fim_valor = corpo.find(FECHAMENTO_PARAMETRO, fim_nome + 1)
-        onde = f"parâmetro {_nome_curto(parametro)} da função {_nome_curto(nome)}"
+        onde = f"parameter {_nome_curto(parametro)} of function {_nome_curto(nome)}"
         if fim_valor < 0:
-            raise ErroInterpretacao(f"{onde} sem </parameter>")
+            raise ErroInterpretacao(f"{onde} without </parameter>")
         if parametro in argumentos:
-            raise ErroInterpretacao(f"{onde} repetido")
+            raise ErroInterpretacao(f"{onde} repeated")
         if isinstance(propriedades, dict) and parametro in propriedades:
             esquema_parametro = propriedades[parametro]
         elif not isinstance(propriedades, dict) or adicionais is True:
@@ -476,7 +476,7 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
         elif isinstance(adicionais, dict):
             esquema_parametro = adicionais
         else:
-            raise ErroInterpretacao(f"{onde} fora do schema")
+            raise ErroInterpretacao(f"{onde} outside the schema")
         valor = corpo[fim_nome + 1:fim_valor]
         if valor.startswith("\n"):
             valor = valor[1:]
@@ -514,16 +514,103 @@ class InterpretadorChamadas:
                 descarte.
         """
         if not esquemas:
-            raise ValueError("interpretador de chamadas exige ao menos uma ferramenta")
+            raise ValueError("call interpreter requires at least one tool")
         self.esquemas = esquemas
         self.chamada_unica = chamada_unica
         self.chamadas = 0
         self.diagnosticos: list[str] = []
         self._buffer = prefixo
+        self._prefixo_inicial = prefixo
         self._modo = "texto"
         self._apos_chamada = False
         self._houve_texto = False
         self._espacos_antes = ""
+
+    def aceitar_chamada_nativa(self, evento: dict) -> list[dict]:
+        """Valida e encaminha uma chamada nativa emitida pelo motor (ex.: Mistral 5 `[TOOL_CALLS]`).
+
+        @param evento Evento `{"tipo": "chamada", "id", "nome", "argumentos"}` vindo do motor.
+        @return list[dict] Lista contendo a chamada validada, um evento `texto` de fallback em caso de
+                função desconhecida/argumentos fora do schema, ou vazia se descartada por `chamada_unica`.
+        @llmdoc Descarta o prefixo ChatML `<tool_call>...` eventualmente semeado para chamada forçada
+                quando o motor já entregou a chamada nativa estruturada (evitando texto espúrio em
+                `concluir()`), valida nome e chaves/tipos contra `self.esquemas` e impõe `chamada_unica`.
+        """
+        eventos: list[dict] = []
+        if self._prefixo_inicial and self._buffer == self._prefixo_inicial:
+            self._buffer = ""
+            self._prefixo_inicial = ""
+            self._modo = "texto"
+        elif self._buffer:
+            self._entregar(eventos, self._buffer.rstrip())
+            self._buffer = ""
+            self._modo = "texto"
+
+        nome = str(evento.get("nome") or "").strip()
+        args_brutos = evento.get("argumentos")
+        call_id = str(evento.get("id") or "") or uuid.uuid4().hex[:24]
+
+        def _fallback_texto(motivo: str) -> list[dict]:
+            self.diagnosticos.append(motivo)
+            try:
+                args_str = json.dumps(args_brutos, ensure_ascii=False) if args_brutos is not None else ""
+            except (TypeError, ValueError):
+                args_str = str(args_brutos)
+            bruto = f"{nome}({args_str})" if nome else args_str
+            self._entregar(eventos, bruto)
+            return eventos
+
+        if nome not in self.esquemas:
+            return _fallback_texto(f"unknown function: {_nome_curto(nome)}")
+        if not isinstance(args_brutos, dict) or not _finito(args_brutos):
+            return _fallback_texto(f"invalid arguments for function {_nome_curto(nome)}")
+
+        esquema = self.esquemas[nome] or {}
+        propriedades = esquema.get("properties")
+        adicionais = esquema.get("additionalProperties", False)
+        argumentos: dict = {}
+        for parametro, valor in args_brutos.items():
+            if not isinstance(parametro, str) or not parametro.strip():
+                return _fallback_texto(f"invalid parameter name in function {_nome_curto(nome)}")
+            onde = f"parameter {_nome_curto(parametro)} of function {_nome_curto(nome)}"
+            if isinstance(propriedades, dict) and parametro in propriedades:
+                esquema_parametro = propriedades[parametro]
+            elif not isinstance(propriedades, dict) or adicionais is True:
+                esquema_parametro = None
+            elif isinstance(adicionais, dict):
+                esquema_parametro = adicionais
+            else:
+                return _fallback_texto(f"{onde} outside the schema")
+            if isinstance(esquema_parametro, dict):
+                try:
+                    tipos = _tipos_do_esquema(esquema_parametro)
+                except ErroInterpretacao as erro:
+                    return _fallback_texto(f"{onde}: {erro}")
+                if tipos and not any(_tem_tipo(valor, tipo) for tipo in tipos):
+                    if isinstance(valor, str):
+                        try:
+                            valor = converter_valor(valor, esquema_parametro)
+                        except ErroInterpretacao as erro:
+                            return _fallback_texto(f"{onde}: {erro}")
+                    else:
+                        return _fallback_texto(f"{onde}: value type outside schema")
+                try:
+                    permitidos = _valores_permitidos(esquema_parametro)
+                except ErroInterpretacao as erro:
+                    return _fallback_texto(f"{onde}: {erro}")
+                if permitidos is not None and not any(_igual_json(valor, item) for item in permitidos):
+                    return _fallback_texto(f"{onde}: value outside the schema enum/const")
+            argumentos[parametro] = valor
+
+        self._apos_chamada = True
+        if self.chamada_unica and self.chamadas:
+            self.diagnosticos.append(
+                f"call to function {_nome_curto(nome)} discarded: the request accepts at most one call"
+            )
+            return eventos
+        self.chamadas += 1
+        eventos.append({"tipo": "chamada", "id": call_id, "nome": nome, "argumentos": argumentos})
+        return eventos
 
     def alimentar(self, delta: str) -> list[dict]:
         """Acrescenta um pedaço de texto gerado.
@@ -603,7 +690,7 @@ class InterpretadorChamadas:
             posicao = self._buffer.find(FECHAMENTO_CHAMADA)
             if posicao < 0:
                 if final:
-                    self._cair_para_texto(eventos, self._buffer, "chamada sem </tool_call> ao fim da geração")
+                    self._cair_para_texto(eventos, self._buffer, "call without </tool_call> at the end of generation")
                     self._buffer = ""
                 break
             corte = posicao + len(FECHAMENTO_CHAMADA)
@@ -616,8 +703,8 @@ class InterpretadorChamadas:
                 continue
             self._apos_chamada = True
             if self.chamada_unica and self.chamadas:
-                self.diagnosticos.append(f"chamada da função {_nome_curto(nome)} descartada: o pedido aceita no "
-                                         "máximo uma chamada")
+                self.diagnosticos.append(f"call to function {_nome_curto(nome)} discarded: the request accepts at "
+                                         "most one call")
                 continue
             eventos.append({"tipo": "chamada", "id": uuid.uuid4().hex[:24], "nome": nome, "argumentos": argumentos})
             self.chamadas += 1
@@ -642,7 +729,7 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas,
     """
     if preparo.prefixo and raciocinio_aberto:
         eventos.close()
-        raise ValueError("chamada forçada exige o raciocínio fechado no prompt")
+        raise ValueError("forced call requires reasoning closed in the prompt")
     eventos = separar_raciocinio(eventos, raciocinio_aberto)
     if not preparo.esquemas:
         yield from eventos
@@ -653,11 +740,15 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas,
             tipo = evento.get("tipo")
             if tipo == "texto":
                 yield from interpretador.alimentar(evento["delta"])
+            elif tipo == "chamada":
+                yield from interpretador.aceitar_chamada_nativa(evento)
             elif tipo == "fim":
                 yield from interpretador.concluir()
                 fim = dict(evento)
                 if interpretador.chamadas and fim["motivo"] != "max_tokens":
                     fim["motivo"] = "chamada"
+                elif not interpretador.chamadas and fim.get("motivo") == "chamada":
+                    fim["motivo"] = "fim_turno"
                 if interpretador.diagnosticos:
                     fim["diagnostico_ferramentas"] = list(interpretador.diagnosticos)
                 yield fim

@@ -366,7 +366,7 @@ def _emular_leviathan_lote_gpu(
                                 ord_corte = ult_ord
                                 qtd_corte = ult_c
                                 w_final = ult_w_fim
-                    assert entrou_top_p == 1, f"Partição contígua top_p deve disparar exatamente 1 thread (got {entrou_top_p})"
+                    assert entrou_top_p == 1, f"Contiguous top_p partition must trigger exactly 1 thread (got {entrou_top_p})"
 
             ord_dk = _bf16_para_ord_seguro_q4(int(row[dk])) if (pode_especular and dk >= 0) else K_ORD_BF16_NAN
             precisa_emp = (
@@ -499,7 +499,7 @@ def _emular_leviathan_lote_gpu(
                         rk = min(int(math.floor(u_tie * float(ult_c))), ult_c - 1)
                         ord_win = ult_ord
                         rank_win = rk
-            assert entrou_res == 1, f"Partição contígua residual deve disparar exatamente 1 thread (got {entrou_res})"
+            assert entrou_res == 1, f"Contiguous residual partition must trigger exactly 1 thread (got {entrou_res})"
 
             idx_loc = 0
             tok_win = -1
@@ -614,9 +614,9 @@ def test_buckets_intermediarios_sem_pad_e_env_config() -> None:
     assert _ler_buckets_lote_qwen4(8, "2, 4, 8") == (1, 2, 4, 8)
     assert _ler_buckets_lote_qwen4(6, "1,2,4,8") == (1, 2, 4, 8)
 
-    with pytest.raises(ValueError, match="fora da faixa"):
+    with pytest.raises(ValueError, match="out-of-range bucket"):
         _ler_buckets_lote_qwen4(8, "1,2,9")
-    with pytest.raises(ValueError, match="não inteiro"):
+    with pytest.raises(ValueError, match="non-integer value"):
         _ler_buckets_lote_qwen4(8, "1,dois,4")
 
     motor = object.__new__(MotorQwen4MI300)
@@ -869,7 +869,7 @@ def test_leviathan_delta_zero_monte_carlo_gpu_emulador() -> None:
     p_emp = contagem / float(N)
     tv_dist = 0.5 * float(np.abs(p_emp - p_ref).sum())
     taxa_acc_emp = aceitos_d0 / float(N)
-    assert tv_dist < 0.025, f"Distância TV muito alta para Leviathan δ=0: {tv_dist:.4f}"
+    assert tv_dist < 0.025, f"TV distance too high for Leviathan δ=0: {tv_dist:.4f}"
     assert abs(taxa_acc_emp - float(p_ref[d0])) < 0.02
 
 
@@ -1032,7 +1032,7 @@ def test_lote_misto_greedy_temp_dummy_e_rollback_identico(B: int) -> None:
                     break
             ac_2g = nb_2g + 1
 
-        assert ac_mg == ac_2g, f"Divergência de aceitos Mega-Grafo ({ac_mg}) vs 2-grafos ({ac_2g}) na vaga {b}"
+        assert ac_mg == ac_2g, f"Accepted-count mismatch Mega-Graph ({ac_mg}) vs 2-graphs ({ac_2g}) at slot {b}"
         estado_s_mg[b] = snaps[b, ac_mg - 1]
         estado_s_2g[b] = snaps[b, ac_2g - 1]
     assert torch.equal(estado_s_mg, estado_s_2g)
@@ -1475,7 +1475,7 @@ def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
 
     # 1. B=1 com `aceitos = 0`, `tok0 = -1`.
     m._buf_saida_megagrafo_b1_gpu.copy_(torch.tensor([-1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32))
-    with pytest.raises(RuntimeError, match="aceitos inválido=0"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
         m._consumir_pacote_mg_b1_e_overlap(
             t0, st0, [10, 11, 12, 13], [11, 12, 13], 2, False, permitir_overlap=False, eh_temp=True
         )
@@ -1486,7 +1486,7 @@ def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
     m._buf_saida_megagrafo_lote_gpu[:2].copy_(
         torch.tensor([[1, 15, 0, 0, 0, 16, 17, 18], [0, -1, 0, 0, 0, 0, 0, 0]], dtype=torch.int32)
     )
-    with pytest.raises(RuntimeError, match="aceitos inválido=0"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
         m._consumir_pacote_mg_lote_e_overlap(
             [t0, t1],
             2,
@@ -1503,7 +1503,7 @@ def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
     m._buf_saida_megagrafo_lote_gpu[:2].copy_(
         torch.tensor([[1, 15, 0, 0, 0, 16, 17, 18], [1, -1, 0, 0, 0, 26, 27, 28]], dtype=torch.int32)
     )
-    with pytest.raises(RuntimeError, match="fora do vocabulário"):
+    with pytest.raises(RuntimeError, match="outside the vocabulary"):
         m._consumir_pacote_mg_lote_e_overlap(
             [t0, t1],
             2,

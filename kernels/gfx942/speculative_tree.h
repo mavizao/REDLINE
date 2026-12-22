@@ -512,17 +512,17 @@ inline void validar_plano_gdn_arvore(const DescritorArvoreMI300& desc,
                                      const PlanoDfsArvoreMI300& plano,
                                      bool tem_spill) {
     if (desc.num_nos == 0u || desc.num_nos > uint32_t(ARVORE_MAX_NOS)) {
-        throw std::runtime_error("arvore MI300 com num_nos fora de [1, 16]: " + std::to_string(desc.num_nos));
+        throw std::runtime_error("MI300 tree with num_nos outside [1, 16]: " + std::to_string(desc.num_nos));
     }
     if (!plano.valido || plano.num_nos != desc.num_nos) {
-        throw std::runtime_error("plano DFS invalido ou num_nos divergente do descritor na arvore MI300");
+        throw std::runtime_error("invalid DFS plan or num_nos differs from the descriptor in the MI300 tree");
     }
     if (plano.prof_pilha_max > uint8_t(ARVORE_MAX_PILHA)) {
-        throw std::runtime_error("estouro absoluto da pilha DFS na arvore MI300: prof_pilha_max=" +
+        throw std::runtime_error("absolute DFS stack overflow in the MI300 tree: prof_pilha_max=" +
                                  std::to_string(plano.prof_pilha_max));
     }
     if (plano.prof_pilha_max > uint8_t(ARVORE_LDS_SLOTS) && !tem_spill) {
-        throw std::runtime_error("plano DFS exige spill (prof_pilha_max > 2) sem buffer de spill na arvore MI300");
+        throw std::runtime_error("DFS plan requires spill (prof_pilha_max > 2) without a spill buffer in the MI300 tree");
     }
     for (uint32_t passo = 0u; passo < plano.num_nos; ++passo) {
         const uint8_t acao = plano.acao_dfs[passo];
@@ -532,18 +532,18 @@ inline void validar_plano_gdn_arvore(const DescritorArvoreMI300& desc,
         const uint8_t slot_sai = dfs_slot_saida(acao);
         if (ent == DFS_ENT_PEEK || ent == DFS_ENT_POP) {
             if (slot_ent >= uint8_t(ARVORE_MAX_PILHA)) {
-                throw std::runtime_error("estouro de slot de entrada na pilha DFS da arvore MI300");
+                throw std::runtime_error("input slot overflow in the DFS stack of the MI300 tree");
             }
             if (slot_ent >= uint8_t(ARVORE_LDS_SLOTS) && !tem_spill) {
-                throw std::runtime_error("acao DFS PEEK/POP em slot de spill (>= 2) sem buffer de spill");
+                throw std::runtime_error("DFS PEEK/POP action on spill slot (>= 2) without a spill buffer");
             }
         }
         if (sai == DFS_SAI_PUSH) {
             if (slot_sai >= uint8_t(ARVORE_MAX_PILHA)) {
-                throw std::runtime_error("estouro de slot de saida na pilha DFS da arvore MI300");
+                throw std::runtime_error("output slot overflow in the DFS stack of the MI300 tree");
             }
             if (slot_sai >= uint8_t(ARVORE_LDS_SLOTS) && !tem_spill) {
-                throw std::runtime_error("acao DFS PUSH em slot de spill (>= 2) sem buffer de spill");
+                throw std::runtime_error("DFS PUSH action on spill slot (>= 2) without a spill buffer");
             }
         }
     }
@@ -568,16 +568,16 @@ inline void validar_controle_gdn_arvore(int32_t ini,
                                         int32_t cap,
                                         int32_t tokens_aceitos = 0) {
     if (cap <= 0 || ini < 0 || ini >= cap || w < 0 || w > cap || p < 0 || p >= ARVORE_GDN_ANEL) {
-        throw std::runtime_error("controle GDN da arvore MI300 fora das faixas validas");
+        throw std::runtime_error("MI300 tree GDN control outside valid ranges");
     }
     if (modo < 0 || modo > 2) {
-        throw std::runtime_error("modo ReplaySSM invalido na arvore MI300 (esperado 0, 1 ou 2)");
+        throw std::runtime_error("invalid ReplaySSM mode in the MI300 tree (expected 0, 1 or 2)");
     }
     if (tokens_aceitos < 0 || tokens_aceitos > ARVORE_MAX_NOS || tokens_aceitos > cap) {
-        throw std::runtime_error("tokens_aceitos fora da capacidade da arvore MI300");
+        throw std::runtime_error("tokens_aceitos exceeds the MI300 tree capacity");
     }
     if (modo == 0 && w + tokens_aceitos > cap) {
-        throw std::runtime_error("estouro de cap ReplaySSM em modo=0 na arvore MI300");
+        throw std::runtime_error("ReplaySSM cap overflow in modo=0 in the MI300 tree");
     }
 }
 
@@ -855,7 +855,7 @@ inline LogGdnArvoreMI300 executar_gdn_arvore_dfs(const DescritorArvoreMI300& des
                                                  bool permitir_spill = false) {
     validar_plano_gdn_arvore(desc, plano, permitir_spill);
     if (entradas.size() != size_t(desc.num_nos)) {
-        throw std::runtime_error("quantidade de entradas GDN diverge de desc.num_nos");
+        throw std::runtime_error("number of GDN entries differs from desc.num_nos");
     }
 
     const int32_t dk = estado_persistente.dim_k;
@@ -908,7 +908,7 @@ inline LogGdnArvoreMI300 executar_gdn_arvore_dfs(const DescritorArvoreMI300& des
 
         if (ent == DFS_ENT_PEEK || ent == DFS_ENT_POP) {
             if (size_t(slot_ent) >= total_slots) {
-                throw std::runtime_error("slot de entrada DFS fora dos limites da pilha alocada");
+                throw std::runtime_error("DFS input slot outside the allocated stack bounds");
             }
             s_atual = pilha_s[size_t(slot_ent)];
         }
@@ -952,7 +952,7 @@ inline LogGdnArvoreMI300 executar_gdn_arvore_dfs(const DescritorArvoreMI300& des
 
         if (sai == DFS_SAI_PUSH) {
             if (size_t(slot_sai) >= total_slots) {
-                throw std::runtime_error("slot de saida DFS fora dos limites da pilha alocada");
+                throw std::runtime_error("DFS output slot outside the allocated stack bounds");
             }
             pilha_s[size_t(slot_sai)] = s_atual;
         }
@@ -1070,7 +1070,7 @@ inline void executar_atencao_passo_linear(CacheKvMI300& cache,
                                           std::vector<float>& saida) {
     const int32_t d = cache.dim;
     if (cache.comprimento >= cache.capacidade) {
-        throw std::runtime_error("cache KV linear excedeu capacidade");
+        throw std::runtime_error("linear KV cache exceeded capacity");
     }
     const int32_t pos = cache.comprimento;
     std::memcpy(cache.k.data() + size_t(pos) * size_t(d), k_tok.data(), size_t(d) * sizeof(float));
@@ -1125,7 +1125,7 @@ inline std::vector<std::vector<float>> executar_atencao_arvore_mascara(const Des
                                                                        const std::vector<std::vector<float>>& k_nos,
                                                                        const std::vector<std::vector<float>>& v_nos) {
     if (desc.pos_raiz != cache_persistente.comprimento) {
-        throw std::runtime_error("pos_raiz da arvore diverge do comprimento comprometido do cache KV");
+        throw std::runtime_error("tree pos_raiz differs from the committed KV cache length");
     }
     const int32_t d = cache_persistente.dim;
     const float escala = 1.0f / std::sqrt(float(d));
@@ -1140,7 +1140,7 @@ inline std::vector<std::vector<float>> executar_atencao_arvore_mascara(const Des
         for (uint32_t p = 0u; p <= prof; ++p) {
             const uint32_t a = uint32_t(desc.anc_prof[u][p]);
             if (!eh_ancestral_arvore(desc, a, u)) {
-                throw std::runtime_error("inconsistencia entre anc_prof e anc_mask na arvore MI300");
+                throw std::runtime_error("inconsistency between anc_prof and anc_mask in the MI300 tree");
             }
             ancestrais[n_anc++] = a;
         }
@@ -1208,11 +1208,11 @@ inline void publicar_kv_caminho_vencedor(const DescritorArvoreMI300& desc,
                                          CacheKvMI300& cache_persistente) {
     if (desc.pos_raiz != cache_persistente.comprimento) {
         throw std::invalid_argument(
-            "publicar_kv_caminho_vencedor: pos_raiz da arvore diverge do comprimento comprometido do cache KV");
+            "publicar_kv_caminho_vencedor: tree pos_raiz differs from the committed KV cache length");
     }
     if (verify.tokens_aceitos <= 0) return;
     if (desc.pos_raiz + verify.tokens_aceitos > cache_persistente.capacidade) {
-        throw std::runtime_error("publicar_kv_caminho_vencedor excedeu capacidade do cache KV");
+        throw std::runtime_error("publicar_kv_caminho_vencedor exceeded the KV cache capacity");
     }
     const int32_t d = cache_persistente.dim;
     for (int32_t j = 0; j < verify.tokens_aceitos; ++j) {

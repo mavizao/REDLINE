@@ -111,23 +111,23 @@ def ler_cabecalho_safetensors(caminho: str | Path) -> tuple[dict[str, dict[str, 
     """
     arq_path = Path(caminho)
     if not arq_path.is_file():
-        raise FileNotFoundError(f"Arquivo .safetensors não encontrado: {arq_path}")
+        raise FileNotFoundError(f".safetensors file not found: {arq_path}")
     tam_total = arq_path.stat().st_size
     if tam_total < 8:
-        raise ValueError(f"Arquivo .safetensors truncado (< 8 bytes): {arq_path}")
+        raise ValueError(f"Truncated .safetensors file (< 8 bytes): {arq_path}")
     with arq_path.open("rb") as arq:
         prefixo = arq.read(8)
         tam_cab = int(struct.unpack("<Q", prefixo)[0])
         if tam_cab <= 0 or 8 + tam_cab > tam_total:
             raise ValueError(
-                f"Tamanho de cabeçalho inválido ({tam_cab} bytes) em arquivo de {tam_total} bytes: {arq_path}"
+                f"Invalid header size ({tam_cab} bytes) in a {tam_total}-byte file: {arq_path}"
             )
         bruto_json = arq.read(tam_cab)
         if len(bruto_json) != tam_cab:
-            raise ValueError(f"Cabeçalho JSON truncado em: {arq_path}")
+            raise ValueError(f"Truncated JSON header in: {arq_path}")
     cabecalho = json.loads(bruto_json.decode("utf-8"))
     if not isinstance(cabecalho, dict):
-        raise ValueError(f"Cabeçalho JSON não é um objeto válido em: {arq_path}")
+        raise ValueError(f"JSON header is not a valid object in: {arq_path}")
     metadados = cabecalho.pop("__metadata__", {})
     if not isinstance(metadados, dict):
         metadados = {}
@@ -156,21 +156,21 @@ def amostrar_tensor_safetensors_mmap(
     """
     dtype_str = str(info_tensor["dtype"]).upper()
     if dtype_str not in MAPA_DTYPES_SAFETENSORS:
-        raise ValueError(f"Dtype .safetensors não suportado: {dtype_str!r}")
+        raise ValueError(f"Unsupported .safetensors dtype: {dtype_str!r}")
     dtype_np, bytes_elem, _ = MAPA_DTYPES_SAFETENSORS[dtype_str]
     shape = tuple(int(d) for d in info_tensor["shape"])
     ini_rel, fim_rel = int(info_tensor["data_offsets"][0]), int(info_tensor["data_offsets"][1])
     abs_ini = offset_dados + ini_rel
     abs_fim = offset_dados + fim_rel
     if abs_ini < offset_dados or abs_fim < abs_ini or abs_fim > len(mapa):
-        raise ValueError(f"Offsets fora dos limites [{ini_rel}, {fim_rel}) no mmap de {len(mapa)} bytes")
+        raise ValueError(f"Offsets out of bounds [{ini_rel}, {fim_rel}) in the {len(mapa)}-byte mmap")
 
     total_elem = int(math.prod(shape)) if shape else 1
     bytes_esperados = total_elem * bytes_elem
     if (fim_rel - ini_rel) != bytes_esperados:
         raise ValueError(
-            f"Tamanho em bytes divergente para shape {shape} ({dtype_str}): "
-            f"esperado {bytes_esperados}, encontrado {fim_rel - ini_rel}"
+            f"Byte size mismatch for shape {shape} ({dtype_str}): "
+            f"expected {bytes_esperados}, found {fim_rel - ini_rel}"
         )
     if total_elem == 0:
         return np.empty(0, dtype=dtype_np), 0, bytes_elem
@@ -287,18 +287,18 @@ def calcular_entropias_teoricas(amostra_bruta: np.ndarray, dtype_safetensors: st
     """
     dt = dtype_safetensors.upper()
     if dt not in MAPA_DTYPES_SAFETENSORS:
-        raise ValueError(f"Dtype não suportado em calcular_entropias_teoricas: {dtype_safetensors!r}")
+        raise ValueError(f"Unsupported dtype in calcular_entropias_teoricas: {dtype_safetensors!r}")
     _, _, bits_brutos_int = MAPA_DTYPES_SAFETENSORS[dt]
     bits_brutos = float(bits_brutos_int)
     plano = amostra_bruta.ravel()
     n = int(plano.size)
     if n == 0:
         return {
-            "bits_brutos": bits_brutos,
+            "raw_bits": bits_brutos,
             "shannon_h0": 0.0,
-            "dfloat11_teorico": 0.0,
-            "h0_expoente": 0.0,
-            "fracao_zero_exato": 0.0,
+            "dfloat11_theoretical": 0.0,
+            "h0_exponent": 0.0,
+            "exact_zero_fraction": 0.0,
         }
 
     if dt == "BF16":
@@ -380,11 +380,11 @@ def calcular_entropias_teoricas(amostra_bruta: np.ndarray, dtype_safetensors: st
         dfloat11_teo = bits_brutos
 
     return {
-        "bits_brutos": bits_brutos,
+        "raw_bits": bits_brutos,
         "shannon_h0": h0_completo,
-        "dfloat11_teorico": dfloat11_teo,
-        "h0_expoente": h0_exp,
-        "fracao_zero_exato": frac_zero,
+        "dfloat11_theoretical": dfloat11_teo,
+        "h0_exponent": h0_exp,
+        "exact_zero_fraction": frac_zero,
     }
 
 
@@ -404,17 +404,17 @@ def _inferir_formato_bloco(pesos_brutos: np.ndarray, formato: str) -> str:
         if pesos_brutos.dtype.itemsize == 1:
             return "FP8"
         raise ValueError(
-            f"Formato 'auto' suporta apenas arrays de 1 byte (FP8) ou 2 bytes (BF16), recebido {pesos_brutos.dtype}"
+            f"Format 'auto' only supports 1-byte (FP8) or 2-byte (BF16) arrays, got {pesos_brutos.dtype}"
         )
     if fmt in ("BF16", "BFLOAT16"):
         if pesos_brutos.dtype.itemsize != 2:
-            raise ValueError(f"Formato BF16 exige array de 2 bytes/elemento, recebido {pesos_brutos.dtype}")
+            raise ValueError(f"BF16 format requires a 2 bytes/element array, got {pesos_brutos.dtype}")
         return "BF16"
     if fmt in ("FP8", "F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ"):
         if pesos_brutos.dtype.itemsize != 1:
-            raise ValueError(f"Formato FP8 exige array de 1 byte/elemento, recebido {pesos_brutos.dtype}")
+            raise ValueError(f"FP8 format requires a 1 byte/element array, got {pesos_brutos.dtype}")
         return "FP8"
-    raise ValueError(f"Formato desconhecido para codec lossless: {formato!r}")
+    raise ValueError(f"Unknown format for lossless codec: {formato!r}")
 
 
 def _construir_comprimentos_huffman_limitados(frequencias: np.ndarray, max_bits: int = COMPRIMENTO_MAX_HUFFMAN) -> np.ndarray:
@@ -434,7 +434,7 @@ def _construir_comprimentos_huffman_limitados(frequencias: np.ndarray, max_bits:
         return comprimentos
     teto_kraft = 1 << max_bits
     if len(ativos) > teto_kraft:
-        raise ValueError(f"Quantidade de símbolos ativos ({len(ativos)}) excede 2^{max_bits} ({teto_kraft})")
+        raise ValueError(f"Number of active symbols ({len(ativos)}) exceeds 2^{max_bits} ({teto_kraft})")
 
     # Árvore de Huffman padrão: cada nó na heap é `(peso_total, menor_simbolo, filhos_ou_folha)`.
     fila: list[tuple[int, int, Any]] = [(int(frequencias[s]), s, s) for s in ativos]
@@ -555,7 +555,7 @@ def _serializar_shape_cabecalho(shape: tuple[int, ...]) -> tuple[bool, bytes]:
     if len(shape) == 1:
         return False, struct.pack("<I", int(shape[0]))
     if len(shape) > 255:
-        raise ValueError(f"Número de dimensões ({len(shape)}) excede 255")
+        raise ValueError(f"Number of dimensions ({len(shape)}) exceeds 255")
     return True, struct.pack("<B" + "I" * len(shape), len(shape), *(int(d) for d in shape))
 
 
@@ -571,16 +571,16 @@ def _desserializar_shape_cabecalho(buf: memoryview, cursor: int, eh_nd: bool) ->
     """
     if not eh_nd:
         if cursor + 4 > len(buf):
-            raise ValueError("Cabeçalho truncado ao ler comprimento 1D")
+            raise ValueError("Header truncated while reading 1D length")
         (n_elem,) = struct.unpack_from("<I", buf, cursor)
         return (int(n_elem),), int(n_elem), cursor + 4
     if cursor + 1 > len(buf):
-        raise ValueError("Cabeçalho truncado ao ler ndim")
+        raise ValueError("Header truncated while reading ndim")
     (ndim,) = struct.unpack_from("<B", buf, cursor)
     cursor += 1
     fim_dims = cursor + 4 * int(ndim)
     if fim_dims > len(buf):
-        raise ValueError("Cabeçalho truncado ao ler dimensões N-D")
+        raise ValueError("Header truncated while reading N-D dimensions")
     dims = tuple(int(d) for d in struct.unpack_from("<" + "I" * int(ndim), buf, cursor)) if ndim > 0 else ()
     total_elem = int(math.prod(dims)) if dims else 1
     return dims, total_elem, fim_dims
@@ -698,7 +698,7 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
     """
     buf = memoryview(dados)
     if len(buf) < 5 or bytes(buf[:4]) != MAGICA_DFLOAT11:
-        raise ValueError("Cabeçalho mágico DFloat11 ('DF11') ausente ou corrompido")
+        raise ValueError("DFloat11 magic header ('DF11') missing or corrupted")
     (flags,) = struct.unpack_from("<B", buf, 4)
     eh_fp8 = (flags & 1) != 0
     eh_nd = (flags & 2) != 0
@@ -715,21 +715,21 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
 
     if eh_constante:
         if cursor + 2 > len(buf):
-            raise ValueError("Bloco DFloat11 constante truncado")
+            raise ValueError("Constant DFloat11 block truncated")
         (simbolo_unico,) = struct.unpack_from("<H", buf, cursor)
         cursor += 2
         if simbolo_unico >= n_simbolos:
-            raise ValueError(f"Símbolo constante inválido ({simbolo_unico}) para alfabeto de {n_simbolos}")
+            raise ValueError(f"Invalid constant symbol ({simbolo_unico}) for an alphabet of {n_simbolos}")
         simbolos = np.full(n_elem, simbolo_unico, dtype=np.uint16)
     else:
         if tab_esparsa:
             if cursor + 1 > len(buf):
-                raise ValueError("Tabela Huffman esparsa truncada")
+                raise ValueError("Sparse Huffman table truncated")
             (qtd_ativos,) = struct.unpack_from("<B", buf, cursor)
             cursor += 1
             fim_tab = cursor + 2 * int(qtd_ativos)
             if fim_tab > len(buf):
-                raise ValueError("Entradas da tabela Huffman esparsa truncadas")
+                raise ValueError("Sparse Huffman table entries truncated")
             comprimentos = np.zeros(n_simbolos, dtype=np.uint8)
             entradas = struct.unpack_from("<" + "H" * int(qtd_ativos), buf, cursor)
             cursor = fim_tab
@@ -737,34 +737,34 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
                 s = int(item) & 0x1FF
                 comp = (int(item) >> 9) & 0x0F
                 if s >= n_simbolos or comp == 0:
-                    raise ValueError("Entrada inválida na tabela Huffman esparsa")
+                    raise ValueError("Invalid entry in sparse Huffman table")
                 comprimentos[s] = comp
         else:
             n_bytes_tab = (n_simbolos + 1) >> 1
             if cursor + n_bytes_tab > len(buf):
-                raise ValueError("Tabela Huffman densa truncada")
+                raise ValueError("Dense Huffman table truncated")
             comprimentos = _desempacotar_nibbles_u8(buf[cursor : cursor + n_bytes_tab], n_simbolos)
             cursor += n_bytes_tab
 
         if cursor + 8 > len(buf):
-            raise ValueError("Comprimento em bits do stream Huffman truncado")
+            raise ValueError("Huffman stream bit length truncated")
         (total_bits,) = struct.unpack_from("<Q", buf, cursor)
         cursor += 8
         n_bytes_huff = int((total_bits + 7) >> 3)
         if cursor + n_bytes_huff > len(buf):
-            raise ValueError("Bitstream Huffman truncado no bloco DFloat11")
+            raise ValueError("Huffman bitstream truncated in DFloat11 block")
 
         codigos = _codigos_canonicos_huffman(comprimentos)
         l_max = int(comprimentos.max())
         if l_max <= 0 or l_max > COMPRIMENTO_MAX_HUFFMAN:
-            raise ValueError(f"Comprimento máximo Huffman inválido: {l_max}")
+            raise ValueError(f"Invalid maximum Huffman length: {l_max}")
         if int(np.count_nonzero(comprimentos > 0)) < 2:
-            raise ValueError("Tabela Huffman não-constante exige ao menos 2 símbolos ativos")
+            raise ValueError("Non-constant Huffman table requires at least 2 active symbols")
         tam_lut = 1 << l_max
         soma_kraft = sum(1 << (l_max - int(comp)) for comp in comprimentos if int(comp) > 0)
         if soma_kraft != tam_lut:
             raise ValueError(
-                f"Tabela Huffman viola igualdade de Kraft (soma={soma_kraft}, esperado={tam_lut})"
+                f"Huffman table violates Kraft equality (sum={soma_kraft}, expected={tam_lut})"
             )
         mascara_lut = tam_lut - 1
         lut_simb = np.zeros(tam_lut, dtype=np.uint16)
@@ -776,11 +776,11 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
                 ini_l = int(codigos[s]) << desl
                 fim_l = (int(codigos[s]) + 1) << desl
                 if ini_l < 0 or fim_l > tam_lut:
-                    raise ValueError("Código canônico Huffman fora dos limites da LUT")
+                    raise ValueError("Canonical Huffman code out of LUT bounds")
                 lut_simb[ini_l:fim_l] = s
                 lut_comp[ini_l:fim_l] = comp
         if bool((lut_comp == 0).any()):
-            raise ValueError("Tabela de lookup Huffman incompleta (entradas com comprimento zero)")
+            raise ValueError("Incomplete Huffman lookup table (zero-length entries)")
 
         lut_simb_lista = lut_simb.tolist()
         lut_comp_lista = lut_comp.tolist()
@@ -800,7 +800,7 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
         for i in range(n_elem):
             if disp < l_max:
                 if idx_w >= n_palavras_u32:
-                    raise ValueError("Bitstream Huffman esgotado prematuramente no bloco DFloat11")
+                    raise ValueError("Huffman bitstream exhausted prematurely in DFloat11 block")
                 acc = ((acc << 32) | palavras_u32[idx_w]) & 0xFFFFFFFFFFFFFFFF
                 disp += 32
                 idx_w += 1
@@ -812,7 +812,7 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
 
         if bits_lidos != int(total_bits):
             raise ValueError(
-                f"Contagem de bits Huffman divergente na decodificação: lidos {bits_lidos}, esperado {total_bits}"
+                f"Huffman bit count mismatch while decoding: read {bits_lidos}, expected {total_bits}"
             )
         simbolos = np.asarray(simbolos_lista, dtype=np.uint16)
 
@@ -822,7 +822,7 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
     if eh_fp8:
         n_bytes_pay = (qtd_nz + 1) >> 1
         if cursor + n_bytes_pay != len(buf):
-            raise ValueError("Tamanho da seção de payload FP8 divergente no bloco DFloat11")
+            raise ValueError("FP8 payload section size mismatch in DFloat11 block")
         saida_u8 = np.zeros(n_elem, dtype=np.uint8)
         if qtd_nz > 0:
             pay_nib = _desempacotar_nibbles_u8(buf[cursor : cursor + n_bytes_pay], qtd_nz)
@@ -831,7 +831,7 @@ def decodificar_dfloat11_bloco(dados: bytes | bytearray | memoryview) -> np.ndar
         return saida_u8.reshape(shape)
 
     if cursor + qtd_nz != len(buf):
-        raise ValueError("Tamanho da seção de payload BF16 divergente no bloco DFloat11")
+        raise ValueError("BF16 payload section size mismatch in DFloat11 block")
     saida_u16 = np.zeros(n_elem, dtype=np.uint16)
     if qtd_nz > 0:
         pay_u8 = np.frombuffer(buf[cursor : cursor + qtd_nz], dtype=np.uint8, count=qtd_nz).astype(np.uint16)
@@ -876,7 +876,7 @@ def _empacotar_codigos_fixos(codigos: np.ndarray, bits_por_codigo: int) -> bytes
         trios[:, 1] = (v24 >> 8) & 0xFF
         trios[:, 2] = v24 & 0xFF
         return trios.ravel()[:n_bytes].tobytes()
-    raise ValueError(f"Largura de código fixo não suportada no ZipServ: {bits_por_codigo}")
+    raise ValueError(f"Unsupported fixed code width in ZipServ: {bits_por_codigo}")
 
 
 def _desempacotar_codigos_fixos(dados: memoryview | bytes, quantidade: int, bits_por_codigo: int) -> np.ndarray:
@@ -909,7 +909,7 @@ def _desempacotar_codigos_fixos(dados: memoryview | bytes, quantidade: int, bits
         deslocamentos = np.array([21, 18, 15, 12, 9, 6, 3, 0], dtype=np.uint32)
         cods = ((v24[:, None] >> deslocamentos) & 7).astype(np.uint8).ravel()
         return cods[:quantidade]
-    raise ValueError(f"Largura de código fixo não suportada no ZipServ: {bits_por_codigo}")
+    raise ValueError(f"Unsupported fixed code width in ZipServ: {bits_por_codigo}")
 
 
 def codificar_zipserv_bitmap32(
@@ -936,7 +936,7 @@ def codificar_zipserv_bitmap32(
     eh_fp8 = fmt == "FP8"
     k_efetivo = (3 if eh_fp8 else 7) if top_k is None else int(top_k)
     if k_efetivo not in (3, 7):
-        raise ValueError(f"top_k no ZipServ Bitmap32 deve ser 7 (3 bits) ou 3 (2 bits), recebido {k_efetivo}")
+        raise ValueError(f"top_k in ZipServ Bitmap32 must be 7 (3 bits) or 3 (2 bits), got {k_efetivo}")
     bits_hit = 2 if k_efetivo == 3 else 3
     eh_nd, bytes_shape = _serializar_shape_cabecalho(arr.shape)
 
@@ -1003,13 +1003,13 @@ def decodificar_zipserv_bitmap32(dados: bytes | bytearray | memoryview) -> np.nd
     """
     buf = memoryview(dados)
     if len(buf) < 5 or bytes(buf[:4]) != MAGICA_ZIPSERV:
-        raise ValueError("Cabeçalho mágico ZipServ ('ZS32') ausente ou corrompido")
+        raise ValueError("ZipServ magic header ('ZS32') missing or corrupted")
     (flags,) = struct.unpack_from("<B", buf, 4)
     eh_fp8 = (flags & 1) != 0
     eh_nd = (flags & 2) != 0
     k_efetivo = (flags >> 2) & 0x0F
     if k_efetivo not in (3, 7):
-        raise ValueError(f"Cardinalidade Top-K inválida no cabeçalho ZipServ: {k_efetivo}")
+        raise ValueError(f"Invalid Top-K cardinality in ZipServ header: {k_efetivo}")
     bits_hit = 2 if k_efetivo == 3 else 3
     dtype_saida = np.uint8 if eh_fp8 else np.uint16
 
@@ -1018,16 +1018,16 @@ def decodificar_zipserv_bitmap32(dados: bytes | bytearray | memoryview) -> np.nd
         return np.empty(shape, dtype=dtype_saida)
 
     if cursor + k_efetivo > len(buf):
-        raise ValueError("Tabela Top-K truncada no bloco ZipServ")
+        raise ValueError("Top-K table truncated in ZipServ block")
     tabela_top = np.frombuffer(buf, dtype=np.uint8, count=k_efetivo, offset=cursor)
     if eh_fp8 and bool((tabela_top >= 16).any()):
-        raise ValueError("Entrada de expoente FP8 fora de faixa (>= 16) na tabela Top-K ZipServ")
+        raise ValueError("FP8 exponent entry out of range (>= 16) in ZipServ Top-K table")
     cursor += k_efetivo
 
     n_grupos = (n_elem + 31) >> 5
     bytes_bm = n_grupos * 4
     if cursor + bytes_bm > len(buf):
-        raise ValueError("Seção de bitmaps uint32 truncada no bloco ZipServ")
+        raise ValueError("uint32 bitmap section truncated in ZipServ block")
     bitmaps_u32 = np.frombuffer(buf, dtype="<u4", count=n_grupos, offset=cursor)
     cursor += bytes_bm
 
@@ -1038,13 +1038,13 @@ def decodificar_zipserv_bitmap32(dados: bytes | bytearray | memoryview) -> np.nd
 
     n_bytes_hits = ((qtd_hits + 3) >> 2) if bits_hit == 2 else ((qtd_hits * 3 + 7) >> 3)
     if cursor + n_bytes_hits > len(buf):
-        raise ValueError("Bitplane de índices Top-K truncado no bloco ZipServ")
+        raise ValueError("Top-K index bitplane truncated in ZipServ block")
     ranks_hit = _desempacotar_codigos_fixos(buf[cursor : cursor + n_bytes_hits], qtd_hits, bits_hit)
     cursor += n_bytes_hits
 
     n_bytes_cauda = ((qtd_miss + 1) >> 1) if eh_fp8 else qtd_miss
     if cursor + n_bytes_cauda > len(buf):
-        raise ValueError("Bitplane de cauda de expoentes truncado no bloco ZipServ")
+        raise ValueError("Exponent tail bitplane truncated in ZipServ block")
     if eh_fp8:
         exp_miss = _desempacotar_nibbles_u8(buf[cursor : cursor + n_bytes_cauda], qtd_miss)
     else:
@@ -1055,7 +1055,7 @@ def decodificar_zipserv_bitmap32(dados: bytes | bytearray | memoryview) -> np.nd
     if qtd_hits > 0:
         if int(ranks_hit.max()) >= k_efetivo:
             raise ValueError(
-                f"Índice de rank Top-K fora de faixa no bloco ZipServ: max={int(ranks_hit.max())} >= {k_efetivo}"
+                f"Top-K rank index out of range in ZipServ block: max={int(ranks_hit.max())} >= {k_efetivo}"
             )
         expoentes[mascara_hit] = tabela_top[ranks_hit]
     if qtd_miss > 0:
@@ -1064,13 +1064,13 @@ def decodificar_zipserv_bitmap32(dados: bytes | bytearray | memoryview) -> np.nd
     if eh_fp8:
         n_bytes_sm = (n_elem + 1) >> 1
         if cursor + n_bytes_sm != len(buf):
-            raise ValueError("Bitplane de sinal+mantissa FP8 divergente no bloco ZipServ")
+            raise ValueError("FP8 sign+mantissa bitplane mismatch in ZipServ block")
         sm = _desempacotar_nibbles_u8(buf[cursor : cursor + n_bytes_sm], n_elem)
         saida_u8 = (((sm >> 3) & 1) << 7) | ((expoentes & 0x0F) << 3) | (sm & 0x07)
         return saida_u8.astype(np.uint8).reshape(shape)
 
     if cursor + n_elem != len(buf):
-        raise ValueError("Bitplane de sinal+mantissa BF16 divergente no bloco ZipServ")
+        raise ValueError("BF16 sign+mantissa bitplane mismatch in ZipServ block")
     sm16 = np.frombuffer(buf, dtype=np.uint8, count=n_elem, offset=cursor).astype(np.uint16)
     exp16 = expoentes.astype(np.uint16)
     saida_u16 = (((sm16 >> 7) & 1) << 15) | ((exp16 & 0xFF) << 7) | (sm16 & 0x7F)
@@ -1177,37 +1177,37 @@ def auditar_safetensors(
     for item in caminhos:
         p = Path(item)
         if not p.exists():
-            raise FileNotFoundError(f"Caminho para auditoria .safetensors não existe: {p}")
+            raise FileNotFoundError(f"Path for .safetensors audit does not exist: {p}")
         if p.is_file():
             if p.suffix != ".safetensors":
-                raise ValueError(f"Arquivo inválido para auditoria .safetensors (esperado sufixo .safetensors): {p}")
+                raise ValueError(f"Invalid file for .safetensors audit (expected .safetensors suffix): {p}")
             arquivos.append(p)
         elif p.is_dir():
             encontrados = sorted(p.rglob("*.safetensors"))
             if not encontrados:
-                raise ValueError(f"Nenhum arquivo .safetensors encontrado no diretório: {p}")
+                raise ValueError(f"No .safetensors file found in directory: {p}")
             arquivos.extend(encontrados)
 
     if not arquivos:
-        raise ValueError("Nenhum arquivo .safetensors fornecido para auditoria")
+        raise ValueError("No .safetensors file provided for audit")
 
     def _novo_acum_familia() -> dict[str, float]:
         return {
-            "tensores": 0.0,
-            "pesos_totais": 0.0,
-            "pesos_amostrados": 0.0,
-            "bits_brutos_totais": 0.0,
-            "bits_shannon_h0_totais": 0.0,
-            "bits_dfloat11_teorico_totais": 0.0,
-            "bits_dfloat11_real_totais": 0.0,
-            "bits_zipserv_real_totais": 0.0,
-            "bits_zipserv_top7_totais": 0.0,
-            "trafego_b1_bruto_bytes": 0.0,
-            "trafego_b1_df11_bytes": 0.0,
-            "trafego_b1_zs_bytes": 0.0,
-            "trafego_b8_bruto_bytes": 0.0,
-            "trafego_b8_df11_bytes": 0.0,
-            "trafego_b8_zs_bytes": 0.0,
+            "tensors": 0.0,
+            "total_weights": 0.0,
+            "sampled_weights": 0.0,
+            "total_raw_bits": 0.0,
+            "total_shannon_h0_bits": 0.0,
+            "total_dfloat11_theoretical_bits": 0.0,
+            "total_dfloat11_real_bits": 0.0,
+            "total_zipserv_real_bits": 0.0,
+            "total_zipserv_top7_bits": 0.0,
+            "traffic_b1_raw_bytes": 0.0,
+            "traffic_b1_df11_bytes": 0.0,
+            "traffic_b1_zs_bytes": 0.0,
+            "traffic_b8_raw_bytes": 0.0,
+            "traffic_b8_df11_bytes": 0.0,
+            "traffic_b8_zs_bytes": 0.0,
         }
 
     acum_familias: dict[str, dict[str, float]] = {fam: _novo_acum_familia() for fam in FAMILIAS_CANONICAS}
@@ -1243,19 +1243,19 @@ def auditar_safetensors(
         for nome_t, info_t in cabecalho.items():
             dt_str = str(info_t.get("dtype", "")).upper()
             if dt_str not in MAPA_DTYPES_SAFETENSORS:
-                raise ValueError(f"Dtype .safetensors não suportado no tensor {nome_t!r} ({arq_st}): {dt_str!r}")
+                raise ValueError(f"Unsupported .safetensors dtype in tensor {nome_t!r} ({arq_st}): {dt_str!r}")
             _, bytes_elem, bits_elem = MAPA_DTYPES_SAFETENSORS[dt_str]
             shape = tuple(int(d) for d in info_t["shape"])
             ini_rel, fim_rel = int(info_t["data_offsets"][0]), int(info_t["data_offsets"][1])
             abs_ini = offset_dados + ini_rel
             abs_fim = offset_dados + fim_rel
             if abs_ini < offset_dados or abs_fim < abs_ini or abs_fim > tam_arq:
-                raise ValueError(f"Offsets fora dos limites [{ini_rel}, {fim_rel}) em {arq_st} ({tam_arq} bytes)")
+                raise ValueError(f"Offsets out of bounds [{ini_rel}, {fim_rel}) in {arq_st} ({tam_arq} bytes)")
             n_total = int(math.prod(shape)) if shape else 1
             if (fim_rel - ini_rel) != n_total * bytes_elem:
                 raise ValueError(
-                    f"Tamanho em bytes divergente para {nome_t!r} shape {shape} ({dt_str}): "
-                    f"esperado {n_total * bytes_elem}, encontrado {fim_rel - ini_rel}"
+                    f"Byte size mismatch for {nome_t!r} shape {shape} ({dt_str}): "
+                    f"expected {n_total * bytes_elem}, found {fim_rel - ini_rel}"
                 )
             if n_total <= 0:
                 continue
@@ -1296,7 +1296,7 @@ def auditar_safetensors(
 
     total_tensores = len(registros_tensores)
     if total_tensores == 0:
-        raise ValueError("Nenhum tensor válido encontrado nos arquivos .safetensors auditados")
+        raise ValueError("No valid tensor found in the audited .safetensors files")
 
     # Seleciona quais tensores de cada grupo `(pasta, familia, dtype)` serão medidos via mmap + codecs.
     usar_subamostra_grupo = (blocos_amostra > 0) and (max_tensores_amostra_grupo > 0)
@@ -1352,15 +1352,15 @@ def auditar_safetensors(
                 medicoes_reg[idx_r] = (
                     n_amostra,
                     float(teo["shannon_h0"]),
-                    float(teo["dfloat11_teorico"]),
+                    float(teo["dfloat11_theoretical"]),
                     bp_df11_real,
                     bp_zs_real,
                     bp_zs_top7,
                 )
 
     # Passo 3: agregação exata ponderada por peso em cada grupo `(pasta, familia, dtype)` e família canônica.
-    trafego_b1 = {"bruto_bytes": 0.0, "dfloat11_bytes": 0.0, "zipserv_bytes": 0.0}
-    trafego_b8 = {"bruto_bytes": 0.0, "dfloat11_bytes": 0.0, "zipserv_bytes": 0.0}
+    trafego_b1 = {"raw_bytes": 0.0, "dfloat11_bytes": 0.0, "zipserv_bytes": 0.0}
+    trafego_b8 = {"raw_bytes": 0.0, "dfloat11_bytes": 0.0, "zipserv_bytes": 0.0}
 
     for (pasta_g, familia, _), idxs_g in indices_por_grupo.items():
         peso_med_g = 0.0
@@ -1404,21 +1404,21 @@ def auditar_safetensors(
             bytes_t_df11 = (nf * bp_dfr) / 8.0
             bytes_t_zs = (nf * bp_zsr) / 8.0
             for destino_ac in (ac, ac_pasta):
-                destino_ac["tensores"] += 1.0
-                destino_ac["pesos_totais"] += nf
-                destino_ac["pesos_amostrados"] += float(n_amostra)
-                destino_ac["bits_brutos_totais"] += nf * bits_brutos_bp
-                destino_ac["bits_shannon_h0_totais"] += nf * bp_h0
-                destino_ac["bits_dfloat11_teorico_totais"] += nf * bp_dft
-                destino_ac["bits_dfloat11_real_totais"] += nf * bp_dfr
-                destino_ac["bits_zipserv_real_totais"] += nf * bp_zsr
-                destino_ac["bits_zipserv_top7_totais"] += nf * bp_zs7
-                destino_ac["trafego_b1_bruto_bytes"] += bytes_t_bruto * f_t_b1
-                destino_ac["trafego_b1_df11_bytes"] += bytes_t_df11 * f_t_b1
-                destino_ac["trafego_b1_zs_bytes"] += bytes_t_zs * f_t_b1
-                destino_ac["trafego_b8_bruto_bytes"] += bytes_t_bruto * f_t_b8
-                destino_ac["trafego_b8_df11_bytes"] += bytes_t_df11 * f_t_b8
-                destino_ac["trafego_b8_zs_bytes"] += bytes_t_zs * f_t_b8
+                destino_ac["tensors"] += 1.0
+                destino_ac["total_weights"] += nf
+                destino_ac["sampled_weights"] += float(n_amostra)
+                destino_ac["total_raw_bits"] += nf * bits_brutos_bp
+                destino_ac["total_shannon_h0_bits"] += nf * bp_h0
+                destino_ac["total_dfloat11_theoretical_bits"] += nf * bp_dft
+                destino_ac["total_dfloat11_real_bits"] += nf * bp_dfr
+                destino_ac["total_zipserv_real_bits"] += nf * bp_zsr
+                destino_ac["total_zipserv_top7_bits"] += nf * bp_zs7
+                destino_ac["traffic_b1_raw_bytes"] += bytes_t_bruto * f_t_b1
+                destino_ac["traffic_b1_df11_bytes"] += bytes_t_df11 * f_t_b1
+                destino_ac["traffic_b1_zs_bytes"] += bytes_t_zs * f_t_b1
+                destino_ac["traffic_b8_raw_bytes"] += bytes_t_bruto * f_t_b8
+                destino_ac["traffic_b8_df11_bytes"] += bytes_t_df11 * f_t_b8
+                destino_ac["traffic_b8_zs_bytes"] += bytes_t_zs * f_t_b8
 
     relatorio_familias: dict[str, dict[str, Any]] = {}
     tot_pesos = 0.0
@@ -1430,26 +1430,26 @@ def auditar_safetensors(
 
     for fam in FAMILIAS_CANONICAS:
         ac = acum_familias[fam]
-        n_p = ac["pesos_totais"]
+        n_p = ac["total_weights"]
         if n_p <= 0:
             continue
-        b_bruto = ac["bits_brutos_totais"]
-        b_h0 = ac["bits_shannon_h0_totais"]
-        b_df_teo = ac["bits_dfloat11_teorico_totais"]
-        b_df_real = ac["bits_dfloat11_real_totais"]
-        b_zs_real = ac["bits_zipserv_real_totais"]
-        b_zs_top7 = ac["bits_zipserv_top7_totais"]
+        b_bruto = ac["total_raw_bits"]
+        b_h0 = ac["total_shannon_h0_bits"]
+        b_df_teo = ac["total_dfloat11_theoretical_bits"]
+        b_df_real = ac["total_dfloat11_real_bits"]
+        b_zs_real = ac["total_zipserv_real_bits"]
+        b_zs_top7 = ac["total_zipserv_top7_bits"]
 
         bytes_brutos_fam = b_bruto / 8.0
         bytes_df_fam = b_df_real / 8.0
         bytes_zs_fam = b_zs_real / 8.0
 
-        trafego_b1["bruto_bytes"] += ac["trafego_b1_bruto_bytes"]
-        trafego_b1["dfloat11_bytes"] += ac["trafego_b1_df11_bytes"]
-        trafego_b1["zipserv_bytes"] += ac["trafego_b1_zs_bytes"]
-        trafego_b8["bruto_bytes"] += ac["trafego_b8_bruto_bytes"]
-        trafego_b8["dfloat11_bytes"] += ac["trafego_b8_df11_bytes"]
-        trafego_b8["zipserv_bytes"] += ac["trafego_b8_zs_bytes"]
+        trafego_b1["raw_bytes"] += ac["traffic_b1_raw_bytes"]
+        trafego_b1["dfloat11_bytes"] += ac["traffic_b1_df11_bytes"]
+        trafego_b1["zipserv_bytes"] += ac["traffic_b1_zs_bytes"]
+        trafego_b8["raw_bytes"] += ac["traffic_b8_raw_bytes"]
+        trafego_b8["dfloat11_bytes"] += ac["traffic_b8_df11_bytes"]
+        trafego_b8["zipserv_bytes"] += ac["traffic_b8_zs_bytes"]
 
         tot_pesos += n_p
         tot_bits_brutos += b_bruto
@@ -1459,28 +1459,28 @@ def auditar_safetensors(
         tot_bits_zs_real += b_zs_real
 
         relatorio_familias[fam] = {
-            "tensores": int(ac["tensores"]),
-            "pesos": int(n_p),
-            "pesos_amostrados": int(ac["pesos_amostrados"]),
-            "bits_por_peso_bruto": b_bruto / n_p,
-            "bits_por_peso_shannon_h0": b_h0 / n_p,
-            "bits_por_peso_dfloat11_teorico": b_df_teo / n_p,
-            "bits_por_peso_dfloat11_real": b_df_real / n_p,
-            "bits_por_peso_zipserv_real": b_zs_real / n_p,
-            "bits_por_peso_zipserv_top7": b_zs_top7 / n_p,
-            "economia_pct_shannon_h0": 100.0 * (1.0 - b_h0 / b_bruto) if b_bruto > 0 else 0.0,
-            "economia_pct_dfloat11_teorico": 100.0 * (1.0 - b_df_teo / b_bruto) if b_bruto > 0 else 0.0,
-            "economia_pct_dfloat11_real": 100.0 * (1.0 - b_df_real / b_bruto) if b_bruto > 0 else 0.0,
-            "economia_pct_zipserv_real": 100.0 * (1.0 - b_zs_real / b_bruto) if b_bruto > 0 else 0.0,
-            "vram_bruta_mib": bytes_brutos_fam / (1024.0 * 1024.0),
+            "tensors": int(ac["tensors"]),
+            "weights": int(n_p),
+            "sampled_weights": int(ac["sampled_weights"]),
+            "bits_per_weight_raw": b_bruto / n_p,
+            "bits_per_weight_shannon_h0": b_h0 / n_p,
+            "bits_per_weight_dfloat11_theoretical": b_df_teo / n_p,
+            "bits_per_weight_dfloat11_real": b_df_real / n_p,
+            "bits_per_weight_zipserv_real": b_zs_real / n_p,
+            "bits_per_weight_zipserv_top7": b_zs_top7 / n_p,
+            "savings_pct_shannon_h0": 100.0 * (1.0 - b_h0 / b_bruto) if b_bruto > 0 else 0.0,
+            "savings_pct_dfloat11_theoretical": 100.0 * (1.0 - b_df_teo / b_bruto) if b_bruto > 0 else 0.0,
+            "savings_pct_dfloat11_real": 100.0 * (1.0 - b_df_real / b_bruto) if b_bruto > 0 else 0.0,
+            "savings_pct_zipserv_real": 100.0 * (1.0 - b_zs_real / b_bruto) if b_bruto > 0 else 0.0,
+            "vram_raw_mib": bytes_brutos_fam / (1024.0 * 1024.0),
             "vram_dfloat11_mib": bytes_df_fam / (1024.0 * 1024.0),
             "vram_zipserv_mib": bytes_zs_fam / (1024.0 * 1024.0),
-            "trafego_decode_b1_bruto_mib": ac["trafego_b1_bruto_bytes"] / (1024.0 * 1024.0),
-            "trafego_decode_b1_dfloat11_mib": ac["trafego_b1_df11_bytes"] / (1024.0 * 1024.0),
-            "trafego_decode_b1_zipserv_mib": ac["trafego_b1_zs_bytes"] / (1024.0 * 1024.0),
-            "trafego_decode_b8_bruto_mib": ac["trafego_b8_bruto_bytes"] / (1024.0 * 1024.0),
-            "trafego_decode_b8_dfloat11_mib": ac["trafego_b8_df11_bytes"] / (1024.0 * 1024.0),
-            "trafego_decode_b8_zipserv_mib": ac["trafego_b8_zs_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b1_raw_mib": ac["traffic_b1_raw_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b1_dfloat11_mib": ac["traffic_b1_df11_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b1_zipserv_mib": ac["traffic_b1_zs_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b8_raw_mib": ac["traffic_b8_raw_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b8_dfloat11_mib": ac["traffic_b8_df11_bytes"] / (1024.0 * 1024.0),
+            "traffic_decode_b8_zipserv_mib": ac["traffic_b8_zs_bytes"] / (1024.0 * 1024.0),
         }
 
     def _pct_econ(novo: float, base: float) -> float:
@@ -1500,100 +1500,100 @@ def auditar_safetensors(
         e_det_m, k_det_m, ple_m = cache_hiper_pasta[pasta_m]
         e_m = int(num_experts_padrao) if num_experts_padrao is not None else e_det_m
         k_m = int(top_k_moe_padrao) if top_k_moe_padrao is not None else k_det_m
-        np_m = ac_m["pesos_totais"]
-        vb_m = ac_m["bits_brutos_totais"] / 8.0
-        vd_m = ac_m["bits_dfloat11_real_totais"] / 8.0
-        vz_m = ac_m["bits_zipserv_real_totais"] / 8.0
+        np_m = ac_m["total_weights"]
+        vb_m = ac_m["total_raw_bits"] / 8.0
+        vd_m = ac_m["total_dfloat11_real_bits"] / 8.0
+        vz_m = ac_m["total_zipserv_real_bits"] / 8.0
         por_modelo[nome_m] = {
-            "diretorio": str(pasta_m),
-            "tensores_auditados": int(ac_m["tensores"]),
-            "pesos_totais": int(np_m),
-            "parametros_moe_decode": {"num_experts": e_m, "top_k": k_m, "colunas_ple": ple_m},
-            "resumo_hbm3": {
-                "bits_por_peso_bruto": (ac_m["bits_brutos_totais"] / np_m) if np_m > 0 else 0.0,
-                "bits_por_peso_shannon_h0": (ac_m["bits_shannon_h0_totais"] / np_m) if np_m > 0 else 0.0,
-                "bits_por_peso_dfloat11_teorico": (ac_m["bits_dfloat11_teorico_totais"] / np_m) if np_m > 0 else 0.0,
-                "bits_por_peso_dfloat11_real": (ac_m["bits_dfloat11_real_totais"] / np_m) if np_m > 0 else 0.0,
-                "bits_por_peso_zipserv_real": (ac_m["bits_zipserv_real_totais"] / np_m) if np_m > 0 else 0.0,
-                "vram_residente_bruta_gib": vb_m / (1024.0**3),
-                "vram_residente_dfloat11_gib": vd_m / (1024.0**3),
-                "vram_residente_zipserv_gib": vz_m / (1024.0**3),
-                "economia_vram_dfloat11_pct": _pct_econ(vd_m, vb_m),
-                "economia_vram_zipserv_pct": _pct_econ(vz_m, vb_m),
-                "decode_b1_bruto_mib": ac_m["trafego_b1_bruto_bytes"] / (1024.0**2),
-                "decode_b1_dfloat11_mib": ac_m["trafego_b1_df11_bytes"] / (1024.0**2),
-                "decode_b1_zipserv_mib": ac_m["trafego_b1_zs_bytes"] / (1024.0**2),
-                "economia_decode_b1_dfloat11_pct": _pct_econ(ac_m["trafego_b1_df11_bytes"], ac_m["trafego_b1_bruto_bytes"]),
-                "economia_decode_b1_zipserv_pct": _pct_econ(ac_m["trafego_b1_zs_bytes"], ac_m["trafego_b1_bruto_bytes"]),
-                "decode_b8_bruto_mib": ac_m["trafego_b8_bruto_bytes"] / (1024.0**2),
-                "decode_b8_dfloat11_mib": ac_m["trafego_b8_df11_bytes"] / (1024.0**2),
-                "decode_b8_zipserv_mib": ac_m["trafego_b8_zs_bytes"] / (1024.0**2),
-                "economia_decode_b8_dfloat11_pct": _pct_econ(ac_m["trafego_b8_df11_bytes"], ac_m["trafego_b8_bruto_bytes"]),
-                "economia_decode_b8_zipserv_pct": _pct_econ(ac_m["trafego_b8_zs_bytes"], ac_m["trafego_b8_bruto_bytes"]),
+            "directory": str(pasta_m),
+            "audited_tensors": int(ac_m["tensors"]),
+            "total_weights": int(np_m),
+            "moe_decode_parameters": {"num_experts": e_m, "top_k": k_m, "ple_columns": ple_m},
+            "hbm3_summary": {
+                "bits_per_weight_raw": (ac_m["total_raw_bits"] / np_m) if np_m > 0 else 0.0,
+                "bits_per_weight_shannon_h0": (ac_m["total_shannon_h0_bits"] / np_m) if np_m > 0 else 0.0,
+                "bits_per_weight_dfloat11_theoretical": (ac_m["total_dfloat11_theoretical_bits"] / np_m) if np_m > 0 else 0.0,
+                "bits_per_weight_dfloat11_real": (ac_m["total_dfloat11_real_bits"] / np_m) if np_m > 0 else 0.0,
+                "bits_per_weight_zipserv_real": (ac_m["total_zipserv_real_bits"] / np_m) if np_m > 0 else 0.0,
+                "vram_resident_raw_gib": vb_m / (1024.0**3),
+                "vram_resident_dfloat11_gib": vd_m / (1024.0**3),
+                "vram_resident_zipserv_gib": vz_m / (1024.0**3),
+                "savings_vram_dfloat11_pct": _pct_econ(vd_m, vb_m),
+                "savings_vram_zipserv_pct": _pct_econ(vz_m, vb_m),
+                "decode_b1_raw_mib": ac_m["traffic_b1_raw_bytes"] / (1024.0**2),
+                "decode_b1_dfloat11_mib": ac_m["traffic_b1_df11_bytes"] / (1024.0**2),
+                "decode_b1_zipserv_mib": ac_m["traffic_b1_zs_bytes"] / (1024.0**2),
+                "savings_decode_b1_dfloat11_pct": _pct_econ(ac_m["traffic_b1_df11_bytes"], ac_m["traffic_b1_raw_bytes"]),
+                "savings_decode_b1_zipserv_pct": _pct_econ(ac_m["traffic_b1_zs_bytes"], ac_m["traffic_b1_raw_bytes"]),
+                "decode_b8_raw_mib": ac_m["traffic_b8_raw_bytes"] / (1024.0**2),
+                "decode_b8_dfloat11_mib": ac_m["traffic_b8_df11_bytes"] / (1024.0**2),
+                "decode_b8_zipserv_mib": ac_m["traffic_b8_zs_bytes"] / (1024.0**2),
+                "savings_decode_b8_dfloat11_pct": _pct_econ(ac_m["traffic_b8_df11_bytes"], ac_m["traffic_b8_raw_bytes"]),
+                "savings_decode_b8_zipserv_pct": _pct_econ(ac_m["traffic_b8_zs_bytes"], ac_m["traffic_b8_raw_bytes"]),
             },
         }
 
     if len(por_modelo) == 1:
         nome_unico, dados_unico = next(iter(por_modelo.items()))
-        unico_m = dados_unico["parametros_moe_decode"]
+        unico_m = dados_unico["moe_decode_parameters"]
         params_moe_topo: dict[str, Any] = {"num_experts": unico_m["num_experts"], "top_k": unico_m["top_k"]}
-        resumo_topo = dict(dados_unico["resumo_hbm3"])
-        resumo_topo["escopo_residente"] = "modelo_unico"
-        resumo_topo["modelo_referencia_residente"] = nome_unico
+        resumo_topo = dict(dados_unico["hbm3_summary"])
+        resumo_topo["resident_scope"] = "single_model"
+        resumo_topo["reference_resident_model"] = nome_unico
     else:
         nome_pico, dados_pico = max(
             por_modelo.items(),
-            key=lambda kv: float(kv[1]["resumo_hbm3"]["vram_residente_bruta_gib"]),
+            key=lambda kv: float(kv[1]["hbm3_summary"]["vram_resident_raw_gib"]),
         )
-        rm_pico = dados_pico["resumo_hbm3"]
+        rm_pico = dados_pico["hbm3_summary"]
         params_moe_topo = {
-            "multiplos_modelos": True,
-            "modelo_pico_residente": nome_pico,
-            "por_modelo": {
-                nm: {"num_experts": dm["parametros_moe_decode"]["num_experts"], "top_k": dm["parametros_moe_decode"]["top_k"]}
+            "multiple_models": True,
+            "peak_resident_model": nome_pico,
+            "per_model": {
+                nm: {"num_experts": dm["moe_decode_parameters"]["num_experts"], "top_k": dm["moe_decode_parameters"]["top_k"]}
                 for nm, dm in por_modelo.items()
             },
         }
         resumo_topo = {
-            "escopo_residente": "pico_modelo_unico",
-            "modelo_referencia_residente": nome_pico,
-            "bits_por_peso_bruto": (tot_bits_brutos / tot_pesos) if tot_pesos > 0 else 0.0,
-            "bits_por_peso_shannon_h0": (tot_bits_h0 / tot_pesos) if tot_pesos > 0 else 0.0,
-            "bits_por_peso_dfloat11_teorico": (tot_bits_df11_teo / tot_pesos) if tot_pesos > 0 else 0.0,
-            "bits_por_peso_dfloat11_real": (tot_bits_df11_real / tot_pesos) if tot_pesos > 0 else 0.0,
-            "bits_por_peso_zipserv_real": (tot_bits_zs_real / tot_pesos) if tot_pesos > 0 else 0.0,
-            "vram_residente_bruta_gib": rm_pico["vram_residente_bruta_gib"],
-            "vram_residente_dfloat11_gib": rm_pico["vram_residente_dfloat11_gib"],
-            "vram_residente_zipserv_gib": rm_pico["vram_residente_zipserv_gib"],
-            "economia_vram_dfloat11_pct": rm_pico["economia_vram_dfloat11_pct"],
-            "economia_vram_zipserv_pct": rm_pico["economia_vram_zipserv_pct"],
-            "decode_b1_bruto_mib": rm_pico["decode_b1_bruto_mib"],
+            "resident_scope": "peak_single_model",
+            "reference_resident_model": nome_pico,
+            "bits_per_weight_raw": (tot_bits_brutos / tot_pesos) if tot_pesos > 0 else 0.0,
+            "bits_per_weight_shannon_h0": (tot_bits_h0 / tot_pesos) if tot_pesos > 0 else 0.0,
+            "bits_per_weight_dfloat11_theoretical": (tot_bits_df11_teo / tot_pesos) if tot_pesos > 0 else 0.0,
+            "bits_per_weight_dfloat11_real": (tot_bits_df11_real / tot_pesos) if tot_pesos > 0 else 0.0,
+            "bits_per_weight_zipserv_real": (tot_bits_zs_real / tot_pesos) if tot_pesos > 0 else 0.0,
+            "vram_resident_raw_gib": rm_pico["vram_resident_raw_gib"],
+            "vram_resident_dfloat11_gib": rm_pico["vram_resident_dfloat11_gib"],
+            "vram_resident_zipserv_gib": rm_pico["vram_resident_zipserv_gib"],
+            "savings_vram_dfloat11_pct": rm_pico["savings_vram_dfloat11_pct"],
+            "savings_vram_zipserv_pct": rm_pico["savings_vram_zipserv_pct"],
+            "decode_b1_raw_mib": rm_pico["decode_b1_raw_mib"],
             "decode_b1_dfloat11_mib": rm_pico["decode_b1_dfloat11_mib"],
             "decode_b1_zipserv_mib": rm_pico["decode_b1_zipserv_mib"],
-            "economia_decode_b1_dfloat11_pct": rm_pico["economia_decode_b1_dfloat11_pct"],
-            "economia_decode_b1_zipserv_pct": rm_pico["economia_decode_b1_zipserv_pct"],
-            "decode_b8_bruto_mib": rm_pico["decode_b8_bruto_mib"],
+            "savings_decode_b1_dfloat11_pct": rm_pico["savings_decode_b1_dfloat11_pct"],
+            "savings_decode_b1_zipserv_pct": rm_pico["savings_decode_b1_zipserv_pct"],
+            "decode_b8_raw_mib": rm_pico["decode_b8_raw_mib"],
             "decode_b8_dfloat11_mib": rm_pico["decode_b8_dfloat11_mib"],
             "decode_b8_zipserv_mib": rm_pico["decode_b8_zipserv_mib"],
-            "economia_decode_b8_dfloat11_pct": rm_pico["economia_decode_b8_dfloat11_pct"],
-            "economia_decode_b8_zipserv_pct": rm_pico["economia_decode_b8_zipserv_pct"],
-            "disco_total_checkpoints_bruto_gib": vram_bruta_bytes / (1024.0**3),
-            "disco_total_checkpoints_dfloat11_gib": vram_df11_bytes / (1024.0**3),
-            "disco_total_checkpoints_zipserv_gib": vram_zs_bytes / (1024.0**3),
-            "economia_disco_total_dfloat11_pct": _pct_econ(vram_df11_bytes, vram_bruta_bytes),
-            "economia_disco_total_zipserv_pct": _pct_econ(vram_zs_bytes, vram_bruta_bytes),
+            "savings_decode_b8_dfloat11_pct": rm_pico["savings_decode_b8_dfloat11_pct"],
+            "savings_decode_b8_zipserv_pct": rm_pico["savings_decode_b8_zipserv_pct"],
+            "disk_total_checkpoints_raw_gib": vram_bruta_bytes / (1024.0**3),
+            "disk_total_checkpoints_dfloat11_gib": vram_df11_bytes / (1024.0**3),
+            "disk_total_checkpoints_zipserv_gib": vram_zs_bytes / (1024.0**3),
+            "savings_disk_total_dfloat11_pct": _pct_econ(vram_df11_bytes, vram_bruta_bytes),
+            "savings_disk_total_zipserv_pct": _pct_econ(vram_zs_bytes, vram_bruta_bytes),
         }
 
     return {
-        "arquivos_auditados": len(arquivos),
-        "modelos_auditados": len(por_modelo),
-        "tensores_auditados": total_tensores,
-        "pesos_totais": int(tot_pesos),
-        "tempo_auditoria_s": round(time.monotonic() - t0, 4),
-        "parametros_moe_decode": params_moe_topo,
-        "por_modelo": por_modelo,
-        "familias": relatorio_familias,
-        "resumo_hbm3": resumo_topo,
+        "audited_files": len(arquivos),
+        "audited_models": len(por_modelo),
+        "audited_tensors": total_tensores,
+        "total_weights": int(tot_pesos),
+        "audit_time_s": round(time.monotonic() - t0, 4),
+        "moe_decode_parameters": params_moe_topo,
+        "per_model": por_modelo,
+        "families": relatorio_familias,
+        "hbm3_summary": resumo_topo,
     }
 
 
@@ -2614,24 +2614,24 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
     if isinstance(diretorio_ou_arquivos, (str, Path)):
         alvo = Path(diretorio_ou_arquivos)
         if not alvo.exists():
-            raise FileNotFoundError(f"Caminho HIP não encontrado: {alvo}")
+            raise FileNotFoundError(f"HIP path not found: {alvo}")
         arquivos_hip = sorted(alvo.glob("*.hip")) if alvo.is_dir() else [alvo]
     else:
         arquivos_hip = []
         for item in diretorio_ou_arquivos:
             p = Path(item)
             if not p.exists():
-                raise FileNotFoundError(f"Caminho HIP não encontrado: {p}")
+                raise FileNotFoundError(f"HIP path not found: {p}")
             if p.is_dir():
                 arquivos_hip.extend(sorted(p.glob("*.hip")))
             else:
                 arquivos_hip.append(p)
 
     if not arquivos_hip:
-        raise ValueError(f"Nenhum arquivo .hip encontrado para auditoria MALL em: {diretorio_ou_arquivos}")
+        raise ValueError(f"No .hip file found for MALL audit in: {diretorio_ou_arquivos}")
     for arq_chk in arquivos_hip:
         if arq_chk.suffix != ".hip":
-            raise ValueError(f"Arquivo inválido para auditoria HIP (esperado sufixo .hip): {arq_chk}")
+            raise ValueError(f"Invalid file for HIP audit (expected .hip suffix): {arq_chk}")
 
     violacoes: list[ViolacaoMALL] = []
     relatorios_kernels: list[AuditoriaKernelMALL] = []
@@ -2650,13 +2650,13 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
         helpers_load_nt, helpers_store_nt = _descobrir_helpers_nt_arquivo(codigo_limpo, arq_hip.parent)
         kernels_extraidos = _extrair_kernels_globais_hip(codigo_limpo)
         if not kernels_extraidos:
-            raise ValueError(f"Nenhum kernel __global__ extraído do arquivo HIP: {arq_hip}")
+            raise ValueError(f"No __global__ kernel extracted from HIP file: {arq_hip}")
 
         stats_arq = {
             "kernels_total": len(kernels_extraidos),
-            "kernels_com_peso_streaming_nt": 0,
-            "kernels_gemm2d_reuso_l2_mall": 0,
-            "violacoes_graves": 0,
+            "kernels_with_streaming_weight_nt": 0,
+            "kernels_gemm2d_l2_mall_reuse": 0,
+            "severe_violations": 0,
         }
 
         for nome_k, linha_k, params_k, corpo_k in kernels_extraidos:
@@ -2699,12 +2699,12 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                             codigo="VIOLACAO_NT_STORE_ATIVACAO",
                             parametro=p_st,
                             mensagem=(
-                                f"ERRO GRAVE (P9.3): __builtin_nontemporal_store aplicado à ativação "
-                                f"intermediária '{p_st}' em {nome_k}, forçando miss na HBM3 no consumidor seguinte."
+                                f"SEVERE ERROR (P9.3): __builtin_nontemporal_store applied to "
+                                f"intermediate activation '{p_st}' in {nome_k}, forcing an HBM3 miss in the next consumer."
                             ),
                         )
                     )
-                    stats_arq["violacoes_graves"] += 1
+                    stats_arq["severe_violations"] += 1
 
             # 2. Verificação de ERRO GRAVE: Non-Temporal Load em ativações intermediárias produtor->consumidor.
             dead_inputs_ok = _DEAD_INPUTS_PREFILL_PERMITIDOS.get(nome_k, frozenset()) if eh_prefill else frozenset()
@@ -2721,12 +2721,12 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                             codigo="VIOLACAO_NT_LOAD_ATIVACAO",
                             parametro=p_ld,
                             mensagem=(
-                                f"ERRO GRAVE (P9.3): __builtin_nontemporal_load aplicado à ativação "
-                                f"produtor->consumidor '{p_ld}' em {nome_k}, destruindo localidade L2/MALL."
+                                f"SEVERE ERROR (P9.3): __builtin_nontemporal_load applied to "
+                                f"producer->consumer activation '{p_ld}' in {nome_k}, destroying L2/MALL locality."
                             ),
                         )
                     )
-                    stats_arq["violacoes_graves"] += 1
+                    stats_arq["severe_violations"] += 1
 
             # 3. Verificação de ERRO GRAVE: Non-Temporal Load em pesos de GEMM 2D com reuso inter-CTA (`grid_m > 1`).
             if reuso_inter_cta:
@@ -2741,16 +2741,16 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                                 codigo="VIOLACAO_NT_PESO_REUSO_INTER_CTA",
                                 parametro=p_w,
                                 mensagem=(
-                                    f"ERRO GRAVE (CDNA3 grid_m > 1): load non-temporal aplicado ao peso '{p_w}' "
-                                    f"em GEMM 2D tiled {nome_k}, destruindo o reuso inter-CTA no L2/MALL de 256 MiB."
+                                    f"SEVERE ERROR (CDNA3 grid_m > 1): non-temporal load applied to weight '{p_w}' "
+                                    f"in tiled 2D GEMM {nome_k}, destroying inter-CTA reuse in the 256 MiB L2/MALL."
                                 ),
                             )
                         )
-                        stats_arq["violacoes_graves"] += 1
+                        stats_arq["severe_violations"] += 1
                     regime = "VIOLACAO_GEMM2D_NT"
                 else:
                     kernels_peso_reuso_inter_cta_protegidos += 1
-                    stats_arq["kernels_gemm2d_reuso_l2_mall"] += 1
+                    stats_arq["kernels_gemm2d_l2_mall_reuse"] += 1
                     regime = "TEMPORAL_REUSO_INTER_CTA_OK"
             elif pesos_stream:
                 eh_gather_esparso = any(
@@ -2758,12 +2758,12 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                 )
                 if all(p in loads_nt for p in pesos_stream):
                     kernels_peso_streaming_nt += 1
-                    stats_arq["kernels_com_peso_streaming_nt"] += 1
+                    stats_arq["kernels_with_streaming_weight_nt"] += 1
                     regime = "STREAMING_PESO_NT_OK"
                 elif eh_draft_compacto or eh_gather_esparso:
                     if any(p in loads_nt for p in pesos_stream):
                         kernels_peso_streaming_nt += 1
-                        stats_arq["kernels_com_peso_streaming_nt"] += 1
+                        stats_arq["kernels_with_streaming_weight_nt"] += 1
                         regime = "STREAMING_PESO_NT_OK"
                     else:
                         kernels_peso_draft_compacto_mall += 1
@@ -2782,12 +2782,12 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                                 codigo="VIOLACAO_PESO_STREAMING_SEM_NT",
                                 parametro=p_miss,
                                 mensagem=(
-                                    f"ERRO GRAVE (MALL 256 MiB): peso de streaming '{p_miss}' em kernel grid_m == 1 "
-                                    f"{nome_k} lido sem __builtin_nontemporal_load / carregar_*_nt, poluindo o MALL."
+                                    f"SEVERE ERROR (MALL 256 MiB): streaming weight '{p_miss}' in grid_m == 1 kernel "
+                                    f"{nome_k} read without __builtin_nontemporal_load / carregar_*_nt, polluting the MALL."
                                 ),
                             )
                         )
-                        stats_arq["violacoes_graves"] += 1
+                        stats_arq["severe_violations"] += 1
                     regime = "VIOLACAO_PESO_STREAMING_SEM_NT"
             elif any(p in dead_inputs_ok for p in loads_nt):
                 regime = "DEAD_INPUT_STREAMING_PREFILL_OK"
@@ -2816,39 +2816,39 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
         contagem_por_arquivo[nome_arq] = stats_arq
 
     return {
-        "arquivos_hip_auditados": len(arquivos_hip),
-        "total_kernels_globais": len(relatorios_kernels),
-        "total_violacoes_graves": len(violacoes),
-        "aprovado_sem_violacoes": len(violacoes) == 0,
-        "kernels_peso_streaming_nt": kernels_peso_streaming_nt,
-        "kernels_gemm2d_reuso_inter_cta_protegidos": kernels_peso_reuso_inter_cta_protegidos,
-        "kernels_peso_residente_mall_ou_fallback": kernels_peso_draft_compacto_mall,
-        "por_arquivo": contagem_por_arquivo,
-        "violacoes_graves": [
+        "audited_hip_files": len(arquivos_hip),
+        "total_global_kernels": len(relatorios_kernels),
+        "total_severe_violations": len(violacoes),
+        "passed_without_violations": len(violacoes) == 0,
+        "kernels_weight_streaming_nt": kernels_peso_streaming_nt,
+        "kernels_gemm2d_inter_cta_reuse_protected": kernels_peso_reuso_inter_cta_protegidos,
+        "kernels_weight_resident_mall_or_fallback": kernels_peso_draft_compacto_mall,
+        "per_file": contagem_por_arquivo,
+        "severe_violations": [
             {
-                "arquivo": v.arquivo,
+                "file": v.arquivo,
                 "kernel": v.kernel,
-                "linha": v.linha,
-                "codigo": v.codigo,
-                "parametro": v.parametro,
-                "mensagem": v.mensagem,
+                "line": v.linha,
+                "code": v.codigo,
+                "parameter": v.parametro,
+                "message": v.mensagem,
             }
             for v in violacoes
         ],
         "kernels": [
             {
-                "arquivo": rk.arquivo,
-                "nome": rk.nome,
-                "linha": rk.linha,
-                "pesos_streaming": rk.pesos_streaming,
-                "pesos_compactos_l2": rk.pesos_compactos_l2,
-                "ativacoes": rk.ativacoes,
-                "estados": rk.estados,
-                "metadados": rk.metadados,
-                "loads_nt_em": rk.loads_nt_em,
-                "stores_nt_em": rk.stores_nt_em,
-                "reuso_peso_inter_cta": rk.reuso_peso_inter_cta,
-                "regime_mall": rk.regime_mall,
+                "file": rk.arquivo,
+                "name": rk.nome,
+                "line": rk.linha,
+                "streaming_weights": rk.pesos_streaming,
+                "compact_l2_weights": rk.pesos_compactos_l2,
+                "activations": rk.ativacoes,
+                "states": rk.estados,
+                "metadata": rk.metadados,
+                "loads_nt_in": rk.loads_nt_em,
+                "stores_nt_in": rk.stores_nt_em,
+                "inter_cta_weight_reuse": rk.reuso_peso_inter_cta,
+                "mall_regime": rk.regime_mall,
             }
             for rk in relatorios_kernels
         ],
@@ -2871,100 +2871,100 @@ def formatar_relatorio_markdown(
     @return Texto Markdown formatado pronto para exibição no terminal ou gravação em relatório.
     @llmdoc Apresenta `bits/peso`, `% economia`, `VRAM GiB`, tráfego `B=1`/`B=8` e status do portão estático CDNA3.
     """
-    linhas: list[str] = ["# Auditoria REDLINE — Entropia Lossless (`0-ULP`) & Blindagem `MALL 256 MiB` (`gfx942`)", ""]
+    linhas: list[str] = ["# REDLINE Audit — Lossless Entropy (`0-ULP`) & `MALL 256 MiB` Shield (`gfx942`)", ""]
 
     if resultado_mall is not None:
-        status_str = "APROVADO (`0` violações)" if resultado_mall["aprovado_sem_violacoes"] else "REPROVADO"
-        linhas.append(f"## Módulo B — Auditoria Estática `Non-Temporal` do MALL (`256 MiB`) — {status_str}")
+        status_str = "PASSED (`0` violations)" if resultado_mall["passed_without_violations"] else "FAILED"
+        linhas.append(f"## Module B — Static `Non-Temporal` MALL Audit (`256 MiB`) — {status_str}")
         linhas.append("")
-        linhas.append("| Arquivo `.hip` | Kernels `__global__` | Streaming Peso `NT` (`grid_m=1`) | GEMM 2D `grid_m>1` (Temporal L2/MALL) | Violações Graves (`P9.3`) |")
+        linhas.append("| `.hip` File | `__global__` Kernels | `NT` Weight Streaming (`grid_m=1`) | 2D GEMM `grid_m>1` (Temporal L2/MALL) | Severe Violations (`P9.3`) |")
         linhas.append("| :--- | ---: | ---: | ---: | ---: |")
-        for arq, st in resultado_mall["por_arquivo"].items():
+        for arq, st in resultado_mall["per_file"].items():
             linhas.append(
-                f"| `{arq}` | {st['kernels_total']} | {st['kernels_com_peso_streaming_nt']} | "
-                f"{st['kernels_gemm2d_reuso_l2_mall']} | {st['violacoes_graves']} |"
+                f"| `{arq}` | {st['kernels_total']} | {st['kernels_with_streaming_weight_nt']} | "
+                f"{st['kernels_gemm2d_l2_mall_reuse']} | {st['severe_violations']} |"
             )
         linhas.append(
-            f"| **TOTAL** | **{resultado_mall['total_kernels_globais']}** | "
-            f"**{resultado_mall['kernels_peso_streaming_nt']}** | "
-            f"**{resultado_mall['kernels_gemm2d_reuso_inter_cta_protegidos']}** | "
-            f"**{resultado_mall['total_violacoes_graves']}** |"
+            f"| **TOTAL** | **{resultado_mall['total_global_kernels']}** | "
+            f"**{resultado_mall['kernels_weight_streaming_nt']}** | "
+            f"**{resultado_mall['kernels_gemm2d_inter_cta_reuse_protected']}** | "
+            f"**{resultado_mall['total_severe_violations']}** |"
         )
         linhas.append("")
-        if resultado_mall["violacoes_graves"]:
-            linhas.append("### Violações Graves Detectadas")
-            for v in resultado_mall["violacoes_graves"]:
-                linhas.append(f"- `{v['arquivo']}:{v['linha']}` (`{v['kernel']}`, `{v['codigo']}`): {v['mensagem']}")
+        if resultado_mall["severe_violations"]:
+            linhas.append("### Severe Violations Detected")
+            for v in resultado_mall["severe_violations"]:
+                linhas.append(f"- `{v['file']}:{v['line']}` (`{v['kernel']}`, `{v['code']}`): {v['message']}")
             linhas.append("")
 
-    if resultado_pesos is not None and resultado_pesos.get("tensores_auditados", 0) > 0:
-        res = resultado_pesos["resumo_hbm3"]
+    if resultado_pesos is not None and resultado_pesos.get("audited_tensors", 0) > 0:
+        res = resultado_pesos["hbm3_summary"]
         linhas.append(
-            f"## Módulo A — Compressão Lossless `0-ULP` em `.safetensors` "
-            f"({resultado_pesos['tensores_auditados']} tensores, {resultado_pesos['pesos_totais']:,} pesos em "
-            f"{resultado_pesos['tempo_auditoria_s']:.2f} s)"
+            f"## Module A — Lossless `0-ULP` Compression on `.safetensors` "
+            f"({resultado_pesos['audited_tensors']} tensors, {resultado_pesos['total_weights']:,} weights in "
+            f"{resultado_pesos['audit_time_s']:.2f} s)"
         )
         linhas.append("")
         linhas.append(
-            "| Família | Tensores | Bruto (b/p) | Shannon `H0` (b/p) | `DFloat11` Teo. (b/p) | "
-            "`DFloat11` Real (b/p / Econ.) | `ZipServ` Real (b/p / Econ.) | VRAM Bruta (MiB) |"
+            "| Family | Tensors | Raw (b/w) | Shannon `H0` (b/w) | `DFloat11` Theor. (b/w) | "
+            "`DFloat11` Real (b/w / Sav.) | `ZipServ` Real (b/w / Sav.) | Raw VRAM (MiB) |"
         )
         linhas.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for fam, d in resultado_pesos["familias"].items():
+        for fam, d in resultado_pesos["families"].items():
             linhas.append(
-                f"| `{fam}` | {d['tensores']} | {d['bits_por_peso_bruto']:.2f} | "
-                f"{d['bits_por_peso_shannon_h0']:.2f} | {d['bits_por_peso_dfloat11_teorico']:.2f} | "
-                f"{d['bits_por_peso_dfloat11_real']:.2f} ({d['economia_pct_dfloat11_real']:+.1f}%) | "
-                f"{d['bits_por_peso_zipserv_real']:.2f} ({d['economia_pct_zipserv_real']:+.1f}%) | "
-                f"{d['vram_bruta_mib']:.1f} |"
+                f"| `{fam}` | {d['tensors']} | {d['bits_per_weight_raw']:.2f} | "
+                f"{d['bits_per_weight_shannon_h0']:.2f} | {d['bits_per_weight_dfloat11_theoretical']:.2f} | "
+                f"{d['bits_per_weight_dfloat11_real']:.2f} ({d['savings_pct_dfloat11_real']:+.1f}%) | "
+                f"{d['bits_per_weight_zipserv_real']:.2f} ({d['savings_pct_zipserv_real']:+.1f}%) | "
+                f"{d['vram_raw_mib']:.1f} |"
             )
         linhas.append("")
-        linhas.append("### Economia Consolidada de HBM3 (VRAM Residente & Tráfego por Passo de Decode)")
-        if resultado_pesos.get("modelos_auditados", 1) > 1:
+        linhas.append("### Consolidated HBM3 Savings (Resident VRAM & Traffic per Decode Step)")
+        if resultado_pesos.get("audited_models", 1) > 1:
             linhas.append("")
             linhas.append(
-                "| Modelo Independente | Experts (`E` / `Top-K`) | VRAM Bruta (GiB) | `DFloat11` (GiB / Econ.) | "
-                "Decode `B=1` Bruto -> `DFloat11` (MiB) | Decode `B=8` Bruto -> `DFloat11` (MiB) |"
+                "| Standalone Model | Experts (`E` / `Top-K`) | Raw VRAM (GiB) | `DFloat11` (GiB / Sav.) | "
+                "Decode `B=1` Raw -> `DFloat11` (MiB) | Decode `B=8` Raw -> `DFloat11` (MiB) |"
             )
             linhas.append("| :--- | :---: | ---: | ---: | ---: | ---: |")
-            for nome_m, dm in resultado_pesos.get("por_modelo", {}).items():
-                pm = dm["parametros_moe_decode"]
-                rm = dm["resumo_hbm3"]
-                rotulo_exp = f"{pm['num_experts']} / {pm['top_k']}" if pm["num_experts"] > 0 else "Denso"
+            for nome_m, dm in resultado_pesos.get("per_model", {}).items():
+                pm = dm["moe_decode_parameters"]
+                rm = dm["hbm3_summary"]
+                rotulo_exp = f"{pm['num_experts']} / {pm['top_k']}" if pm["num_experts"] > 0 else "Dense"
                 linhas.append(
-                    f"| `{nome_m}` | {rotulo_exp} | {rm['vram_residente_bruta_gib']:.3f} | "
-                    f"{rm['vram_residente_dfloat11_gib']:.3f} ({rm['economia_vram_dfloat11_pct']:+.2f}%) | "
-                    f"{rm['decode_b1_bruto_mib']:.1f} -> {rm['decode_b1_dfloat11_mib']:.1f} ({rm['economia_decode_b1_dfloat11_pct']:+.2f}%) | "
-                    f"{rm['decode_b8_bruto_mib']:.1f} -> {rm['decode_b8_dfloat11_mib']:.1f} ({rm['economia_decode_b8_dfloat11_pct']:+.2f}%) |"
+                    f"| `{nome_m}` | {rotulo_exp} | {rm['vram_resident_raw_gib']:.3f} | "
+                    f"{rm['vram_resident_dfloat11_gib']:.3f} ({rm['savings_vram_dfloat11_pct']:+.2f}%) | "
+                    f"{rm['decode_b1_raw_mib']:.1f} -> {rm['decode_b1_dfloat11_mib']:.1f} ({rm['savings_decode_b1_dfloat11_pct']:+.2f}%) | "
+                    f"{rm['decode_b8_raw_mib']:.1f} -> {rm['decode_b8_dfloat11_mib']:.1f} ({rm['savings_decode_b8_dfloat11_pct']:+.2f}%) |"
                 )
         linhas.append("")
         rotulo_vram = (
-            f"VRAM Residente Pico (`{res['modelo_referencia_residente']}`, GiB)"
-            if resultado_pesos.get("modelos_auditados", 1) > 1 and "modelo_referencia_residente" in res
-            else "VRAM Residente (GiB)"
+            f"Peak Resident VRAM (`{res['reference_resident_model']}`, GiB)"
+            if resultado_pesos.get("audited_models", 1) > 1 and "reference_resident_model" in res
+            else "Resident VRAM (GiB)"
         )
-        linhas.append("| Métrica HBM3 | Bruto | `DFloat11` Real (`0-ULP`) | Economia `DFloat11` | `ZipServ Bitmap32` (`0-ULP`) | Economia `ZipServ` |")
+        linhas.append("| HBM3 Metric | Raw | `DFloat11` Real (`0-ULP`) | `DFloat11` Savings | `ZipServ Bitmap32` (`0-ULP`) | `ZipServ` Savings |")
         linhas.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
         linhas.append(
-            f"| {rotulo_vram} | {res['vram_residente_bruta_gib']:.3f} | "
-            f"{res['vram_residente_dfloat11_gib']:.3f} | {res['economia_vram_dfloat11_pct']:+.2f}% | "
-            f"{res['vram_residente_zipserv_gib']:.3f} | {res['economia_vram_zipserv_pct']:+.2f}% |"
+            f"| {rotulo_vram} | {res['vram_resident_raw_gib']:.3f} | "
+            f"{res['vram_resident_dfloat11_gib']:.3f} | {res['savings_vram_dfloat11_pct']:+.2f}% | "
+            f"{res['vram_resident_zipserv_gib']:.3f} | {res['savings_vram_zipserv_pct']:+.2f}% |"
         )
-        if "disco_total_checkpoints_bruto_gib" in res:
+        if "disk_total_checkpoints_raw_gib" in res:
             linhas.append(
-                f"| Inventário em Disco ({resultado_pesos['modelos_auditados']} modelos, GiB) | {res['disco_total_checkpoints_bruto_gib']:.3f} | "
-                f"{res['disco_total_checkpoints_dfloat11_gib']:.3f} | {res['economia_disco_total_dfloat11_pct']:+.2f}% | "
-                f"{res['disco_total_checkpoints_zipserv_gib']:.3f} | {res['economia_disco_total_zipserv_pct']:+.2f}% |"
+                f"| On-Disk Inventory ({resultado_pesos['audited_models']} models, GiB) | {res['disk_total_checkpoints_raw_gib']:.3f} | "
+                f"{res['disk_total_checkpoints_dfloat11_gib']:.3f} | {res['savings_disk_total_dfloat11_pct']:+.2f}% | "
+                f"{res['disk_total_checkpoints_zipserv_gib']:.3f} | {res['savings_disk_total_zipserv_pct']:+.2f}% |"
             )
         linhas.append(
-            f"| Tráfego Decode `B=1` (MiB/passo) | {res['decode_b1_bruto_mib']:.2f} | "
-            f"{res['decode_b1_dfloat11_mib']:.2f} | {res['economia_decode_b1_dfloat11_pct']:+.2f}% | "
-            f"{res['decode_b1_zipserv_mib']:.2f} | {res['economia_decode_b1_zipserv_pct']:+.2f}% |"
+            f"| Decode Traffic `B=1` (MiB/step) | {res['decode_b1_raw_mib']:.2f} | "
+            f"{res['decode_b1_dfloat11_mib']:.2f} | {res['savings_decode_b1_dfloat11_pct']:+.2f}% | "
+            f"{res['decode_b1_zipserv_mib']:.2f} | {res['savings_decode_b1_zipserv_pct']:+.2f}% |"
         )
         linhas.append(
-            f"| Tráfego Decode `B=8` (MiB/passo) | {res['decode_b8_bruto_mib']:.2f} | "
-            f"{res['decode_b8_dfloat11_mib']:.2f} | {res['economia_decode_b8_dfloat11_pct']:+.2f}% | "
-            f"{res['decode_b8_zipserv_mib']:.2f} | {res['economia_decode_b8_zipserv_pct']:+.2f}% |"
+            f"| Decode Traffic `B=8` (MiB/step) | {res['decode_b8_raw_mib']:.2f} | "
+            f"{res['decode_b8_dfloat11_mib']:.2f} | {res['savings_decode_b8_dfloat11_pct']:+.2f}% | "
+            f"{res['decode_b8_zipserv_mib']:.2f} | {res['savings_decode_b8_zipserv_pct']:+.2f}% |"
         )
         linhas.append("")
 
@@ -2985,42 +2985,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             `--blocos-amostra`, `--tamanho-bloco` e `--json-out`.
     """
     parser = argparse.ArgumentParser(
-        description="Auditoria REDLINE de entropia lossless (DFloat11/ZipServ) e blindagem Non-Temporal do MALL 256 MiB."
+        description="REDLINE audit of lossless entropy (DFloat11/ZipServ) and the Non-Temporal shield of the 256 MiB MALL."
     )
     parser.add_argument(
         "--hip-dir",
         type=Path,
         default=Path("kernels/gfx942"),
-        help="Diretório (ou arquivo .hip) contendo os kernels gfx942 a auditar.",
+        help="Directory (or .hip file) containing the gfx942 kernels to audit.",
     )
     parser.add_argument(
         "--models-dir",
         type=Path,
         default=None,
-        help="Diretório ou arquivo .safetensors para auditoria empírica de entropia lossless (ex.: /srv/redline/models).",
+        help="Directory or .safetensors file for the empirical lossless entropy audit (e.g. /srv/redline/models).",
     )
     parser.add_argument(
         "--exigir-modelos",
         action="store_true",
-        help="Exige que os modelos .safetensors estejam disponíveis (via --models-dir ou REDLINE_MODELS_DIR) e falha alto se ausentes.",
+        help="Require the .safetensors models to be available (via --models-dir or REDLINE_MODELS_DIR) and fail loudly if missing.",
     )
     parser.add_argument(
         "--blocos-amostra",
         type=int,
         default=16,
-        help="Blocos estratificados amostrados por tensor grande via mmap (<= 0 audita 100%% dos elementos).",
+        help="Stratified blocks sampled per large tensor via mmap (<= 0 audits 100%% of elements).",
     )
     parser.add_argument(
         "--tamanho-bloco",
         type=int,
         default=16384,
-        help="Elementos por bloco estratificado na amostragem mmap (padrão: 16384).",
+        help="Elements per stratified block in mmap sampling (default: 16384).",
     )
     parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
-        help="Caminho opcional para salvar o relatório estruturado completo em JSON.",
+        help="Optional path to save the full structured report as JSON.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -3035,7 +3035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     resultado_pesos: dict[str, Any] | None = None
     if caminho_modelos is not None:
         if not caminho_modelos.exists():
-            raise FileNotFoundError(f"Caminho de modelos .safetensors não encontrado: {caminho_modelos}")
+            raise FileNotFoundError(f".safetensors models path not found: {caminho_modelos}")
         resultado_pesos = auditar_safetensors(
             [caminho_modelos],
             blocos_amostra=args.blocos_amostra,
@@ -3053,7 +3053,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         args.json_out.write_text(json.dumps(carga_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    if resultado_mall is not None and not resultado_mall["aprovado_sem_violacoes"]:
+    if resultado_mall is not None and not resultado_mall["passed_without_violations"]:
         return 1
     return 0
 

@@ -412,7 +412,7 @@ __device__ __forceinline__ float reduzir_max_wave64_prop_nan(float v) {
 // @llmdoc Redução de máximo `uint32_t` em grupo de `TPG` (`64` ou `32`) lanes via DPP + `v_readlane_b32`.
 template <uint32_t TPG>
 __device__ __forceinline__ uint32_t reduzir_max_u32_dpp(uint32_t v) {
-    static_assert(TPG == 64u || TPG == 32u, "TPG deve ser 64 ou 32");
+    static_assert(TPG == 64u || TPG == 32u, "TPG must be 64 or 32");
     uint32_t o = dpp_mover_u32<kDppXor1>(v);
     v = (o > v) ? o : v;
     o = dpp_mover_u32<kDppXor2>(v);
@@ -1635,7 +1635,7 @@ __global__ __launch_bounds__(512, 2) void kernel_q4_hc_up_mix_inject_mfma_bf16(
     uint16_t* __restrict__ raw_inject_out,
     uint32_t L
 ) {
-    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES deve ser 1 ou 2");
+    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES must be 1 or 2");
     constexpr uint32_t L_MAX = M_TILES * 16u;
     constexpr uint32_t W_BUFS = (M_TILES == 2u) ? 2u : 1u;
 
@@ -1900,7 +1900,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_hc_up_mix_inject_mfma_sk4_w
     uint16_t* __restrict__ raw_inject_out,
     uint32_t L
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 16u || L_CAP == 32u, "L_CAP deve ser 4, 16 ou 32");
+    static_assert(L_CAP == 4u || L_CAP == 16u || L_CAP == 32u, "L_CAP must be 4, 16 or 32");
     constexpr uint32_t M_TILES = (L_CAP == 32u) ? 2u : 1u;
 
     const uint32_t bid = blockIdx.x;
@@ -2971,7 +2971,7 @@ __global__ __launch_bounds__(256, 4) void kernel_q4_qsa_indexer_scores_paginado(
     uint32_t L,
     uint32_t g_stride
 ) {
-    static_assert(T_CAP == 1u || T_CAP == 4u || T_CAP == 8u, "T_CAP deve ser 1, 4 ou 8");
+    static_assert(T_CAP == 1u || T_CAP == 4u || T_CAP == 8u, "T_CAP must be 1, 4 or 8");
     const uint32_t n_ctas_x = gridDim.x;
     const uint32_t total_ctas = n_ctas_x * gridDim.y;
     const uint32_t wg_lin = blockIdx.y * n_ctas_x + blockIdx.x;
@@ -3881,7 +3881,7 @@ __global__ __launch_bounds__(64, 8) void kernel_q4_qsa_splitkv_combinar_gate_bf1
     uint16_t* __restrict__ gated_out,  // [L, 4096] BF16
     uint32_t L
 ) {
-    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT deve ser 16, 32 ou 64");
+    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT must be 16, 32 or 64");
     const uint32_t head = blockIdx.x;
     const uint32_t q = blockIdx.y;
     if (head >= 16u || q >= L) return;
@@ -4023,7 +4023,7 @@ __device__ __forceinline__ void moe_rotear_fase1_tpg(
     uint32_t L,
     uint32_t stride_proj
 ) {
-    static_assert(TPG == 64u || TPG == 32u, "TPG deve ser 64 ou 32");
+    static_assert(TPG == 64u || TPG == 32u, "TPG must be 64 or 32");
     constexpr uint32_t ELEMS = 256u / TPG;
     constexpr uint32_t SHIFT = (TPG == 64u) ? 6u : 5u;
     constexpr uint32_t MASK_L = TPG - 1u;
@@ -4175,7 +4175,7 @@ __global__ __launch_bounds__(BLOCK_DIM, (BLOCK_DIM == 256u) ? 4 : 1) void kernel
     uint32_t L,
     uint32_t stride_proj
 ) {
-    static_assert(BLOCK_DIM == 256u || BLOCK_DIM == 1024u, "BLOCK_DIM deve ser 256 ou 1024");
+    static_assert(BLOCK_DIM == 256u || BLOCK_DIM == 1024u, "BLOCK_DIM must be 256 or 1024");
     const uint32_t tid = threadIdx.x;  // 0..BLOCK_DIM-1
     const uint32_t wave = tid >> 6;
     const uint32_t wave_s = uint32_t(__builtin_amdgcn_readfirstlane(int(wave)));
@@ -4357,7 +4357,7 @@ __global__ __launch_bounds__(BLOCK_DIM, (BLOCK_DIM == 256u) ? 4 : 1) void kernel
     uint32_t stride_proj,
     uint32_t stride_shgu
 ) {
-    static_assert(BLOCK_DIM == 256u || BLOCK_DIM == 1024u, "BLOCK_DIM deve ser 256 ou 1024");
+    static_assert(BLOCK_DIM == 256u || BLOCK_DIM == 1024u, "BLOCK_DIM must be 256 or 1024");
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_s = uint32_t(__builtin_amdgcn_readfirstlane(int(tid >> 6)));
 
@@ -6439,7 +6439,7 @@ __global__ __launch_bounds__(256, 2) void kernel_q4_moe_shared_down_reduce_hc_in
     uint32_t R,
     uint32_t L
 ) {
-    static_assert(L_MAX == 8u || L_MAX == 16u, "L_MAX deve ser 8 ou 16");
+    static_assert(L_MAX == 8u || L_MAX == 16u, "L_MAX must be 8 or 16");
     constexpr uint32_t U64_STRIDE = 33u;  // 128 BF16 = 32 u64 + 1 pad
 
     const uint32_t c0 = blockIdx.x * 8u;
@@ -6955,7 +6955,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_out_proj_hc_injetar_mfma_sk
     uint16_t* __restrict__ x_hc,
     uint32_t L
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 8u, "L_CAP deve ser 4 ou 8");
+    static_assert(L_CAP == 4u || L_CAP == 8u, "L_CAP must be 4 or 8");
     constexpr uint32_t K_TILE = 1024u;
     constexpr uint32_t U64_STRIDE = 256u;  // 1024 BF16 = 256 uint64_t, swizzle XOR 0 conflito
 
@@ -7129,7 +7129,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_out_proj_hc_injetar_mfma_sk
     uint16_t* __restrict__ x_hc,
     uint32_t L
 ) {
-    static_assert(M_TILES == 1u, "M_TILES deve ser 1 (17 <= L <= 32 usa sk16_l32)");
+    static_assert(M_TILES == 1u, "M_TILES must be 1 (17 <= L <= 32 uses sk16_l32)");
     constexpr uint32_t L_MAX = 16u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
@@ -7462,7 +7462,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_gemm_skinny_mfma_sk16_bf16(
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;  // 64 uint4 / 128 uint64_t com swizzle XOR 0-conflito
@@ -7629,7 +7629,7 @@ __global__ __launch_bounds__(256, 2) void kernel_q4_gemm_skinny_mfma_sk4_n4_bf16
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP deve ser 4, 8 ou 16");
+    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP must be 4, 8 or 16");
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
 
@@ -7845,7 +7845,7 @@ void kernel_q4_gemm_skinny_mfma_sk8_n8_bf16(
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(L_CAP == 8u || L_CAP == 16u || L_CAP == 32u, "L_CAP deve ser 8, 16 ou 32");
+    static_assert(L_CAP == 8u || L_CAP == 16u || L_CAP == 32u, "L_CAP must be 8, 16 or 32");
     constexpr uint32_t M_BLKS = (L_CAP == 32u) ? 2u : 1u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
@@ -8251,7 +8251,7 @@ __global__ __launch_bounds__(512, (L_CAP == 4u) ? 3 : 2) void kernel_q4_gemm_ski
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP deve ser 4, 8 ou 16");
+    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP must be 4, 8 or 16");
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
     constexpr uint32_t A_LOADS = (L_CAP == 16u) ? 2u : 1u;
@@ -8717,8 +8717,8 @@ __global__ __launch_bounds__(256, 4) void kernel_q4_gemm_skinny_mfma_bf16(
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
-    static_assert(N_TILES == 1u || N_TILES == 2u, "N_TILES deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
+    static_assert(N_TILES == 1u || N_TILES == 2u, "N_TILES must be 1 or 2");
 
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t N_COLS = N_TILES * 16u;
@@ -9436,7 +9436,7 @@ __global__ __launch_bounds__(512, 1) void kernel_q4_lm_head_argmax_mfma_fase1_bf
     uint32_t V,
     uint32_t n_blks
 ) {
-    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES deve ser 1 ou 2");
+    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES must be 1 or 2");
     constexpr uint32_t L_MAX = M_TILES * 16u;
     constexpr uint32_t U64_STRIDE = 33u;  // 32 uint64_t (128 BF16) + 1 padding
     constexpr uint32_t GRP_NT = (M_TILES == 1u) ? 4u : 2u;
@@ -10355,7 +10355,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_lm_head_poda2_mfma_fase1_i8
     uint32_t n_blks,
     float* __restrict__ wave_lmax_out = nullptr
 ) {
-    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES deve ser 1 ou 2");
+    static_assert(M_TILES == 1u || M_TILES == 2u, "M_TILES must be 1 or 2");
     constexpr uint32_t L_MAX = M_TILES * 16u;
     constexpr uint32_t NW = 16u;
     constexpr uint32_t GRP_NT = 2u;
@@ -11880,7 +11880,7 @@ void kernel_q4_gdn_passo_fundido_splitdv_bf16(
     uint32_t B,
     uint32_t T
 ) {
-    static_assert(SPLIT_DV == 8u || SPLIT_DV == 4u || SPLIT_DV == 2u, "SPLIT_DV deve ser 8, 4 ou 2");
+    static_assert(SPLIT_DV == 8u || SPLIT_DV == 4u || SPLIT_DV == 2u, "SPLIT_DV must be 8, 4 or 2");
     constexpr uint32_t DV_PER_CTA = 128u / SPLIT_DV;
     constexpr uint32_t DV_F4 = DV_PER_CTA / 4u;       // 4, 8 ou 16
     constexpr uint32_t BLOCK_DIM = (SPLIT_DV == 2u) ? 512u : 256u;
@@ -12632,7 +12632,7 @@ __global__ __launch_bounds__(256, 4) void kernel_q4_qsa_indexer_scores_batched(
     uint32_t T,
     uint32_t g_stride
 ) {
-    static_assert(T_CAP == 1u || T_CAP == 4u || T_CAP == 8u, "T_CAP deve ser 1, 4 ou 8");
+    static_assert(T_CAP == 1u || T_CAP == 4u || T_CAP == 8u, "T_CAP must be 1, 4 or 8");
     const uint32_t n_ctas_x = gridDim.x;
     const uint32_t wg_lin = blockIdx.y * n_ctas_x + blockIdx.x;
     const uint32_t total_ctas = n_ctas_x * B;
@@ -14509,7 +14509,7 @@ __device__ __forceinline__ void decodificar_swizzle_xcd8_qsa_q4_nsplit(
     uint32_t& hkv_out,
     uint32_t& split_out
 ) {
-    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT deve ser 16, 32 ou 64");
+    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT must be 16, 32 or 64");
     constexpr uint32_t kShiftSplit = (NSPLIT == 64u) ? 6u : ((NSPLIT == 32u) ? 5u : 4u);
     const uint32_t L = B * T;
     const uint32_t total_wg = L * (2u * NSPLIT);
@@ -14549,7 +14549,7 @@ __device__ __forceinline__ void q4_qsa_splitkv_fase1_esparso_mfma_impl(
     uint32_t T,
     uint32_t k_top
 ) {
-    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT deve ser 16, 32 ou 64");
+    static_assert(NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u, "NSPLIT must be 16, 32 or 64");
     constexpr uint32_t kGqa = 8u;
     constexpr uint32_t kHq = 16u;
     const uint32_t L = B * T;
@@ -15521,10 +15521,10 @@ constexpr uint32_t kTamJanelaLds = 2560u;
 constexpr uint32_t kOrdNegIniU4 = kOrdNegIni >> 2;  // 3840
 constexpr uint32_t kOrdPosIniU4 = kOrdPosIni >> 2;  // 11904
 constexpr uint32_t kTamJanelaU4 = kTamJanelaLds >> 2;  // 640
-static_assert(kOrdPosFim - kOrdPosIni + 1u == kTamJanelaLds, "Janela positiva LDS deve ter 2560 bins");
-static_assert(kOrdNegFim - kOrdNegIni + 1u == kTamJanelaLds, "Janela negativa LDS deve ter 2560 bins");
+static_assert(kOrdPosFim - kOrdPosIni + 1u == kTamJanelaLds, "Positive LDS window must have 2560 bins");
+static_assert(kOrdNegFim - kOrdNegIni + 1u == kTamJanelaLds, "Negative LDS window must have 2560 bins");
 static_assert((kOrdPosIni & 3u) == 0u && (kOrdNegIni & 3u) == 0u && (kTamJanelaLds & 3u) == 0u,
-              "Janelas LDS devem ser alinhadas a uint4 (16 bytes)");
+              "LDS windows must be aligned to uint4 (16 bytes)");
 
 // @llmdoc Lê `uint32_t` de uma lane fixa da wave64 via `v_readlane_b32` (0 `ds_bpermute`, 0 `s_waitcnt`).
 __device__ __forceinline__ uint32_t ler_lane_u32(uint32_t v, int lane_src) {
@@ -18107,7 +18107,7 @@ void kernel_q4_gdn_passo_fundido_replay_splitdv_bf16(
     uint32_t B,
     uint32_t T
 ) {
-    static_assert(SPLIT_DV == 8u || SPLIT_DV == 4u || SPLIT_DV == 2u, "SPLIT_DV deve ser 8, 4 ou 2");
+    static_assert(SPLIT_DV == 8u || SPLIT_DV == 4u || SPLIT_DV == 2u, "SPLIT_DV must be 8, 4 or 2");
     constexpr uint32_t DV_PER_CTA = 128u / SPLIT_DV;
     constexpr uint32_t DV_F4 = DV_PER_CTA / 4u;       // 4, 8 ou 16
     constexpr uint32_t BLOCK_DIM = (SPLIT_DV == 2u) ? 512u : 256u;
@@ -18834,7 +18834,7 @@ void kernel_q4_gemm_skinny_duplo_mfma_sk8_n8_bf16(
     uint32_t blks1,
     uint32_t K
 ) {
-    static_assert(L_CAP == 8u || L_CAP == 16u || L_CAP == 32u, "L_CAP deve ser 8, 16 ou 32");
+    static_assert(L_CAP == 8u || L_CAP == 16u || L_CAP == 32u, "L_CAP must be 8, 16 or 32");
     constexpr uint32_t M_BLKS = (L_CAP == 32u) ? 2u : 1u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
@@ -19028,7 +19028,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_q4_gemm_skinny_duplo_mfma_sk16
     uint32_t blks1,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
@@ -19196,7 +19196,7 @@ __global__ __launch_bounds__(512, (L_CAP == 4u) ? 3 : 2) void kernel_q4_gemm_ski
     uint32_t blks1,
     uint32_t K
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP deve ser 4, 8 ou 16");
+    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP must be 4, 8 or 16");
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
     constexpr uint32_t A_LOADS = (L_CAP == 16u) ? 2u : 1u;
@@ -19872,7 +19872,7 @@ __global__ __launch_bounds__(256, 4) void kernel_q4_gemm_skinny_duplo_mfma_bf16(
     uint32_t blks1,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 128u;
     constexpr uint32_t U64_STRIDE = 33u;

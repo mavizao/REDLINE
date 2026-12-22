@@ -16,7 +16,7 @@ Responsabilidades:
 - Na recusa por contexto, acrescentar à mensagem o perfil de vagas ativo e o perfil do mesmo modelo que caberia
   (`definir_dica_contexto`, ligada pelo servidor ao catálogo de perfis).
 - Iniciar o motor a pedido (`iniciar_motor`, rota `POST /api/motor/iniciar`) ocupando uma vez na fila, para os
-  pedidos que chegarem durante a partida esperarem atrás dela, e publicar a fase em `estado()["partida_motor"]`.
+  pedidos que chegarem durante a partida esperarem atrás dela, e publicar a fase em `estado()["engine_start"]`.
 
 @package redline.server.core.queue
 @llmdoc A vez na fila é pega no primeiro `next()` do gerador, não na chamada de `gerar`; fechar o gerador
@@ -71,7 +71,7 @@ class FilaMultiplexada:
         """
         capacidade = getattr(motor, "capacidade", 1)
         if isinstance(capacidade, bool) or not isinstance(capacidade, int) or capacidade < 1:
-            raise ValueError("capacidade do motor precisa ser inteiro >= 1: %r" % (capacidade,))
+            raise ValueError("engine capacity must be an integer >= 1: %r" % (capacidade,))
         self._motor = motor
         self._registro = registro
         self.vagas = capacidade
@@ -108,11 +108,11 @@ class FilaMultiplexada:
     def iniciar_motor(self) -> dict:
         """Inicia o motor (a troca do perfil carregado) ocupando uma vez na fila, em ordem com os pedidos.
 
-        @return dict a fase devolvida por `Motor.iniciar_motor` (`ready`, `deferred`, `failed`, `not_applicable`), ou
-                `switch_in_progress` com a fila reservada para uma troca de modelo ou de perfil.
+        @return dict com a fase (`phase`) devolvida por `Motor.iniciar_motor` (`ready`, `deferred`, `failed`,
+                `not_applicable`), ou `switch_in_progress` com a fila reservada para uma troca de modelo ou de perfil.
         @throws Nenhuma: exceção do motor vira a fase `failed` com a mensagem.
         @llmdoc Chamada por `POST /api/motor/iniciar`, que as ferramentas de troca chamam no fim delas. Publica
-                `partida_motor` em `estado()`: `starting` desde antes da vez na fila até o motor responder, depois a
+                `engine_start` em `estado()`: `starting` desde antes da vez na fila até o motor responder, depois a
                 fase final com o instante. Ocupa a vez como uma geração (sem linha no Registro), então um pedido que
                 chega durante a partida espera na fila e entra com a troca já pronta, e uma troca de modelo pedida
                 nesse meio recebe 409 (fila ocupada). Objeto de motor fora do contrato `Motor` (sem `iniciar_motor`,
@@ -120,22 +120,22 @@ class FilaMultiplexada:
         """
         iniciar = getattr(self._motor, "iniciar_motor", None)
         if iniciar is None:
-            self._partida = {"fase": "not_applicable", "motivo": "the engine has no start step",
-                             "instante": time.time()}
+            self._partida = {"phase": "not_applicable", "reason": "the engine has no start step",
+                             "timestamp": time.time()}
             return dict(self._partida)
-        self._partida = {"fase": "starting", "instante": time.time()}
+        self._partida = {"phase": "starting", "timestamp": time.time()}
         try:
             self._entrar()
         except ErroTrocaModeloEmAndamento as erro:
-            self._partida = {"fase": "switch_in_progress", "motivo": str(erro), "instante": time.time()}
+            self._partida = {"phase": "switch_in_progress", "reason": str(erro), "timestamp": time.time()}
             return dict(self._partida)
         try:
             resultado = dict(iniciar())
         except Exception as erro:
-            resultado = {"fase": "failed", "erro": "%s: %s" % (type(erro).__name__, erro)}
+            resultado = {"phase": "failed", "error": "%s: %s" % (type(erro).__name__, erro)}
         finally:
             self._sair()
-        self._partida = dict(resultado, instante=time.time())
+        self._partida = dict(resultado, timestamp=time.time())
         return resultado
 
     def _explicar_recusa_contexto(self, mensagem: str, tokens_necessarios) -> str:
@@ -438,27 +438,28 @@ class FilaMultiplexada:
     def estado(self) -> dict:
         """Devolve o estado do motor com a fila do núcleo.
 
-        @return Dicionário `estado()` do contrato, com `fila` igual às requisições à espera no núcleo, `vagas`,
-                `gdn_mxfp4` e `gdn_mxfp4_modo` (modo `-fast`), `modelo_nome` e `modelo_ativo` sempre preenchidos.
+        @return Dicionário `estado()` do contrato, com `queue` igual às requisições à espera no núcleo, `in_flight`,
+                `slots`, `gdn_mxfp4` e `gdn_mxfp4_mode` (modo `-fast`), `model_name` e `active_model` sempre
+                preenchidos.
         @throws ValueError campos `gdn_mxfp4` ou `gdn_mxfp4_modo` do motor inválidos (`modo_gdn_mxfp4_do_estado`).
         @llmdoc O motor não enxerga a fila do núcleo; por isso o campo é sobrescrito aqui. Motores sem
-                `modelo_ativo` (simulados/stubs) recebem fallback coerente com `modelo`, `vagas` e `contexto_max`.
+                `active_model` (simulados/stubs) recebem fallback coerente com `model`, `slots` e `max_context`.
                 Motor sem os campos do modo sai com o modo 0: só o motor real com o argv `-fast` roda os outros.
-                `partida_motor` é a fase da partida (`iniciar_motor`), ou None antes de ela começar.
+                `engine_start` é a fase da partida (`iniciar_motor`), ou None antes de ela começar.
         """
         estado = dict(self._motor.estado())
         with self._condicao:
-            estado["fila"] = self._esperando
-            estado["em_curso"] = self._em_curso
-        estado["partida_motor"] = dict(self._partida) if self._partida is not None else None
-        estado["vagas"] = self.vagas
+            estado["queue"] = self._esperando
+            estado["in_flight"] = self._em_curso
+        estado["engine_start"] = dict(self._partida) if self._partida is not None else None
+        estado["slots"] = self.vagas
         return self._completar_modelo(estado)
 
     def metadados_modelo(self) -> dict:
         """Campos de modelo do `estado()`, sem pedir ao motor o estado inteiro quando ele sabe dar só esses.
 
-        @return Dicionário com `modelo`, `modelo_nome`, `modelo_ativo`, `contexto_max`, `vagas`, `gdn_mxfp4` e
-                `gdn_mxfp4_modo`, completados como em `estado()`.
+        @return Dicionário com `model`, `model_name`, `active_model`, `max_context`, `slots`, `gdn_mxfp4` e
+                `gdn_mxfp4_mode`, completados como em `estado()`.
         @throws ValueError campos `gdn_mxfp4` ou `gdn_mxfp4_modo` do motor inválidos (`modo_gdn_mxfp4_do_estado`).
         @llmdoc Lido por `catalogo_modelos.id_modelo_ativo` a cada pedido OpenAI e a cada `/v1/messages` com
                 `model: "redline"`. Usa `metadados_modelo()` do motor quando existir (o `MotorReal`, que no lote evita
@@ -467,38 +468,38 @@ class FilaMultiplexada:
         """
         obter = getattr(self._motor, "metadados_modelo", None)
         estado = dict(obter() if obter is not None else self._motor.estado())
-        estado["vagas"] = self.vagas
+        estado["slots"] = self.vagas
         return self._completar_modelo(estado)
 
     def _completar_modelo(self, estado: dict) -> dict:
         """Preenche no estado do motor o modelo real, trocando ausência e `redline` pelo ID resolvido.
 
-        @param estado cópia do estado (ou dos metadados de modelo) do motor, já com `vagas`.
-        @return O mesmo dicionário, com `gdn_mxfp4_modo`, `gdn_mxfp4`, `modelo`, `modelo_nome` e `modelo_ativo`
+        @param estado cópia do estado (ou dos metadados de modelo) do motor, já com `slots`.
+        @return O mesmo dicionário, com `gdn_mxfp4_mode`, `gdn_mxfp4`, `model`, `model_name` e `active_model`
                 preenchidos.
         @throws ValueError campos `gdn_mxfp4` ou `gdn_mxfp4_modo` do motor inválidos (`modo_gdn_mxfp4_do_estado`).
-        @llmdoc Ponto único da regra, usado por `estado()` e por `metadados_modelo()`. Lê só `modelo`, `modelo_nome`,
-                `modelo_ativo`, `contexto_max`, `gdn_mxfp4` e `gdn_mxfp4_modo` do estado.
+        @llmdoc Ponto único da regra, usado por `estado()` e por `metadados_modelo()`. Lê só `model`, `model_name`,
+                `active_model`, `max_context`, `gdn_mxfp4` e `gdn_mxfp4_mode` do estado.
         """
-        estado["gdn_mxfp4_modo"] = modo_gdn_mxfp4_do_estado(estado)
-        estado["gdn_mxfp4"] = estado["gdn_mxfp4_modo"] != 0
+        estado["gdn_mxfp4_mode"] = modo_gdn_mxfp4_do_estado(estado)
+        estado["gdn_mxfp4"] = estado["gdn_mxfp4_mode"] != 0
         modelo_real_id = id_modelo_ativo(estado)
-        if not estado.get("modelo") or str(estado.get("modelo")).lower() == "redline":
-            estado["modelo"] = modelo_real_id
-        if not estado.get("modelo_nome") or str(estado.get("modelo_nome")).lower() == "redline":
-            estado["modelo_nome"] = modelo_real_id
-        if not isinstance(estado.get("modelo_ativo"), dict):
-            estado["modelo_ativo"] = {
+        if not estado.get("model") or str(estado.get("model")).lower() == "redline":
+            estado["model"] = modelo_real_id
+        if not estado.get("model_name") or str(estado.get("model_name")).lower() == "redline":
+            estado["model_name"] = modelo_real_id
+        if not isinstance(estado.get("active_model"), dict):
+            estado["active_model"] = {
                 "id": modelo_real_id,
-                "nome": estado["modelo_nome"],
-                "familia_ui": modelo_real_id.lower().replace(" ", "-"),
-                "vagas": self.vagas,
-                "contexto_max": estado.get("contexto_max"),
+                "name": estado["model_name"],
+                "ui_family": modelo_real_id.lower().replace(" ", "-"),
+                "slots": self.vagas,
+                "max_context": estado.get("max_context"),
                 "gdn_mxfp4": estado["gdn_mxfp4"],
-                "gdn_mxfp4_modo": estado["gdn_mxfp4_modo"],
+                "gdn_mxfp4_mode": estado["gdn_mxfp4_mode"],
             }
-        elif str(estado["modelo_ativo"].get("id") or "").lower() == "redline":
-            estado["modelo_ativo"] = dict(estado["modelo_ativo"], id=modelo_real_id, nome=estado["modelo_nome"])
+        elif str(estado["active_model"].get("id") or "").lower() == "redline":
+            estado["active_model"] = dict(estado["active_model"], id=modelo_real_id, name=estado["model_name"])
         return estado
 
     def contar_tokens(self, mensagens: list[dict], sistema: str = "", ferramentas: list | None = None,

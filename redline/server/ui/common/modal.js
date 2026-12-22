@@ -8,7 +8,7 @@
  * - Confirmação simples (`confirmar`), por exemplo para apagar uma conversa do chat.
  * - Troca de modelo ou de perfil (`trocarModelo`): confirmação com origem, destino e a produção que vai subir;
  *   `POST /api/modelo/trocar`; recusa do servidor (400, 409, 501) no próprio modal; e, depois do 202, o progresso no
- *   mesmo modal pelas fases de `troca` de `GET /api/modelos`, com tempo decorrido, tolerância à queda do HTTP no
+ *   mesmo modal pelas fases de `switch` de `GET /api/modelos`, com tempo decorrido, tolerância à queda do HTTP no
  *   reinício e fim em "done" ou em erro com o motivo.
  * - Acompanhar uma troca já em andamento que a página encontrou (`acompanharTroca`), com o mesmo progresso.
  *
@@ -29,24 +29,33 @@
     { fase: 'subindo_destino', rotulo: 'Starting the new engine and restarting the HTTP server' },
     { fase: 'concluido', rotulo: 'Done' },
   ];
-  // Fases emitidas pelo orquestrador MI300X (`trocar_modelo_mi300.py`) mapeadas às mesmas etapas visuais.
+  // Fase pública (inglês) que o servidor publica em `switch.phase` mapeada à etapa visual (ids internos de
+  // ETAPAS_TROCA): as do orquestrador MI300X (`model_switcher.py`) e as do roteiro antigo de troca de produção.
+  // `waiting_for_health` não move o destaque, como antes.
   const ALIASES_FASE_TROCA = {
-    preparando_config: 'preparando',
-    reiniciando_worker: 'pausando_atual',
-    aguardando_worker: 'instalando_destino',
-    reiniciando_http: 'subindo_destino',
+    preparing: 'preparando',
+    pausing_current: 'pausando_atual',
+    installing_target: 'instalando_destino',
+    starting_target: 'subindo_destino',
+    done: 'concluido',
+    preparing_config: 'preparando',
+    restarting_worker: 'pausando_atual',
+    waiting_for_worker: 'instalando_destino',
+    restarting_http: 'subindo_destino',
   };
-  const FASES_DE_ERRO = { erro: 'failed', expirado: 'expired' };
+  const FASES_DE_ERRO = { error: 'failed', expired: 'expired' };
   // Prazo máximo de espera pela confirmação da troca: 8 min cobre com folga o prazo do worker MI300X (420 s)
   // e segue abaixo da expiração de 600 s do servidor (EXPIRACAO_TROCA_S).
   const PRAZO_TROCA_MS = 8 * 60 * 1000;
 
   /**
    * Converte o nome de fase vindo do servidor (APU ou MI300X) no índice correspondente de `ETAPAS_TROCA`.
-   * @param {string|null|undefined} fase Nome da fase reportada em `/api/modelos` (`troca.fase`).
+   * @param {string|null|undefined} fase Nome da fase reportada em `/api/modelos` (`switch.phase`).
    * @returns {number} Índice em `ETAPAS_TROCA`, ou `-1` se a fase for desconhecida.
-   * @llmdoc Permite que `trocar_modelo_mi300.py` (`preparando_config`, `reiniciando_worker`, `aguardando_worker`,
-   *         `reiniciando_http`) avance o mesmo roteiro visual sem perder compatibilidade com `trocar_lote_producao.sh`.
+   * @llmdoc Permite que as fases públicas do `model_switcher.py` (`preparing_config`, `restarting_worker`,
+   *         `waiting_for_worker`, `restarting_http`, `done`) avancem o mesmo roteiro visual, junto com as do roteiro
+   *         antigo (`preparing`, `pausing_current`, `installing_target`, `starting_target`). A fase local `iniciando`
+   *         (pedido aceito, antes da primeira sondagem) casa direto com a primeira etapa.
    */
   function indiceEtapaPorFase(fase) {
     const canonica = Object.prototype.hasOwnProperty.call(ALIASES_FASE_TROCA, fase)
@@ -310,8 +319,8 @@
    * @throws {Error} Quando já existe um modal aberto.
    * @llmdoc Esc e clique fora cancelam só na confirmação; depois do Switch o modal só fecha pelo Close do fim. A recusa
    *         do POST (400, 409, 501 e qualquer outro não 2xx) aparece no modal com a mensagem do servidor. O 202 passa
-   *         ao progresso (`acompanharNoModal`) com o `rotulo` da troca. Sem resposta confirmada (rede, prazo do POST ou
-   *         202 sem `rotulo`) o cliente não sabe se a troca começou: o progresso segue sem rótulo e decide pelo estado
+   *         ao progresso (`acompanharNoModal`) com o `label` da troca. Sem resposta confirmada (rede, prazo do POST ou
+   *         202 sem `label`) o cliente não sabe se a troca começou: o progresso segue sem rótulo e decide pelo estado
    *         do servidor (adota a troca em andamento, ou termina em erro dizendo que ela não começou).
    */
   function trocarModelo(opcoes) {
@@ -379,27 +388,32 @@
             `The server did not confirm the request (${erro.message})`).then(resolver);
           return;
         }
-        if (resposta.status === 200 && corpo && corpo.ja_ativo) {
-          encerrarSemProgresso('Already active', `${descreverModeloPerfil(corpo.modelo, corpo.perfil_rotulo)} is ` +
+        // O servidor devolve o rótulo, a produção e o rótulo do perfil dentro de `switch` (estado da troca); o nível de
+        // cima traz só `accepted`/`already_active`, `model` e `profile`.
+        const troca = (corpo && corpo.switch) || {};
+        const rotuloTroca = troca.label || (corpo && corpo.label);
+        const perfilRotuloTroca = troca.profile_label || (corpo && corpo.profile_label);
+        if (resposta.status === 200 && corpo && corpo.already_active) {
+          encerrarSemProgresso('Already active', `${descreverModeloPerfil(corpo.model, perfilRotuloTroca)} is ` +
             'already the active model and profile. Nothing was switched.', 'sucesso', { resultado: 'ja_ativo' });
           return;
         }
-        if (resposta.status === 202 && !(corpo && corpo.rotulo)) {
+        if (resposta.status === 202 && !rotuloTroca) {
           acompanharNoModal(modal, semConfirmacao, inicio, 'Elapsed',
             'The server accepted the request (HTTP 202) without the switch label').then(resolver);
           return;
         }
         if (resposta.status !== 202) {
-          const motivo = corpo && corpo.erro ? corpo.erro
+          const motivo = corpo && corpo.error ? corpo.error
             : `The server answered HTTP ${resposta.status} without a reason.`;
           encerrarSemProgresso(`Switch refused (HTTP ${resposta.status})`, motivo, 'erro',
             { resultado: 'recusado', erro: motivo });
           return;
         }
-        rotulosAcompanhados.add(corpo.rotulo);
+        rotulosAcompanhados.add(rotuloTroca);
         acompanharNoModal(modal, {
-          rotulo: corpo.rotulo, modelo: corpo.modelo, perfil: corpo.perfil, perfilRotulo: corpo.perfil_rotulo,
-          producao: corpo.producao, fase: 'iniciando',
+          rotulo: rotuloTroca, modelo: corpo.model, perfil: corpo.profile, perfilRotulo: perfilRotuloTroca,
+          producao: troca.production || corpo.production, fase: 'iniciando',
         }, inicio, 'Elapsed', null).then(resolver);
       }
     });
@@ -407,20 +421,20 @@
 
   /**
    * Abre o progresso de uma troca que a página encontrou em andamento (iniciada noutra aba, ou antes de recarregar).
-   * @param {Object} troca `troca_modelo` do `/api/estado` ou `troca` do `/api/modelos`.
+   * @param {Object} troca `model_switch` do `/api/estado` ou `switch` do `/api/modelos`.
    * @returns {Promise<{resultado: string, erro?: string}>|null} Resolve ao fechar; null quando não abre (troca fora de
-   *          andamento ou sem `rotulo`, já acompanhada por esta página, ou outro modal aberto).
-   * @llmdoc Cada `rotulo` é acompanhado uma vez só: depois do Close de um erro por prazo, a mesma troca ainda em
+   *          andamento ou sem `label`, já acompanhada por esta página, ou outro modal aberto).
+   * @llmdoc Cada `label` é acompanhado uma vez só: depois do Close de um erro por prazo, a mesma troca ainda em
    *         andamento no servidor não reabre o modal. O tempo conta de quando a página começou a acompanhar.
    */
   function acompanharTroca(troca) {
-    if (!troca || !troca.em_andamento || !troca.rotulo || modalAberto) return null;
-    if (rotulosAcompanhados.has(troca.rotulo)) return null;
-    rotulosAcompanhados.add(troca.rotulo);
+    if (!troca || !troca.in_progress || !troca.label || modalAberto) return null;
+    if (rotulosAcompanhados.has(troca.label)) return null;
+    rotulosAcompanhados.add(troca.label);
     const modal = abrirModal({ titulo: 'Switch in progress', aoCancelar: null });
     return acompanharNoModal(modal, {
-      rotulo: troca.rotulo, modelo: troca.modelo || null, perfil: troca.perfil || null,
-      perfilRotulo: troca.perfil_rotulo || null, producao: troca.producao || null, fase: troca.fase,
+      rotulo: troca.label, modelo: troca.model || null, perfil: troca.profile || null,
+      perfilRotulo: troca.profile_label || null, producao: troca.production || null, fase: troca.phase,
     }, Date.now(), 'Watching for', null);
   }
 
@@ -433,8 +447,8 @@
    * @param {string} rotuloTempo Rótulo do tempo ("Elapsed" ou "Watching for").
    * @param {string|null} semConfirmacao Motivo de o pedido não ter sido confirmado (a troca vem sem `rotulo`), ou null.
    * @returns {Promise<{resultado: string, erro?: string}>} Resolve no Close do fim.
-   * @llmdoc Fim "done" só com `troca.fase` `concluido` e o modelo e o perfil vivos (`modelo_ativo` e `perfil_ativo`
-   *         do mesmo `/api/modelos`) iguais ao destino; `erro` e `expirado` terminam com `troca.erro`. Falha de rede,
+   * @llmdoc Fim "done" só com `switch.phase` `done` e o modelo e o perfil vivos (`active_model` e `active_profile`
+   *         do mesmo `/api/modelos`) iguais ao destino; `error` e `expired` terminam com `switch.error`. Falha de rede,
    *         prazo da requisição (que vale até o fim do corpo), 5xx e corpo ilegível são o HTTP reiniciando: só acendem
    *         o aviso discreto. Um 4xx, outra troca no estado (`rotulo` ou destino diferente), a troca ausente do estado
    *         por LIMITE_SEM_TROCA_MS e o PRAZO_TROCA_MS (temporizador próprio, que dispara mesmo com uma sondagem
@@ -551,66 +565,66 @@
 
       /**
        * Aplica uma resposta boa de `/api/modelos` ao progresso.
-       * @param {Object} catalogo Corpo de `/api/modelos` (`troca`, `modelo_ativo`, `perfil_ativo`).
+       * @param {Object} catalogo Corpo de `/api/modelos` (`switch`, `active_model`, `active_profile`).
        * @returns {void}
        * @llmdoc As etapas só avançam (a fase vista mais adiante vale); fase fora de ETAPAS_TROCA não move o destaque.
        *         Sem `rotulo` (pedido não confirmado), só uma troca em andamento é adotada; estado parado (inclusive o fim
        *         de uma troca anterior) só conta para LIMITE_SEM_TROCA_MS.
        */
       function aplicar(catalogo) {
-        const estadoTroca = catalogo && catalogo.troca;
+        const estadoTroca = catalogo && catalogo.switch;
         if (!estadoTroca || typeof estadoTroca !== 'object') {
-          encerrar('erro', 'The server answered without the switch state (troca in /api/modelos).');
+          encerrar('erro', 'The server answered without the switch state (switch in /api/modelos).');
           return;
         }
         if (!troca.rotulo) {
-          if (!(estadoTroca.em_andamento && estadoTroca.rotulo)) {
+          if (!(estadoTroca.in_progress && estadoTroca.label)) {
             contarSemTroca(catalogo, estadoTroca, `${semConfirmacao}, and the server reports no switch in progress ` +
-              `(last switch state: "${estadoTroca.fase}"${estadoTroca.rotulo ? `, ${estadoTroca.rotulo}` : ''}). ` +
+              `(last switch state: "${estadoTroca.phase}"${estadoTroca.label ? `, ${estadoTroca.label}` : ''}). ` +
               'The switch did not start or already ended');
             return;
           }
-          const outroModelo = String(estadoTroca.modelo || '').toLowerCase() !== String(troca.modelo || '').toLowerCase();
-          const outroPerfil = Boolean(troca.perfil && estadoTroca.perfil && estadoTroca.perfil !== troca.perfil);
+          const outroModelo = String(estadoTroca.model || '').toLowerCase() !== String(troca.modelo || '').toLowerCase();
+          const outroPerfil = Boolean(troca.perfil && estadoTroca.profile && estadoTroca.profile !== troca.perfil);
           if (outroModelo || outroPerfil) {
             encerrar('erro', `${semConfirmacao}, and the server reports another switch in progress (` +
-              `${estadoTroca.rotulo}, to ${descreverModeloPerfil(estadoTroca.modelo, estadoTroca.perfil_rotulo)}).`);
+              `${estadoTroca.label}, to ${descreverModeloPerfil(estadoTroca.model, estadoTroca.profile_label)}).`);
             return;
           }
-          troca.rotulo = estadoTroca.rotulo;
-          troca.perfil = estadoTroca.perfil || troca.perfil;
+          troca.rotulo = estadoTroca.label;
+          troca.perfil = estadoTroca.profile || troca.perfil;
           rotulosAcompanhados.add(troca.rotulo);
           naoConfirmado.hidden = true;
         }
-        if (estadoTroca.rotulo && estadoTroca.rotulo !== troca.rotulo) {
-          encerrar('erro', `The server now reports another switch (${estadoTroca.rotulo}, to ` +
-            `${descreverModeloPerfil(estadoTroca.modelo, estadoTroca.perfil_rotulo)}) in place of this one.`);
+        if (estadoTroca.label && estadoTroca.label !== troca.rotulo) {
+          encerrar('erro', `The server now reports another switch (${estadoTroca.label}, to ` +
+            `${descreverModeloPerfil(estadoTroca.model, estadoTroca.profile_label)}) in place of this one.`);
           return;
         }
-        const indice = indiceEtapaPorFase(estadoTroca.fase);
-        if (indice > indiceAtual && estadoTroca.fase !== 'concluido') indiceAtual = indice;
+        const indice = indiceEtapaPorFase(estadoTroca.phase);
+        if (indice > indiceAtual && estadoTroca.phase !== 'done') indiceAtual = indice;
         marcarEtapas(false);
-        if (Object.prototype.hasOwnProperty.call(FASES_DE_ERRO, estadoTroca.fase)) {
-          encerrar('erro', estadoTroca.erro || `The switch ${FASES_DE_ERRO[estadoTroca.fase]} without a reason ` +
+        if (Object.prototype.hasOwnProperty.call(FASES_DE_ERRO, estadoTroca.phase)) {
+          encerrar('erro', estadoTroca.error || `The switch ${FASES_DE_ERRO[estadoTroca.phase]} without a reason ` +
             'from the server.');
           return;
         }
-        if (estadoTroca.fase === 'concluido') {
-          const perfilVivo = catalogo.perfil_ativo || {};
-          const vivo = descreverModeloPerfil(catalogo.modelo_ativo, perfilVivo.rotulo);
-          const mesmoModelo = String(catalogo.modelo_ativo || '').toLowerCase() === String(troca.modelo || '').toLowerCase();
+        if (estadoTroca.phase === 'done') {
+          const perfilVivo = catalogo.active_profile || {};
+          const vivo = descreverModeloPerfil(catalogo.active_model, perfilVivo.label);
+          const mesmoModelo = String(catalogo.active_model || '').toLowerCase() === String(troca.modelo || '').toLowerCase();
           if (mesmoModelo && (!troca.perfil || perfilVivo.id === troca.perfil)) {
             encerrar('sucesso', `Done. Now serving ${vivo}` +
-              (perfilVivo.producao ? ` (production ${perfilVivo.producao}).` : '.'));
+              (perfilVivo.production ? ` (production ${perfilVivo.production}).` : '.'));
           } else {
             encerrar('erro', `The switch ended, but the engine now reports ${vivo} instead of ` +
               `${descreverModeloPerfil(troca.modelo, troca.perfilRotulo)}.`);
           }
           return;
         }
-        if (!estadoTroca.em_andamento) {
+        if (!estadoTroca.in_progress) {
           contarSemTroca(catalogo, estadoTroca, `The server stopped reporting this switch (state ` +
-            `"${estadoTroca.fase}")`);
+            `"${estadoTroca.phase}")`);
           return;
         }
         semTrocaDesde = null;
@@ -619,7 +633,7 @@
       /**
        * Conta o tempo em que o servidor responde sem esta troca em andamento e termina em erro no limite.
        * @param {Object} catalogo Corpo de `/api/modelos`.
-       * @param {Object} estadoTroca `troca` desse corpo.
+       * @param {Object} estadoTroca `switch` desse corpo.
        * @param {string} motivo Começo do motivo do erro.
        * @returns {void}
        * @llmdoc O erro diz há quanto tempo e o que o motor serve agora; o limite é LIMITE_SEM_TROCA_MS.
@@ -628,7 +642,7 @@
         if (semTrocaDesde === null) semTrocaDesde = Date.now();
         if (Date.now() - semTrocaDesde < LIMITE_SEM_TROCA_MS) return;
         encerrar('erro', `${motivo}, for ${formatarDuracao(Date.now() - semTrocaDesde)}; the engine reports ` +
-          `${descreverModeloPerfil(catalogo.modelo_ativo, (catalogo.perfil_ativo || {}).rotulo)}.`);
+          `${descreverModeloPerfil(catalogo.active_model, (catalogo.active_profile || {}).label)}.`);
       }
 
       /**

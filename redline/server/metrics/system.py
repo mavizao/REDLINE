@@ -49,6 +49,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .registry import nome_metrica_en
+
 NO_WINDOWS = sys.platform == "win32"
 
 CAMINHO_TYPEPERF = r"C:\Windows\System32\typeperf.exe"
@@ -113,7 +115,7 @@ def traduzir_contadores(caminhos: list[str]) -> tuple[list[str], dict]:
         for caminho in caminhos:
             achado = re.match(r"^\\([^\\(]+)(?:\((.*)\))?\\([^\\]+)$", caminho)
             if not achado:
-                raise OSError(f"caminho de contador inválido: {caminho}")
+                raise OSError(f"invalid counter path: {caminho}")
             contador = ctypes.c_void_p()
             rc = pdh.PdhAddEnglishCounterW(consulta, caminho, None, ctypes.byref(contador))
             if rc != 0:
@@ -194,9 +196,9 @@ def classificar_adaptadores(descritores: list[Optional[dict]], luid_gpu: Optiona
                       if {"3D", "Copy"} <= t and any(x.startswith("Compute") for x in t)]
         candidatas.sort(key=lambda l: len(tipos[l]), reverse=True)
         if not candidatas:
-            resultado["motivo_gpu"] = "nenhum adaptador com motores 3D, Copy e Compute no PDH"
+            resultado["motivo_gpu"] = "no adapter with 3D, Copy and Compute engines in PDH"
         elif len(candidatas) > 1 and len(tipos[candidatas[0]]) == len(tipos[candidatas[1]]):
-            resultado["motivo_gpu"] = f"adaptadores empatados como GPU: {candidatas}"
+            resultado["motivo_gpu"] = f"adapters tied as GPU: {candidatas}"
         else:
             resultado["gpu"] = candidatas[0]
     if luid_npu:
@@ -206,8 +208,8 @@ def classificar_adaptadores(descritores: list[Optional[dict]], luid_gpu: Optiona
         if len(candidatas) == 1:
             resultado["npu"] = candidatas[0]
         else:
-            resultado["motivo_npu"] = ("nenhum adaptador só com motor Compute (NPU) no PDH" if not candidatas
-                                       else f"mais de um adaptador só com Compute: {candidatas}")
+            resultado["motivo_npu"] = ("no adapter with only a Compute engine (NPU) in PDH" if not candidatas
+                                       else f"more than one Compute-only adapter: {candidatas}")
     return resultado
 
 
@@ -244,7 +246,7 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
             coluna dela trouxe valor. `ram_usada_gb` exige o total vindo de fora (sai daqui `ram_disponivel_gb`).
     """
     if len(campos) != len(descritores) + 1:
-        raise ValueError(f"linha com {len(campos)} campos para cabeçalho de {len(descritores) + 1}")
+        raise ValueError(f"row with {len(campos)} fields for a header of {len(descritores) + 1}")
     gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
     motores: dict[tuple[str, int], float] = {}
     familias: dict[str, float] = {}
@@ -477,15 +479,15 @@ class TermometroADL:
         caminho = Path(registrador).resolve(strict=True)
         especificacao = importlib.util.spec_from_file_location("registrador_termico_original", caminho)
         if especificacao is None or especificacao.loader is None:
-            raise RuntimeError("registrador ADL sem carregador")
+            raise RuntimeError("ADL logger has no loader")
         modulo = importlib.util.module_from_spec(especificacao)
         especificacao.loader.exec_module(modulo)
         self.fonte = modulo.FonteADL()
         if not {SENSOR_TEMPERATURA_ADL, SENSOR_POTENCIA_ADL}.issubset(self.fonte.indices):
             self.fonte.encerrar()
-            raise RuntimeError("ADL sem os sensores 23 (potência) e 28 (temperatura GFX)")
-        self.descricao = (f"ADL PMLog (atiadlxx.dll) pela FonteADL de {caminho}, adaptador {self.fonte.adaptador}, "
-                          f"sensor {{}} — o mesmo caminho do portão térmico de 65 °C (termica_prefill.py)")
+            raise RuntimeError("ADL lacks sensors 23 (power) and 28 (GFX temperature)")
+        self.descricao = (f"ADL PMLog (atiadlxx.dll) via FonteADL from {caminho}, adapter {self.fonte.adaptador}, "
+                          f"sensor {{}} — the same path as the 65 °C thermal gate (termica_prefill.py)")
 
     def amostrar(self) -> dict:
         """Lê temperatura e potência.
@@ -530,7 +532,7 @@ def ram_total_windows_gb() -> float:
     estado = Estado()
     estado.dwLength = ctypes.sizeof(Estado)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(estado)):
-        raise OSError("GlobalMemoryStatusEx falhou")
+        raise OSError("GlobalMemoryStatusEx failed")
     return estado.ullTotalPhys / GIB
 
 
@@ -692,7 +694,7 @@ def interpretar_json_amd_smi(dados: Any, indice_gpu: int = 0) -> dict[str, float
     elif isinstance(dados, dict):
         lista_gpus = [dados]
     else:
-        raise ValueError(f"saída amd-smi JSON inesperada: {type(dados).__name__}")
+        raise ValueError(f"unexpected amd-smi JSON output: {type(dados).__name__}")
 
     if not lista_gpus:
         return {}
@@ -938,14 +940,14 @@ class LeitorAmdSmiLinux:
             )
             if res.returncode != 0:
                 detalhe = (res.stderr or res.stdout or "").strip()
-                raise RuntimeError(f"amd-smi retornou código {res.returncode}: {detalhe[:200]}")
+                raise RuntimeError(f"amd-smi returned code {res.returncode}: {detalhe[:200]}")
             saida = res.stdout
         if not saida or not saida.strip():
             return {}
         try:
             dados = json.loads(saida)
         except json.JSONDecodeError as erro:
-            raise RuntimeError(f"JSON inválido de amd-smi: {erro}") from erro
+            raise RuntimeError(f"invalid JSON from amd-smi: {erro}") from erro
         return interpretar_json_amd_smi(dados, self.indice_gpu)
 
     def amostrar(self) -> dict[str, float]:
@@ -1032,7 +1034,7 @@ class ColetorSistema:
                 self._termometro = TermometroADL(self.registrador_adl)
                 self._descricao_adl = self._termometro.descricao
             except (OSError, RuntimeError, AttributeError) as erro:
-                self._erro_adl = f"ADL do portão térmico indisponível: {erro}"
+                self._erro_adl = f"thermal gate ADL unavailable: {erro}"
             try:
                 self._ram_total = ram_total_windows_gb()
             except OSError as erro:
@@ -1085,7 +1087,7 @@ class ColetorSistema:
             try:
                 metricas.update(self._termometro.amostrar())
             except OSError as erro:
-                self._erro_adl = f"leitura ADL falhou: {erro}"
+                self._erro_adl = f"ADL read failed: {erro}"
         return metricas
 
     def _laco(self) -> None:
@@ -1108,8 +1110,9 @@ class ColetorSistema:
     def fontes(self) -> dict:
         """Diz de onde vem cada métrica e se ela está disponível agora.
 
-        @return dict nome → {"fonte": str, "disponivel": bool, "motivo": str}.
-        @llmdoc `disponivel` reflete a última publicação; `motivo` explica a ausência (fora do Windows, sensor ou
+        @return dict nome → {"source": str, "available": bool, "reason": str}, com o nome da métrica em inglês
+                (`nome_metrica_en`, o mesmo do `instantaneo()` do Registro).
+        @llmdoc `available` reflete a última publicação; `reason` explica a ausência (fora do Windows, sensor ou
                 adaptador não encontrado, typeperf sem amostra recente).
         """
         ultimos = self._ultimos
@@ -1132,8 +1135,8 @@ class ColetorSistema:
             motivo_ausente = "outside Windows: no PDH or ADL"
             if self._gpu_linux is not None and self._gpu_linux.ultimo_erro:
                 motivo_ausente = f"{motivo_ausente} (amd-smi/sysfs unavailable)"
-            return {nome: {"fonte": origem.get(nome, ""), "disponivel": nome in ultimos,
-                           "motivo": "" if nome in ultimos else
+            return {nome_metrica_en(nome): {"source": origem.get(nome, ""), "available": nome in ultimos,
+                           "reason": "" if nome in ultimos else
                            (motivo_ausente if nome not in origem else "no sample yet")}
                     for nome in METRICAS_SISTEMA}
         adaptadores = self._typeperf.adaptadores if self._typeperf else {}
@@ -1167,6 +1170,6 @@ class ColetorSistema:
         for nome in METRICAS_SISTEMA:
             fonte, motivo = origem[nome]
             disponivel = nome in ultimos
-            resultado[nome] = {"fonte": fonte, "disponivel": disponivel,
-                               "motivo": "" if disponivel else (motivo or erro_tp)}
+            resultado[nome_metrica_en(nome)] = {"source": fonte, "available": disponivel,
+                                                "reason": "" if disponivel else (motivo or erro_tp)}
         return resultado

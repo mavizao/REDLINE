@@ -30,6 +30,8 @@ import tempfile
 import time
 import zlib
 
+from ..backend.base import valor_publico_en
+
 LIMITE_ANEXO_BYTES = 25 * 1024 * 1024
 LIMITE_DESCOMPRESSAO_STREAM_BYTES = 16 * 1024 * 1024
 LIMITE_SAIDA_PDF_BYTES = LIMITE_ANEXO_BYTES
@@ -74,7 +76,7 @@ EXTENSOES_BINARIAS_BLOQUEADAS = {
 class ErroAnexo(Exception):
     """Erro explícito de validação ou extração de anexo, com status HTTP correspondente.
 
-    @llmdoc Traduzido diretamente para `{"erro": erro.mensagem}` na rota `POST /api/anexos/extrair`.
+    @llmdoc Traduzido diretamente para `{"error": erro.mensagem}` na rota `POST /api/anexos/extrair`.
     """
 
     def __init__(self, status: int, mensagem: str) -> None:
@@ -638,11 +640,13 @@ def extrair_anexo(corpo: dict) -> dict:
     """Processa o payload JSON de `POST /api/anexos/extrair` e devolve texto e metadados.
 
     @param corpo Dicionário JSON contendo `nome`, `conteudo_base64` e opcionalmente `tipo_mime`.
-    @return Dicionário com `nome`, `categoria`, `extensao`, `linguagem`, `tamanho_bytes`, `paginas`,
-            `caracteres`, `caracteres_originais`, `truncado`, `tokens_estimados`, `extrator` e `texto`.
+    @return Dicionário com `name`, `category`, `extension`, `language`, `size_bytes`, `pages`,
+            `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor` e `text`; `category`
+            (`code`, `text`, `pdf`) e `extractor` (`text`, `pypdf`, `pdftotext`, `internal`) saem nos valores públicos
+            em inglês (`valor_publico_en`).
     @throws ErroAnexo Em payload inválido (400), arquivo grande (413), binário não suportado (415) ou
             PDF sem texto/corrompido/criptografado (422).
-    @llmdoc Entrega o texto extraído integralmente (`truncado=False`), resguardado por `LIMITE_ANEXO_BYTES` (25 MiB)
+    @llmdoc Entrega o texto extraído integralmente (`truncated=False`), resguardado por `LIMITE_ANEXO_BYTES` (25 MiB)
             e `LIMITE_DESCOMPRESSAO_STREAM_BYTES` (16 MiB por stream em PDF); o orçamento real de tokens do modelo
             controla o que cabe no contexto.
     """
@@ -682,16 +686,16 @@ def extrair_anexo(corpo: dict) -> dict:
 
     caracteres_originais = len(texto_bruto)
     return {
-        "nome": nome,
-        "categoria": categoria,
-        "extensao": extensao,
-        "linguagem": linguagem,
-        "tamanho_bytes": len(dados),
-        "paginas": paginas,
-        "caracteres": caracteres_originais,
-        "caracteres_originais": caracteres_originais,
-        "truncado": False,
-        "tokens_estimados": max(1, (caracteres_originais + 3) // 4),
-        "extrator": extrator,
-        "texto": texto_bruto,
+        "name": nome,
+        "category": valor_publico_en("categoria_anexo", categoria),
+        "extension": extensao,
+        "language": linguagem,
+        "size_bytes": len(dados),
+        "pages": paginas,
+        "characters": caracteres_originais,
+        "original_characters": caracteres_originais,
+        "truncated": False,
+        "estimated_tokens": max(1, (caracteres_originais + 3) // 4),
+        "extractor": valor_publico_en("extrator_anexo", extrator),
+        "text": texto_bruto,
     }

@@ -615,7 +615,7 @@ def test_qsa_fusao_qkv_idx_paridade_cpu_e_cache_peso(monkeypatch: pytest.MonkeyP
 
     assert shapes_legado == [(13312, 2560), (640, 2560), (2560, 6144)] * 2
     assert shapes_fundido == [(13952, 2560), (2560, 6144)] * 2
-    assert chamadas_cat == 1, f"W_qkv_idx deve ser concatenado 1× em cache, não por chunk (cat={chamadas_cat})"
+    assert chamadas_cat == 1, f"W_qkv_idx must be concatenated once into the cache, not per chunk (cat={chamadas_cat})"
     assert torch.equal(out_fun_0, out_leg_0)
     assert torch.equal(out_fun_1, out_leg_1)
     for k_buf in bufs_legado:
@@ -860,14 +860,14 @@ def test_cache_w_qkv_idx_inference_mode_recua_sem_fusao(
     assert prefill_mod._AVISO_RECUSA_CACHE_W_QKV_IDX_EMITIDO is True
     assert len(caplog.records) == 1
     assert "PREFILL_QSA_FUNDIR_QKV_IDX=1" in caplog.records[0].getMessage()
-    assert "2 GEMMs separados" in caplog.records[0].getMessage()
+    assert "2 separate GEMMs" in caplog.records[0].getMessage()
 
     # Também cobre objeto que não implementa `is_inference()` mas lança `RuntimeError` em `_version`
     # e objeto sem atributo `_version` (`AttributeError`).
     class _TensorVersaoQuebrada:
         @property
         def _version(self) -> int:
-            raise RuntimeError("sem contador de versao")
+            raise RuntimeError("no version counter")
 
     class _TensorSemVersao:
         pass
@@ -1038,7 +1038,7 @@ def test_invariantes_matematicos_prefill_v13_swizzle_e_xor_lds() -> None:
 
     for total in (1, 4, 5, 7, 8, 9, 15, 16, 20, 127, 256, 2048, 7680):
         mapeados = [_swizzle_xcd8(i, total) for i in range(total)]
-        assert sorted(mapeados) == list(range(total)), f"Não bijetivo para total={total}"
+        assert sorted(mapeados) == list(range(total)), f"Not bijective for total={total}"
         if total >= 16:
             # Workgroups consecutivos no mesmo XCD (`wg`, `wg+8`) devem mapear para posições adjacentes (`+1`).
             assert _swizzle_xcd8(8, total) == _swizzle_xcd8(0, total) + 1
@@ -1065,7 +1065,7 @@ def test_invariantes_matematicos_prefill_v13_swizzle_e_xor_lds() -> None:
             b1 = (idx_swz * 2 + 1) % 32
             bancos_usados.add(b0)
             bancos_usados.add(b1)
-        assert len(bancos_usados) == 32, f"Conflito de banco detectado em grupo={grupo}"
+        assert len(bancos_usados) == 32, f"Bank conflict detected in group={grupo}"
 
     # 3. `lds_q` v13 (`GQA=12` Flash-Next -> 14.336 B e `GQA=8` Qwen4 -> 10.240 B):
     # padding `Q_LDS_GRP_STRIDE = 8*(GQA+1)+4` coloca os 4 grupos em bancos iniciais `{0, 24, 16, 8}` e a coluna
@@ -1077,7 +1077,7 @@ def test_invariantes_matematicos_prefill_v13_swizzle_e_xor_lds() -> None:
         assert lds_total == lds_esperada <= 16384
         bancos_inicio_grupo = [((g * grp_stride * 8) // 4) % 32 for g in range(4)]
         assert bancos_inicio_grupo == [0, 24, 16, 8], (
-            f"Bancos iniciais inesperados para GQA={gqa}: {bancos_inicio_grupo}"
+            f"Unexpected initial banks for GQA={gqa}: {bancos_inicio_grupo}"
         )
 
 
@@ -1131,7 +1131,7 @@ def test_prefill_v14_invariantes_swizzle_2d_v_u32x4_e_split_branchless() -> None
                 xcd_por_cabeca[h].add(wg_id & 7)
         assert len(vistos) == total
         for h in range(H):
-            assert len(xcd_por_cabeca[h]) == 1, f"Cabeça {h} (H={H}) espalhada em {xcd_por_cabeca[h]}"
+            assert len(xcd_por_cabeca[h]) == 1, f"Head {h} (H={H}) spread across {xcd_por_cabeca[h]}"
 
     # 3. Contrato real no fonte HIP: `V` e epílogo da QSA em `U32x4_a8` + alinhamento 8 B preservado.
     from pathlib import Path
@@ -1192,7 +1192,7 @@ def test_prefill_v14_invariantes_swizzle_2d_v_u32x4_e_split_branchless() -> None
             assert abs(rec - x) <= abs(x) * 1e-4
     for x_nf in (float("inf"), float("-inf"), float("nan")):
         _hi_nf, lo_nf = split_branchless(x_nf)
-        assert lo_nf == 0, f"Valor não finito {x_nf} precisa zerar lo_bf"
+        assert lo_nf == 0, f"Non-finite value {x_nf} must zero lo_bf"
 
 
 def test_prefill_v16_qsa_par_q8_merge_2ponteiros_e_paridade_cpu() -> None:
@@ -1383,8 +1383,8 @@ def test_prefill_v16_qsa_par_q8_merge_2ponteiros_e_paridade_cpu() -> None:
         ref0 = atencao_single_ref(q0, k_toks, v_toks, tg0, pos_q0, fim_pos)
         ref1 = atencao_single_ref(q1, k_toks, v_toks, tg1, pos_q0 + 1, fim_pos)
         assert out1 is not None
-        assert np.max(np.abs(out0 - ref0)) < 1e-5, f"Falha paridade q0 em {nome}"
-        assert np.max(np.abs(out1 - ref1)) < 1e-5, f"Falha paridade q1 em {nome}"
+        assert np.max(np.abs(out0 - ref0)) < 1e-5, f"q0 parity failure in {nome}"
+        assert np.max(np.abs(out1 - ref1)) < 1e-5, f"q1 parity failure in {nome}"
         if nome == "ordenado_sobreposto_r2":
             # 100% de sobreposição -> 6 grupos emitidos (50% menos leituras K/V vs 12 isolados!).
             assert n_g == 6
@@ -1647,7 +1647,7 @@ def test_prefill_v18_qsa_despacho_real_hq24_gqa12_e_par_q8_cpu() -> None:
                     inv_l = np.where(l_vec > 0.0, 1.0 / l_vec, 0.0)
                     out[q_idx, h_ini : h_ini + GQA_FN] = o_acc * inv_l[:, None]
                     escritas[q_idx, h_ini : h_ini + GQA_FN] += 1
-        assert np.all(escritas == 1), "Cada par (q, h) de 0..23 deve ser escrito exatamente 1 vez!"
+        assert np.all(escritas == 1), "Each (q, h) pair in 0..23 must be written exactly once!"
         return out
 
     fim_pos = 160
@@ -1674,8 +1674,8 @@ def test_prefill_v18_qsa_despacho_real_hq24_gqa12_e_par_q8_cpu() -> None:
         q_all = rng.standard_normal((L_loc, HQ_FN, D)).astype(np.float32)
         got = simular_q12_grid_completo(q_all, k_all, v_all, tgs, ini_pos, fim_pos)
         ref = atencao_ref(q_all, k_all, v_all, tgs, ini_pos, fim_pos)
-        assert np.isfinite(got).all(), f"NaN/Inf detectado em {nome}"
-        assert np.max(np.abs(got - ref)) < 1e-5, f"Divergência <12u> HQ=24 em {nome}"
+        assert np.isfinite(got).all(), f"NaN/Inf detected in {nome}"
+        assert np.max(np.abs(got - ref)) < 1e-5, f"<12u> HQ=24 mismatch in {nome}"
 
 
 def test_prefill_v17_hc_injetar_norm_paridade_e_despacho_hip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1832,7 +1832,7 @@ def test_prefill_v17_gdn_prep_swizzle_e_conv1d_vec8_paridade_cpu() -> None:
     # 1a. Bijeção por linha e 0 conflito de banco em acesso por linha (`c=0..63`) e por coluna (`r=b+0..15`, `c` fixo).
     for r in range(64):
         cols = [swz_col(r, c) for c in range(64)]
-        assert sorted(cols) == list(range(64)), f"swz_col não bijetivo na linha {r}"
+        assert sorted(cols) == list(range(64)), f"swz_col not bijective on row {r}"
         # Quarter-wave (16 lanes consecutivas em c): 16 bancos distintos.
         for g in range(4):
             bancos = {(r * 64 + swz_col(r, g * 16 + i)) % 32 for i in range(16)}
@@ -1841,7 +1841,7 @@ def test_prefill_v17_gdn_prep_swizzle_e_conv1d_vec8_paridade_cpu() -> None:
         # 16 linhas consecutivas (qualquer bloco 16×16): 16 bancos distintos!
         for b0 in (0, 16, 32, 48):
             bancos_col = {(r * 64 + swz_col(r, c)) % 32 for r in range(b0, b0 + 16)}
-            assert len(bancos_col) == 16, f"Conflito de banco na coluna c={c}, b0={b0}"
+            assert len(bancos_col) == 16, f"Bank conflict on column c={c}, b0={b0}"
 
     # 1b. Simulação do staging in-place em `lds[64][64]` (ZERO `lds_tmp`) para `CS=64` e `CS=37` (cauda < 64).
     rng = np.random.default_rng(1702)
@@ -1910,7 +1910,7 @@ def test_prefill_v17_gdn_prep_swizzle_e_conv1d_vec8_paridade_cpu() -> None:
             for j in range(i):
                 T_rec[i, j] = lds[j, swz_col(j, i)]
         prod = T_rec @ L_mat[:CS, :CS]
-        assert np.max(np.abs(prod - np.eye(CS, dtype=np.float32))) < 1e-5, f"Inversão incorreta em CS={CS}"
+        assert np.max(np.abs(prod - np.eye(CS, dtype=np.float32))) < 1e-5, f"Incorrect inversion at CS={CS}"
 
     # 2. Paridade `conv1d_silu_bf16_vec8` (`T_BLK=32`, 8 canais/lane) vs referência escalar em `L in {1, 2, 3, 4, 33, 64}`.
     C = 32  # múltiplo de 8 canais
@@ -1962,8 +1962,8 @@ def test_prefill_v17_gdn_prep_swizzle_e_conv1d_vec8_paridade_cpu() -> None:
                     hist_v8[sl, 0] = x0
                     hist_v8[sl, 1] = x1
                     hist_v8[sl, 2] = x2
-        assert np.max(np.abs(out_v8 - out_ref)) < 1e-6, f"Falha paridade conv1d_vec8 em L={L}"
-        assert np.max(np.abs(hist_v8 - hist_ref)) == 0.0, f"Falha paridade hist_out em L={L}"
+        assert np.max(np.abs(out_v8 - out_ref)) < 1e-6, f"conv1d_vec8 parity failure at L={L}"
+        assert np.max(np.abs(hist_v8 - hist_ref)) == 0.0, f"hist_out parity failure at L={L}"
 
 
 def test_prefill_v19_alavanca1_pack2_bf16_e_reducao_wave64_dpp_cpu() -> None:
@@ -2027,7 +2027,7 @@ def test_prefill_v19_alavanca1_pack2_bf16_e_reducao_wave64_dpp_cpu() -> None:
         f1 = especiais[(i * 7 + 3) % len(especiais)]
         ref = f32_para_bf16_rne(f0) | (f32_para_bf16_rne(f1) << 16)
         got = pack2_f32_para_bf16_rne(f0, f1)
-        assert got == ref, f"Divergência pack2 em ({f0}, {f1}): got={got:#x} ref={ref:#x}"
+        assert got == ref, f"pack2 mismatch at ({f0}, {f1}): got={got:#x} ref={ref:#x}"
 
     # Validação da árvore `reduzir_soma_wave64` DPP+readlane sobre 64 lanes.
     xs = rng.standard_normal((16, 64)).astype(np.float32)
@@ -2106,8 +2106,8 @@ def test_prefill_v19_alavanca2_swizzle_xcd8_e_lds_p_xor_zero_conflito_cpu() -> N
             bancos_lidos.add((dw_off + 1) % 32)
             lido = lds_p[off16][p_blk_swz * 4 : p_blk_swz * 4 + 4]
             esperado = [P[off16][4 * grupo + c] for c in range(4)]
-            assert lido == esperado, f"Divergência lds_p em grupo={grupo}, off16={off16}: {lido} != {esperado}"
-        assert len(bancos_lidos) == 32, f"Conflito de banco em ds_read_b64 (grupo={grupo}): {len(bancos_lidos)}/32 bancos"
+            assert lido == esperado, f"lds_p mismatch in group={grupo}, off16={off16}: {lido} != {esperado}"
+        assert len(bancos_lidos) == 32, f"Bank conflict on ds_read_b64 (group={grupo}): {len(bancos_lidos)}/32 banks"
 
     # Confirma orçamento total LDS de `<12u>` <= 16.384 B (`Occ=4`).
     lds_total_q12 = (4 * 4 * (8 * 13 + 4) * 8) + (4 * 16 * 4) + (4 * 16 * 4) + (4 * 16 * 16 * 2)
@@ -2153,21 +2153,21 @@ def test_prefill_v19_alavanca3_roteamento_moe_abi7_paridade_e_fallback_cpu(monke
     finitos_e_inf: list[tuple[float, int]] = []
     for b in range(65536):
         ord16 = bf16_para_ord16_topk(b)
-        assert ord16 > 0, f"ord16 colidiu com sentinela 0 em b={b:#06x}"
+        assert ord16 > 0, f"ord16 collided with sentinel 0 at b={b:#06x}"
         val = bf16_to_f32(b)
         rec = ord16_topk_para_f32(ord16)
         if math.isnan(val):
             assert ord16 == 0xFFFF and math.isnan(rec)
         else:
-            assert rec == val, f"Inversa incorreta para b={b:#06x}: {rec} != {val}"
+            assert rec == val, f"Incorrect inverse for b={b:#06x}: {rec} != {val}"
             finitos_e_inf.append((val, ord16))
     # Verifica monotonicidade estrita entre valores distintos (`val1 < val2 => ord1 < ord2`, `val1 == val2 => ord1 == ord2`).
     finitos_e_inf.sort(key=lambda par: (par[0], par[1]))
     for (v1, o1), (v2, o2) in zip(finitos_e_inf, finitos_e_inf[1:]):
         if v1 < v2:
-            assert o1 < o2, f"Quebra de monotonicidade: {v1} ({o1:#x}) vs {v2} ({o2:#x})"
+            assert o1 < o2, f"Monotonicity break: {v1} ({o1:#x}) vs {v2} ({o2:#x})"
         else:
-            assert o1 == o2, f"Valores iguais com ord16 distintos: {v1} ({o1:#x} vs {o2:#x})"
+            assert o1 == o2, f"Equal values with distinct ord16: {v1} ({o1:#x} vs {o2:#x})"
 
     # 2. Modelo fiel de `kernel_moe_prefill_topk_softmax_hist_bf16` + `mapear_ordem` + `construir_tarefas_hist_i32`.
     def simular_roteamento_abi7(proj_bf16: Any, E: int, K: int) -> tuple[Any, Any, Any, Any, Any, list[tuple[int, int, int]]]:
@@ -2241,10 +2241,10 @@ def test_prefill_v19_alavanca3_roteamento_moe_abi7_paridade_e_fallback_cpu(monke
         ref_inis = torch.cumsum(ref_cnts, dim=0) - ref_cnts
 
         got_ids, got_w, got_cnts, got_tok_ord, got_w_ord, got_tarefas = simular_roteamento_abi7(proj, E, K)
-        assert torch.equal(got_ids.to(torch.int64), ref_ids_estavel), f"Divergência topk_ids determinístico em E={E}, K={K}"
+        assert torch.equal(got_ids.to(torch.int64), ref_ids_estavel), f"Deterministic topk_ids mismatch at E={E}, K={K}"
         got_vals_chk = torch.gather(ref_logits, 1, got_ids.to(torch.int64))
-        assert torch.equal(got_vals_chk, ref_vals_topk), f"Divergência topk_vals vs torch.topk em E={E}, K={K}"
-        assert torch.equal(got_cnts.to(torch.int64), ref_cnts), f"Divergência cnts em E={E}, K={K}"
+        assert torch.equal(got_vals_chk, ref_vals_topk), f"topk_vals vs torch.topk mismatch at E={E}, K={K}"
+        assert torch.equal(got_cnts.to(torch.int64), ref_cnts), f"cnts mismatch at E={E}, K={K}"
         # Confirma desempate exato por menor índice nas linhas injetadas.
         assert got_ids[1].tolist() == list(range(K))
         assert got_ids[2, 0].item() == 20 and got_ids[2, 1].item() == 100
@@ -2423,7 +2423,7 @@ def test_prefill_v19_alavanca3_roteamento_moe_abi7_paridade_e_fallback_cpu(monke
         assert out_v7.shape == (L_d, H_d)
         assert "v7_topk_hist" in chamadas and "v7_map_ord" in chamadas and "v7_tar_i32" in chamadas
         assert "v6_tar" not in chamadas
-        assert torch_ops == ["argsort"], f"ABI v7 deveria chamar apenas argsort em PyTorch, chamou: {torch_ops}"
+        assert torch_ops == ["argsort"], f"ABI v7 should call only argsort in PyTorch, called: {torch_ops}"
 
         # ABI v6 (fallback automático): recua para caminho legado PyTorch + mk_moe_construir_tarefas_gpu!
         chamadas.clear()
@@ -2579,7 +2579,7 @@ def test_c6a_gdn_split_branchless_scan_dpp_e_troca_lds_cpu() -> None:
     rng = random.Random(2026)
     padroes.extend(rng.getrandbits(32) for _ in range(5000))
     for u in padroes:
-        assert _split_c6a(u) == _split_legado(u), f"Divergência bit-exata em u=0x{u:08x}"
+        assert _split_c6a(u) == _split_legado(u), f"Bit-exact mismatch at u=0x{u:08x}"
 
     # 2. Simulação fiel dos 6 passos de `scan_inclusivo_wave64_f32_hillis_steele_lds` vs `__shfl_up` Hillis-Steele.
     def _f32(v: float) -> float:
@@ -2617,7 +2617,7 @@ def test_c6a_gdn_split_branchless_scan_dpp_e_troca_lds_cpu() -> None:
     ref_scan = _simular_hillis_steele_shfl_up(entrada_g)
     for lane in range(64):
         assert _f32_para_u32(obtido_scan[lane]) == _f32_para_u32(ref_scan[lane]), (
-            f"Divergência bit-exata no scan Hillis-Steele LDS no lane {lane}"
+            f"Bit-exact mismatch in the Hillis-Steele LDS scan at lane {lane}"
         )
 
     # 3. Prova disjunção do slot de troca Estágio 1 `lds[s][swz_col(s, 48 + off16)]` com `swz_col` exato do kernel.
@@ -2664,13 +2664,13 @@ def test_c6a_qsa_lds_p_xor_e_pipeline_sgpr_par_cpu() -> None:
             p_blk_swz = grupo ^ (off16 >> 2)
             lidos = [lds_p[off16][p_blk_swz * 4 + i] for i in range(4)]
             esperados = [p_mat[off16][4 * grupo + i] for i in range(4)]
-            assert lidos == esperados, f"Divergência transposto lds_p em grupo={grupo}, off16={off16}"
+            assert lidos == esperados, f"Transposed lds_p mismatch in group={grupo}, off16={off16}"
             byte_off = off16 * 32 + p_blk_swz * 8
             bank_lo = (byte_off // 4) & 31
             bank_hi = ((byte_off // 4) + 1) & 31
             bancos_usados.add(bank_lo)
             bancos_usados.add(bank_hi)
-        assert len(bancos_usados) == 32, f"Conflito de banco detectado em lds_p ds_read_b64 grupo={grupo}"
+        assert len(bancos_usados) == 32, f"Bank conflict detected in lds_p ds_read_b64 group={grupo}"
 
     # 2. Orçamento LDS exato de `_par<8u>` (`Q_REG_N=10, Q_LDS_N=6`).
     lds_q_bytes = 4 * 4 * 6 * 16 * 8   # 12.288 B
@@ -2799,7 +2799,7 @@ def test_c6a_qsa_lds_p_xor_e_pipeline_sgpr_par_cpu() -> None:
     for caso in casos:
         ref = _gerar_blocos(*caso, modo_pipeline=False)
         pip = _gerar_blocos(*caso, modo_pipeline=True)
-        assert pip == ref, f"Divergência no pipeline SGPR _par<8u> para caso={caso}"
+        assert pip == ref, f"Mismatch in the SGPR _par<8u> pipeline for case={caso}"
 
 
 def test_c6a_regressao_p128k_gdn_scan_bit_exato_e_qsa_par_slot_alto_cpu() -> None:
@@ -2899,7 +2899,7 @@ def test_c6a_regressao_p128k_gdn_scan_bit_exato_e_qsa_par_slot_alto_cpu() -> Non
             u_ref = _f32_u32(ref[lane])
             u_fix = _f32_u32(fix[lane])
             u_dpp = _f32_u32(dpp[lane])
-            assert u_fix == u_ref, f"Correção LDS divergiu no chunk={c}, cs={cs}, lane={lane}"
+            assert u_fix == u_ref, f"LDS correction diverged at chunk={c}, cs={cs}, lane={lane}"
             if u_dpp != u_ref:
                 divergencias_dpp += 1
                 lanes_divergentes_dpp.add(lane)
@@ -2913,9 +2913,9 @@ def test_c6a_regressao_p128k_gdn_scan_bit_exato_e_qsa_par_slot_alto_cpu() -> Non
                     if _bf16_rne(dec_ref) != _bf16_rne(dec_dpp):
                         flips_bf16_dpp += 1
 
-    assert divergencias_dpp > 10000, "Scan DPP antigo deve divergir de __shfl_up em P128k"
+    assert divergencias_dpp > 10000, "Old DPP scan must diverge from __shfl_up on P128k"
     assert max_ulp_dpp >= 1
-    assert flips_bf16_dpp > 0, "Divergência FP32 do scan DPP deve provocar flips BF16 em decaimento"
+    assert flips_bf16_dpp > 0, "FP32 divergence of the DPP scan must cause BF16 flips in the decay"
     assert lanes_divergentes_dpp == (set(range(16, 31)) | set(range(32, 63)))
 
     # 2. Prova 0 conflito de banco (32/32 bancos distintos por meia-wave) e disjunção de `lds[8..9]` vs `lds[0..7]`.
@@ -2979,7 +2979,7 @@ def _resolver_prefill_aux_so(env_especifica: str | None = None) -> "Path":
             if val:
                 caminho = Path(val)
                 if not caminho.is_file():
-                    raise FileNotFoundError(f"{var} aponta para arquivo inexistente: {caminho}")
+                    raise FileNotFoundError(f"{var} points to a nonexistent file: {caminho}")
                 return caminho
 
     raiz_repo = Path(__file__).resolve().parents[1]
@@ -2992,7 +2992,7 @@ def _resolver_prefill_aux_so(env_especifica: str | None = None) -> "Path":
             return cand
 
     pytest.skip(
-        "Artefato prefill_aux.so ausente para portão ELF/ISA (verificados: "
+        "prefill_aux.so artifact missing for the ELF/ISA gate (checked: "
         + ", ".join(str(c) for c in candidatos)
         + ")"
     )
@@ -3026,7 +3026,7 @@ def _descobrir_ferramentas_llvm_prefill() -> dict[str, "Path"]:
     for nome in ferramentas:
         achado = shutil.which(nome)
         if achado is None:
-            pytest.skip(f"Ferramenta LLVM ROCm '{nome}' indisponível para portão ELF/ISA neste host.")
+            pytest.skip(f"ROCm LLVM tool '{nome}' unavailable for the ELF/ISA gate on this host.")
         resolvidas[nome] = Path(achado)
     return resolvidas
 
@@ -3095,11 +3095,11 @@ def _carregar_elf_e_isa_prefill(so_path: "Path") -> tuple[list[dict[str, str]], 
     if cur_b is not None:
         blocos_elf.append(cur_b)
 
-    assert blocos_elf, f"Nenhum kernel AMDHSA encontrado nas notas ELF de {so_path}"
+    assert blocos_elf, f"No AMDHSA kernel found in the ELF notes of {so_path}"
     for idx_b, b in enumerate(blocos_elf):
         for campo in _CAMPOS_ELF_OBRIGATORIOS_PREFILL:
             assert campo in b and b[campo] != "", (
-                f"Bloco ELF #{idx_b} ({b.get('.name', '<sem nome>')}): campo obrigatório '{campo}' ausente em {so_path}"
+                f"ELF block #{idx_b} ({b.get('.name', '<no name>')}): required field '{campo}' missing in {so_path}"
             )
 
     isa_por_sym: dict[str, str] = {}
@@ -3146,7 +3146,7 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
     import numpy as np
 
     fonte_hip = (Path(__file__).resolve().parents[1] / "kernels" / "gfx942" / "prefill.hip").read_text(encoding="utf-8")
-    assert "qsa_coop_" not in fonte_hip, "QSA cooperativo deve permanecer 100% ausente no Ciclo 7C-Podado"
+    assert "qsa_coop_" not in fonte_hip, "Cooperative QSA must remain 100% absent in Cycle 7C-Podado"
     assert 'asm volatile("" : "+v"(hi_rne));' in fonte_hip
     assert "template <bool CS_64>\n__global__ __launch_bounds__(256, 4) void kernel_gdn_wy_interchunk_bf16_mfma(" in fonte_hip
     assert "const uint32_t q = (L - 1u) - blockIdx.x;" in fonte_hip
@@ -3197,7 +3197,7 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
     for bits in padroes_extremos + padroes_rand:
         x = _u32_f32(int(bits))
         hi, lo = _split_c7c_pruned(x)
-        assert (hi, lo) == _split_c6a(x), f"Divergência split para 0x{bits:08x}"
+        assert (hi, lo) == _split_c6a(x), f"Split mismatch for 0x{bits:08x}"
         au = int(bits) & 0x7FFFFFFF
         if au > 0x7F800000:
             assert hi == 0x7FC0 and lo == 0
@@ -3252,8 +3252,8 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
             o_f, s_f = _passo_fundido(S_init[:, col], U_c[:, col])
             out_split[:, col] = o_f
             S_split[:, col] = s_f
-        assert np.array_equal(out_split.view(np.uint32), out_ref.view(np.uint32)), f"Divergência out CS={cs_teste}"
-        assert np.array_equal(S_split.view(np.uint32), S_ref.view(np.uint32)), f"Divergência S CS={cs_teste}"
+        assert np.array_equal(out_split.view(np.uint32), out_ref.view(np.uint32)), f"out mismatch at CS={cs_teste}"
+        assert np.array_equal(S_split.view(np.uint32), S_ref.view(np.uint32)), f"S mismatch at CS={cs_teste}"
 
     # 3. Bijeção LPT scheduling `(L - 1) - blockIdx.x` + cobertura 1×1 do laço `4× float4` + cauda no Radix Top-512.
     for L_lpt in (1, 7, 64, 9613, 16384):
@@ -3279,7 +3279,7 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
             g_rem = G_vec_fim + tid
             if g_rem < G_ef:
                 visitados.append(g_rem)
-        assert sorted(visitados) == list(range(G_ef)), f"Cobertura Radix 4×float4 incorreta para G_ef={G_ef}"
+        assert sorted(visitados) == list(range(G_ef)), f"Incorrect Radix 4×float4 coverage for G_ef={G_ef}"
 
     # 4. Portão ELF + ISA ao vivo sobre `prefill_aux.so` (fail-closed; `pytest.skip` explícito se artefato/LLVM ausente).
     so_pruned = _resolver_prefill_aux_so("MK_C7C_PREFILL_SO")
@@ -3314,17 +3314,17 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
         assert vg <= 128, f"{nome}: VGPR={vg} > 128"
         assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
         isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly ausente no ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute encontrado no ISA"
+        assert isa_txt, f"{nome}: disassembly missing in the ELF"
+        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found in the ISA"
         if "kernel_gdn_wy_interchunk_bf16_mfma" in nome:
             gdn_instancias += 1
             assert lds == 12288, f"{nome}: LDS={lds} != 12288"
             if "ILb1E" in nome:
                 # Contrato CDNA3 Occ=4 (512 VGPRs / 4 waves = 128 VGPRs/wave): teto fixado em 125 VGPRs (referência P2).
-                assert vg <= 125, f"{nome}: VGPR={vg} > 125 (regressão acima da referência P2; teto Occ=4=128)"
+                assert vg <= 125, f"{nome}: VGPR={vg} > 125 (regression above the P2 reference; Occ=4 ceiling=128)"
                 assert sg <= 64, f"{nome}: SGPR={sg} > 64"
-    assert gdn_instancias == 2, f"Esperadas 2 instanciações (<true>/<false>) do GDN interchunk, encontradas {gdn_instancias}"
-    assert validados >= 15, f"Esperados >= 15 kernels-alvo no ELF C7C-Podado, encontrados {validados}"
+    assert gdn_instancias == 2, f"Expected 2 instantiations (<true>/<false>) of the GDN interchunk, found {gdn_instancias}"
+    assert validados >= 15, f"Expected >= 15 target kernels in the C7C-Podado ELF, found {validados}"
 
 
 def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
@@ -3361,7 +3361,7 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
     ini_scan = fonte_hip.index("scan_inclusivo_wave64_f32_hillis_steele_lds(")
     corpo_scan = fonte_hip[ini_scan : ini_scan + 1400]
     for off_hs in (1, 2, 4, 8, 16, 32):
-        assert f"lane >= {off_hs}u" in corpo_scan, f"Passo Hillis-Steele off={off_hs} alterado!"
+        assert f"lane >= {off_hs}u" in corpo_scan, f"Hillis-Steele step off={off_hs} changed!"
 
     assert "template <bool CS_64>\n__global__ __launch_bounds__(256, 4) void kernel_gdn_wy_prep_inv_attn_bf16(" in fonte_hip
     assert "template <bool CS_64>\n__global__ __launch_bounds__(256, 4) void kernel_gdn_escalar_wy_bf16(" in fonte_hip
@@ -3379,8 +3379,8 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
     corpo_w2 = fonte_hip[ini_w2:fim_w2]
     assert "__builtin_amdgcn_sched_barrier(0);" in corpo_w13
     for nome_k, corpo_k in (("W13_indireto", corpo_w13), ("W2_down_scatter", corpo_w2)):
-        assert "carregar_u4_nt" not in corpo_k, f"{nome_k} nao pode usar carregar_u4_nt!"
-        assert "__builtin_nontemporal_load" not in corpo_k, f"{nome_k} nao pode usar nontemporal_load!"
+        assert "carregar_u4_nt" not in corpo_k, f"{nome_k} must not use carregar_u4_nt!"
+        assert "__builtin_nontemporal_load" not in corpo_k, f"{nome_k} must not use nontemporal_load!"
 
     # 2. Paridade 0-ULP de `bf16_round_f32` vs `bf16_para_f32(f32_para_bf16_rne(x))`.
     def _f32_u32(v: float) -> int:
@@ -3413,7 +3413,7 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
     for bits in amostras_u32:
         xf = _u32_f32(int(bits))
         ref_u32 = (_bf16_rne_u16(xf) << 16) & 0xFFFFFFFF
-        assert _bf16_round_f32_u32(xf) == ref_u32, f"Divergencia bf16_round_f32 para 0x{bits:08x}"
+        assert _bf16_round_f32_u32(xf) == ref_u32, f"bf16_round_f32 mismatch for 0x{bits:08x}"
 
     # 3. Paridade de `gdn_wy_prep_inv_attn_bf16<true>` (Passo 2 `uint4` + Estágios 1..4 em LDS + epílogo `uint4`).
     def _swz_col(r: int, c: int) -> int:
@@ -3501,7 +3501,7 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
                 col = c0 + k
                 v_lds = lds[col, _swz_col(col, row)]
                 T_epilogo[row, col] = v_lds if row > col else (1.0 if row == col else 0.0)
-    assert np.array_equal(T_epilogo, T_ref), "Epílogo uint4 de gdn_wy_prep_inv_attn<true> divergiu de T_ref!"
+    assert np.array_equal(T_epilogo, T_ref), "uint4 epilogue of gdn_wy_prep_inv_attn<true> diverged from T_ref!"
 
     # 4. Cobertura exata de `conv1d_silu_bf16_vec8` (`T_BLK=64` + double-buffer `x3_cur` + `hist_out`).
     for L_conv in (1, 2, 3, 4, 63, 64, 65, 130):
@@ -3606,33 +3606,33 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
         assert vg <= 128, f"{nome}: VGPR={vg} > 128"
         assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
         isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly ausente no ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute encontrado!"
-        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store encontrado!"
+        assert isa_txt, f"{nome}: disassembly missing in the ELF"
+        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found!"
+        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store found!"
         if any(a in nome for a in alvos_w8):
-            assert vg <= 64, f"{nome}: VGPR={vg} > 64 (perde w/SIMD=8)"
+            assert vg <= 64, f"{nome}: VGPR={vg} > 64 (loses w/SIMD=8)"
         if "kernel_gdn_wy_prep_inv_attn_bf16ILb1E" in nome:
             gld4_nt = sum(1 for ln in isa_txt.splitlines() if "global_load_dwordx4" in ln and " nt" in ln)
             gst4 = sum(1 for ln in isa_txt.splitlines() if "global_store_dwordx4" in ln)
             svx = sum(1 for ln in isa_txt.splitlines() if "saveexec" in ln)
-            assert gld4_nt >= 4, f"{nome}: esperado >=4 global_load_dwordx4 nt, obtido {gld4_nt}"
-            assert gst4 >= 4, f"{nome}: esperado >=4 global_store_dwordx4, obtido {gst4}"
-            assert svx <= 30, f"{nome}: saveexec={svx} > 30 (regressão)"
+            assert gld4_nt >= 4, f"{nome}: expected >=4 global_load_dwordx4 nt, got {gld4_nt}"
+            assert gst4 >= 4, f"{nome}: expected >=4 global_store_dwordx4, got {gst4}"
+            assert svx <= 30, f"{nome}: saveexec={svx} > 30 (regression)"
         if "kernel_gdn_escalar_wy_bf16ILb1E" in nome:
-            assert "saveexec" not in isa_txt, f"{nome}: saveexec inesperado no fast-path CS=64"
-            assert "v_div_" not in isa_txt, f"{nome}: v_div inesperado no fast-path CS=64"
+            assert "saveexec" not in isa_txt, f"{nome}: unexpected saveexec in the CS=64 fast path"
+            assert "v_div_" not in isa_txt, f"{nome}: unexpected v_div in the CS=64 fast path"
             gld4_nt = sum(1 for ln in isa_txt.splitlines() if "global_load_dwordx4" in ln and " nt" in ln)
-            assert gld4_nt == 3, f"{nome}: esperado 3 global_load_dwordx4 nt, obtido {gld4_nt}"
+            assert gld4_nt == 3, f"{nome}: expected 3 global_load_dwordx4 nt, got {gld4_nt}"
         if (
             "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto" in nome
             or "kernel_moe_grouped_down_scatter_fp8_mfma" in nome
         ):
             gld_nt = sum(1 for ln in isa_txt.splitlines() if "global_load" in ln and (" nt" in ln or "sc1" in ln))
-            assert gld_nt == 0, f"{nome}: load nt proibido nos pesos W13/W2 ({gld_nt} encontrados)"
+            assert gld_nt == 0, f"{nome}: nt load forbidden on the W13/W2 weights ({gld_nt} found)"
         if "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto" in nome:
             nop2 = sum(1 for ln in isa_txt.splitlines() if re.search(r"s_nop [2-9]", ln))
             assert nop2 <= 16, f"{nome}: s_nop [2-9]={nop2} > 16"
-    assert validados_c8b == 20, f"Esperados 20 kernels-alvo C8B no ELF, encontrados {validados_c8b}"
+    assert validados_c8b == 20, f"Expected 20 C8B target kernels in the ELF, found {validados_c8b}"
 
 
 def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
@@ -3708,7 +3708,7 @@ def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
     ] + rng.integers(0, 0xFFFFFFFF, size=1024, dtype=np.uint32).tolist()
     for bits in casos_u32:
         xf = _u32_f32(int(bits))
-        assert _split_top(xf) == _split_ref(xf), f"Divergencia split_top para 0x{bits:08x}"
+        assert _split_top(xf) == _split_ref(xf), f"split_top mismatch for 0x{bits:08x}"
 
     # 3. Paridade 0-ULP de `uint_float_para_chave_radix_ord` e `acumular_hist4_wave` (EXEC completo e parcial).
     def _chave_ref(u: int) -> int:
@@ -3835,7 +3835,7 @@ def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
                 inv_l = np.where(l_r > 0.0, 1.0 / l_r, 0.0)[:, None]
                 o_got = np.concatenate([o_lo * inv_l, o_hi * inv_l], axis=-1)
                 if q_id == 0 and L_teste >= 2 and inicio_pos >= 16:
-                    assert np.isfinite(o_got).all(), "par_splitd nao pode propagar 0*inf em m0 ^ m1!"
+                    assert np.isfinite(o_got).all(), "par_splitd must not propagate 0*inf into m0 ^ m1!"
                 if np.isfinite(o_ref).all():
                     assert np.allclose(o_got, o_ref, atol=1e-5, rtol=1e-5)
 
@@ -3871,12 +3871,12 @@ def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
         assert vg <= 128, f"{nome}: VGPR={vg} > 128"
         assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
         isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly ausente no ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute encontrado!"
-        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store encontrado!"
+        assert isa_txt, f"{nome}: disassembly missing in the ELF"
+        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found!"
+        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store found!"
         if any(a in nome for a in alvos_sem_add_co):
-            assert "v_add_co_u32" not in isa_txt, f"{nome}: v_add_co_u32 inesperado!"
-    assert validados_p2 == 8, f"Esperados 8 kernels-alvo P2 no ELF, encontrados {validados_p2}"
+            assert "v_add_co_u32" not in isa_txt, f"{nome}: unexpected v_add_co_u32!"
+    assert validados_p2 == 8, f"Expected 8 P2 target kernels in the ELF, found {validados_p2}"
 
 
 def test_k2_prefill_qsa_esparso_splitkv_contrato_e_despacho() -> None:
@@ -3897,12 +3897,12 @@ def test_k2_prefill_qsa_esparso_splitkv_contrato_e_despacho() -> None:
         "lancar_qsa_prefill_splitkv_impl<12u, 64u>",
         "lancar_qsa_prefill_splitkv_impl<12u, 2u>",
     ):
-        assert marcador in fonte_hip, f"Marcador K2 ausente em prefill.hip: {marcador}"
+        assert marcador in fonte_hip, f"K2 marker missing in prefill.hip: {marcador}"
 
     # Verifica invariante de orçamento de scratch `L * NSPLIT <= 512` em todo L in [1, 256].
     for L_val in range(1, 257):
         ns = 64 if L_val <= 8 else (32 if L_val <= 16 else (16 if L_val <= 32 else (8 if L_val <= 64 else (4 if L_val <= 128 else 2))))
-        assert L_val * ns <= 512, f"Estourou 512 slices para L={L_val}, NSPLIT={ns}"
+        assert L_val * ns <= 512, f"Exceeded 512 slices for L={L_val}, NSPLIT={ns}"
 
     fonte_pre = (Path(__file__).resolve().parents[1] / "redline" / "engine" / "prefill.py").read_text(encoding="utf-8")
     fonte_q4 = (Path(__file__).resolve().parents[1] / "redline" / "engine" / "qwen4_engine.py").read_text(encoding="utf-8")

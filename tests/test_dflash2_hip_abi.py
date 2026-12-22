@@ -91,9 +91,9 @@ def _remover_comentarios_cpp(texto: str) -> str:
 
 def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     pos = fonte.find(assinatura_inicio)
-    assert pos >= 0, f"Assinatura ausente em dflash2_mi300.hip: {assinatura_inicio}"
+    assert pos >= 0, f"Signature missing in dflash2_mi300.hip: {assinatura_inicio}"
     abre = fonte.find("{", pos)
-    assert abre >= 0, f"Chave de abertura ausente para: {assinatura_inicio}"
+    assert abre >= 0, f"Opening brace missing for: {assinatura_inicio}"
     nivel = 0
     for idx in range(abre, len(fonte)):
         ch = fonte[idx]
@@ -103,7 +103,7 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
             nivel -= 1
             if nivel == 0:
                 return fonte[pos : idx + 1]
-    raise AssertionError(f"Chaves desbalanceadas para: {assinatura_inicio}")
+    raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
 def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
@@ -143,13 +143,13 @@ def _carregar_lib_dflash2() -> tuple[ctypes.CDLL, Path]:
     caminho_env = os.environ.get("MK_DFLASH2_SO", "").strip()
     if caminho_env:
         caminho = Path(caminho_env)
-        assert caminho.is_file(), f"Biblioteca DFlash2 não encontrada em MK_DFLASH2_SO={caminho}"
+        assert caminho.is_file(), f"DFlash2 library not found at MK_DFLASH2_SO={caminho}"
     else:
         caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
         if not caminho.is_file():
             pytest.skip(
-                "MK_DFLASH2_SO não definido e native/gfx942/dflash2_mi300.so ausente; "
-                "pulando testes de biblioteca compilada."
+                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
+                "skipping compiled-library tests."
             )
     lib = ctypes.CDLL(str(caminho))
     _configurar_assinaturas_ctypes(lib)
@@ -244,7 +244,7 @@ def _configurar_assinaturas_ctypes(lib: ctypes.CDLL) -> None:
 
 def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
     """Audita invariantes estruturais e proibicoes no fonte HIP sem compilar nem usar GPU."""
-    assert FONTE_DFLASH2_HIP.is_file(), f"Fonte HIP ausente: {FONTE_DFLASH2_HIP}"
+    assert FONTE_DFLASH2_HIP.is_file(), f"HIP source missing: {FONTE_DFLASH2_HIP}"
     fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
     codigo = _remover_comentarios_cpp(fonte)
 
@@ -261,7 +261,7 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
         if simb == "mk_dflash2_abi_versao":
             assert f'extern "C" uint32_t {simb}(' in codigo
         else:
-            assert f'extern "C" int {simb}(' in codigo, f"Símbolo ausente no .hip: {simb}"
+            assert f'extern "C" int {simb}(' in codigo, f"Symbol missing in the .hip: {simb}"
 
     # NT streaming proibido em pesos pequenos (MALL) e obrigatório em `peso_lm_head`/`w_q8` (487 MB .. 1,27 GB).
     for ass_peq in (
@@ -272,7 +272,7 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
         "void kernel_dflash2_attn_swa_splitkv_fase1_bf16(",
     ):
         corpo_peq = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_peq))
-        assert "carregar_u4_nt" not in corpo_peq, f"NT indevido em peso pequeno: {ass_peq}"
+        assert "carregar_u4_nt" not in corpo_peq, f"Unexpected NT on small weight: {ass_peq}"
     for ass_lm in (
         "void kernel_dflash2_lm_head_topk16_fase1_bf16(",
         "void kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16(",
@@ -283,7 +283,7 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
         "void kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16(",
     ):
         corpo_lm = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_lm))
-        assert "carregar_u4_nt" in corpo_lm, f"NT ausente em peso_lm_head/w_q8: {ass_lm}"
+        assert "carregar_u4_nt" in corpo_lm, f"NT missing on peso_lm_head/w_q8: {ass_lm}"
 
     # Verificador 100% GPU: alinhamento 16B, modos 0/1, prefix-max FP64 monotônico, barreiras anti-race e greedy `torch.argmax`.
     corpo_verif_c = _remover_comentarios_cpp(
@@ -324,8 +324,8 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
         "__global__ void kernel_dflash2_conv_pos_add_rmsnorm_bf16(",
     ):
         corpo = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, assinatura))
-        assert "linha % T" in corpo, f"Guarda modulo T ausente em {assinatura}"
-        assert "t_local >= 1u" in corpo, f"Guarda causal de borda ausente em {assinatura}"
+        assert "linha % T" in corpo, f"Modulo-T guard missing in {assinatura}"
+        assert "t_local >= 1u" in corpo, f"Causal edge guard missing in {assinatura}"
 
     # SWA circular wrap exato `(pos % int64_t(W))` e suporte `prefill_n` (`n_ef > W`).
     corpo_kv = _remover_comentarios_cpp(
@@ -365,7 +365,7 @@ def test_auditoria_elf_dflash2_so() -> None:
     _, caminho_so = _carregar_lib_dflash2()
     ferr = _localizar_ferramentas_llvm()
     if ferr is None:
-        pytest.skip("Ferramentas LLVM ROCm não disponíveis neste host.")
+        pytest.skip("ROCm LLVM tools not available on this host.")
     objcopy, bundler, readelf, objdump = ferr
 
     with tempfile.TemporaryDirectory() as td:
@@ -374,7 +374,7 @@ def test_auditoria_elf_dflash2_so() -> None:
         subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
         lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
         alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"Alvo gfx942 ausente no fatbin de {caminho_so}"
+        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
         subprocess.run(
             [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
             check=True,
@@ -397,7 +397,7 @@ def test_auditoria_elf_dflash2_so() -> None:
     if cur:
         kernels.append(cur)
 
-    assert len(kernels) == 45, f"Esperados 45 kernels no ELF gfx942, encontrados {len(kernels)}"
+    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF, found {len(kernels)}"
     campos_obrigatorios = (
         ".name",
         ".vgpr_count",
@@ -407,19 +407,19 @@ def test_auditoria_elf_dflash2_so() -> None:
     )
     for k in kernels:
         for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Metadado ELF obrigatório ausente ({campo}) em {k}"
+            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
         nome = k[".name"]
         vgpr = int(k[".vgpr_count"])
         vspill = int(k[".vgpr_spill_count"])
         sspill = int(k[".sgpr_spill_count"])
         priv = int(k[".private_segment_fixed_size"])
-        assert vgpr <= 128, f"VGPR > 128 em {nome}: {vgpr}"
-        assert vspill == 0, f"VGPR spill != 0 em {nome}: {vspill}"
-        assert sspill == 0, f"SGPR spill != 0 em {nome}: {sspill}"
-        assert priv == 0, f"private_seg != 0 em {nome}: {priv}"
+        assert vgpr <= 128, f"VGPR > 128 in {nome}: {vgpr}"
+        assert vspill == 0, f"VGPR spill != 0 in {nome}: {vspill}"
+        assert sspill == 0, f"SGPR spill != 0 in {nome}: {sspill}"
+        assert priv == 0, f"private_seg != 0 in {nome}: {priv}"
 
-    assert re.findall(r"ds_bpermute\S*", dis) == [], "Instrução proibida ds_bpermute encontrada no ELF!"
-    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "Acesso scratch encontrado no ELF!"
+    assert re.findall(r"ds_bpermute\S*", dis) == [], "Forbidden ds_bpermute instruction found in the ELF!"
+    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "Scratch access found in the ELF!"
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +432,7 @@ def test_abi_versao_e_simbolos_ctypes() -> None:
     lib, _ = _carregar_lib_dflash2()
     assert lib.mk_dflash2_abi_versao() == 6
     for simb in EXPORTS_ABI_V6:
-        assert hasattr(lib, simb), f"Símbolo ausente na biblioteca compilada: {simb}"
+        assert hasattr(lib, simb), f"Symbol missing in the compiled library: {simb}"
 
 
 def test_negativos_extrair_hc_e_copiar_tap_cpu() -> None:
@@ -763,7 +763,7 @@ def test_bijecao_exaustiva_bf16_chave_ord_cpu() -> None:
     pares_finitos: list[tuple[float, int]] = []
     for raw in range(65536):
         ord_val, nao_finito = bf16_para_chave_ord(raw)
-        assert ord_val >= 0x0001, f"Sentinela 0x0000 colidiu com raw=0x{raw:04x}"
+        assert ord_val >= 0x0001, f"Sentinel 0x0000 collided with raw=0x{raw:04x}"
         rec = chave_ord_para_bf16(ord_val)
         abs_bits = raw & 0x7FFF
         if abs_bits > 0x7F80:
@@ -771,7 +771,7 @@ def test_bijecao_exaustiva_bf16_chave_ord_cpu() -> None:
         elif raw == 0x8000:
             assert (not nao_finito) and rec == 0x0000 and bf16_para_f32(rec) == 0.0
         else:
-            assert rec == raw, f"Inversa falhou para raw=0x{raw:04x}: ord=0x{ord_val:04x}, rec=0x{rec:04x}"
+            assert rec == raw, f"Inverse failed for raw=0x{raw:04x}: ord=0x{ord_val:04x}, rec=0x{rec:04x}"
             if not nao_finito:
                 pares_finitos.append((bf16_para_f32(raw), ord_val))
 
@@ -780,7 +780,7 @@ def test_bijecao_exaustiva_bf16_chave_ord_cpu() -> None:
         v_ant, o_ant = pares_finitos[i - 1]
         v_cur, o_cur = pares_finitos[i]
         if v_cur > v_ant:
-            assert o_cur > o_ant, f"Monotonicidade violada entre {v_ant} (0x{o_ant:04x}) e {v_cur} (0x{o_cur:04x})"
+            assert o_cur > o_ant, f"Monotonicity violated between {v_ant} (0x{o_ant:04x}) and {v_cur} (0x{o_cur:04x})"
         else:
             assert o_cur == o_ant
 
@@ -799,7 +799,7 @@ def test_negativos_verificar_bloco_dev_cpu() -> None:
     for idx in obrigatorios:
         args = _args_base()
         args[idx] = PTR_NULO
-        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Esperado -1 para ptr obrigatório idx={idx}"
+        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Expected -1 for required ptr idx={idx}"
 
     # 2) Grupo opcional de posição (`pos_bloco_atual_dev=10`, `pos_ctx=18`, `pos_bloco=19`, `n_acc=20`) parcial -> -1.
     for idx_nulo in (10, 18, 19, 20):
@@ -828,7 +828,7 @@ def test_negativos_verificar_bloco_dev_cpu() -> None:
     for pos, val in casos_escalar:
         args = _args_base()
         args[pos] = val
-        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Esperado -1 para pos={pos}, val={val}"
+        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Expected -1 for pos={pos}, val={val}"
 
     # 5) Aliasing proibido em saídas.
     pares_alias = [
@@ -844,7 +844,7 @@ def test_negativos_verificar_bloco_dev_cpu() -> None:
     for dst_i, src_i in pares_alias:
         args = _args_base()
         args[dst_i] = args[src_i]
-        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Esperado -1 para alias ({dst_i}, {src_i})"
+        assert lib.mk_dflash2_verificar_bloco_dev(*args) == -1, f"Expected -1 for alias ({dst_i}, {src_i})"
 
 
 def test_ordem_exaustiva_bf16_greedy_amostragem_e_monotonico_fp64_cpu() -> None:
@@ -899,13 +899,13 @@ def test_ordem_exaustiva_bf16_greedy_amostragem_e_monotonico_fp64_cpu() -> None:
         m = [max(m[i], m[i - d]) if i >= d else m[i] for i in range(1024)]
         d <<= 1
     for i in range(1, 1024):
-        assert m[i] >= m[i - 1], f"Monotonicidade violada em {i}: {m[i - 1]} > {m[i]}"
+        assert m[i] >= m[i - 1], f"Monotonicity violated at {i}: {m[i - 1]} > {m[i]}"
     # Verifica partição disjunta [excl, incl) para 500 alvos aleatórios em [0, m[-1])
     total = m[-1]
     for s in range(500):
         alvo = total * (s / 500.0)
         vencedores = [t for t in range(1024) if ((m[t - 1] if t > 0 else 0.0) <= alvo < m[t])]
-        assert len(vencedores) == 1, f"Partição falhou para alvo={alvo}: vencedores={vencedores}"
+        assert len(vencedores) == 1, f"Partition failed for target={alvo}: winners={vencedores}"
 
 
 def test_negativos_abi_v4_ciclo7d_cpu() -> None:

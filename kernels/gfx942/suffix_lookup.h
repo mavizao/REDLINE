@@ -279,7 +279,7 @@ public:
         constexpr int64_t MAX_I32 = int64_t(std::numeric_limits<int32_t>::max());
         for (const int64_t t : dados) {
             if (t < MIN_I32 || t > MAX_I32) {
-                throw std::out_of_range("adicionar_bloco: token int64_t fora da faixa de int32_t");
+                throw std::out_of_range("adicionar_bloco: int64_t token outside the int32_t range");
             }
         }
         garantir_capacidade(tokens_.size() + dados.size());

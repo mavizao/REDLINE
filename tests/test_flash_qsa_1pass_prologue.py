@@ -69,7 +69,7 @@ def _extrair_corpo_funcao(codigo: str, assinatura: str) -> str:
             prof -= 1
             if prof == 0:
                 return codigo[idx : pos + 1]
-    raise AssertionError(f"Chave de fechamento ausente para {assinatura}")
+    raise AssertionError(f"Closing brace missing for {assinatura}")
 
 
 def _swizzle_xcd8_linear(wg_id: int, total_wg: int) -> int:
@@ -238,7 +238,7 @@ def test_t6_flash_abi_v8_e_pureza_hip() -> None:
     assert len(lib_ok.mk_fn_draft_prologo_embed_norms_bf16.argtypes) == 9
     assert lib_ok.mk_fn_draft_prologo_embed_norms_bf16.restype is ctypes.c_int
 
-    with pytest.raises(RuntimeError, match="ABI v7, esperado v8"):
+    with pytest.raises(RuntimeError, match="ABI v7, expected v8"):
         _configurar_assinaturas_flash_decode(_criar_lib_v8(abi=7))
     with pytest.raises(RuntimeError, match="mk_fn_draft_prologo_embed_norms_bf16"):
         _configurar_assinaturas_flash_decode(_criar_lib_v8(omitir=("mk_fn_draft_prologo_embed_norms_bf16",)))
@@ -471,7 +471,7 @@ def test_t6_qsa_1pass_ancoragem_estatica_hip() -> None:
         "const float p = eh_invalido ? NAN : ((dot == -INFINITY && m_new == -INFINITY) ? 0.0f : exp2f(dot - m_new));",
     )
     for trecho in trechos_fase1:
-        assert trecho in c_1p, f"Ausente em curto_1pass: {trecho}"
+        assert trecho in c_1p, f"Missing in curto_1pass: {trecho}"
 
     assert "dot = fmaf(q_reg[d], kf[d], dot);" in c_1p
     assert "l_reg = fmaf(l_reg, r_sc, p);" in c_1p
@@ -495,8 +495,8 @@ def test_t6_qsa_1pass_ancoragem_estatica_hip() -> None:
         "return f32_para_bf16_rne(a_bf * sig);",
     )
     for trecho in trechos_comb:
-        assert trecho in c_cg, f"Ausente em combinar_gate: {trecho}"
-        assert trecho in c_1p, f"Ausente em curto_1pass: {trecho}"
+        assert trecho in c_cg, f"Missing in combinar_gate: {trecho}"
+        assert trecho in c_1p, f"Missing in curto_1pass: {trecho}"
     assert "for (uint32_t s = 0u; s < kQsaNSplit; s += 4u)" in c_1p
     assert c_1p.count("__syncthreads();") == 1
 
@@ -787,7 +787,7 @@ def test_t6_qsa_1pass_e_prologo_mtp3_gpu_real() -> None:
                (`max_abs <= 1e-3`, `<= 2 ULP` para `|y| >= 1e-2`), e fail-loud `0x7FC0` quando `pos_por_req[0] = -1`.
     """
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível em execução CPU-only.")
+        pytest.skip("ROCm GPU unavailable in a CPU-only run.")
     build_env = os.environ.get("REDLINE_BUILD_DIR", "")
     candidatos = ([Path(build_env) / "flash_decode.so"] if build_env else []) + [
         RAIZ / "build" / "gfx942" / "flash_decode.so",
@@ -795,7 +795,7 @@ def test_t6_qsa_1pass_e_prologo_mtp3_gpu_real() -> None:
     ]
     so_fn = next((p for p in candidatos if p.is_file()), None)
     if so_fn is None:
-        pytest.skip("flash_decode.so não compilado neste host.")
+        pytest.skip("flash_decode.so not compiled on this host.")
 
     lib_fn = ctypes.CDLL(str(so_fn))
     _configurar_assinaturas_flash_decode(lib_fn)

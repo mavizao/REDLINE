@@ -278,7 +278,7 @@ def test_admissao_entre_chunks_com_ativos_vazio_elimina_hol_155k() -> None:
             m._cond_escalonador.notify_all()
         th.join(timeout=5.0)
 
-    assert not erros, f"Erro no escalonador: {erros}"
+    assert not erros, f"Scheduler error: {erros}"
     assert not th.is_alive()
 
     # Ambos `curto_575` e `hit_96k` foram admitidos ENTRE o chunk 0 e o chunk 2 de `longo_155k` (antes do fim de `longo`!).
@@ -404,7 +404,7 @@ def test_admissao_entre_chunks_expande_lote_com_ativos_nao_vazio() -> None:
     assert not th.is_alive()
     idx_fin_longo = eventos.index("admitido:longo")
     idx_b3 = next(i for i, ev in enumerate(eventos) if ev.startswith("dec_b3:"))
-    assert idx_b3 < idx_fin_longo, f"Esperado B=3 antes de longo concluir: {eventos}"
+    assert idx_b3 < idx_fin_longo, f"Expected B=3 before the long request finished: {eventos}"
     assert m._total_admissoes_entre_chunks >= 2
 
 
@@ -581,16 +581,16 @@ def test_anti_hol_a1_a2_a3_a4_blindagens_estimativa_grade_excecao_e_pool() -> No
             m2._encerrando = True
             m2._cond_escalonador.notify_all()
         th2.join(timeout=5.0)
-    assert modos_vistos_a == [False, False], f"Chunk ocioso reduziu indevidamente para 4k: {modos_vistos_a}"
+    assert modos_vistos_a == [False, False], f"Idle chunk wrongly reduced to 4k: {modos_vistos_a}"
 
     # --- A3: segurança forte contra exceção em `_retirar_fila_com_prioridade_curta` e `_admitir_curtos_entre_chunks` ---
     m3 = _criar_motor_anti_hol_cpu(vagas=4)
     p_x = _novo_trabalho("p_x", [1] * 500)
     p_y = _novo_trabalho("p_y", [2] * 500)
-    m3._estimar_novos_tokens_coalescencia = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("falha est A3"))  # type: ignore[method-assign]
+    m3._estimar_novos_tokens_coalescencia = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("est failure A3"))  # type: ignore[method-assign]
     with m3._cond_escalonador:
         m3._fila_trabalhos.extend([p_x, p_y])
-        with pytest.raises(RuntimeError, match="falha est A3"):
+        with pytest.raises(RuntimeError, match="est failure A3"):
             m3._retirar_fila_com_prioridade_curta(2, somente_curtos=False, furafila_atual=0)
         assert list(m3._fila_trabalhos) == [p_x, p_y]
 
@@ -607,11 +607,11 @@ def test_anti_hol_a1_a2_a3_a4_blindagens_estimativa_grade_excecao_e_pool() -> No
         # Simula vaga já marcada como ocupada antes de estourar exceção (A5).
         m3b._slots[2].ocupado = True
         tr.estado = m3b._slots[2]
-        raise RuntimeError("falha fatal c2 A3")
+        raise RuntimeError("fatal failure c2 A3")
 
     m3b._iniciar_prefill_trabalho = _init_boom  # type: ignore[method-assign]
     ativos_m3b: list[_TrabalhoQwen4] = []
-    with pytest.raises(RuntimeError, match="falha fatal c2 A3"):
+    with pytest.raises(RuntimeError, match="fatal failure c2 A3"):
         m3b._admitir_curtos_entre_chunks([c1, c2, c3], ativos_m3b, max_ativos=4)
     # `c1` já entrou em `ativos_m3b` (sem duplo `_falhar_trabalho`); `c2` (vaga liberada!) e `c3` voltam à fila!
     assert [t.id_req for t in ativos_m3b] == ["c1"]

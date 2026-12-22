@@ -1800,7 +1800,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_dflash2_gemm_sk16_bf16(
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
@@ -1963,7 +1963,7 @@ __global__ __launch_bounds__(512, (L_CAP == 4u) ? 3 : 2) void kernel_dflash2_gem
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP deve ser 4, 8 ou 16");
+    static_assert(L_CAP == 4u || L_CAP == 8u || L_CAP == 16u, "L_CAP must be 4, 8 or 16");
     constexpr uint32_t K_TILE = 512u;
     constexpr uint32_t U64_STRIDE = 128u;
     constexpr uint32_t A_LOADS = (L_CAP == 16u) ? 2u : 1u;
@@ -2262,7 +2262,7 @@ __global__ __launch_bounds__(512, (M_BLKS == 2u) ? 2 : 1) void kernel_dflash2_ge
     uint32_t N,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 2u || M_BLKS == 4u, "M_BLKS deve ser 2 ou 4");
+    static_assert(M_BLKS == 2u || M_BLKS == 4u, "M_BLKS must be 2 or 4");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 256u;
     constexpr uint32_t U64_STRIDE = 64u;
@@ -2505,7 +2505,7 @@ __global__ __launch_bounds__(512, 2) void kernel_dflash2_gate_up_swiglu_sk4_k256
     uint32_t I,
     uint32_t K
 ) {
-    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS deve ser 1 ou 2");
+    static_assert(M_BLKS == 1u || M_BLKS == 2u, "M_BLKS must be 1 or 2");
     constexpr uint32_t L_MAX = M_BLKS * 16u;
     constexpr uint32_t K_TILE = 256u;
     constexpr uint32_t U64_STRIDE = 64u;
@@ -2898,7 +2898,7 @@ __global__ __launch_bounds__(1024, 1) void kernel_dflash2_lm_head_topk16_fase1_b
     float softcap,
     float inv_softcap
 ) {
-    static_assert(M_TILES == 1u || M_TILES == 2u || M_TILES == 4u, "M_TILES deve ser 1, 2 ou 4");
+    static_assert(M_TILES == 1u || M_TILES == 2u || M_TILES == 4u, "M_TILES must be 1, 2 or 4");
     constexpr uint32_t L_MAX = M_TILES * 16u;
     constexpr uint32_t GRP_NT = (M_TILES == 1u) ? 4u : ((M_TILES == 2u) ? 2u : 1u);
     constexpr uint32_t K_TILE = (M_TILES == 4u) ? 64u : 128u;
@@ -3675,10 +3675,10 @@ constexpr uint32_t kTamJanelaLds = 2560u;
 constexpr uint32_t kOrdNegIniU4 = kOrdNegIni >> 2;  // 3840
 constexpr uint32_t kOrdPosIniU4 = kOrdPosIni >> 2;  // 11904
 constexpr uint32_t kTamJanelaU4 = kTamJanelaLds >> 2;  // 640
-static_assert(kOrdPosFim - kOrdPosIni + 1u == kTamJanelaLds, "Janela positiva LDS deve ter 2560 bins");
-static_assert(kOrdNegFim - kOrdNegIni + 1u == kTamJanelaLds, "Janela negativa LDS deve ter 2560 bins");
+static_assert(kOrdPosFim - kOrdPosIni + 1u == kTamJanelaLds, "Positive LDS window must have 2560 bins");
+static_assert(kOrdNegFim - kOrdNegIni + 1u == kTamJanelaLds, "Negative LDS window must have 2560 bins");
 static_assert((kOrdPosIni & 3u) == 0u && (kOrdNegIni & 3u) == 0u && (kTamJanelaLds & 3u) == 0u,
-              "Janelas LDS devem ser alinhadas a uint4 (16 bytes)");
+              "LDS windows must be aligned to uint4 (16 bytes)");
 
 // @llmdoc Acumula um logit BF16 no histograma duplo em LDS (1 único `ds_add_u32` sem divergência entre positivos/negativos)
 //         ou em `hist_row` global (<0,01% outliers finitos `ord in [0x0080, 0xff7f]`), ignorando `-Inf` (`0xFF80u -> ord=0x007fu`,
@@ -5389,7 +5389,7 @@ __device__ __forceinline__ void extrair_top16_lds_wave64(
     uint32_t lane,
     float* __restrict__ dst16
 ) {
-    static_assert(N_PER_LANE == 2u || N_PER_LANE == 4u, "N_PER_LANE deve ser 2 ou 4");
+    static_assert(N_PER_LANE == 2u || N_PER_LANE == 4u, "N_PER_LANE must be 2 or 4");
     uint64_t chaves[N_PER_LANE];
     #pragma unroll
     for (uint32_t e = 0u; e < N_PER_LANE; ++e) {
@@ -6555,7 +6555,7 @@ __global__ __launch_bounds__(256, 4) void kernel_dflash2_lm_head_poda2_topk16_fa
     float softcap,
     float inv_softcap
 ) {
-    static_assert(K_DIM == kPoda2Q4K || K_DIM == kPoda2FnK, "K_DIM deve ser 2048 ou 2560");
+    static_assert(K_DIM == kPoda2Q4K || K_DIM == kPoda2FnK, "K_DIM must be 2048 or 2560");
     constexpr uint32_t ITERS = K_DIM / 512u;  // 4 (`2048`) ou 5 (`2560`)
 
     const uint32_t split = blockIdx.x;

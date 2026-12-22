@@ -126,7 +126,7 @@ def _aplicar_presence_penalty_denso_ref_np(
     """
     l_tot, vocab = int(logits_u16.shape[0]), int(logits_u16.shape[1])
     if (l_tot % t_passo) != 0:
-        raise ValueError(f"L={l_tot} incompatível com t_passo={t_passo}")
+        raise ValueError(f"L={l_tot} incompatible with t_passo={t_passo}")
     b_lote = l_tot // t_passo
     saida = logits_u16.copy()
     off_anc = 1 if usar_ancora_zero else 0
@@ -627,7 +627,7 @@ def test_zero_falsos_cortes_500_casos_aleatorios_e_adversariais_np() -> None:
             cols_topk_e_empates = np.flatnonzero(chaves_ref >= chave_fronteira_k)
             tiles_necessarios = cols_topk_e_empates // TILE
             assert bool(res_esp["mascara_tiles"][tok, tiles_necessarios].all()), (
-                f"Falso corte detectado em tok={tok}, K={k_ef}, pp={pp_req[b]}, modo={modo}"
+                f"False cut detected at tok={tok}, K={k_ef}, pp={pp_req[b]}, mode={modo}"
             )
             np.testing.assert_array_equal(
                 res_esp["logits_u16"][tok, cols_topk_e_empates],
@@ -754,7 +754,7 @@ def test_zero_falsos_cortes_500_casos_aleatorios_e_adversariais_np() -> None:
         assert bool(np.isnan(res_pp_inv["max_vals_blks"][0, 0]))
 
 
-@pytest.mark.skipif(_torch_mod is None, reason="PyTorch não instalado neste ambiente")
+@pytest.mark.skipif(_torch_mod is None, reason="PyTorch not installed in this environment")
 def test_paridade_corte_pytorch_vs_numpy() -> None:
     """Valida equivalência bit-a-bit entre `corte_topk_pp` (PyTorch) e `corte_topk_pp_np` (NumPy puro).
 
@@ -1018,7 +1018,7 @@ def _construir_bitmask_presenca_u32(
     return bits
 
 
-@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requer GPU ROCm/HIP MI300X ativa")
+@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requires an active ROCm/HIP MI300X GPU")
 def test_gpu_mi300x_qwen4_poda2_topk_logits_e_leviathan() -> None:
     """Valida `mk_q4_lm_head_poda2_topk_logits_bf16` + Leviathan GPU + `CUDAGraph` na MI300X (`H = 2048`).
 
@@ -1035,7 +1035,7 @@ def test_gpu_mi300x_qwen4_poda2_topk_logits_e_leviathan() -> None:
         "mk_q4_lm_head_poda2_topk_logits_bf16",
     )
     if arq_so is None:
-        pytest.skip("qwen4_decode.so com mk_q4_lm_head_poda2_topk_logits_bf16 não encontrado")
+        pytest.skip("qwen4_decode.so with mk_q4_lm_head_poda2_topk_logits_bf16 not found")
 
     lib = ctypes.CDLL(str(arq_so))
     u64 = ctypes.c_uint64
@@ -1272,7 +1272,7 @@ def test_gpu_mi300x_qwen4_poda2_topk_logits_e_leviathan() -> None:
     assert int(alvos_esp_g[4].item()) == -1
 
 
-@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requer GPU ROCm/HIP MI300X ativa")
+@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requires an active ROCm/HIP MI300X GPU")
 def test_gpu_mi300x_flash_poda2_topk_logits_e_leviathan() -> None:
     """Valida `mk_fn_lm_head_poda2_topk_logits_bf16` + Leviathan GPU + `CUDAGraph` na MI300X (`H = 2560`).
 
@@ -1289,7 +1289,7 @@ def test_gpu_mi300x_flash_poda2_topk_logits_e_leviathan() -> None:
         "mk_fn_lm_head_poda2_topk_logits_bf16",
     )
     if arq_so is None:
-        pytest.skip("flash_decode.so com mk_fn_lm_head_poda2_topk_logits_bf16 não encontrado")
+        pytest.skip("flash_decode.so with mk_fn_lm_head_poda2_topk_logits_bf16 not found")
 
     lib = ctypes.CDLL(str(arq_so))
     p = ctypes.c_void_p
@@ -1636,7 +1636,7 @@ def test_roteamento_limiar_max_l_poda2_topk_qwen4_e_flash(monkeypatch: pytest.Mo
             fn._tem_poda2_topk_hip_flash(bufs_fn, 4)
 
 
-@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requer GPU ROCm/HIP MI300X ativa")
+@pytest.mark.skipif(not _tem_gpu_hip(), reason="Requires an active ROCm/HIP MI300X GPU")
 def test_gpu_mi300x_dflash2_verificar_bloco_fast_skip_neginf_poda2() -> None:
     """Prova paridade `0-ULP` de `mk_dflash2_verificar_bloco_dev` sobre logits esparsos podados (`~93%` `0xFF80`).
 
@@ -1653,7 +1653,7 @@ def test_gpu_mi300x_dflash2_verificar_bloco_fast_skip_neginf_poda2() -> None:
         "mk_dflash2_verificar_bloco_dev",
     )
     if arq_so is None:
-        pytest.skip("dflash2_draft.so com mk_dflash2_verificar_bloco_dev não encontrado")
+        pytest.skip("dflash2_draft.so with mk_dflash2_verificar_bloco_dev not found")
 
     from redline.engine.dflash2_draft import configurar_assinaturas_dflash2_hip
 

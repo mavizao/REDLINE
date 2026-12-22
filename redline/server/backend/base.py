@@ -136,7 +136,7 @@ def validar_presence_penalty(valor: Any) -> float:
     """
     num = numero_finito_ou_none(valor)
     if num is None or num < PRESENCE_PENALTY_MIN or num > PRESENCE_PENALTY_MAX:
-        raise ValueError(f"presence_penalty deve ser número finito em [-2, 2], recebido {valor!r}")
+        raise ValueError(f"presence_penalty must be a finite number in [-2, 2], got {valor!r}")
     return 0.0 if num == 0.0 else num
 
 
@@ -156,11 +156,11 @@ def resolver_presence_penalty_padrao(raciocinio_ativo: bool) -> float:
             try:
                 num = float(bruto.strip())
             except ValueError as erro:
-                raise ValueError(f"{nome_env} inválido: {bruto!r} (esperado número em [-2, 2])") from erro
+                raise ValueError(f"invalid {nome_env}: {bruto!r} (expected a number in [-2, 2])") from erro
             try:
                 return validar_presence_penalty(num)
             except ValueError as erro:
-                raise ValueError(f"{nome_env} inválido: {erro}") from erro
+                raise ValueError(f"invalid {nome_env}: {erro}") from erro
     return PRESENCE_PENALTY_PADRAO_THINKING if raciocinio_ativo else PRESENCE_PENALTY_PADRAO_NON_THINKING
 
 
@@ -191,6 +191,72 @@ TIPOS_EVENTO = ("inicio", "fase", "raciocinio", "texto", "chamada", "fim", "erro
 FASES = ("lendo", "gerando")
 MOTIVOS_FIM = ("fim_turno", "max_tokens", "parada", "chamada")
 ESTADOS = ("ocioso", "lendo", "gerando", "fila", "erro")
+
+# Valor público (inglês) de cada valor enumerado que sai nas respostas das rotas próprias (`/api/*`, SSE
+# `/api/metricas`, `/health`), por campo. Os valores internos continuam em português: são os do contrato do motor
+# (`ESTADOS`, `MOTIVOS_FIM`), os gravados no SQLite (`motivo` da linha de requisição) e os do arquivo de estado da
+# troca (`fase`, escrita pelo `model_switcher.py`), e o código compara com eles. A tradução é feita só no ponto em
+# que o dado vira resposta (`valor_publico_en`); valor fora do mapa passa igual.
+VALORES_PUBLICOS_EN: dict[str, dict[str, str]] = {
+    # `state` do motor e de cada item de `sequences` (`/api/estado`, SSE) e `engine` do `/health`.
+    "estado_motor": {
+        "ocioso": "idle",
+        "lendo": "reading",
+        "gerando": "generating",
+        "fila": "queued",
+        "erro": "error",
+        "entrando": "admitting",
+        "concluindo": "finishing",
+    },
+    # `phase` da troca de modelo (`model_switch` de `/api/estado`, `switch` de `/api/modelos` e de
+    # `POST /api/modelo/trocar`, corpo de `/api/modelo/troca`).
+    "fase_troca": {
+        "preparando_config": "preparing_config",
+        "reiniciando_worker": "restarting_worker",
+        "aguardando_worker": "waiting_for_worker",
+        "reiniciando_http": "restarting_http",
+        "aguardando_saude": "waiting_for_health",
+        "concluido": "done",
+        "erro": "error",
+        "expirado": "expired",
+        "preparando": "preparing",
+        "pausando_atual": "pausing_current",
+        "instalando_destino": "installing_target",
+        "subindo_destino": "starting_target",
+    },
+    # `reason` da linha de `/api/requisicoes` (`MOTIVOS_FIM`, mais `erro` e `cancelada` da fila).
+    "motivo_requisicao": {
+        "fim_turno": "end_turn",
+        "max_tokens": "max_tokens",
+        "parada": "stop_sequence",
+        "chamada": "tool_call",
+        "erro": "error",
+        "cancelada": "cancelled",
+    },
+    # `prefix_cache.mode` do estado do motor.
+    "modo_cache_prefixo": {"vaga": "slot", "sessao": "session"},
+    # `real_engine.session` do estado do motor.
+    "sessao_motor_real": {"preparando": "preparing"},
+    # `category` e `extractor` de `POST /api/anexos/extrair`.
+    "categoria_anexo": {"codigo": "code", "texto": "text"},
+    "extrator_anexo": {"texto": "text", "interno": "internal"},
+}
+
+
+def valor_publico_en(campo: str, valor: Any) -> Any:
+    """Devolve o valor público (inglês) de um valor enumerado interno.
+
+    @param campo Nome do campo em `VALORES_PUBLICOS_EN` (por exemplo `estado_motor`).
+    @param valor Valor interno (em português) como o código o guarda e compara.
+    @return O valor em inglês; texto fora do mapa e valor que não é texto (None, número) voltam iguais.
+    @throws KeyError Campo fora de `VALORES_PUBLICOS_EN` (erro de programação, nunca de dado).
+    @llmdoc Ponto único da tradução de valores enumerados nas respostas; só deve ser chamado na saída, nunca antes de
+            uma comparação interna.
+    """
+    mapa = VALORES_PUBLICOS_EN[campo]
+    return mapa.get(valor, valor) if isinstance(valor, str) else valor
+
+
 PAPEIS = ("system", "user", "assistant", "tool")
 TIPOS_MIDIA_ACEITOS = ("imagem", "video", "pdf")
 """Tipos de mídia aceitos no campo opcional `midias` de um pedido multimodal."""
@@ -270,13 +336,13 @@ def interpretar_modo_gdn_mxfp4(valor: object) -> int:
     if isinstance(valor, int):
         if valor in NOMES_MODO_GDN_MXFP4:
             return valor
-        raise ValueError("modo gdn_mxfp4 fora de %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), valor))
+        raise ValueError("gdn_mxfp4 mode outside %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), valor))
     chave = str(valor).strip().lower()
     if not chave:
         return 0
     if chave in MODOS_GDN_MXFP4:
         return MODOS_GDN_MXFP4[chave]
-    raise ValueError("modo gdn_mxfp4 inválido: %r" % (valor,))
+    raise ValueError("invalid gdn_mxfp4 mode: %r" % (valor,))
 
 
 def id_no_modo_gdn(id_base: str, modo: int) -> str:
@@ -290,7 +356,7 @@ def id_no_modo_gdn(id_base: str, modo: int) -> str:
     @llmdoc Evita expor `redline` e distingue o modo normal INT8 do modo opt-in `-fast` no catálogo e na API.
     """
     if isinstance(modo, bool) or modo not in NOMES_MODO_GDN_MXFP4:
-        raise ValueError("modo gdn_mxfp4 fora de %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), modo))
+        raise ValueError("gdn_mxfp4 mode outside %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), modo))
     if modo == 0:
         return id_base
     modo_oficial = MODO_FAST_PADRAO_POR_MODELO.get(id_base.strip().lower(), 1)
@@ -334,7 +400,7 @@ class PedidoInvalido(ValueError):
                 (`ControladorTrocaModelo.dica_contexto`).
         """
         if recusa not in RECUSAS:
-            raise ValueError("motivo de recusa desconhecido: %r" % recusa)
+            raise ValueError("unknown refusal reason: %r" % recusa)
         super().__init__(mensagem)
         self.recusa = recusa
         self.tokens_necessarios = tokens_necessarios
@@ -446,12 +512,12 @@ class Motor(ABC):
     def iniciar_motor(self) -> dict:
         """Deixa o motor pronto para o primeiro pedido (rota `POST /api/motor/iniciar`).
 
-        @return dict {"fase": "ready"} neste contrato base.
+        @return dict {"phase": "ready"} neste contrato base.
         @llmdoc Os motores simulados não têm processo a abrir: ficam prontos na construção, por isso a base responde
                 `ready`. O `MotorReal` sobrescreve e abre a troca (a sessão da DLL sobre o residente) do perfil de
                 vagas carregado, pelo mesmo caminho que o primeiro pedido usaria.
         """
-        return {"fase": "ready"}
+        return {"phase": "ready"}
 
     @abstractmethod
     def gerar(self, pedido: dict) -> Iterator[dict]:
@@ -486,10 +552,11 @@ class Motor(ABC):
     def estado(self) -> dict:
         """Devolve o estado instantâneo do motor, seguro para chamar de outra thread.
 
-        @return dict com `estado` (em `ESTADOS`), `fila` (int, o motor sempre informa 0; o núcleo soma a
-                fila dele), `contexto_usado` (tokens hoje no contexto), `contexto_max`, `modelo` e
-                `requisicao_atual` (None quando ocioso; senão {"id", "tokens", "progresso"}, em que
-                `tokens` é o tamanho do prompt e `progresso` vai de 0 a 1 na fase atual).
+        @return dict com `state` (em `ESTADOS`), `queue` (int, o motor sempre informa 0; o núcleo soma a
+                fila dele), `context_used` (tokens hoje no contexto), `max_context`, `model` e
+                `current_request` (None quando ocioso; senão {"id", "tokens", "progress"}, em que
+                `tokens` é o tamanho do prompt e `progress` vai de 0 a 1 na fase atual). As chaves são as
+                públicas da API (em inglês), porque o dicionário vai direto para `/api/estado`.
         @llmdoc Lido pelo núcleo em `GET /api/estado` e a cada segundo no SSE de `/api/metricas`.
         """
 

@@ -33,20 +33,83 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 _MODELS_BASE = Path(os.environ.get("REDLINE_MODELS_DIR", "/srv/redline/models"))
 MODELOS_PERMITIDOS_MI300: dict[str, str] = {
     "Qwen3.8-Flash-Next": str(_MODELS_BASE / "qwen3.8-flash-next-fp8"),
     "Qwen4-35B-A3B": str(_MODELS_BASE / "qwen4-35b-a3b-fp8"),
+    "Mistral5-Flash-422B": str(_MODELS_BASE / "mistral5-flash-mxfp4"),
 }
 PERFIS_PERMITIDOS_MI300: dict[str, set[tuple[int, int]]] = {
-    "Qwen3.8-Flash-Next": {(8, 262144), (4, 262144), (1, 262144)},
-    "Qwen4-35B-A3B": {(8, 262144), (4, 1048576), (1, 1048576)},
+    "Qwen3.8-Flash-Next": {(8, 524288), (8, 262144), (4, 262144), (1, 262144)},
+    "Qwen4-35B-A3B": {(8, 1048576), (8, 262144), (4, 1048576), (1, 1048576)},
+    "Mistral5-Flash-422B": {(8, 262144), (8, 131072), (4, 262144), (1, 1048576)},
 }
+ALVOS_MODELO_MI300: dict[str, tuple[str, ...]] = {
+    "Qwen3.8-Flash-Next": ("gfx942", "gfx950"),
+    "Qwen4-35B-A3B": ("gfx942", "gfx950"),
+    "Mistral5-Flash-422B": ("gfx950",),
+}
+ALVOS_PERFIL_RESTRITO: dict[tuple[str, int, int], tuple[str, ...]] = {
+    ("Qwen3.8-Flash-Next", 8, 524288): ("gfx950",),
+    ("Qwen4-35B-A3B", 8, 1048576): ("gfx950",),
+}
+SOS_OBRIGATORIOS_MODELO: dict[str, tuple[str, ...]] = {
+    "Qwen3.8-Flash-Next": ("prefill.so", "flash_decode.so"),
+    "Qwen4-35B-A3B": ("prefill.so", "qwen4_decode.so"),
+    "Mistral5-Flash-422B": ("mistral5.so",),
+}
+ARQUIVOS_PESOS_OBRIGATORIOS: dict[str, tuple[str, ...]] = {
+    "Qwen3.8-Flash-Next": ("config.json",),
+    "Qwen4-35B-A3B": ("config.json",),
+    "Mistral5-Flash-422B": ("params.json", "tekken.json"),
+}
+
+
+def _pasta_core_aponta_outra_arq(pasta: Path, alvo_gpu: str) -> bool:
+    """Indica se um diretório de build referencia outra arquitetura AMDGPU diferente de `alvo_gpu`.
+
+    @param pasta Caminho de diretório de binários `.so`.
+    @param alvo_gpu Arquitetura detectada (`'gfx942'` ou `'gfx950'`).
+    @return `True` quando o caminho contém outra arquitetura suportada sem mencionar `alvo_gpu`.
+    @llmdoc Impede uso acidental de binários `gfx942` em host `gfx950` (e vice-versa) antes de parar o worker.
+    """
+    from redline.engine.gpu_arch import ALVOS_GPU_SUPORTADOS
+
+    outras = tuple(a for a in ALVOS_GPU_SUPORTADOS if a != alvo_gpu)
+    partes = tuple(p.lower() for p in pasta.parts)
+    nome = pasta.name.lower()
+    if alvo_gpu in nome or alvo_gpu in partes:
+        return False
+    return any(a in nome or a in partes for a in outras)
+
+
+def _pasta_core_padrao_switcher(*, falhar_desconhecida: bool = True) -> str:
+    """Resolve o diretório padrão de binários compilados para a arquitetura GPU detectada.
+
+    @param falhar_desconhecida Quando `True` (execução), falha alto em GPU desconhecida; `False` só no import.
+    @return Caminho string da pasta `build/<alvo>` adequada à GPU ativa.
+    @llmdoc Respeita `REDLINE_BUILD_DIR`, mas evita herdar `.../build/gfx942` quando a GPU ativa é `gfx950`.
+    """
+    from redline.engine.gpu_arch import detectar_alvo_gpu
+
+    alvo = detectar_alvo_gpu(falhar_desconhecida=falhar_desconhecida)
+    env_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
+    if env_dir:
+        p_env = Path(env_dir)
+        if _pasta_core_aponta_outra_arq(p_env, alvo):
+            return str(p_env.parent / alvo)
+        return env_dir
+    return f"/opt/redline/build/{alvo}"
+
 
 CONFIG_MI300_PADRAO = Path(os.environ.get("REDLINE_CONFIG_PATH", "/etc/redline/config.json"))
 ENV_WORKER_PADRAO = Path(os.environ.get("REDLINE_WORKER_ENV_PATH", "/etc/redline/worker.env"))
 ESTADO_TROCA_PADRAO = Path(os.environ.get("REDLINE_SWITCH_STATE_PATH", "/var/lib/redline/model-switch-state.json"))
-CORE_PADRAO = os.environ.get("REDLINE_BUILD_DIR", "/opt/redline/build/gfx942")
+CORE_PADRAO = _pasta_core_padrao_switcher(falhar_desconhecida=False)
 SOCKET_PADRAO = os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock")
 UNIDADE_WORKER_PADRAO = os.environ.get("REDLINE_WORKER_UNIT", "redline-worker.service")
 UNIDADE_HTTP_PADRAO = os.environ.get("REDLINE_HTTP_UNIT", "redline-server.service")
@@ -104,17 +167,18 @@ def gravar_estado(
     @param rotulo Rótulo único desta execução.
     @param erro Mensagem de erro em inglês, ou None.
     @return None
-    @llmdoc Compatível com `ControladorTrocaModelo.ler_estado_troca()`.
+    @llmdoc Compatível com `ControladorTrocaModelo._ler_arquivo_troca()`; grava as chaves em inglês da API
+            (`in_progress`, `phase`, `model`, `production`, `profile`, `label`, `error`, `updated_at`).
     """
     dados = {
-        "em_andamento": bool(em_andamento),
-        "fase": fase,
-        "modelo": modelo,
-        "producao": producao,
-        "perfil": perfil,
-        "rotulo": rotulo,
-        "erro": erro,
-        "atualizado_em": agora_iso(),
+        "in_progress": bool(em_andamento),
+        "phase": fase,
+        "model": modelo,
+        "production": producao,
+        "profile": perfil,
+        "label": rotulo,
+        "error": erro,
+        "updated_at": agora_iso(),
     }
     gravar_texto_atomico(caminho_estado, json.dumps(dados, ensure_ascii=False, indent=2) + "\n", modo=0o644)
 
@@ -146,9 +210,12 @@ def montar_config_mi300(
     nova["endpoint"] = f"unix://{caminho_socket}"
     nova["caminho_modelo"] = str(pasta_modelo)
     tokenizador = pasta_modelo / "tokenizer.json"
+    tokenizador_tekken = pasta_modelo / "tekken.json"
     tokenizador_compat = pasta_modelo / "tokenizer-compat" / "tokenizer.json"
     if tokenizador.is_file():
         nova["caminho_tokenizador"] = str(tokenizador)
+    elif tokenizador_tekken.is_file():
+        nova["caminho_tokenizador"] = str(tokenizador_tekken)
     elif tokenizador_compat.is_file():
         nova["caminho_tokenizador"] = str(tokenizador_compat)
     else:
@@ -156,6 +223,10 @@ def montar_config_mi300(
     nova["contexto_maximo"] = int(contexto)
     nova["vagas"] = int(vagas)
     nova["prazo_s"] = float(nova.get("prazo_s") or 300.0)
+    if modelo == "Mistral5-Flash-422B":
+        nova["precisao"] = "MXFP4"
+    elif nova.get("precisao") == "MXFP4":
+        nova.pop("precisao", None)
     return nova
 
 
@@ -238,6 +309,13 @@ def formatar_env_worker(
             `env_anterior` (ou sobrescritos explicitamente) e preserva todas as chaves customizadas do operador.
     """
     anteriores = dict(env_anterior) if env_anterior is not None else {}
+    from redline.engine.gpu_arch import detectar_alvo_gpu
+
+    alvo_gpu = detectar_alvo_gpu()
+    if "REDLINE_BUILD_DIR" in anteriores and _pasta_core_aponta_outra_arq(Path(anteriores["REDLINE_BUILD_DIR"]), alvo_gpu):
+        anteriores["REDLINE_BUILD_DIR"] = str(pasta_core)
+    if "MK_ALVO_GPU" in anteriores and anteriores["MK_ALVO_GPU"].strip().lower() != alvo_gpu:
+        anteriores["MK_ALVO_GPU"] = alvo_gpu
     # Migração automática dos padrões pré-adaptativos conhecidos (al_min=3.3, cooldown=48, sonda=4) quando o env
     # anterior ainda não possui `DFLASH2_RAZAO_MTP3`: atualiza individualmente cada chave legada de fábrica para
     # o pacote adaptativo provado em silício (2.7, 24, 6, 1.15, 2.25), preservando qualquer afinação customizada
@@ -475,17 +553,18 @@ def _ultimas_linhas_journal(unidade: str, linhas: int = 12) -> str:
 
 
 def _estado_em_andamento(caminho_estado: Path) -> bool:
-    """Informa se `caminho_estado` já possui uma troca marcada com `em_andamento=True`.
+    """Informa se `caminho_estado` já possui uma troca marcada com `in_progress=True`.
 
     @param caminho_estado Caminho do JSON de status da troca.
-    @return True se o arquivo existe, é JSON válido e tem `em_andamento` verdadeiro.
-    @llmdoc Permite detectar falhas de validação após o HTTP já ter reservado a fila e gravado `em_andamento=True`.
+    @return True se o arquivo existe, é JSON válido e tem `in_progress` verdadeiro (ou `em_andamento`, a chave do
+            arquivo gravado por versões anteriores).
+    @llmdoc Permite detectar falhas de validação após o HTTP já ter reservado a fila e gravado `in_progress=True`.
     """
     try:
         if not caminho_estado.is_file():
             return False
         dados = json.loads(caminho_estado.read_text(encoding="utf-8"))
-        return isinstance(dados, dict) and bool(dados.get("em_andamento"))
+        return isinstance(dados, dict) and bool(dados.get("in_progress", dados.get("em_andamento")))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -615,14 +694,51 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
     estado_anterior_em_andamento = _estado_em_andamento(caminho_estado)
 
     try:
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
         if modelo not in MODELOS_PERMITIDOS_MI300:
-            raise ValueError(f"unsupported MI300X model: {modelo!r}")
+            raise ValueError(f"unsupported model: {modelo!r}")
         perfil_par = (int(opcoes.vagas), int(opcoes.contexto))
         if perfil_par not in PERFIS_PERMITIDOS_MI300[modelo]:
             raise ValueError(f"unsupported profile {opcoes.vagas}x{opcoes.contexto} for {modelo}")
+
+        alvo_gpu = detectar_alvo_gpu()
+        alvos_modelo = ALVOS_MODELO_MI300[modelo]
+        if alvo_gpu not in alvos_modelo:
+            raise ValueError(
+                f"model {modelo!r} requires GPU architecture {', '.join(alvos_modelo)}, "
+                f"but detected target is {alvo_gpu!r}"
+            )
+        alvos_pf = ALVOS_PERFIL_RESTRITO.get((modelo, perfil_par[0], perfil_par[1]), alvos_modelo)
+        if alvo_gpu not in alvos_pf:
+            raise ValueError(
+                f"profile {opcoes.vagas}x{opcoes.contexto} for {modelo!r} requires GPU architecture "
+                f"{', '.join(alvos_pf)}, but detected target is {alvo_gpu!r}"
+            )
+
+        pasta_core_efetiva = Path(opcoes.pasta_core)
+        if _pasta_core_aponta_outra_arq(pasta_core_efetiva, alvo_gpu):
+            raise ValueError(
+                f"core build directory {pasta_core_efetiva} targets a different GPU architecture "
+                f"than detected {alvo_gpu!r}"
+            )
+        sos_req = SOS_OBRIGATORIOS_MODELO[modelo]
+        faltando_so = [so for so in sos_req if not (pasta_core_efetiva / so).is_file()]
+        if faltando_so:
+            raise FileNotFoundError(
+                f"required compiled libraries missing in {pasta_core_efetiva} for {modelo} ({alvo_gpu}): "
+                f"{', '.join(faltando_so)}"
+            )
+
         pasta_modelo = Path(opcoes.pasta_modelo or MODELOS_PERMITIDOS_MI300[modelo])
-        if not pasta_modelo.is_dir() or not (pasta_modelo / "config.json").is_file():
-            raise FileNotFoundError(f"model weights directory missing config.json: {pasta_modelo}")
+        if not pasta_modelo.is_dir():
+            raise FileNotFoundError(f"model weights directory not found: {pasta_modelo}")
+        arqs_pesos = ARQUIVOS_PESOS_OBRIGATORIOS[modelo]
+        faltando_pesos = [arq for arq in arqs_pesos if not (pasta_modelo / arq).is_file()]
+        if faltando_pesos:
+            raise FileNotFoundError(
+                f"model weights directory missing {', '.join(faltando_pesos)}: {pasta_modelo}"
+            )
     except (ValueError, FileNotFoundError) as erro:
         mensagem = str(erro)
         try:
@@ -661,7 +777,7 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
                     )
                 except OSError:
                     pass
-        print(f"trocar_modelo_mi300: erro: {mensagem}", file=sys.stderr, flush=True)
+        print(f"trocar_modelo_mi300: error: {mensagem}", file=sys.stderr, flush=True)
         return 1
 
     if opcoes.atraso_inicial > 0:
@@ -854,7 +970,7 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
                 )
             except OSError:
                 pass
-        print(f"trocar_modelo_mi300: erro: {mensagem}", file=sys.stderr, flush=True)
+        print(f"trocar_modelo_mi300: error: {mensagem}", file=sys.stderr, flush=True)
         return 1
 
 
@@ -868,16 +984,16 @@ def ler_argumentos(argv: list[str] | None = None) -> argparse.Namespace:
     """
     p = argparse.ArgumentParser(
         prog="trocar_modelo_mi300.py",
-        description="Orquestra troca ao vivo de modelo/perfil no servidor MI300X (gfx942).",
+        description="Orchestrates a live model/profile switch on the MI300X server (gfx942).",
         allow_abbrev=False,
     )
     p.add_argument("--modelo", required=True, choices=tuple(MODELOS_PERMITIDOS_MI300.keys()))
-    p.add_argument("--perfil", default="", help="Perfil abreviado <vagas>x<contexto> (ex.: 8x262144)")
+    p.add_argument("--perfil", default="", help="Short profile <vagas>x<contexto> (e.g. 8x262144)")
     p.add_argument("--vagas", type=int, default=None)
     p.add_argument("--contexto", type=int, default=None)
     p.add_argument("--producao", default="")
     p.add_argument("--pasta-modelo", default="")
-    p.add_argument("--pasta-core", default=CORE_PADRAO)
+    p.add_argument("--pasta-core", default=None)
     p.add_argument("--socket", default=SOCKET_PADRAO)
     p.add_argument("--rotulo", default="")
     p.add_argument("--estado-arquivo", default=str(ESTADO_TROCA_PADRAO))
@@ -895,17 +1011,20 @@ def ler_argumentos(argv: list[str] | None = None) -> argparse.Namespace:
     if opcoes.perfil:
         partes = str(opcoes.perfil).strip().lower().split("x", 1)
         if len(partes) != 2 or not partes[0].isdigit() or not partes[1].isdigit():
-            p.error(f"--perfil inválido: {opcoes.perfil!r} (esperado <vagas>x<contexto>, ex.: 8x262144)")
+            p.error(f"invalid --perfil: {opcoes.perfil!r} (expected <vagas>x<contexto>, e.g. 8x262144)")
         pv, pc = int(partes[0]), int(partes[1])
         if opcoes.vagas is not None and opcoes.vagas != pv:
-            p.error(f"--vagas ({opcoes.vagas}) conflita com --perfil ({opcoes.perfil})")
+            p.error(f"--vagas ({opcoes.vagas}) conflicts with --perfil ({opcoes.perfil})")
         if opcoes.contexto is not None and opcoes.contexto != pc:
-            p.error(f"--contexto ({opcoes.contexto}) conflita com --perfil ({opcoes.perfil})")
+            p.error(f"--contexto ({opcoes.contexto}) conflicts with --perfil ({opcoes.perfil})")
         opcoes.vagas = pv
         opcoes.contexto = pc
 
     if opcoes.vagas is None or opcoes.contexto is None:
-        p.error("informe --vagas e --contexto (ou --perfil <vagas>x<contexto>)")
+        p.error("provide --vagas and --contexto (or --perfil <vagas>x<contexto>)")
+
+    if not opcoes.pasta_core:
+        opcoes.pasta_core = _pasta_core_padrao_switcher()
 
     if not str(opcoes.rotulo or "").strip():
         slug_modelo = str(opcoes.modelo).lower().replace(".", "").replace(" ", "-")

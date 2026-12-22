@@ -232,7 +232,7 @@ def test_flash_finalizar_trabalho_libera_slot_e_fecha_fila_em_excecao_gdn() -> N
     motor = object.__new__(MotorStandaloneMI300)
     motor._acumular_lookup_compartilhado_trabalho = lambda *_a, **_k: None
     motor._materializar_estado_b1_se_pendente = lambda *_a, **_k: None
-    motor._garantir_gdn_comitado_slots = lambda _slots: (_ for _ in ()).throw(RuntimeError("erro HIP simulado"))
+    motor._garantir_gdn_comitado_slots = lambda _slots: (_ for _ in ()).throw(RuntimeError("simulated HIP error"))
     motor._resetar_estado_slot = lambda s, salvar_em_ram=True: (
         resets.append((int(s.slot_id), bool(salvar_em_ram))),
         s.tokens_em_cache.clear(),
@@ -251,7 +251,7 @@ def test_flash_finalizar_trabalho_libera_slot_e_fecha_fila_em_excecao_gdn() -> N
         eventos.append(fila.get_nowait())
     assert len(eventos) == 2
     assert eventos[0]["tipo"] == "erro"
-    assert "erro HIP simulado" in eventos[0]["mensagem"]
+    assert "simulated HIP error" in eventos[0]["mensagem"]
     assert eventos[1] is None
 
 

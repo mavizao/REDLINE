@@ -1,11 +1,14 @@
-# REDLINE — AMD Instinct MI300X Definitive Benchmarks
+# REDLINE — AMD Instinct MI300X & MI350X Definitive Benchmarks
 
-> **Measured & Evidence Artifacts (`benchmarks/evidence/mi300x/`):**  
-> - **Sections 1 & 5 (Current `v1.0.0` Engine with Structural `0-ULP` Package):** December 18, 2026 (`elf_stats_final_mi300x.json` + `structural_0ulp_and_live_b8_mi300x.json`)  
-> - **Sections 2–4 (Controlled Fixed-Length Baseline Sweeps, Pre-Section-5 Upgrade):** `benchmark_mi300x_final_{qwen4,flash}.json` (captured on the pre-upgrade resident layout: `112.04 GiB` HBM3 on Qwen4, `161.32 GiB` `100%`-RAM PLE on Flash-Next)  
-> **Hardware:** Single AMD Instinct MI300X (`gfx942` CDNA3, 304 CUs, 192 GiB HBM3 @ 5.3 TB/s, 235.95 GiB Host RAM, 20 vCPUs, ROCm 10.2)  
-> **Stack:** 100% Native Custom HIP Kernels + Full-Step HIP Graphs (`Occ = 4`) — zero vLLM, zero SGLang, zero aiter, zero 4-bit/lossy shortcuts  
-> **Precision:** 100% Lossless FP8 (E4M3FNUZ) / BF16 (`δ = 0` Leviathan / Sun et al. Block Verification + `0-ULP` `CABECA-PODA` Top-K at `T > 0` + native HIP `presence_penalty`)
+> **Measured & Evidence Artifacts:**  
+> - **Sections 1 & 5 (MI300X `gfx942` with Structural `0-ULP` Package):** December 18, 2026 (`benchmarks/evidence/mi300x/elf_stats_final_mi300x.json` + `structural_0ulp_and_live_b8_mi300x.json`)  
+> - **Sections 2–4 (MI300X Controlled Fixed-Length Baseline Sweeps, Pre-Section-5 Upgrade):** `benchmarks/evidence/mi300x/benchmark_mi300x_final_{qwen4,flash}.json` (captured on the pre-upgrade resident layout: `112.04 GiB` HBM3 on Qwen4, `161.32 GiB` `100%`-RAM PLE on Flash-Next)  
+> - **Section 6 (MI350X `gfx950` CDNA4 — Qwen4, Flash-Next & Mistral 5 Flash MXFP4):** December 22, 2026 (`mi350x_bench_qwen4_cdna4.json`, `mi350x_bench_flash_cdna4_ram.json`, `cycle6_results.json`, 3× isolated Qwen4 `B=1` Code A/B, and `gfx950` 6-binary ELF/ISA gate)  
+> **Hardware:**  
+> - **MI300X (`gfx942` CDNA3):** 304 CUs, 192 GiB HBM3 @ 5.3 TB/s, 64 KiB LDS/CU, 235.95 GiB Host RAM, 20 vCPUs, ROCm 10.2  
+> - **MI350X (`gfx950` CDNA4):** 256 CUs, 287.69 GiB HBM3E, 160 KiB LDS/CU, 251.70 GiB Host RAM, 24 vCPUs, ROCm 10.2  
+> **Stack:** 100% Native Custom HIP Kernels + Full-Step HIP Graphs (`Occ = 4`) — zero vLLM, zero SGLang, zero aiter, zero lossy shortcuts  
+> **Precision:** 100% Lossless FP8 (`E4M3FNUZ` on CDNA3 / OCP `E4M3FN` on CDNA4), Hardware MXFP4 (`E2M1 + E8M0` on CDNA4 for `Mistral5-Flash-422B`), and BF16 (`δ = 0` Leviathan / Sun et al. Block Verification + `0-ULP` `CABECA-PODA` Top-K at `T > 0` + native HIP `presence_penalty`)
 
 ---
 
@@ -171,5 +174,74 @@ Measured on live MI300X production serving ([`benchmarks/evidence/mi300x/structu
 | **Qwen3.8-Flash-Next**<br>*(`183.80 GiB` HBM3 · `25.49 GiB` [`53.45%`] PLE HBM3 + `22.20 GiB` RAM · `65,533` QSA pages)* | **306 reqs** (`299` `200`, `7` `499`, `0` `500`)<br>`10.19M` prompt (`1,728–70,640`)<br>`560.9k` out (up to `26,402`/req) | `T=0.7`<br>`top_k=20`<br>`pp=1.5` | **15,356** `B=8`<br>(`23,181` `B=7..8`) | **3.042** MTP3<br>**4.957** DFlash2 (`443` steps)<br>**4.857** Lookup (`244` steps) | **1,069.3** / **1,133.5** *(267 s)* | **1,440.1**<br>*(`1,350.0–1,440.1` top 15 s)* | **123.2** all<br>(**452.7** `B=1` peak) | **84.3%** (`258/306`)<br>**6.44M** reused completed (`6.68M` live, `85` Fork H2H · `82` Tier-2 · `45.9 ms` min hit) | **120.30 GiB** saved<br>**0** Tier-2 evictions |
 
 ¹ **`B = 8` Overlap Span (`metrics.sqlite`):** computed identically for both models from persisted request decode intervals `[start_ts + ttft_s, start_ts + duration_s]` over every 1-second wall-clock bin in which all `8` concurrent completed `HTTP 200` slots were simultaneously decoding (`171` full `B=8` seconds on `Qwen4-35B-A3B`; `267` full `B=8` seconds on `Qwen3.8-Flash-Next`), summing each active request's measured decode rate `out_tokens / decode_s`.  
-² **1s Live SSE Peak (`/api/metricas` `vazao_ao_vivo.total`):** direct 1-second real-time token emission counter across all `8` active slots (including in-flight streaming requests and synchronized multi-token MTP3/Lookup bursts where 8 slots accept `3–4` tokens in consecutive steps).  
+² **1s Live SSE Peak (`/api/metricas` `live_throughput.total`):** direct 1-second real-time token emission counter across all `8` active slots (including in-flight streaming requests and synchronized multi-token MTP3/Lookup bursts where 8 slots accept `3–4` tokens in consecutive steps).  
 ³ *The 180-second rolling `/api/metricas` live buffer for the `Qwen4-35B-A3B` run had already rotated to idle before live SSE capture; operator dashboard observation during the run exceeded `2,000 tok/s`, consistent with the persisted `2,132.9 / 2,166.2 tok/s` 8-slot `metrics.sqlite` overlap span.*
+
+---
+
+## 6. AMD Instinct MI350X (`gfx950` CDNA4 · 288 GiB HBM3E) Definitive Benchmarks
+
+Measured on quiet **single MI350X silicon** (`gfx950` CDNA4, `256` CUs, `287.69 GiB` HBM3E, `160 KiB` LDS/CU, `251.70 GiB` Host RAM, `24` vCPUs, ROCm 10.2, December 22, 2026) with native CDNA4 instructions (`MFMA 16×16×32_bf16`, `mfma_scale_f32_16x16x128_f8f6f4` for OCP FP8 `E4M3FN` and hardware `MXFP4 E2M1+E8M0`, and `v_cvt_scalef32_pk_bf16_fp4`), `256`-CU grids, and double-buffered `160 KiB` LDS tiles.
+
+### 6.1 Native CDNA4 (`gfx950`) ELF / ISA Gate Attestation (All 6 `.so` Libraries)
+
+Compiled with `-O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17` (**`0` warnings**) and audited via `redline/tools/elf_audit.py --arch gfx950`:
+
+| Binary (`build/gfx950/`) | Size | Native Kernels | Max VGPR | Max AGPR | Max SGPR | Max LDS | VGPR / SGPR Spill | Private Seg | `ds_bpermute_b32` | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `flash_decode.so` | 1,288.8 KB | **148** | **128** *(Occ=4)* | **0** | 100 | **92.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `qwen4_decode.so` | 1,538.6 KB | **173** | **128** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `dflash2_draft.so` | 391.7 KB | **45** | **124** *(Occ=4)* | **0** | 105 | **64.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `mistral5.so` | 420.3 KB | **71** | **128** *(Occ=4)* | **0** | 72 | **68.9 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `prefill.so` | 636.0 KB | **84** | `<= 128` *(hot)* | 82 | 95 | **32.0 KiB** | **0 / 0** | **0 B** | aux only (`5`) | **PASS** |
+| `speculative_tree.so` | 178.0 KB | **5** | 338 *(GDN reg state)* | 82 | 68 | **2.8 KiB** | **0 / 0** | **0 B** | **0** *(CDNA4 gate)* | **PASS** |
+| **Total Engine (All 6 `.so`)** | **4,453.4 KB** | **526** | **100% `<=128` Decode** | **0** *(decode)* | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode + tree + M5)* | **PASS** |
+
+### 6.2 Mistral 5 Flash MXFP4 (`Mistral5-Flash-422B` / `NemoChonk-Flash-422B-A24B-Preview` · ~229 GiB HBM3E)
+
+Single-GPU native CDNA4 execution of the full `422B` (`24B` active) Wide-Residual (`52` blocks: `40` GDP Householder-3 + `12` DSA Sparse MQA `HQ=32, HKV=1, D=256, topk=2048`, `36` Shortcut Latent MoE MXFP4 `512E top-10` + `4` Dense FFN + native `mtp_layers.0`), `~229 GiB` HBM3E resident, `100%` lossless MXFP4 checkpoint precision (`golden_tok0_match=True`, `m4_vs_m1 argmax 4/4`, `radix_bit_exact=True` with `h_diff=0.0e+00`, `14/14` GPU+CPU pytest passing on MI350X including WY GDP vs HH3, DSA Attn MFMA `V=1.0` bit-exact + NaN D-R32-1, DSA Indexer MFMA, MoE BM64 and random MXFP4 E2M1+E8M0 vs FP32 dequantized reference):
+
+| Workload / Regime | Sampling & Speculation | Throughput (`tok/s`) | Per-User (`tok/s/u`) | Eff. AL | Parity / Speedup vs Baseline |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **PyTorch Reference Baseline** | `B=1`, `T=1`, `T=0.0` | `8.07` | `8.07` | `1.00` | `1.0×` *(baseline)* |
+| **`B=1` `T=1` Greedy / Stochastic** | `T=0.0` / `T=0.7` | **113.44** / **108.97** | **113.44** / **108.97** | `1.00` | **`14.1×`** vs PyTorch (`T=0.0`) |
+| **`B=1` Code (Red-Black Tree)** | Adaptive Deep MTP `3 ↔ 7` (`mtp_auto` / `mtp7`), `T=0.0` | **255.6** / **256.5** | **255.6** / **256.5** | **4.54–4.82** | **`+5.5%`** vs MTP3 (`242.3`), **`31.8×`** vs PyTorch, bit-exact |
+| **`B=1` Math (Prime Proof)** | Adaptive Deep MTP `3 ↔ 7` (`mtp_auto`), `T=0.0` | **233.1** | **233.1** | **3.61** | **`+5.7%`** vs MTP3 (`220.6`), **`28.9×`** vs PyTorch, bit-exact |
+| **`B=1` QA (Paxos)** | Adaptive MTP (`T=0.0`) / MTP3 (`T=0.7 δ=0`) | **192.6** / **157.9–166.5** | **192.6** / **157.9–166.5** | **2.70** / **2.62–2.84** | **`0.0%`** overhead vs MTP3 (`192.3`), **`23.9×`** vs PyTorch |
+| **`B=1` Auto Edit (Refactor)** | Lookup `T=8` + Adaptive MTP, `T=0.0` | **340.30** *(peak)* / **220.6** *(long)* | **340.30** / **220.6** | **5.378** | **`42.2×`** vs PyTorch |
+| **`B=2` Diverse Batch** | MTP3 `T=4`, `T=0.0` | **370.64** | **185.32** | **3.175** | **`2.08×`** vs `T=1` (`178.62`), `2/2` bit-exact 128 tok |
+| **`B=4` Diverse Batch (4 distinct)** | MTP3 `T=4`, `T=0.0` | **468.62** | **117.16** | **2.761** | **`1.59×`** vs `T=1` (`294.66`), `4/4` exact 16 tok |
+| **`B=8` Diverse Batch (4×2)** | MTP1 `T=2` *(calibrated default `B>4`)*¹, `T=0.0` | **752.32** | **94.04** | **1.814** | **`1.35×`** vs `T=1` (`559.43`), `8/8` exact |
+| **`B=8` Shared Batch** | MTP1 `T=2`, `T=0.0` | **1,023.02** | **127.88** | **1.954** | **`1.45×`** vs `T=1` (`705.44`), **`126.8×`** vs PyTorch, `8/8` bit-exact |
+| **Continuous Batching (`B=4` / `B=8` Live Scheduler)** | Async double-buffer overlap + batch short/warm admission + **`139.2 GiB` Tier-2 RAM CoW** (`3.17 ms` restore) | **252.4** (`B=4`) / **417.2** (`B=8` wall) | **63.1** / **52.2** | — | **`+33.5%`** (`189.0 → 252.4`) / **`+36.6%`** (`305.5 → 417.2`), `B=8` avg TTFT **`728 → 206 ms`** (**`3.53×`**), `0` evictions |
+| **Cold Prefill `2k` / `4k` / `16k` (WY GDP + MoE BM64 + DSA MFMA)** | `chunk = 4096`, `0%` prefix reuse | **4,300** (`2k`) / **7,585** (`4k`) / **8,290** (`16k`) | TTFT **476 ms** / **540 ms** / **1.98 s** | — | **`1.64×`** (`2k`), **`3.20×`** (`4k`), **`3.50×`** (`16k`, `6.92 s → 1.98 s`): WY GDP **`18.20×`** (`695 → 38.2 ms`), MoE BM64 **`4.49×`**, DSA Attn MFMA **`13.57×`**, DSA Indexer MFMA **`27.50×`** |
+| **Warm Radix Prefix Cache (`4k`)** | `4,032 / 4,096` tokens reused (HBM3E + Tier-2 CoW) | Warm TTFT **56.5 ms** | — | — | **`9.6×`** vs new cold `4k` (`540 ms`), **`30.6×`** vs initial cold `4k` (`1,730 ms`), **`h_diff = 0.0e+00`** bit-exact |
+| **`CABECA-PODA2` MFMA Kernel** | `M=8` / `M=16` (`V = 262,144`) | **348.8 µs** / **407.8 µs** | — | — | **`1.32×`** / **`1.23×`** vs `rocBLAS` (`0-ULP` exact) |
+
+¹ *A/B silicon calibration on 8 distinct prompts proved `MTP1 T=2` (`640.8–644.8 tok/s`, `8/8` bit-exact) beats `MTP3 T=4` (`575.2 tok/s`, `8/8` bit-exact, even with the `1.34×` faster `M=32` grouped MoE MXFP4 kernel) by **`+12%`** at `B=8` because 512-expert routing fans out to `~240` unique experts/layer at `M=32` vs `~139` at `M=16`. Accordingly, `_batch_mtp3_max_b = 4` is the calibrated default (`M5_BATCH_MTP3_MAX_B=8` remains available for highly correlated batches).*
+
+### 6.3 Qwen4-35B-A3B & Qwen3.8-Flash-Next on MI350X (Initial `gfx950` Port vs CDNA4 Optimized)
+
+Head-to-head A/B on quiet MI350X silicon (`mi350x_bench_qwen4_{base,cdna4}.json`, `mi350x_bench_flash_{base,cdna4_ram}.json`, 3× isolated Qwen4 `B=1` Code A/B, and controlled `B=4..8` CDNA4 160 KiB LDS A/B). For staggered cold `B=4`/`B=8` runs, decode is reported via **`decode_interno_sum`** (`Σ out_i / decode_s_i` across the `B` slots) so staggered prefill completion never inflates batch decode numbers; controlled `B=4`/`B=8` runs measure steady-state decode and full wall throughput directly with `100%` bit-exact output verification (`4/4` and `8/8`).
+
+| Model & Benchmark Case | Initial `gfx950` Port | **CDNA4 `gfx950` Optimized** | Delta |
+| :--- | :---: | :---: | :---: |
+| **Qwen4-35B-A3B** *(`107.88 / 287.69 GiB` HBM3E · `179.80 GiB` free · supports `8 × 1,048,576`)* | | | |
+| — `B=1` Code `T=0.0` (3× isolated A/B) | `5.01 ms/step` · TTFT `20.74 ms` | **`4.89 ms/step`** · **`731.7 tok/s`** · TTFT **`19.90 ms`** | **`-2.4%`** ms/step, **`-4.0%`** TTFT |
+| — `B=1` Cold Prefill `8k` (`8,229` tok) | `35,994.7 tok/s` (`228.6 ms`) | **`42,698.4 tok/s`** (`192.7 ms`) | **`+18.6%`** prefill |
+| — `B=1` Cold Prefill `16k` (`16,421` tok) | `43,424.8 tok/s` (`378.1 ms`) | **`44,925.7 tok/s`** (`365.5 ms`) | **`+3.5%`** prefill (`604.6 tok/s` post-decode) |
+| — `B=1` Cold Prefill `64k` (`65,573` tok) | `49,070.5 tok/s` (`1,336.3 ms`) | **`51,060.7 tok/s`** (`1,284.2 ms`) | **`+4.1%`** prefill |
+| — `B=1` Post-Cold `64k` Decode | `499.0 tok/s` | **`561.5 tok/s`** | **`+12.5%`** decode |
+| — `B=4` Controlled `160 KiB LDS` A/B / Staggered `1k` | `1,852.0` / `1,513.9 tok/s` | **`1,857.1`** (`4/4` bit-exact) / **`1,528.7 tok/s`** | `+0.3%` / **`+1.0%`** (`q4_out_proj L=16` `1.26×`) |
+| — `B=8` Controlled Wall / Staggered `1k` | `2,377.3` / `2,120.2 tok/s` | **`2,371.9`** (`8/8` bit-exact) / **`2,196.8 tok/s`** | parity / **`+3.6%`** |
+| — `B=8` Cold `64k` (`decode_interno_sum` / prefill) | `1,502.0` / `42,639.1 tok/s` | **`1,619.1`** / **`44,009.3 tok/s`** | **`+7.8%`** decode, **`+3.2%`** prefill |
+| **Qwen3.8-Flash-Next** *(`191.72 / 287.69 GiB` HBM3E w/ `FLASH_PLE_MODO=ram` vs `209.27 GiB` `auto`, `-17.55 GiB` freed · supports `8 × 524,288`)* | | | |
+| — `B=1` Code `T=0.0` (DFlash2 `auto`) | `496.1 tok/s` (`31.7 ms` TTFT) | **`511.5 tok/s`** (`32.0 ms` TTFT) | **`+3.1%`** decode |
+| — `B=1` Code `T=0.7` (DFlash2 `auto`) | `427.0 tok/s` (`31.2 ms` TTFT) | **`528.8 tok/s`** (`29.3 ms` TTFT) | **`+23.8%`** decode |
+| — `B=1` Prose `T=0.0` | `448.2 tok/s` (`31.7 ms` TTFT) | **`449.1 tok/s`** (`30.7 ms` TTFT) | `+0.2%` decode |
+| — `B=1` Cold Prefill `12.5k` (`12,506` tok) | `21,877.4 tok/s` (`571.6 ms`) | **`23,723.8 tok/s`** (`527.2 ms`) | **`+8.4%`** prefill *(even with 100% RAM PLE)* |
+| — `B=1` Cold Prefill `64k` (`65,562` tok) | `26,525.1 tok/s` (`2,471.7 ms`) | **`30,289.4 tok/s`** (`2,164.5 ms`) | **`+14.2%`** prefill *(even with 100% RAM PLE)* |
+| — `B=4` Controlled `160 KiB LDS` / Staggered `1k` | `1,011.7 tok/s` *(staggered)* | **`1,183.8`** (`4/4` bit-exact) / **`1,041.9 tok/s`** | **`+3.0%`** staggered |
+| — `B=8` Controlled `160 KiB LDS` A/B (`decode` / `wall`) | `1,643.2` / `1,380.9 tok/s` | **`1,789.4`** / **`1,480.5 tok/s`** (`8/8` bit-exact) | **`+8.9%`** decode / **`+7.2%`** wall (`fn_poda2 L=16` `1.11×`, `fn_moe_shared_down L=32` `1.15×`) |
+| — `B=8` Staggered `1k` (`decode_interno_sum`) | `1,361.3 tok/s` | **`1,405.0 tok/s`** | **`+3.2%`** decode |
+| — `B=8` Cold `64k` (`decode_interno_sum` / prefill) | `1,088.7` / `25,466.7 tok/s` | **`1,023.2`** / **`26,082.8 tok/s`** | `-6.0%` decode (`PLE=ram` at `524k` KV), **`+2.4%`** prefill |

@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,6 +36,14 @@ def detect_model_family(model_dir: Path) -> tuple[str, int]:
     @return Tuple `(model_id, default_max_context)`.
     @llmdoc Identifica `Qwen4-35B-A3B` (`qwen4_moe` ou `hidden_size == 2048`) vs `Qwen3.8-Flash-Next`.
     """
+    params_path = Path(model_dir) / "params.json"
+    if params_path.is_file():
+        try:
+            params = json.loads(params_path.read_text(encoding="utf-8"))
+            if params.get("hybrid_layer_pattern") and int(params.get("dim") or 0) == 5632:
+                return "Mistral5-Flash-422B", 262144
+        except (OSError, ValueError):
+            pass
     cfg_path = Path(model_dir) / "config.json"
     if cfg_path.is_file():
         try:
@@ -68,11 +78,12 @@ def build_serve_config(
     @return Dictionary ready to serialize to JSON.
     @llmdoc Contrato de configuração entre `redline serve`, `worker_daemon` e `redline.server`.
     """
+    tok_file = "tekken.json" if (model_dir / "tekken.json").is_file() else "tokenizer.json"
     return {
         "modelo": model_id,
         "endpoint": f"unix://{socket_path}",
         "caminho_modelo": str(model_dir),
-        "caminho_tokenizador": str(model_dir / "tokenizer.json"),
+        "caminho_tokenizador": str(model_dir / tok_file),
         "contexto_maximo": int(max_context),
         "vagas": int(slots),
         "prazo_s": float(timeout_s),
@@ -98,7 +109,7 @@ def build_worker_env(
     @llmdoc Configura HIP Graph Occ=4, filas HSA/GPU e histerese adaptativa DFlash2 lossless δ=0 nos dois modelos.
     """
     env = dict(base_env)
-    env.setdefault("MK_ALVO_GPU", "gfx942")
+    env.setdefault("MK_ALVO_GPU", detectar_alvo_gpu())
     env.setdefault("HSA_ENABLE_SDMA", "0")
     env.setdefault("GPU_MAX_HW_QUEUES", "8")
     env.setdefault("HIP_VISIBLE_DEVICES", "0")
@@ -180,13 +191,13 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(
         prog="python -m redline",
-        description="REDLINE — Native Lossless Inference Engine for AMD Instinct MI300X (gfx942)",
+        description="REDLINE — Native Lossless Inference Engine for AMD Instinct MI300X/MI350X (gfx942/gfx950)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_serve = sub.add_parser("serve", help="Launch MI300X worker daemon and OpenAI/Anthropic HTTP API server together")
-    p_serve.add_argument("--model", "--modelo", dest="model", type=Path, required=True, help="Path to FP8 model checkpoint directory")
-    p_serve.add_argument("--core", "--build-dir", dest="core", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Directory containing compiled gfx942 .so libraries")
+    p_serve = sub.add_parser("serve", help="Launch native GPU worker daemon and OpenAI/Anthropic HTTP API server together")
+    p_serve.add_argument("--model", "--modelo", dest="model", type=Path, required=True, help="Path to model checkpoint directory")
+    p_serve.add_argument("--core", "--build-dir", dest="core", type=Path, default=None, help="Directory containing compiled native GPU .so libraries (default: auto-detected build/<arch>)")
     p_serve.add_argument("--slots", "--vagas", dest="slots", type=int, default=8, help="Concurrent continuous-batching slots (default: 8)")
     p_serve.add_argument("--max-context", "--contexto-max", dest="max_context", type=int, default=None, help="Max context tokens per slot (default: 262144)")
     p_serve.add_argument("--host", "--endereco", dest="host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
@@ -201,11 +212,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--token-file", "--token-arquivo", dest="token_file", default=None, help="File containing API bearer token")
     p_serve.add_argument("--allow-no-token", "--permitir-sem-token", dest="allow_no_token", action="store_true", help="Allow external bind without API token (firewall-protected hosts)")
 
-    p_build = sub.add_parser("build", help="Compile all 5 native gfx942 HIP libraries and run the ELF/ISA gate")
-    p_build.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Output directory for compiled .so files")
+    p_build = sub.add_parser("build", help="Compile all 5 native gfx942/gfx950 HIP libraries and run the ELF/ISA gate")
+    p_build.add_argument("--arch", choices=("gfx942", "gfx950"), default=None, help="Target AMDGPU architecture (default: auto-detect)")
+    p_build.add_argument("--build-dir", type=Path, default=None, help="Output directory for compiled .so files")
 
-    p_audit = sub.add_parser("audit", help="Run the CDNA3 ELF/ISA contract gate on compiled .so libraries")
-    p_audit.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build" / "gfx942", help="Directory containing compiled .so files")
+    p_audit = sub.add_parser("audit", help="Run the CDNA3/CDNA4 ELF/ISA contract gate on compiled .so libraries")
+    p_audit.add_argument("--arch", choices=("auto", "gfx942", "gfx950"), default="auto", help="Target AMDGPU architecture (default: auto)")
+    p_audit.add_argument("--build-dir", type=Path, default=None, help="Directory containing compiled .so files (default: auto-detected build/<arch>)")
     p_audit.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON audit report")
 
     return parser
@@ -213,17 +226,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _run_serve(args: argparse.Namespace) -> int:
     model_dir = args.model.resolve()
-    core_dir = args.core.resolve()
+    core_dir = (args.core if args.core is not None else pasta_core_padrao_gpu(REPO_ROOT)).resolve()
     if not model_dir.is_dir():
         print(f"[REDLINE][ERROR] Model directory not found: {model_dir}", file=sys.stderr)
         return 2
     model_id, default_ctx = detect_model_family(model_dir)
-    decode_so = "qwen4_decode.so" if model_id == "Qwen4-35B-A3B" else "flash_decode.so"
-    missing_sos = [lib for lib in ("prefill.so", decode_so) if not (core_dir / lib).is_file()]
+    if model_id == "Mistral5-Flash-422B":
+        required_sos: tuple[str, ...] = ("mistral5.so",)
+    else:
+        decode_so = "qwen4_decode.so" if model_id == "Qwen4-35B-A3B" else "flash_decode.so"
+        required_sos = ("prefill.so", decode_so)
+    alvo = detectar_alvo_gpu()
+    missing_sos = [lib for lib in required_sos if not (core_dir / lib).is_file()]
     if missing_sos:
         print(
-            f"[REDLINE][ERROR] Compiled gfx942 libraries missing in {core_dir}: {', '.join(missing_sos)}. "
-            f"Run: python -m redline build --build-dir {core_dir}",
+            f"[REDLINE][ERROR] Compiled {alvo} libraries missing in {core_dir}: {', '.join(missing_sos)}. "
+            f"Run: python -m redline build --arch {alvo} --build-dir {core_dir}",
             file=sys.stderr,
         )
         return 2
@@ -334,12 +352,32 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     if args.command == "build":
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
+        alvo = args.arch or detectar_alvo_gpu()
+        build_dir = args.build_dir.resolve() if args.build_dir is not None else (REPO_ROOT / "build" / alvo).resolve()
         env = dict(os.environ)
-        env["REDLINE_BUILD_DIR"] = str(args.build_dir.resolve())
+        env["REDLINE_BUILD_DIR"] = str(build_dir)
         env["PYTHON_BIN"] = sys.executable
-        return subprocess.call(["bash", str(REPO_ROOT / "kernels" / "gfx942" / "build_gfx942.sh")], env=env)
+        script_build = REPO_ROOT / "kernels" / alvo / f"build_{alvo}.sh"
+        return subprocess.call(["bash", str(script_build)], env=env)
     if args.command == "audit":
-        cmd = [sys.executable, str(REPO_ROOT / "redline" / "tools" / "elf_audit.py"), str(args.build_dir.resolve())]
+        env_build_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
+        if args.build_dir is not None:
+            audit_dir = args.build_dir.resolve()
+        elif env_build_dir:
+            audit_dir = Path(env_build_dir).resolve()
+        elif args.arch in ("gfx942", "gfx950"):
+            audit_dir = (REPO_ROOT / "build" / str(args.arch)).resolve()
+        else:
+            audit_dir = pasta_core_padrao_gpu(REPO_ROOT).resolve()
+        cmd = [
+            sys.executable,
+            str(REPO_ROOT / "redline" / "tools" / "elf_audit.py"),
+            "--arch",
+            str(args.arch),
+            str(audit_dir),
+        ]
         if args.json_out:
             cmd.extend(["--json-out", str(args.json_out.resolve())])
         return subprocess.call(cmd)

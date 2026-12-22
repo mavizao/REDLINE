@@ -61,7 +61,7 @@ def _resolver_qwen4_decode_so() -> Path | None:
         if val:
             caminho = Path(val)
             if not caminho.is_file():
-                raise FileNotFoundError(f"{var} aponta para arquivo inexistente: {caminho}")
+                raise FileNotFoundError(f"{var} points to a nonexistent file: {caminho}")
             return caminho
     for cand in (
         RAIZ_REPO / "build" / "gfx942" / "qwen4_decode.so",
@@ -111,9 +111,9 @@ def _remover_comentarios_cpp(src: str) -> str:
 def _extrair_corpo_funcao(src: str, assinatura: str) -> str:
     """Extrai o corpo balanceado `{ ... }` da função iniciada por `assinatura`."""
     idx = src.find(assinatura)
-    assert idx >= 0, f"Assinatura não encontrada: {assinatura}"
+    assert idx >= 0, f"Signature not found: {assinatura}"
     ini = src.find("{", idx)
-    assert ini >= 0, f"Chave de abertura não encontrada para: {assinatura}"
+    assert ini >= 0, f"Opening brace not found for: {assinatura}"
     prof = 0
     for pos in range(ini, len(src)):
         ch = src[pos]
@@ -123,7 +123,7 @@ def _extrair_corpo_funcao(src: str, assinatura: str) -> str:
             prof -= 1
             if prof == 0:
                 return src[idx : pos + 1]
-    raise AssertionError(f"Chaves desbalanceadas para: {assinatura}")
+    raise AssertionError(f"Unbalanced braces for: {assinatura}")
 
 
 def _swizzle_xcd8_linear(wg_id: int, total: int) -> int:
@@ -171,7 +171,7 @@ def _simular_swizzle_lds_b128_u64(
                 lido = lds_u64[row][sw_u64]
                 esperado = row * (2 * n_cols_u4) + col_u64
                 assert lido == esperado, (
-                    f"Roundtrip falhou em row={row}, col_u64={col_u64}: lido={lido} != {esperado}"
+                    f"Roundtrip failed at row={row}, col_u64={col_u64}: read={lido} != {esperado}"
                 )
                 addr_bytes = row * row_stride_bytes + sw_u64 * 8
                 b0 = (addr_bytes >> 2) & 31
@@ -664,7 +664,7 @@ def _auditar_code_object_ao_vivo(
             for ln in list_out.splitlines()
             if ln.strip().startswith("hip") and "gfx942" in ln
         ]
-        assert alvos_gfx942, f"Nenhum target gfx942 encontrado em {so_path}: {list_out}"
+        assert alvos_gfx942, f"No gfx942 target found in {so_path}: {list_out}"
         subprocess.run(
             [
                 str(bundler),
@@ -688,7 +688,7 @@ def _auditar_code_object_ao_vivo(
         s = line.strip()
         if s.startswith("- .agpr_count:"):
             if cur_sym:
-                assert cur_sym not in meta, f"Símbolo ELF duplicado: {cur_sym}"
+                assert cur_sym not in meta, f"Duplicate ELF symbol: {cur_sym}"
                 meta[cur_sym] = cur
             cur = {"agpr": int(s.split(":")[1].strip())}
             cur_sym = None
@@ -707,7 +707,7 @@ def _auditar_code_object_ao_vivo(
         elif line.startswith("    .symbol:"):
             cur_sym = s.split(":", 1)[1].strip()
     if cur_sym:
-        assert cur_sym not in meta, f"Símbolo ELF duplicado: {cur_sym}"
+        assert cur_sym not in meta, f"Duplicate ELF symbol: {cur_sym}"
         meta[cur_sym] = cur
 
     # Demangle + contagem de instruções por kernel no disassembly.
@@ -770,16 +770,16 @@ def test_p2_c2_portao_elf_isa_ao_vivo() -> None:
     so_path = _resolver_qwen4_decode_so()
     llvm_tools = _descobrir_ferramentas_llvm_qwen4()
     if so_path is None or llvm_tools is None:
-        pytest.skip(f"Artefato qwen4_decode_aux.so ({so_path}) ou LLVM ROCm indisponível neste host CPU.")
+        pytest.skip(f"qwen4_decode_aux.so artifact ({so_path}) or ROCm LLVM unavailable on this CPU host.")
 
     isa, meta = _auditar_code_object_ao_vivo(so_path, llvm_tools)
     assert len(meta) >= 140
-    assert len(meta) == len(isa), f"Divergência ELF notes ({len(meta)}) vs disassembly ({len(isa)})"
+    assert len(meta) == len(isa), f"ELF notes ({len(meta)}) vs disassembly ({len(isa)}) mismatch"
 
     # 1. Portão global obrigatório (fail-closed) em TODOS os kernels.
     for nome, st in isa.items():
         for chave in ("agpr", "vgpr", "sgpr", "vgpr_spill", "sgpr_spill", "priv", "lds"):
-            assert chave in st, f"{nome}: metadado ELF obrigatório '{chave}' ausente!"
+            assert chave in st, f"{nome}: required ELF metadata '{chave}' missing!"
         assert st["agpr"] == 0, f"{nome}: AGPR={st['agpr']} != 0"
         assert st["vgpr"] <= 128, f"{nome}: VGPR={st['vgpr']} > 128"
         assert st["vgpr_spill"] == 0, f"{nome}: vgpr_spill={st['vgpr_spill']}"
@@ -790,10 +790,10 @@ def test_p2_c2_portao_elf_isa_ao_vivo() -> None:
 
     # 1b. CABECA-PODA Top-K Fase 1 (`16 waves/CTA`, `40,1 KiB` LDS): presente, `0` spill, `agpr == 0` e `LDS <= 64 KiB`.
     poda_f1 = [k for k in isa if "kernel_q4_lm_head_poda2_mfma_fase1_i8" in k]
-    assert len(poda_f1) >= 1, f"Instância kernel_q4_lm_head_poda2_mfma_fase1_i8 ausente: {poda_f1}"
+    assert len(poda_f1) >= 1, f"kernel_q4_lm_head_poda2_mfma_fase1_i8 instance missing: {poda_f1}"
     k_poda_1 = "void kernel_q4_lm_head_poda2_mfma_fase1_i8<1u>"
-    assert k_poda_1 in isa, f"{k_poda_1} ausente do disassembly!"
-    assert 32768 <= isa[k_poda_1]["lds"] <= 65536, f"{k_poda_1}: LDS inesperada {isa[k_poda_1]['lds']}"
+    assert k_poda_1 in isa, f"{k_poda_1} missing from the disassembly!"
+    assert 32768 <= isa[k_poda_1]["lds"] <= 65536, f"{k_poda_1}: unexpected LDS {isa[k_poda_1]['lds']}"
     assert isa[k_poda_1]["agpr"] == 0 and isa[k_poda_1]["vgpr"] <= 128
 
     # 2. MoE FP8: `sk4_fp8`, `splitn8_fp8`, `down_scatter_*`.
@@ -814,7 +814,7 @@ def test_p2_c2_portao_elf_isa_ao_vivo() -> None:
         "void kernel_q4_hc_up_mix_inject_mfma_sk4_w16_bf16<32u, false>",
     ):
         assert isa[nome_hc]["ds_write_b64"] == 0, f"{nome_hc}: ds_write_b64 != 0"
-        assert isa[nome_hc]["ds_write_b128"] >= 3, f"{nome_hc}: ds_write_b128 insuficiente"
+        assert isa[nome_hc]["ds_write_b128"] >= 3, f"{nome_hc}: insufficient ds_write_b128"
 
     # 4. Out Proj + GEMM Skinny: 0 `flat_*` em todos os `out_proj` e 0 `ds_write_b64` em `k1024`/`sk4n2_l16`.
     for nome_op in (

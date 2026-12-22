@@ -37,6 +37,8 @@ import threading
 import time
 from typing import Callable
 
+from ..backend.base import valor_publico_en
+
 _registrador = logging.getLogger(__name__)
 
 # Janela do histórico -> (tabela de origem, largura do balde em segundos, duração da janela em segundos).
@@ -53,6 +55,77 @@ _CAMPOS_OBRIGATORIOS = ("status", "prompt", "reaproveitado", "saida")
 _CAMPOS_OPCIONAIS = ("tok_s", "duracao_ms", "ttft_ms", "mtp_aceitacao")
 _CAMPOS_REQUISICAO = ("hora",) + _CAMPOS_OBRIGATORIOS + _CAMPOS_OPCIONAIS
 _TABELAS = ("amostras_segundo", "amostras_minuto", "amostras_hora", "requisicoes")
+
+# Nome público (inglês) de cada métrica gravada. Os nomes internos ficam como estão porque são a coluna `nome` das
+# tabelas `amostras_*` (renomear quebraria o histórico gravado) e vêm do evento `fim` do motor e do coletor de sistema;
+# a tradução é feita só na saída (`instantaneo`, `historico`, `requisicoes` e `ColetorSistema.fontes`).
+NOMES_METRICAS_EN = {
+    "fila": "queue",
+    "tempo_por_token_ms": "time_per_token_ms",
+    "mtp_aceitacao": "mtp_acceptance",
+    "engram_faltas": "engram_misses",
+    "engram_espera_ms": "engram_wait_ms",
+    "duracao_ms": "duration_ms",
+    "preparo_ms": "prep_ms",
+    "ttft_com_preparo_ms": "ttft_with_prep_ms",
+    "gpu_uso_pct": "gpu_usage_pct",
+    "gpu_mem_dedicada_gb": "gpu_mem_dedicated_gb",
+    "gpu_mem_compartilhada_gb": "gpu_mem_shared_gb",
+    "potencia_w": "power_w",
+    "ram_usada_gb": "ram_used_gb",
+    "disco_leitura_mb_s": "disk_read_mb_s",
+    "disco_escrita_mb_s": "disk_write_mb_s",
+    "npu_uso_pct": "npu_usage_pct",
+}
+
+# Chave pública (inglês) de cada campo da linha de requisição. As colunas da tabela `requisicoes` e as chaves já
+# gravadas em `extras` continuam em português no banco; a tradução é feita na serialização de `requisicoes()`.
+_CHAVES_REQUISICAO_EN = {
+    **NOMES_METRICAS_EN,
+    "hora": "time",
+    "reaproveitado": "reused",
+    "saida": "output",
+    "temperatura": "temperature",
+    "motivo": "reason",
+    "modelo": "model",
+    "vaga": "slot",
+    "espera_entrada_ms": "admission_wait_ms",
+    "diagnostico_ferramentas": "tool_diagnostics",
+    "preaquecimento_engram": "engram_prewarm",
+    "reingestao": "reingestion",
+}
+
+# Nome público (inglês) de cada tabela nos contadores de `armazenamento()`.
+_TABELAS_EN = {
+    "amostras_segundo": "samples_second",
+    "amostras_minuto": "samples_minute",
+    "amostras_hora": "samples_hour",
+    "requisicoes": "requests",
+}
+
+
+def nome_metrica_en(nome: str) -> str:
+    """Devolve o nome público (inglês) de uma métrica gravada.
+
+    @param nome Nome interno da métrica (o mesmo do banco e do `publicar`).
+    @return O nome em inglês; nomes já em inglês ou desconhecidos voltam iguais.
+    @llmdoc Ponto único da tradução dos nomes de métrica nas respostas da API.
+    """
+    return NOMES_METRICAS_EN.get(nome, nome)
+
+
+def _linha_requisicao_en(linha: dict) -> dict:
+    """Converte uma linha de requisição (colunas e extras em português) para as chaves públicas em inglês.
+
+    @param linha Linha como guardada na memória ou lida do banco.
+    @return Cópia com as chaves traduzidas e o `motivo` no valor público em inglês (`reason`: `end_turn`,
+            `max_tokens`, `stop_sequence`, `tool_call`, `error`, `cancelled`); os demais valores ficam como estão.
+    @llmdoc Usada só na saída de `requisicoes()`; a memória e o banco continuam com os nomes das colunas e o `motivo`
+            em português (`valor_publico_en("motivo_requisicao", ...)` traduz só a cópia).
+    """
+    return {_CHAVES_REQUISICAO_EN.get(chave, chave):
+            (valor_publico_en("motivo_requisicao", valor) if chave == "motivo" else valor)
+            for chave, valor in linha.items()}
 
 # Folga para amostras atrasadas antes de fechar o rollup de um minuto.
 _FOLGA_ROLLUP_S = 2
@@ -104,7 +177,7 @@ class Registro:
             ("intervalo_gravacao_s", intervalo_gravacao_s),
         ):
             if not valor > 0:
-                raise ValueError(f"{rotulo} precisa ser positivo, recebido {valor!r}")
+                raise ValueError(f"{rotulo} must be positive, got {valor!r}")
 
         self._caminho = caminho
         self._relogio = relogio
@@ -163,14 +236,14 @@ class Registro:
         @llmdoc Caminho quente: só memória. Agrega no balde pendente (nome, segundo) e no anel de 120 s.
         """
         if not isinstance(nome, str):
-            raise TypeError(f"nome de métrica precisa ser texto, recebido {type(nome).__name__}")
+            raise TypeError(f"metric name must be text, got {type(nome).__name__}")
         if not nome:
-            raise ValueError("nome de métrica vazio")
+            raise ValueError("empty metric name")
         if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"valor de {nome} precisa ser número, recebido {type(valor).__name__}")
+            raise TypeError(f"value of {nome} must be a number, got {type(valor).__name__}")
         valor = float(valor)
         if not math.isfinite(valor):
-            raise ValueError(f"valor de {nome} não é finito: {valor!r}")
+            raise ValueError(f"value of {nome} is not finite: {valor!r}")
         t = float(self._relogio()) if instante is None else float(instante)
         segundo = int(math.floor(t))
         with self._trava_memoria:
@@ -211,10 +284,11 @@ class Registro:
     def instantaneo(self) -> dict:
         """Devolve o retrato atual para o SSE do painel.
 
-        @return `{"agora": t, "metricas": {nome: {"ultimo": v, "instante": t, "serie": [[t, v], ...]}},
-                 "agregados": {...}, "armazenamento": {...} | None, "erro_gravacao": str | None}`.
-                 A série cobre os últimos `janela_anel_s` (120 s). `agregados` vem de `_agregados()`.
-                 `armazenamento` é o último cálculo da manutenção (renovado a cada minuto).
+        @return `{"now": t, "metrics": {nome: {"last": v, "timestamp": t, "series": [[t, v], ...]}},
+                 "aggregates": {...}, "storage": {...} | None, "write_error": str | None}`.
+                 A série cobre os últimos `janela_anel_s` (120 s). `aggregates` vem de `_agregados()`.
+                 `storage` é o último cálculo da manutenção (renovado a cada minuto). O nome de cada métrica sai
+                 em inglês (`nome_metrica_en`).
         @llmdoc Só memória; não toca o banco. Seguro para chamar a cada segundo.
         """
         agora = float(self._relogio())
@@ -227,27 +301,28 @@ class Registro:
                 if not anel:
                     continue
                 ultimo_t, ultimo_v = anel[-1]
-                metricas[nome] = {
-                    "ultimo": ultimo_v,
-                    "instante": ultimo_t,
-                    "serie": [[t, v] for t, v in anel],
+                metricas[nome_metrica_en(nome)] = {
+                    "last": ultimo_v,
+                    "timestamp": ultimo_t,
+                    "series": [[t, v] for t, v in anel],
                 }
             agregados = self._agregados(agora)
             armazenamento = dict(self._armazenamento) if self._armazenamento is not None else None
             erro = self._ultimo_erro
         return {
-            "agora": agora,
-            "metricas": metricas,
-            "agregados": agregados,
-            "armazenamento": armazenamento,
-            "erro_gravacao": erro,
+            "now": agora,
+            "metrics": metricas,
+            "aggregates": agregados,
+            "storage": armazenamento,
+            "write_error": erro,
         }
 
     def historico(self, janela: str) -> dict:
         """Devolve o histórico agregado por balde para uma janela.
 
         @param janela Uma de `15m`, `1h`, `6h`, `24h`, `7d`, `30d`.
-        @return `{nome: [[t_inicio_balde, media, maximo], ...]}` em ordem de tempo. A resolução é escolhida pela
+        @return `{nome: [[t_inicio_balde, media, maximo], ...]}` em ordem de tempo, com o nome da métrica em inglês
+                (`nome_metrica_en`). A resolução é escolhida pela
                 janela: 15m (balde 5 s) e 1h (15 s) vêm das amostras de 1 s; 6h (1 min), 24h (5 min) e 7d (30 min)
                 vêm do rollup de 1 min; 30d (2 h) vem do rollup de 1 h. Amostras ainda não gravadas (menos de
                 1 s) e minutos ou horas ainda abertos não entram.
@@ -255,7 +330,7 @@ class Registro:
         @llmdoc Leitura sob a trava do banco. A média é ponderada pela contagem (soma/contagem).
         """
         if janela not in _JANELAS:
-            raise ValueError(f"janela desconhecida {janela!r}; use uma de {', '.join(_JANELAS)}")
+            raise ValueError(f"unknown window {janela!r}; use one of {', '.join(_JANELAS)}")
         tabela, balde, duracao = _JANELAS[janela]
         inicio = int(math.floor(float(self._relogio()) - duracao))
         sql = (
@@ -265,19 +340,21 @@ class Registro:
         resultado: dict[str, list] = {}
         with self._trava_banco:
             for nome, b, media, maximo in self._conexao.execute(sql, (inicio,)):
-                resultado.setdefault(nome, []).append([b, media, maximo])
+                resultado.setdefault(nome_metrica_en(nome), []).append([b, media, maximo])
         return resultado
 
     def requisicoes(self, limite: int = 50) -> list[dict]:
         """Devolve as requisições mais recentes, da mais nova para a mais antiga.
 
         @param limite Quantidade máxima de linhas.
-        @return Lista de dicionários com os campos de `registrar_requisicao` (extras incluídos).
+        @return Lista de dicionários com os campos de `registrar_requisicao` (extras incluídos), com as chaves em
+                inglês (`_CHAVES_REQUISICAO_EN`: `time`, `reused`, `output`, `duration_ms`, `reason`...).
         @throws ValueError Se o limite não for positivo.
-        @llmdoc Junta as pendentes (ainda não gravadas) com o banco, sob as duas travas, sem duplicar.
+        @llmdoc Junta as pendentes (ainda não gravadas) com o banco, sob as duas travas, sem duplicar. As colunas e os
+                extras gravados continuam em português; só a saída é traduzida.
         """
         if not isinstance(limite, int) or limite <= 0:
-            raise ValueError(f"limite precisa ser inteiro positivo, recebido {limite!r}")
+            raise ValueError(f"limit must be a positive integer, got {limite!r}")
         colunas = ", ".join(_CAMPOS_REQUISICAO)
         with self._trava_banco:
             with self._trava_memoria:
@@ -294,21 +371,21 @@ class Registro:
             if linha[-1]:
                 registro.update(json.loads(linha[-1]))
             saida.append(registro)
-        return saida
+        return [_linha_requisicao_en(linha) for linha in saida]
 
     def razao_tokens(self) -> dict:
         """Devolve a divisão dos tokens em gerados, prefill novo e em cache.
 
-        @return `{"ultima_hora": {...}, "ultimas_24h": {...}, "desde_carga": {...}, "carga": t}`, cada período com
-                `gerados` (soma de `saida`), `prefill_novo` (soma de `prompt - reaproveitado`), `em_cache` (soma
-                de `reaproveitado`) e `requisicoes`. A carga é a criação do registro ou o último `marcar_carga()`.
+        @return `{"last_hour": {...}, "last_24h": {...}, "since_load": {...}, "loaded_at": t}`, cada período com
+                `generated` (soma de `saida`), `new_prefill` (soma de `prompt - reaproveitado`), `cached` (soma
+                de `reaproveitado`) e `requests`. A carga é a criação do registro ou o último `marcar_carga()`.
         @llmdoc Soma o banco e as pendentes sob as duas travas, para não perder nem duplicar linhas.
         """
         agora = float(self._relogio())
         with self._trava_memoria:
             carga = self._carga
-        periodos = {"ultima_hora": agora - 3600, "ultimas_24h": agora - 86400, "desde_carga": carga}
-        resultado: dict = {"carga": carga}
+        periodos = {"last_hour": agora - 3600, "last_24h": agora - 86400, "since_load": carga}
+        resultado: dict = {"loaded_at": carga}
         with self._trava_banco:
             with self._trava_memoria:
                 pendentes = list(self._pendentes_requisicoes)
@@ -324,13 +401,13 @@ class Registro:
                         novo += r["prompt"] - r["reaproveitado"]
                         cache += r["reaproveitado"]
                         n += 1
-                resultado[rotulo] = {"gerados": gerados, "prefill_novo": novo, "em_cache": cache, "requisicoes": n}
+                resultado[rotulo] = {"generated": gerados, "new_prefill": novo, "cached": cache, "requests": n}
         return resultado
 
     # ------------------------------------------------------------------ extras públicos
 
     def marcar_carga(self, instante: float | None = None) -> None:
-        """Marca o instante da carga do modelo, base do período `desde_carga` de `razao_tokens()`.
+        """Marca o instante da carga do modelo, base do período `since_load` de `razao_tokens()`.
 
         @param instante Instante da carga; `None` usa o relógio.
         @return None
@@ -343,9 +420,10 @@ class Registro:
     def armazenamento(self) -> dict:
         """Mede o armazenamento agora (sem esperar a manutenção).
 
-        @return `{"bytes": int, "linhas": {tabela: int}, "crescimento_bytes_dia": float | None,
-                 "linhas_ultimas_24h": {tabela: int}, "retencao_s": {tabela: int}}`. O crescimento por dia é
-                 `None` enquanto não houver ao menos 1 h de amostras do tamanho do arquivo.
+        @return `{"bytes": int, "rows": {tabela: int}, "growth_bytes_per_day": float | None,
+                 "rows_last_24h": {tabela: int}, "retention_s": {tabela: int}, "measured_at": t}`, com a tabela pelo
+                 nome público em inglês (`samples_second`, `samples_minute`, `samples_hour`, `requests`). O
+                 crescimento por dia é `None` enquanto não houver ao menos 1 h de amostras do tamanho do arquivo.
         @llmdoc Leitura sob a trava do banco; também atualiza o valor guardado para o `instantaneo()`.
         """
         with self._trava_banco:
@@ -462,10 +540,10 @@ class Registro:
         @llmdoc Não aceita valor padrão silencioso para campo obrigatório.
         """
         if not isinstance(linha, dict):
-            raise TypeError(f"linha de requisição precisa ser dict, recebido {type(linha).__name__}")
+            raise TypeError(f"request row must be a dict, got {type(linha).__name__}")
         faltando = [c for c in _CAMPOS_OBRIGATORIOS if c not in linha]
         if faltando:
-            raise KeyError(f"linha de requisição sem {', '.join(faltando)}")
+            raise KeyError(f"request row missing {', '.join(faltando)}")
         normal = dict(linha)
         normal["hora"] = float(self._relogio()) if linha.get("hora") is None else self._numero("hora", linha["hora"])
         for campo in _CAMPOS_OBRIGATORIOS:
@@ -474,7 +552,7 @@ class Registro:
             valor = linha.get(campo)
             normal[campo] = None if valor is None else self._numero(campo, valor)
         if "reingestao" in linha and not isinstance(linha["reingestao"], bool):
-            raise TypeError(f"reingestao precisa ser bool, recebido {type(linha['reingestao']).__name__}")
+            raise TypeError(f"reingestao must be a bool, got {type(linha['reingestao']).__name__}")
         return normal
 
     @staticmethod
@@ -488,15 +566,15 @@ class Registro:
         @llmdoc Auxiliar de `_normalizar_requisicao`.
         """
         if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"campo {campo} precisa ser número, recebido {type(valor).__name__}")
+            raise TypeError(f"field {campo} must be a number, got {type(valor).__name__}")
         return float(valor)
 
     def _agregados(self, agora: float) -> dict:
         """Calcula os agregados do painel sobre as últimas N requisições (chamado com a trava de memória).
 
         @param agora Instante atual.
-        @return `{"amostra": n, "p95_total_ms", "p95_ttft_ms", "requisicoes_por_minuto",
-                 "taxa_reaproveitamento_cache", "taxa_reingestao", "mtp_aceitacao_media"}`. Cada valor é `None`
+        @return `{"sample": n, "p95_total_ms", "p95_ttft_ms", "requests_per_minute",
+                 "cache_reuse_rate", "reingestion_rate", "mtp_acceptance_avg"}`. Cada valor é `None`
                  quando não há dado para ele. A taxa de reaproveitamento é soma(reaproveitado)/soma(prompt).
                  A re-ingestão é a fração das requisições com prompt que leram o prompt inteiro de novo (campo
                  `reingestao` do motor, ou `reaproveitado == 0` quando ele não vier). O P95 é por posto mais próximo.
@@ -512,27 +590,27 @@ class Registro:
         reingestoes = sum(1 for r in com_prompt if r.get("reingestao", r["reaproveitado"] == 0))
         mtp = [r["mtp_aceitacao"] for r in recentes if r["mtp_aceitacao"] is not None]
         return {
-            "amostra": len(recentes),
+            "sample": len(recentes),
             "p95_total_ms": _p95([r["duracao_ms"] for r in recentes if r["duracao_ms"] is not None]),
             "p95_ttft_ms": _p95([r["ttft_ms"] for r in recentes if r["ttft_ms"] is not None]),
-            "requisicoes_por_minuto": sum(1 for h in self._horas_ultimo_minuto if h <= agora),
-            "taxa_reaproveitamento_cache": soma_cache / soma_prompt if soma_prompt > 0 else None,
-            "taxa_reingestao": reingestoes / len(com_prompt) if com_prompt else None,
-            "mtp_aceitacao_media": sum(mtp) / len(mtp) if mtp else None,
+            "requests_per_minute": sum(1 for h in self._horas_ultimo_minuto if h <= agora),
+            "cache_reuse_rate": soma_cache / soma_prompt if soma_prompt > 0 else None,
+            "reingestion_rate": reingestoes / len(com_prompt) if com_prompt else None,
+            "mtp_acceptance_avg": sum(mtp) / len(mtp) if mtp else None,
         }
 
     def _laco_gravacao(self) -> None:
         """Laço da thread de gravação: descarrega a cada intervalo até `fechar()`.
 
         @return None
-        @llmdoc Falha de gravação é registrada no log e em `erro_gravacao` do `instantaneo()`; as pendências
+        @llmdoc Falha de gravação é registrada no log e em `write_error` do `instantaneo()`; as pendências
                 voltam para a fila e são tentadas de novo no próximo ciclo.
         """
         while not self._parar.wait(self._intervalo_gravacao_s):
             try:
                 self.descarregar()
             except sqlite3.Error:
-                _registrador.exception("falha ao gravar métricas em %s", self._caminho)
+                _registrador.exception("failed to write metrics to %s", self._caminho)
 
     def _descarregar_sob_trava(self) -> None:
         """Grava as pendências e roda a manutenção (exige a trava do banco).
@@ -716,11 +794,11 @@ class Registro:
             crescimento = (bytes_agora - antiga[1]) * 86400.0 / (agora - antiga[0])
         return {
             "bytes": bytes_agora,
-            "linhas": linhas,
-            "linhas_ultimas_24h": ultimas_24h,
-            "crescimento_bytes_dia": crescimento,
-            "retencao_s": dict(self._retencao),
-            "medido_em": agora,
+            "rows": {_TABELAS_EN[tabela]: n for tabela, n in linhas.items()},
+            "rows_last_24h": {_TABELAS_EN[tabela]: n for tabela, n in ultimas_24h.items()},
+            "growth_bytes_per_day": crescimento,
+            "retention_s": {_TABELAS_EN[tabela]: s for tabela, s in self._retencao.items()},
+            "measured_at": agora,
         }
 
 

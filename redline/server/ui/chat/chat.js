@@ -87,6 +87,8 @@
   const DISTANCIA_FIM_RACIOCINIO_PX = 24;
 
   const renderizarMarkdown = window.RenderizadorMarkdown.renderizar;
+  const dividirBlocosMarkdown = window.RenderizadorMarkdown.dividirBlocos;
+  const estadoIncrementalDOM = new WeakMap();
   const elementos = {
     principal: document.getElementById('area-principal'),
     zonaSoltar: document.getElementById('zona-soltar'),
@@ -192,6 +194,8 @@
     modelo: 'Qwen3.8-Flash-Next',
     modeloNome: 'Qwen3.8-Flash-Next',
     modeloAtivo: null,
+    modeloConfirmado: false,
+    familiaEsforco: 'qwen',
     raciocinioPadraoServidor: false,
     suportaMultimodal: false,
     multimodal: null,
@@ -268,18 +272,125 @@
   }
 
   /**
-   * Sincroniza os rótulos da opção padrão de raciocínio com `estado.raciocinioPadraoServidor`.
+   * Indica se o modelo ativo pertence à família Mistral (vocabulário de esforço Tekken: `low`, `high`, `max`).
+   *
+   * @return {boolean} Verdadeiro quando o modelo ativo contém `mistral` no identificador, nome ou família.
+   * @llmdoc Usado para adaptar os seletores de raciocínio e evitar envio de esforços incompatíveis ao motor.
+   */
+  function ehFamiliaMistral() {
+    const ativoCoerente = estado.modeloAtivo && (!estado.modeloNome || estado.modeloAtivo.id === estado.modeloNome)
+      ? estado.modeloAtivo
+      : null;
+    const candidatos = [
+      estado.modeloNome,
+      estado.modelo,
+      ativoCoerente && ativoCoerente.id,
+      ativoCoerente && ativoCoerente.name,
+      ativoCoerente && ativoCoerente.ui_family
+    ];
+    return candidatos.some(function (valor) { return /mistral/i.test(String(valor || '')); });
+  }
+
+  /**
+   * Normaliza o nível de esforço de raciocínio para os valores canônicos aceitos por `/v1/chat/completions`
+   * (`''`, `'desligado'`, `'low'`, `'medium'`, `'xhigh'`).
+   *
+   * @param {string|undefined} modo Valor atual de `modo_raciocinio` (`''`, `'desligado'` ou esforço).
+   * @return {string} Valor canônico aceito por `ESFORCOS_OPENAI`, preservando o mapeamento 1:1 no Tekken
+   *                  (`low -> low`, `medium -> high`, `xhigh -> max`).
+   * @llmdoc Evita envio de valores fora de `ESFORCOS_OPENAI` (ex.: `'max'` ou `'high'` convertendo para
+   *         `'xhigh'`/`'medium'`), mantendo rótulos da família ativa (Mistral `Low/High/Max` vs Qwen
+   *         `Low/Medium/Extra-high`) sem nunca gerar HTTP 400.
+   */
+  function mapearEsforcoModelo(modo) {
+    const valor = typeof modo === 'string' ? modo : '';
+    if (!valor || valor === 'desligado' || valor === 'low' || valor === 'medium' || valor === 'xhigh') {
+      return valor;
+    }
+    if (valor === 'high') return 'medium';
+    if (valor === 'max') return 'xhigh';
+    return 'medium';
+  }
+
+  /**
+   * Sincroniza os rótulos dos seletores de esforço de raciocínio com o modelo ativo e o padrão do servidor.
    *
    * @return {void}
-   * @llmdoc Mantém os textos `Default (...)` e `Server default (...)` fiéis ao estado real do motor.
+   * @llmdoc Mantém os valores canônicos de fio (`low`/`medium`/`xhigh`) aceitos por `ESFORCOS_OPENAI` e traduzidos
+   *         1:1 para Tekken no Mistral (`low`/`high`/`max`), trocando apenas os rótulos visíveis quando a família
+   *         muda (sem fechar `<select>` aberto em sondagens periódicas).
    */
-  function atualizarRotulosRaciocinioPadrao() {
+  function atualizarOpcoesRaciocinio() {
+    const mistral = ehFamiliaMistral();
+    const familia = mistral ? 'mistral' : 'qwen';
     const ligado = Boolean(estado.raciocinioPadraoServidor);
-    if (elementos.rapidoRaciocinio && elementos.rapidoRaciocinio.options.length > 0) {
-      elementos.rapidoRaciocinio.options[0].textContent = ligado ? 'Default (thinking)' : 'Default (no thinking)';
+    const rotuloPadraoRapido = ligado ? 'Default (thinking)' : 'Default (no thinking)';
+    const rotuloPadraoPainel = ligado ? 'Server default (on)' : 'Server default (off)';
+
+    if (estado.familiaEsforco !== familia) {
+      estado.familiaEsforco = familia;
+      const opcoesRapido = mistral ? [
+        ['', rotuloPadraoRapido],
+        ['desligado', 'No thinking'],
+        ['low', 'Low thinking'],
+        ['medium', 'High thinking'],
+        ['xhigh', 'Max thinking']
+      ] : [
+        ['', rotuloPadraoRapido],
+        ['desligado', 'No thinking'],
+        ['low', 'Low thinking'],
+        ['medium', 'Medium thinking'],
+        ['xhigh', 'Extra-high thinking']
+      ];
+      const opcoesPainel = mistral ? [
+        ['', rotuloPadraoPainel],
+        ['desligado', 'Off'],
+        ['low', 'Low (low)'],
+        ['medium', 'High (high)'],
+        ['xhigh', 'Max (max)']
+      ] : [
+        ['', rotuloPadraoPainel],
+        ['desligado', 'Off'],
+        ['low', 'Low (low)'],
+        ['medium', 'Medium (medium)'],
+        ['xhigh', 'Extra high (xhigh)']
+      ];
+      const preencher = function (select, opcoes) {
+        if (!select) return;
+        select.replaceChildren.apply(select, opcoes.map(function (par) {
+          const opcao = document.createElement('option');
+          opcao.value = par[0];
+          opcao.textContent = par[1];
+          return opcao;
+        }));
+      };
+      preencher(elementos.rapidoRaciocinio, opcoesRapido);
+      preencher(elementos.raciocinio, opcoesPainel);
+    } else {
+      if (elementos.rapidoRaciocinio && elementos.rapidoRaciocinio.options.length > 0 &&
+          elementos.rapidoRaciocinio.options[0].textContent !== rotuloPadraoRapido) {
+        elementos.rapidoRaciocinio.options[0].textContent = rotuloPadraoRapido;
+      }
+      if (elementos.raciocinio && elementos.raciocinio.options.length > 0 &&
+          elementos.raciocinio.options[0].textContent !== rotuloPadraoPainel) {
+        elementos.raciocinio.options[0].textContent = rotuloPadraoPainel;
+      }
     }
-    if (elementos.raciocinio && elementos.raciocinio.options.length > 0) {
-      elementos.raciocinio.options[0].textContent = ligado ? 'Server default (on)' : 'Server default (off)';
+
+    const conversa = obterConversaAtiva();
+    if (conversa) {
+      const atual = conversa.modo_raciocinio || '';
+      const mapeado = mapearEsforcoModelo(atual);
+      if (estado.modeloConfirmado && mapeado !== atual) {
+        if (mapeado) {
+          conversa.modo_raciocinio = mapeado;
+        } else {
+          delete conversa.modo_raciocinio;
+        }
+        salvarConversas();
+      }
+      if (elementos.raciocinio) elementos.raciocinio.value = mapeado;
+      if (elementos.rapidoRaciocinio) elementos.rapidoRaciocinio.value = mapeado;
     }
   }
 
@@ -404,10 +515,11 @@
         });
         localStorage.setItem(CHAVE_CONVERSAS, JSON.stringify(compacto));
         localStorage.setItem(CHAVE_ATIVA, estado.ativaId || '');
+        mostrarErroAnexo('History exceeded the browser quota; older attachments were compacted in local storage.');
       } catch (erro2) {
         console.warn('Could not save the whole history to localStorage:', erro2);
+        mostrarErroAnexo('Local browser storage is full and this chat could not be saved. Delete older chats to free space.');
       }
-      mostrarErroAnexo('History exceeded the browser quota; older attachments were compacted in local storage.');
     }
   }
 
@@ -459,6 +571,7 @@
     if (estado.gerando) {
       return;
     }
+    estado.editandoIndice = -1;
     estado.conversas = estado.conversas.filter(function (conversa) { return conversa.id !== id; });
     if (estado.ativaId === id) {
       estado.ativaId = estado.conversas.length ? estado.conversas[0].id : null;
@@ -580,7 +693,7 @@
    *         lista entra como opção própria, para o seletor nunca mostrar um número diferente do que será enviado.
    */
   function renderizarControlesRapidos(conversa) {
-    elementos.rapidoRaciocinio.value = conversa.modo_raciocinio || '';
+    elementos.rapidoRaciocinio.value = mapearEsforcoModelo(conversa.modo_raciocinio || '');
     const limites = LIMITES_RAPIDOS.includes(conversa.max_tokens)
       ? LIMITES_RAPIDOS
       : LIMITES_RAPIDOS.concat(conversa.max_tokens).sort(function (a, b) { return a - b; });
@@ -601,14 +714,24 @@
    */
   function renderizarParametros() {
     const conversa = obterConversaAtiva();
-    const tempPadrao = temperaturaPadraoModo(conversa.modo_raciocinio);
+    const modoAtual = conversa.modo_raciocinio || '';
+    const modoMapeado = mapearEsforcoModelo(modoAtual);
+    if (estado.modeloConfirmado && modoMapeado !== modoAtual) {
+      if (modoMapeado) {
+        conversa.modo_raciocinio = modoMapeado;
+      } else {
+        delete conversa.modo_raciocinio;
+      }
+      salvarConversas();
+    }
+    const tempPadrao = temperaturaPadraoModo(modoMapeado);
     if (!conversa.temperatura_personalizada) {
       conversa.temperatura = tempPadrao;
     }
     conversa.max_tokens = normalizarMaxTokens(conversa.max_tokens);
     elementos.sistema.value = conversa.sistema;
     elementos.maxTokens.value = conversa.max_tokens;
-    elementos.raciocinio.value = conversa.modo_raciocinio || '';
+    elementos.raciocinio.value = modoMapeado;
     elementos.temperatura.value = conversa.temperatura;
     elementos.saidaTemperatura.textContent = Number(conversa.temperatura).toFixed(2);
     elementos.parada.value = conversa.parar.join('\n');
@@ -796,6 +919,108 @@
   }
 
   /**
+   * Atualiza um contêiner Markdown de forma incremental durante o streaming (O(tamanho do último bloco))
+   * ou consolida integralmente ao encerrar.
+   *
+   * @param {HTMLElement} alvo Elemento contêiner (`.texto-raciocinio` ou `.texto-resposta`).
+   * @param {string} texto Texto Markdown acumulado até o momento.
+   * @param {boolean} emCurso `true` durante streaming em andamento; `false` para renderização final consolidada.
+   * @return {boolean} `true` se o DOM foi alterado neste quadro, `false` se o texto não mudou.
+   * @llmdoc Evita reparsear e destruir todo o `innerHTML` (`O(n^2)`) a cada quadro de `requestAnimationFrame`:
+   *         blocos já fechados por `dividirBlocosMarkdown` são inseridos diretamente como filhos de `alvo` antes de
+   *         um marcador de comentário (`<!--bloco-ativo-->`), mantendo os seletores CSS de filho direto (cursor,
+   *         supressão em código/tabela e margens) idênticos entre o streaming e a consolidação final.
+   */
+  function atualizarMarkdownIncremental(alvo, texto, emCurso) {
+    const bruto = String(texto || '');
+    const anterior = estadoIncrementalDOM.get(alvo);
+
+    if (!emCurso || typeof dividirBlocosMarkdown !== 'function') {
+      if (anterior && anterior.ultimoTexto === bruto && anterior.consolidado) {
+        return false;
+      }
+      alvo.innerHTML = renderizarMarkdown(bruto);
+      estadoIncrementalDOM.set(alvo, { ultimoTexto: bruto, blocosRenderizados: [], consolidado: true });
+      return true;
+    }
+
+    if (anterior && !anterior.consolidado && anterior.ultimoTexto === bruto) {
+      return false;
+    }
+
+    if (!bruto) {
+      alvo.textContent = '';
+      estadoIncrementalDOM.set(alvo, {
+        ultimoTexto: '',
+        ultimaCauda: '',
+        blocosRenderizados: [],
+        marcadorAtivo: null,
+        consolidado: false
+      });
+      return true;
+    }
+
+    const dividido = dividirBlocosMarkdown(bruto);
+    const est = anterior && !anterior.consolidado ? anterior : null;
+    let marcador = est ? est.marcadorAtivo : null;
+    const blocosAnt = est ? est.blocosRenderizados : [];
+
+    // Verifica se o prefixo de blocos fechados permanece idêntico (caso comum 99,9% no streaming).
+    let prefixoCompativel =
+      Boolean(marcador && marcador.parentNode === alvo) &&
+      dividido.blocos.length >= blocosAnt.length;
+    if (prefixoCompativel) {
+      for (let i = 0; i < blocosAnt.length; i++) {
+        if (dividido.blocos[i] !== blocosAnt[i]) {
+          prefixoCompativel = false;
+          break;
+        }
+      }
+    }
+
+    const montarFragmento = function (html) {
+      const modelo = document.createElement('template');
+      modelo.innerHTML = html;
+      return modelo.content;
+    };
+
+    if (!prefixoCompativel) {
+      alvo.textContent = '';
+      if (dividido.blocos.length > 0) {
+        alvo.appendChild(montarFragmento(dividido.blocos.map(renderizarMarkdown).join('')));
+      }
+      marcador = document.createComment('bloco-ativo');
+      alvo.appendChild(marcador);
+    } else if (dividido.blocos.length > blocosAnt.length) {
+      let htmlNovo = '';
+      for (let i = blocosAnt.length; i < dividido.blocos.length; i++) {
+        htmlNovo += renderizarMarkdown(dividido.blocos[i]);
+      }
+      if (htmlNovo) {
+        alvo.insertBefore(montarFragmento(htmlNovo), marcador);
+      }
+    }
+
+    if (!est || est.ultimaCauda !== dividido.cauda || !prefixoCompativel) {
+      while (marcador.nextSibling) {
+        marcador.nextSibling.remove();
+      }
+      if (dividido.cauda) {
+        alvo.appendChild(montarFragmento(renderizarMarkdown(dividido.cauda)));
+      }
+    }
+
+    estadoIncrementalDOM.set(alvo, {
+      ultimoTexto: bruto,
+      ultimaCauda: dividido.cauda,
+      blocosRenderizados: dividido.blocos,
+      marcadorAtivo: marcador,
+      consolidado: false
+    });
+    return true;
+  }
+
+  /**
    * Atualiza as regiões independentes de resposta e raciocínio.
    *
    * @param {HTMLElement} corpo Corpo da mensagem, com `details` e a região da resposta.
@@ -803,21 +1028,32 @@
    *        já separados pelo servidor.
    * @param {boolean} [emCurso=false] A resposta ainda está chegando; sem resposta final, o rótulo vira "Thinking…".
    * @return {void}
-   * @llmdoc Mantém o mesmo `details` para preservar a expansão escolhida durante o fluxo. Markdown é seguro em
-   *         ambas as regiões. Em curso, a caixa do raciocínio (rolagem própria) continua colada no fim enquanto o
-   *         usuário não a rolar para cima; rolando de volta ao fim, ela volta a acompanhar.
+   * @llmdoc Mantém o mesmo `details` para preservar a expansão escolhida durante o fluxo. Markdown é seguro e
+   *         incremental em ambas as regiões (O(1) amortizado por quadro durante streaming). Só lê `scrollHeight`
+   *         da caixa de raciocínio quando ela está visível e seu conteúdo realmente mudou, evitando reflow síncrono.
    */
   function renderizarPartesResposta(corpo, partes, emCurso = false) {
     const secao = corpo.querySelector('details');
     const caixa = secao.querySelector('.texto-raciocinio');
-    const colada = caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < DISTANCIA_FIM_RACIOCINIO_PX;
+    const temRaciocinio = Boolean(partes.raciocinio.trim());
     const pensando = emCurso && !partes.resposta.trim();
-    secao.hidden = !partes.raciocinio.trim();
+    secao.hidden = !temRaciocinio;
     secao.classList.toggle('pensando', pensando);
     secao.querySelector('summary').textContent = pensando ? 'Thinking…' : 'Thoughts';
-    caixa.innerHTML = renderizarMarkdown(partes.raciocinio);
-    if (emCurso && colada) caixa.scrollTop = caixa.scrollHeight;
-    corpo.querySelector('.texto-resposta').innerHTML = renderizarMarkdown(partes.resposta);
+
+    if (temRaciocinio || !emCurso) {
+      const estAntCaixa = estadoIncrementalDOM.get(caixa);
+      const raciocinioMudou = !estAntCaixa || estAntCaixa.ultimoTexto !== String(partes.raciocinio || '') ||
+        Boolean(estAntCaixa.consolidado) === Boolean(emCurso);
+      const colada = emCurso && temRaciocinio && raciocinioMudou && secao.open
+        ? (caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < DISTANCIA_FIM_RACIOCINIO_PX)
+        : false;
+      if (atualizarMarkdownIncremental(caixa, partes.raciocinio, emCurso) && colada) {
+        caixa.scrollTop = caixa.scrollHeight;
+      }
+    }
+
+    atualizarMarkdownIncremental(corpo.querySelector('.texto-resposta'), partes.resposta, emCurso);
   }
 
   /**
@@ -853,7 +1089,7 @@
     bloco.appendChild(coluna);
 
     const ultimaUsuario = ultimoIndiceUsuario();
-    if (mensagem.papel === 'user' && indice === estado.editandoIndice) {
+    if (!estado.gerando && mensagem.papel === 'user' && indice === estado.editandoIndice) {
       corpo.classList.add('edicao');
       const campo = document.createElement('textarea');
       campo.rows = 4;
@@ -864,6 +1100,7 @@
           evento.preventDefault();
           salvarEdicao(indice, campo.value);
         } else if (evento.key === 'Escape') {
+          if (estado.gerando) return;
           estado.editandoIndice = -1;
           renderizarMensagens();
         }
@@ -873,7 +1110,11 @@
       const salvar = criarBotaoMini('Save and resend', function () { salvarEdicao(indice, campo.value); });
       salvar.classList.add('primario');
       acoes.append(
-        criarBotaoMini('Cancel', function () { estado.editandoIndice = -1; renderizarMensagens(); }),
+        criarBotaoMini('Cancel', function () {
+          if (estado.gerando) return;
+          estado.editandoIndice = -1;
+          renderizarMensagens();
+        }),
         salvar
       );
       corpo.append(campo, acoes);
@@ -920,6 +1161,7 @@
     if (!estado.gerando) {
       if (mensagem.papel === 'user' && indice === ultimaUsuario) {
         acoes.appendChild(criarBotaoMini('Edit', function () {
+          if (estado.gerando) return;
           estado.editandoIndice = indice;
           renderizarMensagens();
         }, 'editar'));
@@ -1062,10 +1304,19 @@
    */
   function copiarTexto(texto, botao) {
     const alvo = botao.querySelector('.rotulo') || botao;
-    const original = alvo.textContent;
+    if (botao.dataset.rotuloOriginal === undefined) {
+      botao.dataset.rotuloOriginal = alvo.textContent;
+    }
+    const original = botao.dataset.rotuloOriginal;
     const avisar = function (rotulo) {
+      if (botao.dataset.timerCopia) {
+        clearTimeout(Number(botao.dataset.timerCopia));
+      }
       alvo.textContent = rotulo;
-      setTimeout(function () { alvo.textContent = original; }, 1200);
+      botao.dataset.timerCopia = String(setTimeout(function () {
+        alvo.textContent = original;
+        delete botao.dataset.timerCopia;
+      }, 1200));
     };
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(texto).then(
@@ -1421,6 +1672,43 @@
   }
 
   /**
+   * Converte a resposta de `POST /api/anexos/extrair` (chaves em inglês) no formato interno do anexo.
+   *
+   * @param {Object} dados Corpo JSON da resposta (`name`, `category`, `extension`, `language`, `size_bytes`, `pages`,
+   *        `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor`, `text`).
+   * @return {Object} Os campos que vieram na resposta, nas chaves internas do anexo (`nome`, `categoria`, ...).
+   * @llmdoc As chaves internas continuam em português porque os anexos ficam gravados no histórico do `localStorage`;
+   *         trocá-las tornaria ilegível o histórico já salvo. Pelo mesmo motivo a `category` pública (`code`, `text`,
+   *         `pdf`) volta à categoria interna (`codigo`, `texto`, `pdf`), que o chat compara e que o histórico já salvo
+   *         guarda; valor já interno passa igual. Campo ausente na resposta não sobrescreve o valor local.
+   */
+  function converterAnexoExtraido(dados) {
+    const categoriasInternas = { code: 'codigo', text: 'texto' };
+    const equivalencias = {
+      name: 'nome',
+      category: 'categoria',
+      extension: 'extensao',
+      language: 'linguagem',
+      size_bytes: 'tamanho_bytes',
+      pages: 'paginas',
+      characters: 'caracteres',
+      original_characters: 'caracteres_originais',
+      truncated: 'truncado',
+      estimated_tokens: 'tokens_estimados',
+      extractor: 'extrator',
+      text: 'texto'
+    };
+    const convertido = {};
+    Object.keys(equivalencias).forEach(function (chave) {
+      if (dados && dados[chave] !== undefined) convertido[equivalencias[chave]] = dados[chave];
+    });
+    if (Object.prototype.hasOwnProperty.call(categoriasInternas, convertido.categoria)) {
+      convertido.categoria = categoriasInternas[convertido.categoria];
+    }
+    return convertido;
+  }
+
+  /**
    * Processa arquivos selecionados/arrastados/colados: lê imagens/vídeos localmente via `FileReader.readAsDataURL`
    * e envia texto/código/PDF ao backend (`POST /api/anexos/extrair`), com fallback visual para PDF escaneado.
    *
@@ -1502,7 +1790,7 @@
         });
         const dados = await resposta.json().catch(function () { return {}; });
         if (!resposta.ok) {
-          const mensagemErro = String(dados.erro || '');
+          const mensagemErro = String(dados.error || '');
           const pdfEscaneado = ehPdf && resposta.status === 422 &&
             mensagemErro.toLowerCase().includes('without extractable text');
           if (pdfEscaneado && estado.suportaMultimodal) {
@@ -1527,7 +1815,7 @@
         } else {
           const alvo = estado.anexosPendentes.find(function (a) { return a.id === id; });
           if (alvo) {
-            Object.assign(alvo, dados, { carregando: false });
+            Object.assign(alvo, converterAnexoExtraido(dados), { carregando: false });
           }
         }
       } catch (erro) {
@@ -1768,7 +2056,8 @@
    * @throws {Error} Quando o servidor envia um objeto `error` no fluxo.
    * @llmdoc Lê `choices[0].delta.content` (resposta), `choices[0].delta.reasoning_content` (raciocínio separado
    *         pelo servidor), `finish_reason`, `usage` (com `prompt_tokens_details.cached_tokens`) e, se o servidor
-   *         mandar, as métricas do motor em `metricas`, `usage.metricas` ou `x_redline.metricas`.
+   *         mandar, as métricas do motor em `x_redline.metrics` (chaves em inglês: `prep_ms`,
+   *         `ttft_with_prep_ms`, `mtp_acceptance`...).
    */
   function interpretarBlocoSSE(bloco, acumulador) {
     const dados = bloco.split('\n')
@@ -1805,8 +2094,7 @@
     if (pedaco.usage) {
       acumulador.uso = pedaco.usage;
     }
-    const metricasMotor = pedaco.metricas || (pedaco.usage && pedaco.usage.metricas) ||
-      (pedaco.x_redline && pedaco.x_redline.metricas);
+    const metricasMotor = pedaco.x_redline && pedaco.x_redline.metrics;
     if (metricasMotor) {
       acumulador.metricasMotor = metricasMotor;
     }
@@ -1819,6 +2107,8 @@
    * @param {Object} acumulador Estado final da resposta.
    * @return {Object} Métricas `{tokens_prompt, tokens_reaproveitados, tokens_saida, decode_tok_s, ttft_ms, duracao_ms, ...}`.
    * @llmdoc As velocidades vêm do motor; o relógio do navegador mede apenas os marcos de apresentação e a duração total.
+   *         O objeto devolvido mantém as chaves internas em português porque fica gravado no histórico do
+   *         `localStorage`; só as leituras de `x_redline.metrics` usam os nomes em inglês do servidor.
    */
   function consolidarMetricas(acumulador) {
     const uso = acumulador.uso || {};
@@ -1828,22 +2118,22 @@
     const tokensSaida = uso.completion_tokens;
     const metricas = {
       tokens_prompt: uso.prompt_tokens,
-      tokens_reaproveitados: detalhes.cached_tokens !== undefined ? detalhes.cached_tokens : motor.tokens_reaproveitados,
+      tokens_reaproveitados: detalhes.cached_tokens !== undefined ? detalhes.cached_tokens : motor.reused_tokens,
       tokens_saida: tokensSaida,
       medicao_separada: true,
       cache_prefixo_disponivel: estado.cachePrefixo,
       prefill_tok_s: motor.prefill_tok_s ?? null,
       decode_tok_s: motor.decode_tok_s ?? null,
-      preparo_ms: motor.preparo_ms ?? null,
+      preparo_ms: motor.prep_ms ?? null,
       ttft_ms: motor.ttft_ms ?? null,
-      ttft_com_preparo_ms: motor.ttft_com_preparo_ms ?? null,
+      ttft_com_preparo_ms: motor.ttft_with_prep_ms ?? null,
       primeiro_trecho_ms: acumulador.primeiroTrecho === null ? null : acumulador.primeiroTrecho - acumulador.inicio,
       primeira_resposta_ms: acumulador.primeiraResposta === null ? null : acumulador.primeiraResposta - acumulador.inicio,
       duracao_ms: fim - acumulador.inicio,
       motivo: acumulador.interrompida ? 'interrompida' : acumulador.motivo
     };
-    if (motor.mtp_aceitacao !== undefined) {
-      metricas.mtp_aceitacao = motor.mtp_aceitacao;
+    if (motor.mtp_acceptance !== undefined) {
+      metricas.mtp_aceitacao = motor.mtp_acceptance;
     }
     return metricas;
   }
@@ -1869,11 +2159,12 @@
     if (conversa.parar.length) {
       corpoPedido.stop = conversa.parar;
     }
-    if (conversa.modo_raciocinio === 'desligado') {
+    const modoRaciocinio = mapearEsforcoModelo(conversa.modo_raciocinio || '');
+    if (modoRaciocinio === 'desligado') {
       corpoPedido.enable_thinking = false;
-    } else if (conversa.modo_raciocinio) {
+    } else if (modoRaciocinio) {
       corpoPedido.enable_thinking = true;
-      corpoPedido.reasoning_effort = conversa.modo_raciocinio;
+      corpoPedido.reasoning_effort = modoRaciocinio;
     }
     return corpoPedido;
   }
@@ -1927,6 +2218,7 @@
       texto: '', raciocinio: '', motivo: null, uso: null, metricasMotor: null, id: null,
       inicio: performance.now(), primeiroTrecho: null, primeiraResposta: null, fim: null, interrompida: false
     };
+    estado.editandoIndice = -1;
     estado.envio = acumulador;
     conversa.mensagens.push(mensagem);
     definirGerando(true);
@@ -1985,18 +2277,33 @@
           requestAnimationFrame(atualizarVisual);
         }
       }
+      const resto = decodificador.decode().replace(/\r\n?/g, '\n');
+      if (resto) {
+        buffer += resto;
+      }
       if (!terminou && buffer.trim()) {
-        interpretarBlocoSSE(buffer, acumulador);
+        if (interpretarBlocoSSE(buffer, acumulador)) {
+          terminou = true;
+        }
+      }
+      if (!terminou && !acumulador.motivo) {
+        throw new Error('Connection closed before completion');
       }
     } catch (erro) {
       if (erro.name === 'AbortError') {
         acumulador.interrompida = true;
       } else {
         acumulador.fim = performance.now();
+        acumulador.interrompida = true;
         mensagem.conteudo = acumulador.texto;
         mensagem.raciocinio = acumulador.raciocinio;
         if (!mensagem.conteudo && !mensagem.raciocinio) {
           conversa.mensagens.pop();
+        } else {
+          if (acumulador.primeiraResposta === null && mensagem.conteudo.trim()) {
+            acumulador.primeiraResposta = acumulador.fim;
+          }
+          mensagem.metricas = consolidarMetricas(acumulador);
         }
         conversa.mensagens.push({ papel: 'assistant', conteudo: erro.message, erro: true });
         finalizarResposta(conversa);
@@ -2110,6 +2417,7 @@
     if (indice < 0) {
       return;
     }
+    estado.editandoIndice = -1;
     conversa.mensagens.length = indice + 1;
     salvarConversas();
     pedirResposta();
@@ -2121,12 +2429,18 @@
    * @param {number} indice Índice da mensagem editada.
    * @param {string} texto Novo conteúdo.
    * @return {void}
-   * @llmdoc Corta as respostas que vinham depois da mensagem editada.
+   * @llmdoc Corta as respostas que vinham depois da mensagem editada; ignora chamadas durante geração ativa.
    */
   function salvarEdicao(indice, texto) {
+    if (estado.gerando) {
+      return;
+    }
     const conversa = obterConversaAtiva();
     const msgAlvo = conversa && conversa.mensagens[indice];
-    const temAnexos = Boolean(msgAlvo && Array.isArray(msgAlvo.anexos) && msgAlvo.anexos.length);
+    if (!msgAlvo) {
+      return;
+    }
+    const temAnexos = Boolean(Array.isArray(msgAlvo.anexos) && msgAlvo.anexos.length);
     if (!texto.trim() && !temAnexos) {
       return;
     }
@@ -2162,7 +2476,7 @@
   }
 
   /**
-   * Traduz o modo do motor real (`modelo_ativo.modo`, um de `MODOS` de motor/real.py) para o tooltip do seletor.
+   * Traduz o modo do motor real (`active_model.mode`, um de `MODOS` de motor/real.py) para o tooltip do seletor.
    *
    * @param {string} modo Modo interno do motor.
    * @return {string} Rótulo de `ROTULOS_MODO_MOTOR`, ou `ROTULO_MODO_MOTOR_DESCONHECIDO` para modo fora da tabela.
@@ -2174,7 +2488,7 @@
   }
 
   /**
-   * Traduz o modo dos pesos (`gdn_mxfp4_modo` do estado, os códigos de MODOS_GDN_MXFP4 de motor/base.py) para o
+   * Traduz o modo dos pesos (`gdn_mxfp4_mode` do estado, os códigos de MODOS_GDN_MXFP4 de motor/base.py) para o
    * indicador do motor e para a dica do seletor.
    *
    * @param {number|undefined} modo Código do modo (0 a 4), ou ausente.
@@ -2215,45 +2529,45 @@
    * e o perfil vivo marcado.
    *
    * @return {void}
-   * @llmdoc As opções são os `perfis` de cada modelo em `/api/modelos`, num `optgroup` por modelo (o ativo primeiro,
+   * @llmdoc As opções são os `profiles` de cada modelo em `/api/modelos`, num `optgroup` por modelo (o ativo primeiro,
    *         na ordem do servidor), com o valor `<modelo>|<perfil>`: escolher um perfil de outro modelo troca modelo e
-   *         perfil numa troca só. O perfil vivo vem de `perfil_ativo` do `/api/estado` (a verdade do motor), e o "fora
-   *         do catálogo" é o `catalogado` dado pelo servidor, não a comparação com o catálogo do navegador, que pode
+   *         perfil numa troca só. O perfil vivo vem de `active_profile` do `/api/estado` (a verdade do motor), e o "fora
+   *         do catálogo" é o `cataloged` dado pelo servidor, não a comparação com o catálogo do navegador, que pode
    *         estar atrasado logo depois de uma troca. Perfil vivo que nenhuma produção declara aparece como opção extra
    *         "(not in catalog)" no grupo do modelo ativo e o selo fica em aviso, para nunca esconder um perfil que subiu
-   *         sem escolha. Perfil que o servidor não troca (`trocavel=false`; "(in validation)" quando `em_prova`, o perfil
+   *         sem escolha. Perfil que o servidor não troca (`switchable=false`; "(in validation)" quando `under_test`, o perfil
    *         cadastrado que ainda espera a prova física) e perfil de modelo indisponível aparecem
    *         desabilitados; o seletor só destrava com pelo menos um destino trocável diferente do vivo. As opções só são
    *         refeitas quando mudam, para a consulta periódica não fechar a lista aberta.
    */
   function atualizarSeletorPerfil() {
     if (!seletorPerfilUI) return;
-    const modeloAtivo = estado.modelosCatalogo.find(function (m) { return m.ativo; }) || null;
+    const modeloAtivo = estado.modelosCatalogo.find(function (m) { return m.active; }) || null;
     const vivo = estado.perfilAtivo;
     const trocando = Boolean(estado.trocandoModelo);
-    const catalogado = !vivo || !vivo.id || vivo.catalogado !== false;
-    const rotuloVivo = (vivo && (vivo.rotulo || vivo.id)) || '';
+    const catalogado = !vivo || !vivo.id || vivo.cataloged !== false;
+    const rotuloVivo = (vivo && (vivo.label || vivo.id)) || '';
     const valorVivo = modeloAtivo && vivo && vivo.id ? modeloAtivo.id + SEPARADOR_MODELO_PERFIL + vivo.id : '';
     let destinos = 0;
     const grupos = estado.modelosCatalogo.map(function (modelo) {
-      const perfis = Array.isArray(modelo.perfis) ? modelo.perfis : [];
+      const perfis = Array.isArray(modelo.profiles) ? modelo.profiles : [];
       const opcoes = perfis.map(function (perfil) {
         const valor = modelo.id + SEPARADOR_MODELO_PERFIL + perfil.id;
-        const desligada = (!perfil.trocavel || (modelo.disponivel === false && !modelo.ativo)) && valor !== valorVivo;
+        const desligada = (!perfil.switchable || (modelo.available === false && !modelo.active)) && valor !== valorVivo;
         if (!desligada && valor !== valorVivo) destinos += 1;
         return {
           valor: valor,
-          texto: (perfil.rotulo || perfil.id) + (perfil.trocavel ? '' : perfil.em_prova ? ' (in validation)' : ' (not switchable)'),
-          detalhe: perfil.producao || '',
-          dica: modelo.id + ' · production ' + perfil.producao + ' · ' + perfil.vagas + ' concurrent requests, ' +
-            formatarNumero(perfil.contexto, 0) + ' tokens each (prompt + output)',
+          texto: (perfil.label || perfil.id) + (perfil.switchable ? '' : perfil.under_test ? ' (in validation)' : ' (not switchable)'),
+          detalhe: perfil.production || '',
+          dica: modelo.id + ' · production ' + perfil.production + ' · ' + perfil.slots + ' concurrent requests, ' +
+            formatarNumero(perfil.context, 0) + ' tokens each (prompt + output)',
           desligada: desligada
         };
       });
-      if (modelo.ativo && valorVivo && !opcoes.some(function (o) { return o.valor === valorVivo; })) {
+      if (modelo.active && valorVivo && !opcoes.some(function (o) { return o.valor === valorVivo; })) {
         opcoes.push({ valor: valorVivo, texto: rotuloVivo + (catalogado ? '' : ' (not in catalog)'), detalhe: '', dica: '', desligada: false });
       }
-      return { rotulo: modelo.nome + (modelo.ativo ? ' (active)' : ''), opcoes: opcoes };
+      return { rotulo: modelo.name + (modelo.active ? ' (active)' : ''), opcoes: opcoes };
     }).filter(function (grupo) { return grupo.opcoes.length; });
     if (!grupos.length) {
       grupos.push({ rotulo: '', opcoes: [{ valor: '', texto: rotuloVivo || 'Profile unknown', detalhe: '', dica: '', desligada: false }] });
@@ -2315,15 +2629,15 @@
   /**
    * Abre o progresso no modal comum quando o servidor relata uma troca em andamento que este chat não pediu.
    *
-   * @param {Object|undefined} troca `troca_modelo` do `/api/estado` ou `troca` do `/api/modelos`.
+   * @param {Object|undefined} troca `model_switch` do `/api/estado` ou `switch` do `/api/modelos`.
    * @return {void}
    * @llmdoc `ModalREDLINE.acompanharTroca` não abre com outro modal aberto (a troca pedida aqui já está no modal dela)
    *         nem duas vezes a mesma troca; sem efeito no modo de demonstração.
    */
   function acompanharTrocaEmCurso(troca) {
-    if (estado.demo || estado.trocandoModelo || !troca || !troca.em_andamento) return;
+    if (estado.demo || estado.trocandoModelo || !troca || !troca.in_progress) return;
     const promessa = window.ModalREDLINE.acompanharTroca(troca);
-    if (promessa) seguirTrocaNoModal(troca.modelo || troca.producao, troca.perfil || null, promessa);
+    if (promessa) seguirTrocaNoModal(troca.model || troca.production, troca.profile || null, promessa);
   }
 
   /**
@@ -2335,31 +2649,36 @@
    *         (`acompanharTrocaEmCurso`).
    */
   function aplicarCatalogoModelos(catalogo) {
-    if (!catalogo || !Array.isArray(catalogo.modelos)) return;
-    estado.modelosCatalogo = catalogo.modelos;
-    estado.trocaHabilitada = Boolean(catalogo.troca_habilitada);
-    if (catalogo.perfil_ativo) estado.perfilAtivo = catalogo.perfil_ativo;
+    if (!catalogo || !Array.isArray(catalogo.models)) return;
+    estado.modelosCatalogo = catalogo.models;
+    estado.trocaHabilitada = Boolean(catalogo.switch_enabled);
+    if (catalogo.active_profile) estado.perfilAtivo = catalogo.active_profile;
     if (seletorModeloUI) {
-      seletorModeloUI.definirOpcoes(catalogo.modelos.map(function (item) {
+      seletorModeloUI.definirOpcoes(catalogo.models.map(function (item) {
         const dims = [];
-        if (item.camadas) dims.push(item.camadas + 'L');
-        if (item.especialistas) dims.push(item.especialistas + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
-        if (item.precisao) dims.push(item.precisao);
+        if (item.layers) dims.push(item.layers + 'L');
+        if (item.experts) dims.push(item.experts + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
+        if (item.precision) dims.push(item.precision);
         return {
           valor: item.id,
-          texto: item.nome + (item.disponivel === false ? ' (unavailable)' : ''),
+          texto: item.name + (item.available === false ? ' (unavailable)' : ''),
           detalhe: dims.join(' · '),
-          dica: item.descricao || '',
-          desligada: item.disponivel === false && !item.ativo
+          dica: item.description || '',
+          desligada: item.available === false && !item.active
         };
       }));
     }
-    if (catalogo.modelo_ativo) {
-      estado.modelo = catalogo.modelo_ativo;
-      estado.modeloNome = catalogo.modelo_ativo;
+    if (catalogo.active_model) {
+      if (estado.modeloAtivo && estado.modeloAtivo.id !== catalogo.active_model) {
+        estado.modeloAtivo = null;
+      }
+      estado.modelo = catalogo.active_model;
+      estado.modeloNome = catalogo.active_model;
+      estado.modeloConfirmado = true;
     }
+    atualizarOpcoesRaciocinio();
     atualizarSeletorModeloEstado();
-    acompanharTrocaEmCurso(catalogo.troca);
+    acompanharTrocaEmCurso(catalogo.switch);
   }
 
   /**
@@ -2371,17 +2690,17 @@
   async function consultarCatalogoModelos() {
     if (estado.demo) {
       aplicarCatalogoModelos({
-        modelo_ativo: 'Qwen3.8-Flash-Next',
-        perfil_ativo: { id: '4x65536', vagas: 4, contexto: 65536, rotulo: '4 slots × 65,536 tokens', producao: 'B41439RMP17', catalogado: true },
-        troca_habilitada: false,
-        modelos: [
-          { id: 'Qwen3.8-Flash-Next', nome: 'Qwen3.8-Flash-Next', ativo: true, disponivel: true, gdn_mxfp4: false, gdn_mxfp4_modo: 0,
-            perfis: [{ id: '4x65536', vagas: 4, contexto: 65536, rotulo: '4 slots × 65,536 tokens', producao: 'B41439RMP17', trocavel: true }] },
-          { id: 'Qwen3.8-Flash-Next-fast', nome: 'Qwen3.8-Flash-Next-fast', ativo: false, disponivel: true, gdn_mxfp4: true, gdn_mxfp4_modo: 1 },
-          { id: 'Qwen4-35B-A3B', nome: 'Qwen4-35B-A3B', ativo: false, disponivel: true, gdn_mxfp4: false, gdn_mxfp4_modo: 0 },
-          { id: 'Qwen4-35B-A3B-fast', nome: 'Qwen4-35B-A3B-fast', ativo: false, disponivel: true, gdn_mxfp4: true, gdn_mxfp4_modo: 3 }
+        active_model: 'Qwen3.8-Flash-Next',
+        active_profile: { id: '4x65536', slots: 4, context: 65536, label: '4 slots × 65,536 tokens', production: 'B41439RMP17', cataloged: true },
+        switch_enabled: false,
+        models: [
+          { id: 'Qwen3.8-Flash-Next', name: 'Qwen3.8-Flash-Next', active: true, available: true, gdn_mxfp4: false, gdn_mxfp4_mode: 0,
+            profiles: [{ id: '4x65536', slots: 4, context: 65536, label: '4 slots × 65,536 tokens', production: 'B41439RMP17', switchable: true }] },
+          { id: 'Qwen3.8-Flash-Next-fast', name: 'Qwen3.8-Flash-Next-fast', active: false, available: true, gdn_mxfp4: true, gdn_mxfp4_mode: 1 },
+          { id: 'Qwen4-35B-A3B', name: 'Qwen4-35B-A3B', active: false, available: true, gdn_mxfp4: false, gdn_mxfp4_mode: 0 },
+          { id: 'Qwen4-35B-A3B-fast', name: 'Qwen4-35B-A3B-fast', active: false, available: true, gdn_mxfp4: true, gdn_mxfp4_mode: 3 }
         ],
-        troca: { em_andamento: false, fase: 'ocioso' }
+        switch: { in_progress: false, phase: 'done' }
       });
       return;
     }
@@ -2417,16 +2736,16 @@
       return;
     }
     const modeloCatalogo = estado.modelosCatalogo.find(function (m) { return m.id === modeloDestino; }) || null;
-    const perfisDestino = (modeloCatalogo && Array.isArray(modeloCatalogo.perfis)) ? modeloCatalogo.perfis : [];
+    const perfisDestino = (modeloCatalogo && Array.isArray(modeloCatalogo.profiles)) ? modeloCatalogo.profiles : [];
     const perfilEscolhido = perfil ? perfisDestino.find(function (p) { return p.id === perfil; }) || null
-      : perfisDestino.find(function (p) { return p.padrao; }) || null;
+      : perfisDestino.find(function (p) { return p.default; }) || null;
     const vivo = estado.perfilAtivo || {};
     const focoOrigem = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     await seguirTrocaNoModal(modeloDestino, perfil, window.ModalREDLINE.trocarModelo({
       titulo: mesmoModelo ? 'Switch profile' : 'Switch model',
-      origem: { modelo: estado.modeloNome, perfilRotulo: vivo.rotulo || vivo.id || null, producao: vivo.producao || null },
-      destino: { modelo: modeloDestino, perfil: perfil, perfilRotulo: perfilEscolhido ? perfilEscolhido.rotulo : null,
-        producao: perfilEscolhido ? perfilEscolhido.producao : null },
+      origem: { modelo: estado.modeloNome, perfilRotulo: vivo.label || vivo.id || null, producao: vivo.production || null },
+      destino: { modelo: modeloDestino, perfil: perfil, perfilRotulo: perfilEscolhido ? perfilEscolhido.label : null,
+        producao: perfilEscolhido ? perfilEscolhido.production : null },
       observacao: 'The context kept in the engine for this chat is dropped; the chat history in this browser stays.'
     }), focoOrigem);
   }
@@ -2453,10 +2772,10 @@
       const trocaDesde = window.ModalREDLINE.trocaEmProgressoDesde();
       if (trocaDesde !== null) {
         const segundos = Math.max(1, Math.round((Date.now() - trocaDesde) / 1000));
-        elementos.estadoMotor.dataset.estado = 'fila';
+        elementos.estadoMotor.dataset.estado = 'queued';
         elementos.estadoTexto.textContent = 'Restarting HTTP (' + segundos + ' s)…';
       } else {
-        elementos.estadoMotor.dataset.estado = 'indisponivel';
+        elementos.estadoMotor.dataset.estado = 'unavailable';
         elementos.estadoTexto.textContent = 'Engine unavailable';
         elementos.estadoMotor.title = 'Engine unavailable';
         if (!estado.demo) atualizarAndamento('No engine update; waiting for the stream…');
@@ -2474,91 +2793,94 @@
    * @return {void}
    * @llmdoc Mostra fila, contexto usado e o modo `-fast` (`gdn_mxfp4`, também na dica do seletor); a barra só reflete
    *         o motor durante a geração desta aba. No modo de demonstração o andamento é do fluxo simulado e o motor real
-   *         não o altera. Guarda o perfil vivo (`perfil_ativo`) para o seletor de perfil e mostra a partida do motor
-   *         (`partida_motor`): "Engine starting" enquanto a partida pedida pelas ferramentas de troca abre a troca do
-   *         perfil carregado. Uma troca de modelo ou de perfil em andamento (`troca_modelo`) abre o progresso no modal
+   *         não o altera. Guarda o perfil vivo (`active_profile`) para o seletor de perfil e mostra a partida do motor
+   *         (`engine_start`): "Engine starting" enquanto a partida pedida pelas ferramentas de troca abre a troca do
+   *         perfil carregado. Uma troca de modelo ou de perfil em andamento (`model_switch`) abre o progresso no modal
    *         (`acompanharTrocaEmCurso`).
    */
   function aplicarEstadoMotor(dados) {
-    const nomeEstado = dados.estado || 'desconhecido';
-    const partida = (dados.partida_motor && typeof dados.partida_motor === 'object') ? dados.partida_motor : null;
-    const iniciando = Boolean(partida && partida.fase === 'starting');
-    elementos.estadoMotor.dataset.estado = iniciando ? 'fila' : nomeEstado;
-    const rotulos = { ocioso: 'Engine ready', fila: 'Engine busy', lendo: 'Reading prompt', gerando: 'Generating', erro: 'Engine error' };
+    const nomeEstado = dados.state || 'unknown';
+    const partida = (dados.engine_start && typeof dados.engine_start === 'object') ? dados.engine_start : null;
+    const iniciando = Boolean(partida && partida.phase === 'starting');
+    elementos.estadoMotor.dataset.estado = iniciando ? 'queued' : nomeEstado;
+    const rotulos = { idle: 'Engine ready', queued: 'Engine busy', reading: 'Reading prompt', generating: 'Generating', error: 'Engine error' };
     let texto = iniciando ? 'Engine starting' : (rotulos[nomeEstado] || 'State not reported');
-    if (dados.perfil_ativo && typeof dados.perfil_ativo === 'object') {
-      estado.perfilAtivo = dados.perfil_ativo;
+    if (dados.active_profile && typeof dados.active_profile === 'object') {
+      estado.perfilAtivo = dados.active_profile;
     }
-    if (typeof dados.raciocinio_padrao === 'boolean' && dados.raciocinio_padrao !== estado.raciocinioPadraoServidor) {
-      estado.raciocinioPadraoServidor = dados.raciocinio_padrao;
-      atualizarRotulosRaciocinioPadrao();
-      if (obterConversaAtiva()) {
-        renderizarParametros();
-      }
+    let raciocinioPadraoMudou = false;
+    if (typeof dados.default_reasoning === 'boolean' && dados.default_reasoning !== estado.raciocinioPadraoServidor) {
+      estado.raciocinioPadraoServidor = dados.default_reasoning;
+      raciocinioPadraoMudou = true;
     }
-    const modoPesos = rotularModoPesos(dados.gdn_mxfp4_modo);
+    const modoPesos = rotularModoPesos(dados.gdn_mxfp4_mode);
     if (dados.gdn_mxfp4 === true) {
       texto += ' · ' + modoPesos.curto;
     }
-    if (dados.fila) {
-      texto += ' · queue ' + dados.fila;
+    if (dados.queue) {
+      texto += ' · queue ' + dados.queue;
     }
-    if (Number.isFinite(dados.contexto_usado) && dados.contexto_usado > 0 && Number.isFinite(dados.contexto_max)) {
-      texto += ' · context ' + formatarNumero(dados.contexto_usado, 0) + '/' + formatarNumero(dados.contexto_max, 0);
+    if (Number.isFinite(dados.context_used) && dados.context_used > 0 && Number.isFinite(dados.max_context)) {
+      texto += ' · context ' + formatarNumero(dados.context_used, 0) + '/' + formatarNumero(dados.max_context, 0);
     }
-    const ativo = (dados.modelo_ativo && typeof dados.modelo_ativo === 'object') ? dados.modelo_ativo : null;
-    const idBruto = (ativo && ativo.id) || dados.modelo || dados.modelo_nome || (ativo && ativo.nome) || 'Qwen3.8-Flash-Next';
+    const ativo = (dados.active_model && typeof dados.active_model === 'object') ? dados.active_model : null;
+    const idBruto = (ativo && ativo.id) || dados.model || dados.model_name || (ativo && ativo.name) || 'Qwen3.8-Flash-Next';
     const idModelo = String(idBruto).toLowerCase() === 'redline' ? 'Qwen3.8-Flash-Next' : idBruto;
-    const nomeBruto = dados.modelo_nome || (ativo && ativo.nome) || idModelo;
+    const nomeBruto = dados.model_name || (ativo && ativo.name) || idModelo;
     const nomeModelo = String(nomeBruto).toLowerCase() === 'redline' ? idModelo : nomeBruto;
     estado.modeloNome = idModelo;
     estado.modelo = idModelo;
     estado.modeloAtivo = ativo;
+    estado.modeloConfirmado = true;
+    atualizarOpcoesRaciocinio();
+    if (raciocinioPadraoMudou && obterConversaAtiva()) {
+      renderizarParametros();
+    }
     const mm = (ativo && typeof ativo.multimodal === 'object' && ativo.multimodal) ? ativo.multimodal : null;
     estado.multimodal = mm;
-    estado.suportaMultimodal = Boolean(mm && (mm.imagens || mm.videos || mm.pdf_visual));
+    estado.suportaMultimodal = Boolean(mm && (mm.images || mm.videos || mm.visual_pdf));
     if (seletorModeloUI && !estado.modelosCatalogo.length) {
       seletorModeloUI.definirOpcoes([{ valor: idModelo, texto: nomeModelo, desligada: false }]);
     }
-    const familiaCss = (ativo && (ativo.familia_ui || ativo.id)) || String(idModelo).toLowerCase();
+    const familiaCss = (ativo && (ativo.ui_family || ativo.id)) || String(idModelo).toLowerCase();
     elementos.seloModelo.dataset.familia = String(familiaCss).toLowerCase();
     const linhasTooltip = ['Active model: ' + (nomeModelo !== idModelo ? nomeModelo + ' (' + idModelo + ')' : idModelo)];
     if (ativo) {
       const dims = [];
-      if (ativo.camadas) dims.push(ativo.camadas + ' layers');
-      if (ativo.oculto) dims.push('hidden=' + ativo.oculto);
-      if (ativo.especialistas) dims.push(ativo.especialistas + ' experts' + (ativo.top_k ? ' top-' + ativo.top_k : ''));
+      if (ativo.layers) dims.push(ativo.layers + ' layers');
+      if (ativo.hidden) dims.push('hidden=' + ativo.hidden);
+      if (ativo.experts) dims.push(ativo.experts + ' experts' + (ativo.top_k ? ' top-' + ativo.top_k : ''));
       if (dims.length) linhasTooltip.push('Architecture: ' + dims.join(' · '));
-      if (ativo.pasta_pesos) linhasTooltip.push('Weights: ' + ativo.pasta_pesos);
-      if (ativo.dll_pasta || ativo.dll) linhasTooltip.push('Build: ' + [ativo.dll_pasta, ativo.dll].filter(Boolean).join('\\'));
-      if (ativo.modo) linhasTooltip.push('Mode: ' + rotularModoMotor(ativo.modo) + (ativo.vagas ? ' (' + ativo.vagas + ' slots)' : '') + (ativo.rota_lote ? ' · ' + ativo.rota_lote : ''));
+      if (ativo.weights_dir) linhasTooltip.push('Weights: ' + ativo.weights_dir);
+      if (ativo.dll_dir || ativo.dll) linhasTooltip.push('Build: ' + [ativo.dll_dir, ativo.dll].filter(Boolean).join('\\'));
+      if (ativo.mode) linhasTooltip.push('Mode: ' + rotularModoMotor(ativo.mode) + (ativo.slots ? ' (' + ativo.slots + ' slots)' : '') + (ativo.batch_route ? ' · ' + ativo.batch_route : ''));
       if (estado.suportaMultimodal) {
         const caps = [];
-        if (mm.imagens) caps.push('images');
+        if (mm.images) caps.push('images');
         if (mm.videos) caps.push('video');
-        if (mm.pdf_visual) caps.push('scanned PDF');
+        if (mm.visual_pdf) caps.push('scanned PDF');
         if (caps.length) linhasTooltip.push('Multimodal: ' + caps.join(', '));
       }
     }
-    if (Number.isInteger(dados.gdn_mxfp4_modo)) {
+    if (Number.isInteger(dados.gdn_mxfp4_mode)) {
       linhasTooltip.push('Weights mode: ' + modoPesos.longo);
     }
-    if (Number.isFinite(dados.contexto_max)) {
-      linhasTooltip.push('Max context: ' + formatarNumero(dados.contexto_max, 0) + ' tokens per slot');
+    if (Number.isFinite(dados.max_context)) {
+      linhasTooltip.push('Max context: ' + formatarNumero(dados.max_context, 0) + ' tokens per slot');
     }
-    if (estado.perfilAtivo && estado.perfilAtivo.rotulo) {
-      linhasTooltip.push('Profile: ' + estado.perfilAtivo.rotulo + (estado.perfilAtivo.catalogado !== false ? '' : ' (not in catalog)'));
+    if (estado.perfilAtivo && estado.perfilAtivo.label) {
+      linhasTooltip.push('Profile: ' + estado.perfilAtivo.label + (estado.perfilAtivo.cataloged !== false ? '' : ' (not in catalog)'));
     }
-    if (partida && partida.fase === 'failed') {
-      linhasTooltip.push('Engine start failed: ' + (partida.erro || 'no message'));
-    } else if (partida && partida.fase === 'deferred') {
-      linhasTooltip.push('Engine start deferred (the GPU queue asked for the bench): ' + (partida.motivo || ''));
+    if (partida && partida.phase === 'failed') {
+      linhasTooltip.push('Engine start failed: ' + (partida.error || 'no message'));
+    } else if (partida && partida.phase === 'deferred') {
+      linhasTooltip.push('Engine start deferred (the GPU queue asked for the bench): ' + (partida.reason || ''));
     }
     if (seletorModeloUI) {
       seletorModeloUI.definirEstadoVisual({ titulo: linhasTooltip.join('\n') });
     }
     atualizarSeletorModeloEstado();
-    acompanharTrocaEmCurso(dados.troca_modelo);
+    acompanharTrocaEmCurso(dados.model_switch);
     elementos.entrada.placeholder = 'Message ' + nomeModelo + '…';
     const conversaAtual = obterConversaAtiva();
     const tituloBase = (conversaAtual && conversaAtual.titulo) ? conversaAtual.titulo : 'Chat';
@@ -2568,16 +2890,16 @@
     }
     elementos.estadoTexto.textContent = texto;
     elementos.estadoMotor.title = texto + ' · model ' + nomeModelo;
-    if (dados.cache_prefixo?.disponivel === true) {
+    if (dados.prefix_cache?.available === true) {
       estado.cachePrefixo = true;
       elementos.resumoCache.textContent = 'History saved in this browser. Prefix cache active in the engine.';
-    } else if (dados.cache_prefixo?.disponivel === false) {
+    } else if (dados.prefix_cache?.available === false) {
       estado.cachePrefixo = false;
       elementos.resumoCache.textContent = 'History saved only in this browser. No prefix cache between messages.';
     }
     const envio = estado.envio;
     if (!envio || estado.demo) return;
-    const atual = dados.requisicao_atual;
+    const atual = dados.current_request;
     if (envio.primeiraResposta !== null) {
       atualizarAndamento('Receiving the response…');
     } else if (envio.primeiroTrecho !== null) {
@@ -2586,18 +2908,18 @@
       atualizarAndamento('Sending to the server…');
     } else if (iniciando) {
       atualizarAndamento('Starting the engine with ' + idModelo +
-        (estado.perfilAtivo && estado.perfilAtivo.rotulo ? ' · ' + estado.perfilAtivo.rotulo : '') +
+        (estado.perfilAtivo && estado.perfilAtivo.label ? ' · ' + estado.perfilAtivo.label : '') +
         ' after the server restart (weights already loaded)…');
     } else if (atual?.id !== envio.id) {
-      atualizarAndamento(dados.fila > 0 ? 'In the engine queue…' : 'Waiting for inference to start…');
-    } else if (dados.motor_real?.sessao === 'preparando' || (nomeEstado === 'fila' && dados.motor_real)) {
+      atualizarAndamento(dados.queue > 0 ? 'In the engine queue…' : 'Waiting for inference to start…');
+    } else if (dados.real_engine?.session === 'preparing' || (nomeEstado === 'queued' && dados.real_engine)) {
       atualizarAndamento('Opening the engine session for ' + idModelo +
-        (estado.perfilAtivo && estado.perfilAtivo.rotulo ? ' · ' + estado.perfilAtivo.rotulo : '') +
+        (estado.perfilAtivo && estado.perfilAtivo.label ? ' · ' + estado.perfilAtivo.label : '') +
         ' (no session was open: released while idle or lent to the GPU queue) · weights already loaded');
-    } else if (nomeEstado === 'lendo') {
-      const fracao = Number.isFinite(atual.progresso) ? atual.progresso : null;
+    } else if (nomeEstado === 'reading') {
+      const fracao = Number.isFinite(atual.progress) ? atual.progress : null;
       atualizarAndamento(fracao === null ? 'Reading the prompt…' : `Reading the prompt · ${formatarNumero(fracao * 100, 0)}%`, fracao);
-    } else if (nomeEstado === 'gerando') {
+    } else if (nomeEstado === 'generating') {
       atualizarAndamento('Generating · waiting for the first chunk…');
     } else {
       atualizarAndamento('Waiting for the request stream…');
@@ -2787,6 +3109,7 @@
       if (estado.gerando) {
         return;
       }
+      estado.editandoIndice = -1;
       criarConversa();
       mostrarPainel('');
       renderizarTudo();
@@ -2906,14 +3229,23 @@
    * @param {Object} corpoPedido Corpo montado por `montarPedidoAPI`; a última pergunta é citada na resposta.
    * @return {{read: Function}} Leitor no contrato de `ReadableStreamDefaultReader`, com bytes SSE.
    * @llmdoc Simula leitura do prompt com barra determinada, raciocínio em `reasoning_content` (como o servidor o
-   *         separa), resposta em Markdown, `usage` e `x_redline.metricas`. Os números são fictícios e o pedido nunca
+   *         separa), resposta em Markdown, `usage` e `x_redline.metrics`. Os números são fictícios e o pedido nunca
    *         sai do navegador.
    */
   function criarLeitorDemo(sinal, corpoPedido) {
     const codificador = new TextEncoder();
     const id = 'demo-' + gerarId();
-    const pergunta = (corpoPedido.messages.filter(function (m) { return m.role === 'user'; }).pop() || { content: '' })
-      .content.replace(/\s+/g, ' ').trim().slice(0, 90);
+    const ultimaUsuario = (corpoPedido && Array.isArray(corpoPedido.messages))
+      ? corpoPedido.messages.filter(function (m) { return m && m.role === 'user'; }).pop()
+      : null;
+    const conteudoBruto = ultimaUsuario ? ultimaUsuario.content : '';
+    const textoPergunta = Array.isArray(conteudoBruto)
+      ? conteudoBruto
+        .filter(function (parte) { return parte && parte.type === 'text' && typeof parte.text === 'string'; })
+        .map(function (parte) { return parte.text; })
+        .join(' ')
+      : String(conteudoBruto || '');
+    const pergunta = (textoPergunta.replace(/\s+/g, ' ').trim() || '(attachment)').slice(0, 90);
     const raciocinio = 'This is a simulated answer. I will organize the main points, give an example and close with a short table.';
     const resposta = '**Demo** answer for: _' + pergunta + '_\n\n' +
       'Nothing was sent to the engine. This text shows how the interface behaves during the stream:\n\n' +
@@ -2933,7 +3265,7 @@
     const saida = fila.length;
     fila.push({ atraso: 60, texto: sse({ id: id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) });
     fila.push({ atraso: 10, texto: sse({ id: id, choices: [], usage: { prompt_tokens: 128, completion_tokens: saida, prompt_tokens_details: { cached_tokens: 0 } },
-      x_redline: { metricas: { prefill_tok_s: 1650.0, decode_tok_s: 28.4, preparo_ms: 40, ttft_ms: 210, ttft_com_preparo_ms: 250, mtp_aceitacao: 0.68 } } }) });
+      x_redline: { metrics: { prefill_tok_s: 1650.0, decode_tok_s: 28.4, prep_ms: 40, ttft_ms: 210, ttft_with_prep_ms: 250, mtp_acceptance: 0.68 } } }) });
     fila.push({ atraso: 0, texto: 'data: [DONE]\n\n' });
     let indice = 0;
     let leuPrompt = false;

@@ -365,14 +365,14 @@ class TestPacoteEstrutural0ULPContratosCPU(unittest.TestCase):
             )
             self.assertTrue(
                 torch.equal(out_pag.view(torch.int16), out_cauda.view(torch.int16)),
-                f"Divergência em out_proj no chunk pos={pos}, tam={tam}",
+                f"Mismatch in out_proj at chunk pos={pos}, tam={tam}",
             )
             self.assertTrue(
                 torch.equal(
                     bufs_pag[f"{p}.compressed_key_cache"].view(torch.int16),
                     bufs_cauda[f"{p}.compressed_key_cache"].view(torch.int16),
                 ),
-                f"Divergência em compressed_key_cache no chunk pos={pos}, tam={tam}",
+                f"Mismatch in compressed_key_cache at chunk pos={pos}, tam={tam}",
             )
             # Slots vizinhos 0 e 2 permanecem 100% intocados.
             self.assertEqual(int(bufs_cauda[f"{p}.raw_key_cache"][0].abs().sum().item()), 0)
@@ -407,7 +407,7 @@ class TestPacoteEstrutural0ULPContratosCPU(unittest.TestCase):
         self.assertIn(f"{p}.raw_key_cache", m_q4._mapa_estados_gdn_ple(slot_id=0))
 
 
-@unittest.skipUnless(_tem_gpu_e_sos(), "Requer GPU MI300X + binários compilados em build/gfx942")
+@unittest.skipUnless(_tem_gpu_e_sos(), "Requires an MI300X GPU + binaries compiled in build/gfx942")
 class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
     """Provas diretas em silício MI300X (`0-ULP` + fail-loud D-R32-1) para `#1`, `#3` e `#4`.
 
@@ -579,9 +579,9 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                             logits_ref[l_i, idx_top20].view(torch.int16),
                             logits_poda[l_i, idx_top20].view(torch.int16),
                         ),
-                        f"{nome} L={L} linha={l_i}: divergência > 0-ULP nos top-20 logits!",
+                        f"{nome} L={L} row={l_i}: divergence > 0-ULP in the top-20 logits!",
                     )
-                    self.assertTrue(torch.equal(vals_ref, vals_poda), f"{nome} L={L} linha={l_i}: top-20 valores divergem!")
+                    self.assertTrue(torch.equal(vals_ref, vals_poda), f"{nome} L={L} row={l_i}: top-20 values diverge!")
 
     def test_frente3_ple_hibrido_hbm3_ram_0ulp_e_dr32_1_gpu(self) -> None:
         """Prova paridade `0-ULP` bit-exata de PLE híbrido (`0%`, `50%` e `100%` HBM3) em decode e prefill + OOB `0x7FC0`.

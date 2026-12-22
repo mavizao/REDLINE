@@ -86,7 +86,7 @@ def resposta_arquivo(pasta: str, relativo: str) -> dict:
     """
     alvo = resolver_seguro(pasta, relativo)
     if alvo is None:
-        return {"status": 404, "cabecalhos": {}, "json": {"erro": "file not found"}}
+        return {"status": 404, "cabecalhos": {}, "json": {"error": "file not found"}}
     with open(alvo, "rb") as arquivo:
         conteudo = arquivo.read()
     return {

@@ -364,7 +364,7 @@ def test_integridade_0ulp_poda2_completa_e_pertencimento_dflash2() -> None:
     poda_corrompida = dict(poda_full)
     poda_corrompida["lm_head.poda.cota"] = poda_full["lm_head.poda.cota"].clone()
     poda_corrompida["lm_head.poda.cota"][5000] = 0.0
-    with pytest.raises(ValueError, match="abaixo do limite rigoroso"):
+    with pytest.raises(ValueError, match="below the strict limit"):
         validar_residente_completo(torch, w_full, poda_corrompida, bloco=16384)
     del w_full, poda_full, poda_corrompida
 
@@ -444,7 +444,7 @@ def test_gpu_real_a1_a2_a3_a4_speculative_tree_e_dflash2() -> None:
     so_spec = build_dir / "speculative_tree.so"
     so_df = build_dir / "dflash2_draft.so"
     if not (so_spec.is_file() and so_df.is_file()):
-        pytest.skip(f"Binários speculative_tree.so/dflash2_draft.so ausentes em {build_dir}")
+        pytest.skip(f"speculative_tree.so/dflash2_draft.so binaries missing in {build_dir}")
 
     lib_spec = ctypes.CDLL(str(so_spec))
     lib_spec.mk_lookup_compartilhado_criar.argtypes = [ctypes.c_uint32]
@@ -459,7 +459,7 @@ def test_gpu_real_a1_a2_a3_a4_speculative_tree_e_dflash2() -> None:
     lib_spec.mk_lookup_compartilhado_destruir(h_ok)
 
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível para a parte GPU de A1/A2/A3")
+        pytest.skip("ROCm GPU unavailable for the GPU part of A1/A2/A3")
 
     dev = torch.device("cuda:0")
     stream_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))

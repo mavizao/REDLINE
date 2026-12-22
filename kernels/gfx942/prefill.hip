@@ -270,7 +270,7 @@ __device__ __forceinline__ float swizzle_xor_f32(float x) {
 //         isolando os 4 quarter-waves independentemente sem emitir `ds_bpermute` nem consumir VGPRs de endereço.
 template <uint32_t R>
 __device__ __forceinline__ uint32_t broadcast_lane03_quarter_wave_u32(uint32_t x) {
-    static_assert(R < 4u, "Indice local R deve estar em 0..3");
+    static_assert(R < 4u, "Local index R must be in 0..3");
     return uint32_t(__builtin_amdgcn_ds_swizzle(int(x), int((R << 5) | 0x10u)));
 }
 
@@ -291,7 +291,7 @@ __device__ __forceinline__ float broadcast_lane03_quarter_wave_f32(float x) {
 // @llmdoc Mesmo idioma validado de `dpp_red.h` (`gfx942`), fundido diretamente em `v_add_f32_dpp` / `v_max_f32_dpp`.
 template <int D>
 __device__ __forceinline__ float dpp_row_ror_f32(float x) {
-    static_assert(D > 0 && D < 16, "Deslocamento DPP row_ror deve estar em 1..15");
+    static_assert(D > 0 && D < 16, "DPP row_ror shift must be in 1..15");
     const int bits = __builtin_bit_cast(int, x);
     const int rot = __builtin_amdgcn_mov_dpp(bits, 0x120 + D, 0xf, 0xf, false);
     return __builtin_bit_cast(float, rot);
@@ -586,7 +586,7 @@ __global__ __launch_bounds__(256, 4) void kernel_hc_norm_bf16(
     uint16_t* __restrict__ out,
     uint32_t L
 ) {
-    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO deve ser multiplo de 512");
+    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO must be a multiple of 512");
     constexpr uint32_t VECS = H_OCULTO >> 3;   // 320 p/ 2560, 256 p/ 2048
     constexpr uint32_t ITERS = VECS >> 6;      // 5 p/ 2560, 4 p/ 2048
 
@@ -675,7 +675,7 @@ __global__ __launch_bounds__(256, 4) void kernel_hc_mix_bf16(
     uint16_t* __restrict__ mixed,
     uint32_t L
 ) {
-    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO deve ser multiplo de 512");
+    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO must be a multiple of 512");
     constexpr uint32_t VECS = H_OCULTO >> 3;   // 320 p/ 2560, 256 p/ 2048
     constexpr uint32_t ITERS = VECS >> 6;      // 5 p/ 2560, 4 p/ 2048
     constexpr uint32_t HC_LARG = H_OCULTO * 4u;
@@ -756,7 +756,7 @@ __global__ __launch_bounds__(256, 4) void kernel_hc_injetar_inplace_bf16(
     const uint16_t* __restrict__ raw,
     uint32_t L
 ) {
-    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO deve ser multiplo de 512");
+    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO must be a multiple of 512");
     constexpr uint32_t VECS = H_OCULTO >> 3;   // 320 p/ 2560, 256 p/ 2048
     constexpr uint32_t ITERS = VECS >> 6;      // 5 p/ 2560, 4 p/ 2048
 
@@ -820,7 +820,7 @@ __global__ __launch_bounds__(256, 4) void kernel_hc_injetar_norm_bf16(
     uint16_t* __restrict__ normed_out,
     uint32_t L
 ) {
-    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO deve ser multiplo de 512");
+    static_assert(H_OCULTO % 512u == 0u, "H_OCULTO must be a multiple of 512");
     constexpr uint32_t VECS = H_OCULTO >> 3;   // 320 p/ 2560, 256 p/ 2048
     constexpr uint32_t ITERS = VECS >> 6;      // 5 p/ 2560, 4 p/ 2048
 
@@ -1103,8 +1103,8 @@ __global__ __launch_bounds__(256, 4) void kernel_moe_prefill_topk_softmax_hist_b
     uint32_t L,
     uint32_t stride_logits
 ) {
-    static_assert((E_EXP & 63u) == 0u && E_EXP >= 64u && E_EXP <= 512u, "E_EXP deve ser multiplo de 64 em [64, 512]");
-    static_assert(K_TOP >= 1u && K_TOP <= 16u, "K_TOP deve estar em [1, 16]");
+    static_assert((E_EXP & 63u) == 0u && E_EXP >= 64u && E_EXP <= 512u, "E_EXP must be a multiple of 64 in [64, 512]");
+    static_assert(K_TOP >= 1u && K_TOP <= 16u, "K_TOP must be in [1, 16]");
     constexpr uint32_t ELEMS = E_EXP >> 6;  // 8 para E=512, 4 para E=256
 
     __shared__ uint32_t s_hist[E_EXP];
@@ -1276,7 +1276,7 @@ __global__ __launch_bounds__(256, 2) void kernel_moe_grouped_gate_up_silu_quant_
     uint8_t* __restrict__ inter_fp8,
     float* __restrict__ s_inter
 ) {
-    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO e I_MOE devem ser multiplos de 128");
+    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO and I_MOE must be multiples of 128");
     const int32_t n_tar_s = *n_tarefas_ptr;
     if (n_tar_s <= 0) return;
     const uint32_t n_tar = uint32_t(n_tar_s);
@@ -1481,7 +1481,7 @@ __global__ __launch_bounds__(256, 4) void kernel_moe_grouped_gate_up_silu_quant_
     uint8_t* __restrict__ inter_fp8,
     float* __restrict__ s_inter
 ) {
-    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO e I_MOE devem ser multiplos de 128");
+    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO and I_MOE must be multiples of 128");
     constexpr uint32_t K = K_OCULTO;
     constexpr uint32_t N_W13 = 2u * I_MOE;
     constexpr uint32_t NK = K_OCULTO >> 7;
@@ -1838,7 +1838,7 @@ __global__ __launch_bounds__(256, 4) void kernel_moe_grouped_down_scatter_fp8_mf
     const int32_t* __restrict__ n_tarefas_ptr,
     float* __restrict__ saida_acc
 ) {
-    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO e I_MOE devem ser multiplos de 128");
+    static_assert((K_OCULTO & 127u) == 0u && (I_MOE & 127u) == 0u, "K_OCULTO and I_MOE must be multiples of 128");
     constexpr uint32_t K = I_MOE;
     constexpr uint32_t N_W2 = K_OCULTO;
     constexpr uint32_t NK = I_MOE >> 7;
@@ -2620,10 +2620,10 @@ __global__ __launch_bounds__(256, 4) void kernel_gdn_preparar_chunks_bf16(
     constexpr uint32_t OFF_B = C_CONV + HV_GDN * 128u;
     constexpr uint32_t OFF_A = OFF_B + HV_GDN;
     constexpr uint32_t CTAS_POR_TOK = HV_GDN >> 4;  // 3 p/ Flash (48), 2 p/ Qwen4 (32)
-    static_assert((HV_GDN & 15u) == 0u, "HV_GDN deve ser multiplo de 16");
-    static_assert(OFF_V + HV_GDN * 128u == C_CONV, "C_CONV inconsistente com HV_GDN/V_POR_QK");
-    static_assert(OFF_A + HV_GDN == STRIDE_IN, "STRIDE_IN inconsistente com C_CONV/HV_GDN");
-    static_assert((C_CONV & 7u) == 0u, "C_CONV deve ser multiplo de 8 BF16 (16 B)");
+    static_assert((HV_GDN & 15u) == 0u, "HV_GDN must be a multiple of 16");
+    static_assert(OFF_V + HV_GDN * 128u == C_CONV, "C_CONV inconsistent with HV_GDN/V_POR_QK");
+    static_assert(OFF_A + HV_GDN == STRIDE_IN, "STRIDE_IN inconsistent with C_CONV/HV_GDN");
+    static_assert((C_CONV & 7u) == 0u, "C_CONV must be a multiple of 8 BF16 (16 B)");
 
     // 16 cabeças/CTA pertencem SEMPRE ao mesmo `pos` (SGPR uniforme no CTA -> 0 divisão 64-bit vetorial!).
     const uint32_t cs_ef = CS_64 ? 64u : CS;
@@ -3402,8 +3402,8 @@ __global__ __launch_bounds__(128, 8) void kernel_gdn_conv1d_silu_bf16_vec8(
     uint16_t* __restrict__ hist_out,
     uint32_t L
 ) {
-    static_assert((C_CONV & 1023u) == 0u, "C_CONV deve ser multiplo de 1024");
-    static_assert((STRIDE_IN & 7u) == 0u, "STRIDE_IN deve ser multiplo de 8 BF16");
+    static_assert((C_CONV & 1023u) == 0u, "C_CONV must be a multiple of 1024");
+    static_assert((STRIDE_IN & 7u) == 0u, "STRIDE_IN must be a multiple of 8 BF16");
 
     const uint32_t c0 = (blockIdx.x * 128u + threadIdx.x) << 3;
     if (c0 >= C_CONV) return;
@@ -3518,8 +3518,8 @@ __global__ __launch_bounds__(256, 4) void kernel_gdn_gate_rmsnorm_bf16(
     uint16_t* __restrict__ gated_out,
     uint32_t L
 ) {
-    static_assert((HV_GDN & 15u) == 0u, "HV_GDN deve ser multiplo de 16");
-    static_assert((C_CONV & 7u) == 0u && (STRIDE_IN & 7u) == 0u, "C_CONV e STRIDE_IN devem ser multiplos de 8 BF16");
+    static_assert((HV_GDN & 15u) == 0u, "HV_GDN must be a multiple of 16");
+    static_assert((C_CONV & 7u) == 0u && (STRIDE_IN & 7u) == 0u, "C_CONV and STRIDE_IN must be multiples of 8 BF16");
     constexpr uint32_t CTAS_POR_TOK = HV_GDN >> 4;  // 3 p/ Flash (48), 2 p/ Qwen4 (32)
     const uint32_t bx = blockIdx.x;
     const uint32_t tok = (CTAS_POR_TOK == 2u) ? (bx >> 1) : (bx / CTAS_POR_TOK);
@@ -3602,7 +3602,7 @@ __global__ void kernel_ple_hash_gather_dequant_bf16(
     uint16_t* __restrict__ emb_out_bf16,
     uint32_t L
 ) {
-    static_assert((PLE_COLS & 3u) == 0u && (PLE_COLS >> 2) <= 64u, "PLE_COLS deve ser multiplo de 4 e <= 256");
+    static_assert((PLE_COLS & 3u) == 0u && (PLE_COLS >> 2) <= 64u, "PLE_COLS must be a multiple of 4 and <= 256");
     constexpr uint32_t LANES_ATIVAS = PLE_COLS >> 2;
 
     const uint64_t total_wh = uint64_t(L) * 16u;
@@ -3659,7 +3659,7 @@ __global__ void kernel_ple_hash_gather_hibrido_dequant_bf16(
     uint64_t linhas_hbm3,
     uint32_t L
 ) {
-    static_assert((PLE_COLS & 3u) == 0u && (PLE_COLS >> 2) <= 64u, "PLE_COLS deve ser multiplo de 4 e <= 256");
+    static_assert((PLE_COLS & 3u) == 0u && (PLE_COLS >> 2) <= 64u, "PLE_COLS must be a multiple of 4 and <= 256");
     constexpr uint32_t LANES_ATIVAS = PLE_COLS >> 2;
 
     const uint64_t total_wh = uint64_t(L) * 16u;
@@ -3909,7 +3909,7 @@ __global__ __launch_bounds__(256, 4) void kernel_qsa_atencao_esparsa_prefill_bf1
     uint32_t k_top,
     int64_t pagina_base
 ) {
-    static_assert(GQA > 0u && GQA <= 16u, "GQA deve estar em 1..16");
+    static_assert(GQA > 0u && GQA <= 16u, "GQA must be in 1..16");
     constexpr uint32_t Q_REG_B = 4u;                                  // 4 blocos U32x4 (128 BF16 = 8 frags) em VGPRs
     constexpr uint32_t Q_REG_N = Q_REG_B * 2u;                        // 8 frags (16 VGPRs) em VGPRs
     constexpr uint32_t Q_LDS_N = 16u - Q_REG_N;                       // 8 frags em LDS
@@ -4375,7 +4375,7 @@ __global__ __launch_bounds__(256, 4) void kernel_qsa_atencao_esparsa_prefill_bf1
     uint32_t k_top,
     int64_t pagina_base
 ) {
-    static_assert(H_BLK == 8u, "Apenas H_BLK=8 (Qwen4 HQ=16) é instanciado e validado; HQ=24 usa <12u>");
+    static_assert(H_BLK == 8u, "Only H_BLK=8 (Qwen4 HQ=16) is instantiated and validated; HQ=24 uses <12u>");
     constexpr uint32_t SUBS_POR_HKV = 1u;
     constexpr uint32_t GQA = H_BLK * SUBS_POR_HKV;  // 8 (Qwen4)
     constexpr uint32_t HQ = GQA * 2u;               // 16 (Qwen4)
@@ -4826,9 +4826,9 @@ __global__ __launch_bounds__(256, 4) void kernel_qsa_prefill_esparso_splitkv_fas
     uint32_t k_top,
     int64_t pagina_base
 ) {
-    static_assert(GQA == 8u || GQA == 12u, "GQA deve ser 8 (Qwen4) ou 12 (Flash-Next)");
+    static_assert(GQA == 8u || GQA == 12u, "GQA must be 8 (Qwen4) or 12 (Flash-Next)");
     static_assert(NSPLIT == 2u || NSPLIT == 4u || NSPLIT == 8u || NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u,
-                  "NSPLIT deve ser 2, 4, 8, 16, 32 ou 64");
+                  "NSPLIT must be 2, 4, 8, 16, 32 or 64");
     constexpr uint32_t HQ = GQA * 2u;
     constexpr uint32_t WAVES_SOFT = (GQA + 3u) >> 2;  // 2 (GQA=8) ou 3 (GQA=12)
     constexpr float ESCALA_LOG2E = 0.0625f * 1.4426950408889634f;
@@ -5175,9 +5175,9 @@ __global__ __launch_bounds__(64, 8) void kernel_qsa_prefill_esparso_splitkv_comb
     uint16_t* __restrict__ attn_out,
     uint32_t L
 ) {
-    static_assert(HQ == 16u || HQ == 24u, "HQ deve ser 16 ou 24");
+    static_assert(HQ == 16u || HQ == 24u, "HQ must be 16 or 24");
     static_assert(NSPLIT == 2u || NSPLIT == 4u || NSPLIT == 8u || NSPLIT == 16u || NSPLIT == 32u || NSPLIT == 64u,
-                  "NSPLIT deve ser 2, 4, 8, 16, 32 ou 64");
+                  "NSPLIT must be 2, 4, 8, 16, 32 or 64");
     const uint32_t head = blockIdx.x;
     const uint32_t q = blockIdx.y;
     if (head >= HQ || q >= L) return;

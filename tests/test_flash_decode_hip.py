@@ -52,7 +52,7 @@ def _resolver_flash_decode_so() -> Path | None:
         if val:
             caminho = Path(val)
             if not caminho.is_file():
-                raise FileNotFoundError(f"{var} aponta para arquivo inexistente: {caminho}")
+                raise FileNotFoundError(f"{var} points to a nonexistent file: {caminho}")
             return caminho
     for cand in (
         RAIZ_REPO / "build" / "gfx942" / "flash_decode.so",
@@ -102,9 +102,9 @@ def _remover_comentarios_cpp(codigo: str) -> str:
 def _extrair_corpo_funcao(codigo: str, assinatura_prefixo: str) -> str:
     """Extrai o corpo entre chaves de uma função/kernel pelo prefixo."""
     idx = codigo.find(assinatura_prefixo)
-    assert idx >= 0, f"Função não encontrada: {assinatura_prefixo}"
+    assert idx >= 0, f"Function not found: {assinatura_prefixo}"
     abre = codigo.find("{", idx)
-    assert abre >= 0, f"Chave de abertura não encontrada para: {assinatura_prefixo}"
+    assert abre >= 0, f"Opening brace not found for: {assinatura_prefixo}"
     prof = 0
     for pos in range(abre, len(codigo)):
         ch = codigo[pos]
@@ -114,7 +114,7 @@ def _extrair_corpo_funcao(codigo: str, assinatura_prefixo: str) -> str:
             prof -= 1
             if prof == 0:
                 return codigo[idx : pos + 1]
-    raise AssertionError(f"Chave não fechada em: {assinatura_prefixo}")
+    raise AssertionError(f"Unclosed brace in: {assinatura_prefixo}")
 
 
 _LIBM = ctypes.CDLL("libm.so.6")
@@ -158,7 +158,7 @@ def test_abi_v8_e_pureza_flash_decode_hip() -> None:
     assert "kFlashDecodeAbiVersao = 8u" in limpo
     exports = re.findall(r'extern\s+"C"\s+(?:int|uint32_t)\s+(mk_fn_[a-zA-Z0-9_]+)\s*\(', limpo)
     assert len(exports) == 45, (
-        f"Esperados 45 exports extern C ABI v8 (+2 presence_penalty +1 CABECA-PODA Top-K +1 PLE híbrido +1 QSA cauda), encontrados {len(exports)}"
+        f"Expected 45 extern C ABI v8 exports (+2 presence_penalty +1 CABECA-PODA Top-K +1 hybrid PLE +1 QSA tail), found {len(exports)}"
     )
     assert len(set(exports)) == 45
     assert "mk_fn_lm_head_poda2_topk_logits_bf16" in exports
@@ -237,7 +237,7 @@ def test_hc_k1_ds_write_b128_swizzle_bijeccao_e_zero_conflito(n_rows: int) -> No
         for col_u64 in range(16):
             u64_sw = (((col_u64 >> 1) ^ (row & 7)) << 1) | ((col_u64 & 1) ^ ((row >> 3) & 1))
             lido = lds_u64[row][u64_sw]
-            assert lido == (row, col_u64), f"Divergência swizzle em row={row}, col_u64={col_u64}: {lido}"
+            assert lido == (row, col_u64), f"Swizzle mismatch at row={row}, col_u64={col_u64}: {lido}"
 
     # Verifica 0 conflito de banco na escrita `ds_write_b128` dentro de cada quarto de 8 lanes (1 linha = 8 uint4 = 32 bancos)
     for row in range(n_rows):
@@ -247,7 +247,7 @@ def test_hc_k1_ds_write_b128_swizzle_bijeccao_e_zero_conflito(n_rows: int) -> No
             base_word = (row * 32 + sw_u4 * 4) % 32
             for w in range(4):
                 bancos_usados.add((base_word + w) % 32)
-        assert len(bancos_usados) == 32, f"Conflito de banco na escrita b128 em row={row}"
+        assert len(bancos_usados) == 32, f"Bank conflict on b128 write at row={row}"
 
 
 # =================================================================================================
@@ -368,7 +368,7 @@ def test_moe_rotear_o1_scatter_paridade_bit_exata(L: int) -> None:
         "tok_ord_out[pos] = int64_t(t);",
         "w_ord_out[pos] = lds_top_w[t][k];",
     ):
-        assert trecho_cpp in corpo_rot, f"Trecho ausente em moe_rotear_cta0_corpo: {trecho_cpp}"
+        assert trecho_cpp in corpo_rot, f"Snippet missing in moe_rotear_cta0_corpo: {trecho_cpp}"
 
     torch.manual_seed(777 + L)
     # Gera rotas top-10 (kMoeTopK = 10 do Flash-Next) com colisões fortes entre tokens e faixa completa 0..511.
@@ -466,7 +466,7 @@ def test_moe_rotear_agrupar_gpu_real_paridade_o1_scatter() -> None:
             `tarefas_cnt` e `n_tarefas` diretamente contra referência independente PyTorch `softmax + topk(10)`.
     """
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível em execução CPU-only.")
+        pytest.skip("ROCm GPU unavailable in a CPU-only run.")
     build_env = os.environ.get("REDLINE_BUILD_DIR", "")
     candidatos = ([Path(build_env) / "flash_decode.so"] if build_env else []) + [
         CAMINHO_FLASH_HIP.parents[2] / "build" / "gfx942" / "flash_decode.so",
@@ -474,7 +474,7 @@ def test_moe_rotear_agrupar_gpu_real_paridade_o1_scatter() -> None:
     ]
     so_fn = next((p for p in candidatos if p.is_file()), None)
     if so_fn is None:
-        pytest.skip("flash_decode.so não compilado neste host.")
+        pytest.skip("flash_decode.so not compiled on this host.")
 
     lib_fn = ctypes.CDLL(str(so_fn))
     vp = ctypes.c_void_p
@@ -642,7 +642,7 @@ def test_gemm_skinny_e_outproj_pipeline_cobertura_tiles() -> None:
         assert pos_x < pos_w
         # Antes do último tile, há pelo menos 1 carga NT futura ainda em voo após `("w", kt_cur)`!
         if step < 5:
-            assert pos_w < len(fifo) - 1, f"Tile {step} drenaria vmcnt(0)!"
+            assert pos_w < len(fifo) - 1, f"Tile {step} would drain vmcnt(0)!"
         consumidos.append(kt_cur)
         if pref is not None:
             fifo.append(("x", pref))
@@ -744,9 +744,9 @@ def test_gdn_replay_conv_janela_0ulp_e_lds_stride(T: int, gdn_conv_stride: int) 
             silu = _f32(y * _f32(1.0 / _f32(1.0 + _f32(math.exp(_f32(-y))))))
             out_janela = _f32_para_bf16_rne(silu)
 
-            assert out_janela == ref_inline(c, j), f"Divergência 0-ULP em c={c}, j={j}"
+            assert out_janela == ref_inline(c, j), f"0-ULP mismatch at c={c}, j={j}"
             assert abs(int(out_janela) - int(ref_pt_u16[c][j])) <= 1, (
-                f"Divergência > 1 ULP frente a F.conv1d+F.silu em c={c}, j={j}: {out_janela:#x} vs {ref_pt_u16[c][j]:#x}"
+                f"Mismatch > 1 ULP against F.conv1d+F.silu at c={c}, j={j}: {out_janela:#x} vs {ref_pt_u16[c][j]:#x}"
             )
 
     # Verifica padding `DV_F4_STRIDE = LANES_DV + 1` e orçamento LDS (`Occ=4` p/ SDV=6, `Occ=2` p/ SDV=3/2)
@@ -754,9 +754,9 @@ def test_gdn_replay_conv_janela_0ulp_e_lds_stride(T: int, gdn_conv_stride: int) 
         dv_stride = lanes_dv * 4
         dv_f4_stride = lanes_dv + 1
         dv_stride_pad = dv_f4_stride * 4
-        assert dv_stride_pad % 32 == 4, f"Skew esperado +4 bancos mod 32 para SPLIT_DV={split_dv}"
+        assert dv_stride_pad % 32 == 4, f"Expected skew of +4 banks mod 32 for SPLIT_DV={split_dv}"
         lds_total = (128 + 128 + dv_stride + dv_stride + red_rows * dv_stride_pad + 2) * 4
-        assert lds_total <= lds_cap, f"LDS {lds_total} excedeu orçamento {lds_cap} para SPLIT_DV={split_dv}"
+        assert lds_total <= lds_cap, f"LDS {lds_total} exceeded budget {lds_cap} for SPLIT_DV={split_dv}"
 
 
 # =================================================================================================
@@ -850,7 +850,7 @@ def _extrair_code_object_cpu(so_path: Path, tmp_dir: Path, llvm_tools: Dict[str,
         ln.strip() for ln in list_out.splitlines()
         if ln.strip().startswith("hip") and "gfx942" in ln
     ]
-    assert targets_gfx942, f"Nenhum target gfx942 encontrado no .hip_fatbin de {so_path}: {list_out!r}"
+    assert targets_gfx942, f"No gfx942 target found in the .hip_fatbin of {so_path}: {list_out!r}"
     subprocess.check_call(
         [
             str(llvm_tools["clang-offload-bundler"]),
@@ -865,7 +865,7 @@ def _extrair_code_object_cpu(so_path: Path, tmp_dir: Path, llvm_tools: Dict[str,
         env=env,
     )
     assert code_obj.is_file() and code_obj.stat().st_size > 0, (
-        f"clang-offload-bundler produziu code object vazio para {targets_gfx942[0]} em {so_path}"
+        f"clang-offload-bundler produced an empty code object for {targets_gfx942[0]} in {so_path}"
     )
     return code_obj
 
@@ -875,7 +875,7 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
     so_path = _resolver_flash_decode_so()
     llvm_tools = _descobrir_ferramentas_llvm_flash()
     if so_path is None or llvm_tools is None:
-        pytest.skip(f"Artefato flash_decode_aux.so ({so_path}) ou ferramentas ROCm LLVM ausentes neste host.")
+        pytest.skip(f"flash_decode_aux.so artifact ({so_path}) or ROCm LLVM tools missing on this host.")
 
     env = dict(os.environ)
     env.update({"CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""})
@@ -898,13 +898,13 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
     blocos_notas = re.split(r"(?=\n  - \.agpr_count:)", notes)
     for blk in blocos_notas[1:]:
         nomes_k = re.findall(r"^    \.name:\s+([^\s]+)", blk, flags=re.MULTILINE)
-        assert len(nomes_k) == 1, f"Esperado exatamente 1 `.name:` de nível de kernel, obtido: {nomes_k}"
+        assert len(nomes_k) == 1, f"Expected exactly 1 kernel-level `.name:`, got: {nomes_k}"
         kname = nomes_k[0].strip("'\"")
-        assert kname not in meta, f"Colisão de nome de kernel nas notas ELF: {kname}"
+        assert kname not in meta, f"Kernel name collision in the ELF notes: {kname}"
 
         def _val_obrig(key: str) -> int:
             m = re.search(rf"^    {re.escape(key)}:\s+(\d+)\s*$", blk, flags=re.MULTILINE)
-            assert m is not None, f"Campo ELF obrigatório '{key}' ausente para kernel {kname}"
+            assert m is not None, f"Required ELF field '{key}' missing for kernel {kname}"
             return int(m.group(1))
 
         meta[kname] = {
@@ -918,10 +918,10 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
 
     assert len(meta) >= 120
     for kname, km in meta.items():
-        assert km["vspill"] == 0, f"VGPR spill em {kname}: {km}"
-        assert km["sspill"] == 0, f"SGPR spill em {kname}: {km}"
-        assert km["priv"] == 0, f"private_seg > 0 em {kname}: {km}"
-        assert km["vgpr"] <= 128, f"VGPR > 128 em {kname}: {km}"
+        assert km["vspill"] == 0, f"VGPR spill in {kname}: {km}"
+        assert km["sspill"] == 0, f"SGPR spill in {kname}: {km}"
+        assert km["priv"] == 0, f"private_seg > 0 in {kname}: {km}"
+        assert km["vgpr"] <= 128, f"VGPR > 128 in {kname}: {km}"
 
     # Extrai corpos de disassembly por kernel para conferir contagens ISA específicas
     func_re = re.compile(r"^[0-9a-f]+\s+<([^>]+)>:\s*$", re.MULTILINE)
@@ -933,13 +933,13 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
 
     def _buscar_unico(substr: str) -> Tuple[str, Dict[str, int], str]:
         achados = [k for k in meta if substr in k]
-        assert len(achados) == 1, f"Esperado 1 kernel com '{substr}', achados: {achados}"
+        assert len(achados) == 1, f"Expected 1 kernel with '{substr}', found: {achados}"
         k = achados[0]
         return k, meta[k], corpos[k]
 
     # Metas específicas dos kernels otimizados na Frente P2 Ciclo-2:
     _, km_out8, body_out8 = _buscar_unico("kernel_fn_out_proj_hc_injetar_mfma_sk16_k1024_l8_bf16")
-    assert km_out8["vgpr"] <= 64, f"out_proj_l8 precisa <=64 VGPRs (Occ=2), obtido {km_out8['vgpr']}"
+    assert km_out8["vgpr"] <= 64, f"out_proj_l8 needs <=64 VGPRs (Occ=2), got {km_out8['vgpr']}"
     assert km_out8["lds"] <= 32768
     assert len(re.findall(r"\bv_add_co_u32\b", body_out8)) == 0
 
@@ -948,7 +948,7 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
     assert len(re.findall(r"s_waitcnt\s+[^\n]*vmcnt\(0\)", body_sn40)) <= 1
 
     _, km_sn20, _ = _buscar_unico("kernel_fn_moe_decode_gate_up_sn20_sk5_fp8")
-    assert km_sn20["vgpr"] <= 96, f"sn20_sk5 precisa <=96 VGPRs (Occ=4), obtido {km_sn20['vgpr']}"
+    assert km_sn20["vgpr"] <= 96, f"sn20_sk5 needs <=96 VGPRs (Occ=4), got {km_sn20['vgpr']}"
 
     _, km_down64, _ = _buscar_unico("kernel_fn_moe_decode_down_scatter_n64_f32_fp8")
     assert km_down64["vgpr"] <= 64

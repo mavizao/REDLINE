@@ -289,7 +289,7 @@ def _validar_paridade_caso(
         greedy_mask_dev=greedy_t,
         usar_grafo=True,
     )
-    assert res_grafo.usou_grafo, f"Esperava replay de HIP Graph para ({B}, {T})."
+    assert res_grafo.usou_grafo, f"Expected HIP Graph replay for ({B}, {T})."
     ids_grafo = res_grafo.ids_bloco.clone()
     q_grafo = res_grafo.q_probs.clone()
     err_grafo = int(res_grafo.erro_topk.item())
@@ -400,75 +400,75 @@ def _auditar_somente_plano_cpu(
     """Audita checkpoints e biblioteca `dflash2_mi300.so` ABI v2 em CPU sem tocar na GPU."""
     plano_modelos: list[dict[str, Any]] = []
     for nome, pasta, eh_qwen4 in modelos:
-        item: dict[str, Any] = {"modelo": nome, "pasta": str(pasta), "eh_qwen4": eh_qwen4}
+        item: dict[str, Any] = {"model": nome, "dir": str(pasta), "is_qwen4": eh_qwen4}
         if pasta.is_dir():
             aud = CarregadorDFlash2.inspecionar_cabecalho(pasta)
             cfg: ConfigDFlash2 = aud["config"]
             item.update(
                 {
-                    "disponivel": True,
-                    "total_tensores": aud["total_tensores"],
-                    "total_parametros": aud["total_parametros"],
+                    "available": True,
+                    "total_tensors": aud["total_tensores"],
+                    "total_parameters": aud["total_parametros"],
                     "dtypes": aud["dtypes"],
                     "is_causal": cfg.is_causal,
-                    "modo_tap_padrao": cfg.modo_tap_padrao,
-                    "camadas_captura_efetivas": list(cfg.camadas_captura_efetivas(eh_qwen4)),
-                    "blocos_adaptativos": {str(b): cfg.tamanho_bloco_adaptativo(b) for b in buckets_lat},
+                    "default_tap_mode": cfg.modo_tap_padrao,
+                    "effective_capture_layers": list(cfg.camadas_captura_efetivas(eh_qwen4)),
+                    "adaptive_blocks": {str(b): cfg.tamanho_bloco_adaptativo(b) for b in buckets_lat},
                 }
             )
         else:
-            item["disponivel"] = False
+            item["available"] = False
         plano_modelos.append(item)
 
-    so_info: dict[str, Any] = {"carregada": False}
+    so_info: dict[str, Any] = {"loaded": False}
     try:
         lib, caminho_res = carregar_biblioteca_dflash2_hip(caminho_so=caminho_so)
         so_info = {
-            "carregada": True,
-            "caminho": str(caminho_res) if caminho_res is not None else None,
-            "abi_versao": int(lib.mk_dflash2_abi_versao()),
+            "loaded": True,
+            "path": str(caminho_res) if caminho_res is not None else None,
+            "abi_version": int(lib.mk_dflash2_abi_versao()),
         }
     except Exception as exc:
-        so_info["erro"] = str(exc)
+        so_info["error"] = str(exc)
 
     return {
-        "modo": "somente_plano_cpu",
-        "biblioteca_hip": so_info,
-        "modelos": plano_modelos,
-        "matriz_paridade": {
-            "qwen4": {"blocos": [4, 8], "buckets": [1, 2, 4, 8], "temperaturas": [0.0, 0.7]},
-            "flash_next": {"blocos": [8], "buckets": [1, 2, 4, 8], "temperaturas": [0.0, 0.7]},
+        "mode": "cpu_plan_only",
+        "hip_library": so_info,
+        "models": plano_modelos,
+        "parity_matrix": {
+            "qwen4": {"blocks": [4, 8], "buckets": [1, 2, 4, 8], "temperatures": [0.0, 0.7]},
+            "flash_next": {"blocks": [8], "buckets": [1, 2, 4, 8], "temperatures": [0.0, 0.7]},
         },
-        "matriz_latencia": {"buckets": list(buckets_lat), "blocos": list(blocos_lat)},
+        "latency_matrix": {"buckets": list(buckets_lat), "blocks": list(blocos_lat)},
     }
 
 
 def _construir_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Validação de paridade numérica e benchmark de latência HIP Graph para DFlash2 na MI300X."
+        description="Numerical parity validation and HIP Graph latency benchmark for DFlash2 on MI300X."
     )
     p.add_argument(
         "--modelos",
         default="qwen4,flash_next",
-        help="Modelos a avaliar separados por vírgula: qwen4, flash_next.",
+        help="Comma-separated models to evaluate: qwen4, flash_next.",
     )
     p.add_argument(
         "--ckpt-qwen4",
         default=str(CAMINHOS_CHECKPOINTS_DFLASH2_MI300["qwen4_radixark"]),
-        help="Pasta do checkpoint DFlash2 para Qwen4.",
+        help="DFlash2 checkpoint directory for Qwen4.",
     )
     p.add_argument(
         "--ckpt-flash-next",
         default=str(CAMINHOS_CHECKPOINTS_DFLASH2_MI300["flash_next_incoai"]),
-        help="Pasta do checkpoint DFlash2 para Flash-Next.",
+        help="DFlash2 checkpoint directory for Flash-Next.",
     )
-    p.add_argument("--so", default=None, help="Caminho explícito de dflash2_mi300.so (opcional).")
-    p.add_argument("--buckets", default="1,2,3,4,5,6,7,8", help="Buckets B para benchmark de latência.")
-    p.add_argument("--blocos", default="4,8", help="Larguras de bloco T para benchmark de latência.")
-    p.add_argument("--warmup-bench", type=int, default=20, help="Passos de warmup antes da medição.")
-    p.add_argument("--iteracoes-bench", type=int, default=100, help="Iterações medidas por par (B, T).")
-    p.add_argument("--somente-plano-cpu", action="store_true", help="Audita checkpoints e ABI v2 em CPU sem usar GPU.")
-    p.add_argument("--saida-json", default=None, help="Caminho opcional para gravar relatório JSON.")
+    p.add_argument("--so", default=None, help="Explicit path to dflash2_mi300.so (optional).")
+    p.add_argument("--buckets", default="1,2,3,4,5,6,7,8", help="B buckets for the latency benchmark.")
+    p.add_argument("--blocos", default="4,8", help="Block widths T for the latency benchmark.")
+    p.add_argument("--warmup-bench", type=int, default=20, help="Warmup steps before measurement.")
+    p.add_argument("--iteracoes-bench", type=int, default=100, help="Measured iterations per (B, T) pair.")
+    p.add_argument("--somente-plano-cpu", action="store_true", help="Audit checkpoints and ABI v2 on CPU without using the GPU.")
+    p.add_argument("--saida-json", default=None, help="Optional path to write the JSON report.")
     return p
 
 
@@ -486,7 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     selecionados: list[tuple[str, Path, bool]] = []
     for nm in nomes_modelos:
         if nm not in mapa_modelos:
-            raise ValueError(f"Modelo desconhecido em --modelos: {nm!r}. Use qwen4 ou flash_next.")
+            raise ValueError(f"Unknown model in --modelos: {nm!r}. Use qwen4 or flash_next.")
         selecionados.append(mapa_modelos[nm])
 
     if args.somente_plano_cpu:
@@ -497,7 +497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if not torch.cuda.is_available():
-        raise RuntimeError("GPU ROCm/CUDA não disponível. Use --somente-plano-cpu para auditoria em CPU.")
+        raise RuntimeError("ROCm/CUDA GPU not available. Use --somente-plano-cpu for a CPU audit.")
 
     disp = torch.device("cuda:0")
     relatorio_paridade: list[dict[str, Any]] = []
@@ -505,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     falhas_paridade: list[str] = []
 
     for nome, pasta, eh_qwen4 in selecionados:
-        print(f"\n=== [{nome}] Carregando checkpoint {pasta} ===")
+        print(f"\n=== [{nome}] Loading checkpoint {pasta} ===")
         modelo_ref = CarregadorDFlash2.carregar_modelo(pasta, dispositivo=disp, dtype=torch.bfloat16)
         cfg = modelo_ref.config
 
@@ -554,10 +554,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         and met.erro_topk_eager == 0
                         and met.erro_topk_grafo == 0
                     )
-                    status_str = "OK" if ok_caso else "FALHA"
+                    status_str = "OK" if ok_caso else "FAIL"
                     print(
-                        f"  [PARIDADE {status_str}] {nome} B={b_par} T={t_par} temp={temp_par:.1f} pos0={pos_ini} | "
-                        f"oculto_diff={met.oculto_max_abs_diff:.4e} (ulp={met.oculto_max_ulp_bf16}) "
+                        f"  [PARITY {status_str}] {nome} B={b_par} T={t_par} temp={temp_par:.1f} pos0={pos_ini} | "
+                        f"hidden_diff={met.oculto_max_abs_diff:.4e} (ulp={met.oculto_max_ulp_bf16}) "
                         f"q_diff={met.q_probs_max_abs_diff_grafo:.4e} "
                         f"toks_eq=(e:{met.tokens_identicos_eager_vs_ref},g:{met.tokens_identicos_grafo_vs_ref})"
                     )
@@ -566,7 +566,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Benchmark de latência real em silício: B=1..8 para T=4 e T=8.
         motor_hip.preaquecer_grafos(buckets=buckets_lat, blocos=blocos_lat)
-        print(f"  --- Latência em silício ({nome}, draft completo ctx_kv+5L+lm_head+topk16+seletor) ---")
+        print(f"  --- On-silicon latency ({nome}, full draft ctx_kv+5L+lm_head+topk16+selector) ---")
         for t_lat in blocos_lat:
             for b_lat in buckets_lat:
                 ml = _medir_latencia_par(
@@ -579,7 +579,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 relatorio_latencia.append(asdict(ml))
                 print(
-                    f"  [LATENCIA] {nome} B={b_lat} T={t_lat} | "
+                    f"  [LATENCY] {nome} B={b_lat} T={t_lat} | "
                     f"eager={ml.ms_eager_mediana:.3f}ms (p95={ml.ms_eager_p95:.3f}ms) | "
                     f"hip_graph={ml.ms_grafo_mediana:.3f}ms (min={ml.ms_grafo_min:.3f}ms, p95={ml.ms_grafo_p95:.3f}ms) | "
                     f"speedup={ml.speedup_grafo:.2f}x | {ml.tokens_rascunho_por_s_grafo:.0f} draft_tok/s"
@@ -589,11 +589,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         torch.cuda.empty_cache()
 
     relatorio_final = {
-        "modo": "silicio_mi300x",
-        "paridade": relatorio_paridade,
-        "latencia": relatorio_latencia,
-        "falhas_paridade": falhas_paridade,
-        "paridade_total_ok": len(falhas_paridade) == 0,
+        "mode": "silicon_mi300x",
+        "parity": relatorio_paridade,
+        "latency": relatorio_latencia,
+        "parity_failures": falhas_paridade,
+        "parity_all_ok": len(falhas_paridade) == 0,
     }
     if args.saida_json:
         Path(args.saida_json).write_text(json.dumps(relatorio_final, indent=2, ensure_ascii=False), encoding="utf-8")

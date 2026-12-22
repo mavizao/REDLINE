@@ -140,7 +140,7 @@ class MotorSimulado(Motor):
         mtp_aceitacao: float = 0.69,
         tokens_resposta: tuple[int, int] = (40, 220),
         erro_fase: str | None = None,
-        erro_mensagem: str = "erro injetado no motor simulado",
+        erro_mensagem: str = "error injected into the simulated engine",
         resposta_fixa: str | None = None,
         raciocinio_padrao: bool = False,
     ) -> None:
@@ -166,15 +166,15 @@ class MotorSimulado(Motor):
         @llmdoc Os parâmetros viram opções de `criar_motor("simulado", ...)`.
         """
         if resposta_fixa is not None and (not isinstance(resposta_fixa, str) or not resposta_fixa):
-            raise ValueError("resposta_fixa precisa ser texto não vazio")
+            raise ValueError("resposta_fixa must be non-empty text")
         if taxa_prefill <= 0 or taxa_decode <= 0:
-            raise ValueError("taxa_prefill e taxa_decode precisam ser positivas")
+            raise ValueError("taxa_prefill and taxa_decode must be positive")
         if escala_tempo < 0:
-            raise ValueError("escala_tempo não pode ser negativa")
+            raise ValueError("escala_tempo cannot be negative")
         if not 0 <= variacao_decode < 1:
-            raise ValueError("variacao_decode precisa estar em [0, 1)")
+            raise ValueError("variacao_decode must be in [0, 1)")
         if tokens_resposta[0] < 1 or tokens_resposta[1] < tokens_resposta[0]:
-            raise ValueError("tokens_resposta precisa ser (mínimo >= 1, máximo >= mínimo)")
+            raise ValueError("tokens_resposta must be (minimum >= 1, maximum >= minimum)")
         self._validar_fase_erro(erro_fase)
         self.taxa_prefill = float(taxa_prefill)
         self.taxa_decode = float(taxa_decode)
@@ -205,9 +205,9 @@ class MotorSimulado(Motor):
         @llmdoc Usado pelo construtor e por `falhar_proxima`.
         """
         if fase is not None and fase not in FASES_ERRO:
-            raise ValueError(f"fase de erro desconhecida: {fase!r} (use {FASES_ERRO})")
+            raise ValueError(f"unknown error phase: {fase!r} (use {FASES_ERRO})")
 
-    def falhar_proxima(self, fase: str = "inicio", mensagem: str = "erro injetado no motor simulado") -> None:
+    def falhar_proxima(self, fase: str = "inicio", mensagem: str = "error injected into the simulated engine") -> None:
         """Injeta um erro só na próxima requisição.
 
         @param fase "inicio" (antes do evento inicio), "lendo" (no meio do prefill) ou "gerando" (no meio do decode).
@@ -227,7 +227,7 @@ class MotorSimulado(Motor):
         """
         with self._trava_estado:
             self._cache_texto = ""
-            self._estado["contexto_usado"] = 0
+            self._estado["context_used"] = 0
 
     def contar_tokens(self, mensagens: list[dict], sistema: str = "", ferramentas: list | None = None,
                       escolha_ferramenta: dict | None = None, variaveis_template: dict | None = None) -> int:
@@ -277,15 +277,15 @@ class MotorSimulado(Motor):
     def estado(self) -> dict:
         """Devolve uma cópia do estado atual do motor.
 
-        @return dict no formato do contrato (`estado`, `fila`, `contexto_usado`, `contexto_max`, `modelo`,
-                `requisicao_atual`).
-        @llmdoc Seguro entre threads; `requisicao_atual` traz `consumidos` e `base` (como o motor real, para a vazão
-                ao vivo do painel) e, durante o decode, também `tokens_saida`.
+        @return dict no formato do contrato (`state`, `queue`, `context_used`, `max_context`, `model`,
+                `current_request`).
+        @llmdoc Seguro entre threads; `current_request` traz `consumed` e `base` (como o motor real, para a vazão
+                ao vivo do painel) e, durante o decode, também `output_tokens`.
         """
         with self._trava_estado:
             copia = dict(self._estado)
-            if copia["requisicao_atual"] is not None:
-                copia["requisicao_atual"] = dict(copia["requisicao_atual"])
+            if copia["current_request"] is not None:
+                copia["current_request"] = dict(copia["current_request"])
             return copia
 
     def _estado_ocioso(self, contexto_usado: int) -> dict:
@@ -296,18 +296,18 @@ class MotorSimulado(Motor):
         @llmdoc Estado inicial e estado após cada requisição bem-sucedida ou cancelada.
         """
         return {
-            "estado": "ocioso",
-            "fila": 0,
-            "contexto_usado": contexto_usado,
-            "contexto_max": self.contexto_max,
-            "modelo": self.modelo,
-            "requisicao_atual": None,
+            "state": "ocioso",
+            "queue": 0,
+            "context_used": contexto_usado,
+            "max_context": self.contexto_max,
+            "model": self.modelo,
+            "current_request": None,
         }
 
     def _atualizar(self, **campos) -> None:
         """Atualiza campos do estado sob a trava.
 
-        @param campos pares chave e valor; `requisicao` atualiza o dicionário de `requisicao_atual`.
+        @param campos pares chave e valor; `requisicao` atualiza o dicionário de `current_request`.
         @return None
         @llmdoc Único ponto de escrita do estado durante a geração.
         """
@@ -315,9 +315,9 @@ class MotorSimulado(Motor):
             requisicao = campos.pop("requisicao", None)
             self._estado.update(campos)
             if requisicao is not None:
-                if self._estado["requisicao_atual"] is None:
-                    self._estado["requisicao_atual"] = {}
-                self._estado["requisicao_atual"].update(requisicao)
+                if self._estado["current_request"] is None:
+                    self._estado["current_request"] = {}
+                self._estado["current_request"].update(requisicao)
 
     def _dormir(self, segundos_simulados: float) -> None:
         """Dorme o tempo simulado multiplicado por `escala_tempo`.
@@ -338,26 +338,26 @@ class MotorSimulado(Motor):
         @llmdoc `_gerar_ocupado` converte a exceção em evento `erro`; o motor nunca deixa a exceção escapar.
         """
         if not isinstance(pedido, dict):
-            raise ValueError("pedido precisa ser um objeto")
+            raise ValueError("request must be an object")
         mensagens = pedido.get("mensagens")
         if not isinstance(mensagens, list) or not mensagens:
-            raise ValueError("pedido sem mensagens")
+            raise ValueError("request without messages")
         for mensagem in mensagens:
             if not isinstance(mensagem, dict) or mensagem.get("papel") not in PAPEIS:
-                raise ValueError(f"mensagem com papel inválido (use {PAPEIS})")
+                raise ValueError(f"message with invalid role (use {PAPEIS})")
             if not isinstance(mensagem.get("conteudo"), str):
-                raise ValueError("mensagem sem conteudo de texto")
+                raise ValueError("message without text content")
         validar_historico(mensagens)
         max_tokens = pedido.get("max_tokens")
         if max_tokens is not None and (not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
                                        or max_tokens < 1):
-            raise ValueError("max_tokens precisa ser inteiro positivo")
+            raise ValueError("max_tokens must be a positive integer")
         parar = pedido.get("parar") or []
         if not isinstance(parar, list) or not all(isinstance(p, str) and p for p in parar):
-            raise ValueError("parar precisa ser lista de textos não vazios")
+            raise ValueError("parar must be a list of non-empty strings")
         sistema = pedido.get("sistema") or ""
         if not isinstance(sistema, str):
-            raise ValueError("sistema precisa ser texto")
+            raise ValueError("sistema must be text")
         return preparar_ferramentas(pedido)
 
     def _erro(self, mensagem: str) -> dict:
@@ -367,7 +367,7 @@ class MotorSimulado(Motor):
         @return dict evento {"tipo": "erro", "mensagem"}.
         @llmdoc O estado fica em "erro" até a próxima requisição começar.
         """
-        self._atualizar(estado="erro", requisicao_atual=None)
+        self._atualizar(state="erro", current_request=None)
         return {"tipo": "erro", "mensagem": mensagem}
 
     def gerar(self, pedido: dict) -> Iterator[dict]:
@@ -387,7 +387,7 @@ class MotorSimulado(Motor):
             yield from self._gerar_ocupado(pedido)
         finally:
             with self._trava_estado:
-                if self._estado["estado"] != "erro":
+                if self._estado["state"] != "erro":
                     self._estado = self._estado_ocioso(tokens_de_texto(self._cache_texto))
             self._ocupado.release()
 
@@ -403,7 +403,7 @@ class MotorSimulado(Motor):
         """
         erro_injetado = self._erro_unico or ((self.erro_fase, self.erro_mensagem) if self.erro_fase else None)
         self._erro_unico = None
-        self._atualizar(estado="lendo", requisicao_atual=None)
+        self._atualizar(state="lendo", current_request=None)
 
         try:
             preparo = self._validar_pedido(pedido)
@@ -461,9 +461,9 @@ class MotorSimulado(Motor):
         novos = tokens_prompt - reaproveitados
 
         self._atualizar(
-            contexto_usado=reaproveitados,
-            requisicao={"id": id_requisicao, "tokens": tokens_prompt, "progresso": 0.0,
-                        "consumidos": reaproveitados, "base": reaproveitados},
+            context_used=reaproveitados,
+            requisicao={"id": id_requisicao, "tokens": tokens_prompt, "progress": 0.0,
+                        "consumed": reaproveitados, "base": reaproveitados},
         )
         yield {
             "tipo": "inicio",
@@ -483,7 +483,7 @@ class MotorSimulado(Motor):
                 yield self._erro(erro_injetado[1])
                 return
             processados = reaproveitados + round(novos * progresso)
-            self._atualizar(contexto_usado=processados, requisicao={"progresso": progresso, "consumidos": processados})
+            self._atualizar(context_used=processados, requisicao={"progress": progresso, "consumed": processados})
             yield {"tipo": "fase", "fase": "lendo", "progresso": progresso}
 
         semente_texto = hashlib.sha256(f"{self.semente}\0{texto_prompt}".encode("utf-8")).hexdigest()
@@ -494,7 +494,7 @@ class MotorSimulado(Motor):
             tamanho_natural, pedacos = len(fixos), iter(fixos)
         else:
             tamanho_natural, pedacos = sorteio.randint(*self.tokens_resposta), self._pedacos(sorteio)
-        self._atualizar(estado="gerando", requisicao={"progresso": 0.0, "tokens_saida": 0})
+        self._atualizar(state="gerando", requisicao={"progress": 0.0, "output_tokens": 0})
         yield {"tipo": "fase", "fase": "gerando"}
 
         acumulado = ""
@@ -516,8 +516,8 @@ class MotorSimulado(Motor):
                 yield self._erro(erro_injetado[1])
                 return
             self._atualizar(
-                contexto_usado=reaproveitados + novos + tokens_saida,
-                requisicao={"progresso": min(1.0, tokens_saida / max_tokens), "tokens_saida": tokens_saida},
+                context_used=reaproveitados + novos + tokens_saida,
+                requisicao={"progress": min(1.0, tokens_saida / max_tokens), "output_tokens": tokens_saida},
             )
 
             posicao_parada = self._achar_parada(acumulado, parar, max(0, emitido - maior_parada))

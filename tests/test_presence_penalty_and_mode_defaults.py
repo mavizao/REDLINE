@@ -323,7 +323,8 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
 
 
 def test_fila_registra_parametros_amostragem_em_api_requisicoes(tmp_path: Path) -> None:
-    """Confirma que `Fila` grava `temperatura`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requisicoes`."""
+    """Confirma que `Fila` grava `temperatura`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requisicoes`
+    (que sai com as chaves em inglês: `temperature`, `top_p`, `top_k`, `presence_penalty`)."""
 
     class _MotorFake:
         capacidade = 1
@@ -353,7 +354,7 @@ def test_fila_registra_parametros_amostragem_em_api_requisicoes(tmp_path: Path) 
         linhas = reg.requisicoes()
         assert len(linhas) == 1
         assert linhas[0]["id"] == "msg_teste_amostragem"
-        assert linhas[0]["temperatura"] == 0.7
+        assert linhas[0]["temperature"] == 0.7
         assert linhas[0]["top_p"] == 0.80
         assert linhas[0]["top_k"] == 20
         assert linhas[0]["presence_penalty"] == 1.5
@@ -834,8 +835,8 @@ def test_presence_penalty_hip_nativo_contratos_megagrafo_e_dflash2() -> None:
         )
         for l_a in range(4):
             got_gpu_f32 = torch.tensor([_bf16_para_f32_cpu(h) for h in out_u16[l_a]], dtype=torch.float32)
-            assert torch.equal(got_gpu_f32, l_host_q4[l_a]), f"Divergência Qwen4 pp={pp_teste} l={l_a}"
-            assert torch.equal(got_gpu_f32, l_host_fl[l_a]), f"Divergência Flash pp={pp_teste} l={l_a}"
+            assert torch.equal(got_gpu_f32, l_host_q4[l_a]), f"Qwen4 mismatch pp={pp_teste} l={l_a}"
+            assert torch.equal(got_gpu_f32, l_host_fl[l_a]), f"Flash mismatch pp={pp_teste} l={l_a}"
             assert out_max is not None
             assert out_max[l_a][0] == pytest.approx(float(got_gpu_f32.max().item()))
             assert out_argmax[l_a] == int(torch.argmax(l_host_q4[l_a]).item())
@@ -869,7 +870,7 @@ def test_presence_penalty_hip_nativo_contratos_megagrafo_e_dflash2() -> None:
         )
         assert out_u16_r[0][0] == 0x7FC0
         assert out_max_r is not None and math.isnan(out_max_r[0][0])
-        assert argmax_r == [-1], f"Greedy aceitou NaN silenciosamente para pp={pp_ruim}: {argmax_r}"
+        assert argmax_r == [-1], f"Greedy silently accepted NaN for pp={pp_ruim}: {argmax_r}"
 
 
 def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> None:
@@ -1100,7 +1101,7 @@ def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> 
                 and fn.value.id == "self"
             ):
                 chamadas_init_encontradas += 1
-                assert sob_trava, "_inicializar_presenca_slot_gpu fora de `with self._trava_gpu:` (regressão A3)"
+                assert sob_trava, "_inicializar_presenca_slot_gpu outside `with self._trava_gpu:` (A3 regression)"
         for filho in ast.iter_child_nodes(no):
             _visitar(filho, sob_trava)
 
@@ -1125,7 +1126,7 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
 
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível neste ambiente CPU")
+        pytest.skip("ROCm GPU unavailable in this CPU environment")
 
     env_build = os.environ.get("REDLINE_BUILD_DIR", "").strip()
     if env_build:
@@ -1143,7 +1144,7 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
     so_q4 = build_dir / "qwen4_decode.so"
     so_fn = build_dir / "flash_decode.so"
     if not (so_q4.is_file() and so_fn.is_file()):
-        pytest.skip(f"Binários .so ausentes em {[str(c) for c in candidatos_build]}")
+        pytest.skip(f".so binaries missing in {[str(c) for c in candidatos_build]}")
 
     from redline.engine.flash_next_engine import (
         _aplicar_presence_penalty_logits_flash,
@@ -1185,7 +1186,7 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
                 toks_ini.data_ptr(), cnt_ini.data_ptr(), slots_ini.data_ptr(), bits_gpu.data_ptr(),
                 B, L, L, n_slots, V, stream,
             )
-        assert rc == 0, f"{nome}: marcar_presenca falhou rc={rc}"
+        assert rc == 0, f"{nome}: marcar_presenca failed rc={rc}"
 
         base_f32 = torch.tensor(
             [20.0, 19.75, 9.03125, 7.8125, -4.5, 0.05] + [float((i % 61) - 30) * 0.37 for i in range(V - 6)],
@@ -1227,7 +1228,7 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
                 drafts=[2, 2, 0], arredondar_bf16=True,
             )
             for l_a in range(L):
-                assert torch.equal(got_cpu[l_a], ref[l_a]), f"{nome} pp={pp_val} l={l_a} divergiu na GPU"
+                assert torch.equal(got_cpu[l_a], ref[l_a]), f"{nome} pp={pp_val} l={l_a} diverged on the GPU"
                 assert float(max_gpu[l_a, 0].item()) == pytest.approx(float(ref[l_a].max().item()))
 
         # D-R32-1 fail-loud real em GPU: `!isfinite(pp)` envenena `row[0]=0x7FC0` e greedy devolve `-1` (A1/A2)!
@@ -1322,7 +1323,7 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
         def apply_chat_template(self, chat: list[dict[str, Any]], **kwargs: Any) -> str:
             self.ultimo_kwargs = dict(kwargs)
             if self.falhar_type_error:
-                raise TypeError("falha simulada no template")
+                raise TypeError("simulated template failure")
             return "|".join(f"{m['role']}:{m['content']}" for m in chat)
 
         def encode(self, texto: str, *, add_special_tokens: bool = False) -> list[int]:
@@ -1352,7 +1353,7 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
     assert "reasoning_effort" not in tok.ultimo_kwargs
 
     tok_falho = _TokenizadorEspiao(falhar_type_error=True)
-    with pytest.raises(TypeError, match="falha simulada no template"):
+    with pytest.raises(TypeError, match="simulated template failure"):
         _formatar_prompt_ids_sanitizado(
             tok_falho,
             [{"papel": "user", "conteudo": "oi"}],
@@ -1400,6 +1401,6 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
         transporte=lambda _req: [{"tipo": "fim", "motivo": "fim_turno", "tokens_entrada": 10, "tokens_saida": 1}],
         tokenizador=espiao_cnt,
     )
-    assert motor_th.estado()["raciocinio_padrao"] is True
+    assert motor_th.estado()["default_reasoning"] is True
     assert motor_th.contar_tokens([{"papel": "user", "conteudo": "oi"}]) == 10
     assert espiao_cnt.ultimas_variaveis == {"enable_thinking": True}

@@ -2,10 +2,10 @@
  * @file Lógica do painel de saúde do motor (REDLINE): conexão SSE, normalização dos dados e desenho de cada bloco.
  *
  * Responsabilidades:
- * - Assinar `GET /api/metricas` (SSE de 1 s com `instantaneo`, `estado` e `vazao_ao_vivo`), reconectar sozinho com
+ * - Assinar `GET /api/metricas` (SSE de 1 s com `snapshot`, `state` e `live_throughput`), reconectar sozinho com
  *   espera crescente e manter o indicador "Live".
  * - Ler `GET /api/historico?janela=` e `GET /api/requisicoes` periodicamente.
- * - Normalizar as formas aceitas do registro (valor solto, objeto com `valor` e `serie`, ou `ultimos` + `series`).
+ * - Normalizar as formas aceitas do registro (valor solto, objeto com `last` e `series`, ou `ultimos` + `series`).
  * - Preencher topo, faixa de estado, gráfico ao vivo de prefill e decode por segundo (por pedido e, no lote, por vaga
  *   e no total), última inferência, pesos residentes, cache de prefixo, cartões de hardware (escondidos sem dado),
  *   grupos avançados, gráfico de vazão, arco do contexto, tabela de requisições, mistura de tokens, armazenamento e
@@ -39,58 +39,58 @@
     prefill_tok_s: 'engine: prefill_tok_s of the last request',
     prefill_tok_s_requisicao: 'engine: prefill_tok_s of the fim event (computed prompt tokens per second of prefill, reused ones excluded)',
     ttft_ms: 'engine: ttft_ms of the fim event',
-    tempo_por_token_ms: 'engine: tempo_por_token_ms of the fim event',
-    mtp_aceitacao: 'engine: mtp_aceitacao of the fim event',
-    gpu_uso_pct: 'PDH: busiest GPU engine, Compute included',
-    gpu_mem_dedicada_gb: 'system collector: PDH dedicated GPU memory counter (Windows only)',
-    gpu_mem_compartilhada_gb: 'system collector: PDH shared GPU memory counter (Windows only)',
+    time_per_token_ms: 'engine: time_per_token_ms of the fim event',
+    mtp_acceptance: 'engine: mtp_acceptance of the fim event',
+    gpu_usage_pct: 'PDH: busiest GPU engine, Compute included',
+    gpu_mem_dedicated_gb: 'system collector: PDH dedicated GPU memory counter (Windows only)',
+    gpu_mem_shared_gb: 'system collector: PDH shared GPU memory counter (Windows only)',
     gpu_temp_c: 'system collector: ADL PMLog GFX temperature (Windows only)',
-    potencia_w: 'system collector: ADL PMLog ASIC power (Windows only)',
+    power_w: 'system collector: ADL PMLog ASIC power (Windows only)',
     cpu_pct: 'system collector: total processor time',
-    ram_usada_gb: 'system collector: physical memory in use',
+    ram_used_gb: 'system collector: physical memory in use',
     ram_total_gb: 'system collector: total physical memory',
-    disco_leitura_mb_s: 'system collector: physical disk read counter',
-    disco_escrita_mb_s: 'system collector: physical disk write counter',
-    npu_uso_pct: 'system collector: NPU load (Windows only, with the NPU driver)',
-    fila: 'core: FIFO queue depth in estado().fila',
-    contexto_usado: 'engine: estado().contexto_usado',
-    vazao_ao_vivo: 'server: vazao_ao_vivo in the /api/metricas SSE (per-second token counts of each request)',
+    disk_read_mb_s: 'system collector: physical disk read counter',
+    disk_write_mb_s: 'system collector: physical disk write counter',
+    npu_usage_pct: 'system collector: NPU load (Windows only, with the NPU driver)',
+    queue: 'core: FIFO queue depth in state.queue',
+    context_used: 'engine: state.context_used',
+    live_throughput: 'server: live_throughput in the /api/metricas SSE (per-second token counts of each request)',
   };
 
   const CARTOES = [
     {
-      id: 'ram', titulo: 'System RAM', principal: 'ram_usada_gb', unidade: 'GB', casas: 1,
+      id: 'ram', titulo: 'System RAM', principal: 'ram_used_gb', unidade: 'GB', casas: 1,
       secundarias: [{ nome: 'ram_total_gb', rotulo: 'of', unidade: 'GB', casas: 0 }],
-      series: [{ nome: 'ram_usada_gb', cor: '--serie-1' }], min: 0,
+      series: [{ nome: 'ram_used_gb', cor: '--serie-1' }], min: 0,
     },
     {
-      id: 'gpu', titulo: 'GPU load', principal: 'gpu_uso_pct', unidade: '%', casas: 0,
-      series: [{ nome: 'gpu_uso_pct', cor: '--serie-1' }], min: 0, max: 100, maxFixo: true,
+      id: 'gpu', titulo: 'GPU load', principal: 'gpu_usage_pct', unidade: '%', casas: 0,
+      series: [{ nome: 'gpu_usage_pct', cor: '--serie-1' }], min: 0, max: 100, maxFixo: true,
     },
     {
       id: 'memoria', titulo: 'GPU memory', unidade: 'GB', casas: 1, tipo: 'memoria',
-      series: [{ nome: 'gpu_mem_dedicada_gb', cor: '--serie-1' }, { nome: 'gpu_mem_compartilhada_gb', cor: '--serie-2', preencher: false }], min: 0,
+      series: [{ nome: 'gpu_mem_dedicated_gb', cor: '--serie-1' }, { nome: 'gpu_mem_shared_gb', cor: '--serie-2', preencher: false }], min: 0,
     },
     {
       id: 'temperatura', titulo: 'GPU temp', principal: 'gpu_temp_c', unidade: '°C', casas: 1,
       series: [{ nome: 'gpu_temp_c', cor: '--serie-5' }],
     },
     {
-      id: 'potencia', titulo: 'GPU power', principal: 'potencia_w', unidade: 'W', casas: 1,
-      series: [{ nome: 'potencia_w', cor: '--serie-4' }], min: 0,
+      id: 'potencia', titulo: 'GPU power', principal: 'power_w', unidade: 'W', casas: 1,
+      series: [{ nome: 'power_w', cor: '--serie-4' }], min: 0,
     },
     {
       id: 'cpu', titulo: 'CPU', principal: 'cpu_pct', unidade: '%', casas: 0,
       series: [{ nome: 'cpu_pct', cor: '--serie-3' }], min: 0, max: 100, maxFixo: true,
     },
     {
-      id: 'disco', titulo: 'Disk read', principal: 'disco_leitura_mb_s', unidade: 'MB/s', casas: 0,
-      secundarias: [{ nome: 'disco_escrita_mb_s', rotulo: 'write', unidade: 'MB/s', casas: 0 }],
-      series: [{ nome: 'disco_leitura_mb_s', cor: '--serie-1' }, { nome: 'disco_escrita_mb_s', cor: '--serie-5', preencher: false }], min: 0,
+      id: 'disco', titulo: 'Disk read', principal: 'disk_read_mb_s', unidade: 'MB/s', casas: 0,
+      secundarias: [{ nome: 'disk_write_mb_s', rotulo: 'write', unidade: 'MB/s', casas: 0 }],
+      series: [{ nome: 'disk_read_mb_s', cor: '--serie-1' }, { nome: 'disk_write_mb_s', cor: '--serie-5', preencher: false }], min: 0,
     },
     {
-      id: 'npu', titulo: 'NPU', principal: 'npu_uso_pct', unidade: '%', casas: 0,
-      series: [{ nome: 'npu_uso_pct', cor: '--serie-2' }], min: 0, max: 100, maxFixo: true,
+      id: 'npu', titulo: 'NPU', principal: 'npu_usage_pct', unidade: '%', casas: 0,
+      series: [{ nome: 'npu_usage_pct', cor: '--serie-2' }], min: 0, max: 100, maxFixo: true,
     },
   ];
 
@@ -107,30 +107,30 @@
       titulo: 'Latency',
       linhas: [
         { rotulo: 'Prefill to 1st token', obter: () => daUltima('ttft_ms'), unidade: 'ms', casas: 0, fonte: FONTES.ttft_ms },
-        { rotulo: 'Time per token', obter: () => daUltima('tempo_por_token_ms'), unidade: 'ms', casas: 1, fonte: FONTES.tempo_por_token_ms },
-        { rotulo: 'P95 total', obter: () => percentilDuracao(0.95), unidade: 's', casas: 2, fonte: 'computed from /api/requisicoes: duracao_ms of recent requests' },
+        { rotulo: 'Time per token', obter: () => daUltima('time_per_token_ms'), unidade: 'ms', casas: 1, fonte: FONTES.time_per_token_ms },
+        { rotulo: 'P95 total', obter: () => percentilDuracao(0.95), unidade: 's', casas: 2, fonte: 'computed from /api/requisicoes: duration_ms of recent requests' },
       ],
     },
     {
       titulo: 'Last request · processing',
       linhas: [
         { rotulo: 'Prompt tokens computed', obter: () => reingestaoUltima(), unidade: 'tokens', casas: 0, fonte: 'computed from /api/requisicoes: prompt minus reused prefix' },
-        { rotulo: 'MTP acceptance', obter: () => emPercentual(daUltima('mtp_aceitacao')), unidade: '%', casas: 1, fonte: FONTES.mtp_aceitacao },
+        { rotulo: 'MTP acceptance', obter: () => emPercentual(daUltima('mtp_acceptance')), unidade: '%', casas: 1, fonte: FONTES.mtp_acceptance },
       ],
     },
     {
       titulo: 'Capacity',
       linhas: [
-        { rotulo: 'Memory in use', obter: () => ultimo('ram_usada_gb'), unidade: () => (Number.isFinite(ultimo('ram_total_gb')) ? `of ${formatar(ultimo('ram_total_gb'), 0)} GB` : 'GB'), casas: 1, fonte: FONTES.ram_usada_gb },
-        { rotulo: 'Queue depth', obter: () => profundidadeFila(), unidade: 'requests', casas: 0, fonte: FONTES.fila },
-        { rotulo: 'Context in use', obter: () => numero(painel.estadoMotor && painel.estadoMotor.contexto_usado), unidade: 'tokens', casas: 0, fonte: FONTES.contexto_usado },
+        { rotulo: 'Memory in use', obter: () => ultimo('ram_used_gb'), unidade: () => (Number.isFinite(ultimo('ram_total_gb')) ? `of ${formatar(ultimo('ram_total_gb'), 0)} GB` : 'GB'), casas: 1, fonte: FONTES.ram_used_gb },
+        { rotulo: 'Queue depth', obter: () => profundidadeFila(), unidade: 'requests', casas: 0, fonte: FONTES.queue },
+        { rotulo: 'Context in use', obter: () => numero(painel.estadoMotor && painel.estadoMotor.context_used), unidade: 'tokens', casas: 0, fonte: FONTES.context_used },
       ],
     },
   ];
 
-  const ROTULOS_ESTADO = { ocioso: 'Idle', lendo: 'Prefill', gerando: 'Decode', fila: 'Queued', erro: 'Error' };
+  const ROTULOS_ESTADO = { idle: 'Idle', reading: 'Prefill', generating: 'Decode', queued: 'Queued', error: 'Error' };
 
-  /** Rótulo e dica do modo dos pesos por código `gdn_mxfp4_modo` (MODOS_GDN_MXFP4 de motor/base.py), em inglês. */
+  /** Rótulo e dica do modo dos pesos por código `gdn_mxfp4_mode` (MODOS_GDN_MXFP4 de motor/base.py), em inglês. */
   const MODOS_PESOS = {
     0: ['Standard', 'Standard mode: GDN projections in INT8'],
     1: ['Fast · GDN MXFP4', 'Fast mode: GDN projections in MXFP4 (W4A16), same weights'],
@@ -180,7 +180,7 @@
    */
   function el(id) {
     const elemento = document.getElementById(id);
-    if (!elemento) throw new Error(`Elemento #${id} ausente no painel`);
+    if (!elemento) throw new Error(`Element #${id} missing from the dashboard`);
     return elemento;
   }
 
@@ -322,7 +322,7 @@
 
   /**
    * Converte uma série em lista de pontos `{t, v}` ordenada.
-   * @param {*} lista Série bruta: pares `[t, v]`, objetos `{t|instante, v|valor|media}` ou números a 1 s.
+   * @param {*} lista Série bruta: pares `[t, v]`, objetos `{t|timestamp, v|valor|media}` ou números a 1 s.
    * @param {number} agora Instante de referência para séries só de números.
    * @returns {Array<{t:number, v:(number|null)}>} Pontos.
    * @llmdoc Aceita as formas prováveis de `instantaneo()` e `historico()`.
@@ -333,7 +333,7 @@
       if (Array.isArray(item)) return { t: instante(item[0]), v: numero(item[1]) };
       if (item && typeof item === 'object') {
         return {
-          t: instante(item.t ?? item.instante ?? item.tempo ?? item.inicio),
+          t: instante(item.t ?? item.timestamp ?? item.tempo ?? item.start),
           v: numero(item.v ?? item.valor ?? item.media ?? item.med),
         };
       }
@@ -348,13 +348,13 @@
    * @param {*} bruto Objeto do SSE.
    * @param {number} agora Instante de referência.
    * @returns {Object<string, {valor: (number|null), serie: Array}>} Métricas normalizadas.
-   * @llmdoc Aceita `{nome: número}`, `{nome: {valor, serie}}`, `{nome: [[t, v]]}` e `{ultimos, series}`;
+   * @llmdoc Aceita `{metrics: {nome: {last, timestamp, series}}}`, `{nome: número}`, `{nome: [[t, v]]}` e `{ultimos, series}`;
    *         objeto que não tem cara de métrica é ignorado.
    */
   function normalizarInstantaneo(bruto, agora) {
     const saida = {};
     if (!bruto || typeof bruto !== 'object') return saida;
-    const fonte = bruto.metricas && typeof bruto.metricas === 'object' ? bruto.metricas : bruto;
+    const fonte = bruto.metrics && typeof bruto.metrics === 'object' ? bruto.metrics : bruto;
     const valores = fonte.ultimos || fonte.valores;
     const series = fonte.series;
     if (valores && typeof valores === 'object' && !Array.isArray(valores)) {
@@ -374,12 +374,12 @@
         const serie = normalizarSerie(item, agora);
         saida[nome] = { valor: serie.length ? serie[serie.length - 1].v : null, serie };
       } else if (item && typeof item === 'object') {
-        const temValor = ['valor', 'ultimo', 'atual', 'v'].some((c) => c in item);
-        const listaSerie = item.serie ?? item.series ?? item.pontos;
+        const temValor = ['valor', 'last', 'atual', 'v'].some((c) => c in item);
+        const listaSerie = item.series ?? item.pontos;
         if (!temValor && !Array.isArray(listaSerie)) continue;
         const serie = normalizarSerie(listaSerie, agora);
-        const valor = temValor ? numero(item.valor ?? item.ultimo ?? item.atual ?? item.v) : (serie.length ? serie[serie.length - 1].v : null);
-        const medidoEm = instante(item.instante) ?? serie.at(-1)?.t ?? null;
+        const valor = temValor ? numero(item.valor ?? item.last ?? item.atual ?? item.v) : (serie.length ? serie[serie.length - 1].v : null);
+        const medidoEm = instante(item.timestamp) ?? serie.at(-1)?.t ?? null;
         saida[nome] = { valor, serie, medidoEm };
       }
     }
@@ -439,7 +439,7 @@
   function requisicoesPorMinuto() {
     if (!painel.requisicoes) return null;
     const limite = painel.agora - 300;
-    const n = painel.requisicoes.filter((r) => (instante(campo(r, ['hora', 'instante'])) ?? 0) >= limite).length;
+    const n = painel.requisicoes.filter((r) => (instante(campo(r, ['time', 'timestamp'])) ?? 0) >= limite).length;
     return n / 5;
   }
 
@@ -451,7 +451,7 @@
    */
   function percentilDuracao(p) {
     if (!painel.requisicoes) return null;
-    const duracoes = painel.requisicoes.map((r) => numero(campo(r, ['duracao_ms']))).filter(Number.isFinite).sort((a, b) => a - b);
+    const duracoes = painel.requisicoes.map((r) => numero(campo(r, ['duration_ms']))).filter(Number.isFinite).sort((a, b) => a - b);
     if (!duracoes.length) return null;
     return duracoes[Math.min(duracoes.length - 1, Math.ceil(p * duracoes.length) - 1)] / 1000;
   }
@@ -465,18 +465,18 @@
     const r = ultimaConcluida();
     if (!r) return null;
     const p = numero(campo(r, ['prompt', 'tokens_prompt']));
-    const a = numero(campo(r, ['reaproveitado', 'tokens_reaproveitados']));
+    const a = numero(campo(r, ['reused', 'reused_tokens']));
     return p === null || a === null ? null : p - a;
   }
 
   /**
-   * Profundidade da fila: `estado().fila`, senão a métrica `fila`.
+   * Profundidade da fila: `state.queue`, senão a métrica `queue`.
    * @returns {number|null} Pedidos na fila.
    * @llmdoc Pílula da fila e grupo de capacidade.
    */
   function profundidadeFila() {
-    const doEstado = numero(painel.estadoMotor && painel.estadoMotor.fila);
-    return doEstado !== null ? doEstado : ultimo('fila');
+    const doEstado = numero(painel.estadoMotor && painel.estadoMotor.queue);
+    return doEstado !== null ? doEstado : ultimo('queue');
   }
 
   /* ---------------- Montagem inicial ---------------- */
@@ -515,16 +515,16 @@
   /* ---------------- Vazão ao vivo ---------------- */
 
   /**
-   * Converte um pedido de `vazao_ao_vivo` em séries de prefill e decode.
-   * @param {Object} bruto Pedido do retrato (`id`, `vaga`, `ativo`, `inicio`, `fim`, `serie` de `[t, prefill, decode]`).
+   * Converte um pedido de `live_throughput` em séries de prefill e decode.
+   * @param {Object} bruto Pedido do retrato (`id`, `slot`, `active`, `start`, `end`, `series` de `[t, prefill, decode]`).
    * @returns {Object} Pedido com `prefill` e `decode` em pontos `{t, v}`.
    * @llmdoc Ponto nulo continua nulo (lacuna no gráfico).
    */
   function normalizarPedidoVivo(bruto) {
-    const serieBruta = Array.isArray(bruto.serie) ? bruto.serie : [];
+    const serieBruta = Array.isArray(bruto.series) ? bruto.series : [];
     return {
-      id: bruto.id, vaga: numero(bruto.vaga), ativo: bruto.ativo === true, fase: bruto.fase,
-      inicio: instante(bruto.inicio), fim: instante(bruto.fim),
+      id: bruto.id, vaga: numero(bruto.slot), ativo: bruto.active === true, fase: bruto.phase,
+      inicio: instante(bruto.start), fim: instante(bruto.end),
       prefillTokens: numero(bruto.prefill_tokens), decodeTokens: numero(bruto.decode_tokens),
       prefill: serieBruta.map((p) => ({ t: instante(p[0]), v: numero(p[1]) })).filter((p) => p.t !== null),
       decode: serieBruta.map((p) => ({ t: instante(p[0]), v: numero(p[2]) })).filter((p) => p.t !== null),
@@ -604,7 +604,7 @@
    * @param {number} inicio Instante inicial da janela visível (segundos Unix).
    * @param {number} fim Instante final da janela visível (segundos Unix).
    * @param {number} intervaloS Espaçamento base do amostrador (em segundos, `>= 0.25`).
-   * @param {Array<{t:number}>} totalBruto Pontos brutos de `vazao_ao_vivo.total`.
+   * @param {Array<{t:number}>} totalBruto Pontos brutos de `live_throughput.total`.
    * @param {Array<Object>} pedidos Pedidos normalizados da janela.
    * @returns {Array<number>} Lista estritamente crescente de instantes cobrindo `[inicio, fim]` sem buracos acima de `2.1 * intervaloS`.
    * @llmdoc Preserva todos os ticks reais sem inventar zeros em jitter normal do amostrador (`<= 2.1 * intervaloS`, A2),
@@ -675,7 +675,7 @@
   }
 
   /**
-   * Sintetiza a série agregada `Total` somando valores finitos por segundo quando o SSE não traz `vazao_ao_vivo.total`.
+   * Sintetiza a série agregada `Total` somando valores finitos por segundo quando o SSE não traz `live_throughput.total`.
    * @param {Array<Object>} pedidos Lista normalizada de pedidos.
    * @param {'prefill'|'decode'} medida Campo da série a somar.
    * @param {number} inicio Instante inicial da janela visível.
@@ -703,20 +703,20 @@
    *          decode: [séries], prefillRef, decodeRef, prefillAtivo, decodeAtivo}` ou null; `*Ref` é a série contínua
    *          plotada (Total ou pedido único) e `*Ativo` é a série medida bruta agregada exclusivamente dos pedidos
    *          ativos (`ativos`), sem concluídos nem zeros sintéticos, usada por `decodeAgora()` e pelos indicadores "now".
-   * @llmdoc Motor com múltiplas vagas (`estado.vagas > 1`, ex. 8 slots): mantém SEMPRE o modo multi-vaga estável com
+   * @llmdoc Motor com múltiplas vagas (`state.slots > 1`, ex. 8 slots): mantém SEMPRE o modo multi-vaga estável com
    *         `Total` tracejado + `Slot 1..Slot N` em suas cores fixas (`corVaga`), plotadas continuamente inclusive em
    *         `0 tok/s` sobre os ticks reais do amostrador, mesmo quando o lote está em 0 ou 1 pedido ativo entre turnos
-   *         ou antes do primeiro pedido. Sem `estado.vagas`, só entra em modo multi quando há >1 pedido ativo
+   *         ou antes do primeiro pedido. Sem `state.slots`, só entra em modo multi quando há >1 pedido ativo
    *         simultâneo. `fim` inclui o tick real mais recente para não descartar medições entre `instantaneo()` e
    *         `retrato()` (A1). Sem conexão viva devolve null.
    */
   function montarVivo() {
     const v = painel.vazao;
-    if (conexao.estado !== 'vivo' || !v || !Array.isArray(v.pedidos)) return null;
-    const vagasMotor = Math.max(0, Math.floor(numero(painel.estadoMotor?.vagas) ?? 0));
+    if (conexao.estado !== 'vivo' || !v || !Array.isArray(v.requests)) return null;
+    const vagasMotor = Math.max(0, Math.floor(numero(painel.estadoMotor?.slots) ?? 0));
     const multiPorVagas = vagasMotor > 1;
-    if (!v.pedidos.length && !multiPorVagas) return null;
-    const pedidos = v.pedidos.map(normalizarPedidoVivo);
+    if (!v.requests.length && !multiPorVagas) return null;
+    const pedidos = v.requests.map(normalizarPedidoVivo);
     const ativos = pedidos.filter((p) => p.ativo).sort((a, b) => (a.vaga ?? Infinity) - (b.vaga ?? Infinity));
     const concluidos = pedidos.filter((p) => !p.ativo && p.fim !== null).sort((a, b) => b.fim - a.fim);
     const modo = ativos.length ? 'vivo' : (concluidos.length ? 'ultimo' : 'ocioso');
@@ -738,7 +738,7 @@
     const fim = Number.isFinite(maxTickReal) ? Math.max(fimBase, maxTickReal) : fimBase;
     const maisAntigo = mostrar.length ? Math.min(...mostrar.map((p) => p.inicio ?? fim)) : fim;
     const inicio = Math.min(fim - JANELA_VIVO_MIN_S, Math.max(maisAntigo - 1, fim - JANELA_VIVO_MAX_S));
-    const intervaloS = Math.max(0.25, numero(v.intervalo_s) ?? 1);
+    const intervaloS = Math.max(0.25, numero(v.interval_s) ?? 1);
     const totalPrefillBruto = totalBruto.length
       ? totalBruto.map((p) => ({ t: p.t, v: p.p }))
       : somarSeriesPorTempo(pedidos, 'prefill', inicio, fim);
@@ -839,17 +839,17 @@
     if (!vivo) {
       vazio.style.display = 'grid';
       vazio.textContent = conexao.estado !== 'vivo' ? 'Telemetry disconnected: no live data.'
-        : painel.vazao ? 'No request in flight.' : 'Waiting for vazao_ao_vivo from /api/metricas…';
+        : painel.vazao ? 'No request in flight.' : 'Waiting for live_throughput from /api/metricas…';
       const subtituloVazio = el('vivo-subtitulo');
       subtituloVazio.textContent = 'per second';
       subtituloVazio.title = '';
       // Mantém placeholders estruturais em #vivo-agora e #vivo-legenda para evitar salto vertical em .vivo-cabecalho (A6).
       el('vivo-agora').innerHTML =
-        `<span><i style="background: var(--serie-2)"></i>Prefill ${htmlNumero(null, 0, FONTES.vazao_ao_vivo)} <small>tok/s now</small></span>` +
-        `<span><i style="background: var(--serie-1)"></i>Decode ${htmlNumero(null, 1, FONTES.vazao_ao_vivo)} <small>tok/s now</small></span>` +
-        `<span class="tokens">${htmlNumero(null, 0, FONTES.vazao_ao_vivo)} <small>prompt tokens computed</small> · ` +
-        `${htmlNumero(null, 0, FONTES.vazao_ao_vivo)} <small>generated</small></span>`;
-      const vagasEsp = Math.max(0, Math.floor(numero(painel.estadoMotor?.vagas) ?? 0));
+        `<span><i style="background: var(--serie-2)"></i>Prefill ${htmlNumero(null, 0, FONTES.live_throughput)} <small>tok/s now</small></span>` +
+        `<span><i style="background: var(--serie-1)"></i>Decode ${htmlNumero(null, 1, FONTES.live_throughput)} <small>tok/s now</small></span>` +
+        `<span class="tokens">${htmlNumero(null, 0, FONTES.live_throughput)} <small>prompt tokens computed</small> · ` +
+        `${htmlNumero(null, 0, FONTES.live_throughput)} <small>generated</small></span>`;
+      const vagasEsp = Math.max(0, Math.floor(numero(painel.estadoMotor?.slots) ?? 0));
       el('vivo-legenda').innerHTML = vagasEsp > 1
         ? Array.from({ length: vagasEsp }, (_, idx) => `<span class="legenda-ociosa"><i style="background: ${escapar(corVaga(idx))}"></i>Slot ${idx + 1}</span>`).join('') +
           '<span><i class="marca-total"></i>Total</span>'
@@ -889,10 +889,10 @@
     const mostrarTotalAgora = vivo.modo === 'vivo' && vivo.multi;
     const rotuloAgora = vivo.modo === 'ultimo' ? 'at end' : 'now';
     el('vivo-agora').innerHTML =
-      `<span>${mostrarTotalAgora ? '<i class="marca-total"></i>' : '<i style="background: var(--serie-2)"></i>'}Prefill ${htmlNumero(prefillAgora, 0, FONTES.vazao_ao_vivo)} <small>tok/s ${rotuloAgora}${mostrarTotalAgora ? ', total' : ''}</small></span>` +
-      `<span>${mostrarTotalAgora ? '<i class="marca-total"></i>' : '<i style="background: var(--serie-1)"></i>'}Decode ${htmlNumero(decodeAtual, 1, FONTES.vazao_ao_vivo)} <small>tok/s ${rotuloAgora}${mostrarTotalAgora ? ', total' : ''}</small></span>` +
-      `<span class="tokens">${htmlNumero(somar('prefillTokens'), 0, FONTES.vazao_ao_vivo)} <small>prompt tokens computed</small> · ` +
-      `${htmlNumero(somar('decodeTokens'), 0, FONTES.vazao_ao_vivo)} <small>generated</small></span>`;
+      `<span>${mostrarTotalAgora ? '<i class="marca-total"></i>' : '<i style="background: var(--serie-2)"></i>'}Prefill ${htmlNumero(prefillAgora, 0, FONTES.live_throughput)} <small>tok/s ${rotuloAgora}${mostrarTotalAgora ? ', total' : ''}</small></span>` +
+      `<span>${mostrarTotalAgora ? '<i class="marca-total"></i>' : '<i style="background: var(--serie-1)"></i>'}Decode ${htmlNumero(decodeAtual, 1, FONTES.live_throughput)} <small>tok/s ${rotuloAgora}${mostrarTotalAgora ? ', total' : ''}</small></span>` +
+      `<span class="tokens">${htmlNumero(somar('prefillTokens'), 0, FONTES.live_throughput)} <small>prompt tokens computed</small> · ` +
+      `${htmlNumero(somar('decodeTokens'), 0, FONTES.live_throughput)} <small>generated</small></span>`;
     el('vivo-legenda').innerHTML = vivo.multi
       ? [...vivo.prefill.slice(1), vivo.prefill[0]].map((s) => (s.total
         ? `<span><i class="marca-total"></i>${escapar(s.rotulo)}</span>`
@@ -967,14 +967,14 @@
       const ocultas = Math.max(0, linhasVagas.length - vagasExibir.length);
       const exibidas = linhaTotal ? [linhaTotal, ...vagasExibir] : vagasExibir;
       htmlDica += exibidas
-        .map((l) => `<div><span style="color: ${escapar(l.s.cor)}">●</span> ${escapar(l.s.rotulo)}: prefill ${htmlNumero(l.pf, 0, FONTES.vazao_ao_vivo)} · decode ${htmlNumero(l.dc, 1, FONTES.vazao_ao_vivo)}</div>`)
+        .map((l) => `<div><span style="color: ${escapar(l.s.cor)}">●</span> ${escapar(l.s.rotulo)}: prefill ${htmlNumero(l.pf, 0, FONTES.live_throughput)} · decode ${htmlNumero(l.dc, 1, FONTES.live_throughput)}</div>`)
         .join('');
       if (ocultas > 0) {
         htmlDica += `<div style="color: var(--texto-3)">+${ocultas} more slots</div>`;
       }
     } else {
-      htmlDica += `<div><span style="color: var(--serie-2)">●</span> Prefill ${htmlNumero(linhas[0].pf, 0, FONTES.vazao_ao_vivo)} tok/s</div>` +
-        `<div><span style="color: var(--serie-1)">●</span> Decode ${htmlNumero(linhas[0].dc, 1, FONTES.vazao_ao_vivo)} tok/s</div>`;
+      htmlDica += `<div><span style="color: var(--serie-2)">●</span> Prefill ${htmlNumero(linhas[0].pf, 0, FONTES.live_throughput)} tok/s</div>` +
+        `<div><span style="color: var(--serie-1)">●</span> Decode ${htmlNumero(linhas[0].dc, 1, FONTES.live_throughput)} tok/s</div>`;
     }
     dica.innerHTML = htmlDica;
     dica.style.display = 'block';
@@ -1026,12 +1026,12 @@
    * Preenche a última inferência, os pesos residentes e o cache de prefixo.
    * @returns {void}
    * @llmdoc Indicador sem valor registrado sai da faixa (em vez de "não registrado"). O cache vem de
-   *         `estado().cache_prefixo` (ligado pelo perfil vigente: `modo`/`origem`) e o reaproveitamento do último
-   *         pedido, da linha dele em `/api/requisicoes` (`reaproveitado` de `prompt`).
+   *         `state.prefix_cache` (ligado pelo perfil vigente: `mode`/`origin`) e o reaproveitamento do último
+   *         pedido, da linha dele em `/api/requisicoes` (`reused` de `prompt`).
    */
   function renderizarResumo() {
     const r = ultimaConcluida();
-    const h = instante(r?.hora);
+    const h = instante(r?.time);
     el('ultima-hora').textContent = painel.falhaRequisicoes ? 'history not updating' : r ? (h === null ? 'no time' : formatarHora(h)) : 'none yet';
     const tentativa = painel.requisicoes?.[0];
     const aviso = el('ultima-tentativa');
@@ -1040,37 +1040,37 @@
       aviso.textContent = `Latest attempt ${tentativa.status === 499 ? 'was cancelled' : 'failed'}; showing the last successful one.`;
     }
     const dados = [['Decode', daUltima('tok_s'), 1, 'tok/s'], ['Prefill', daUltima('prefill_tok_s'), 0, 'tok/s'],
-      ['TTFT (prefill)', daUltima('ttft_ms'), 0, 'ms'], ['Swap prep', daUltima('preparo_ms'), 0, 'ms'],
-      ['TTFT (engine)', daUltima('ttft_com_preparo_ms'), 0, 'ms'], ['Output', daUltima('saida'), 0, 'tok']];
+      ['TTFT (prefill)', daUltima('ttft_ms'), 0, 'ms'], ['Swap prep', daUltima('prep_ms'), 0, 'ms'],
+      ['TTFT (engine)', daUltima('ttft_with_prep_ms'), 0, 'ms'], ['Output', daUltima('output'), 0, 'tok']];
     const presentes = dados.filter(([, valor]) => valor !== null);
     el('resumo-requisicao').innerHTML = presentes.length
       ? presentes.map(([nome, valor, casas, unidade]) => `<div><span>${nome}</span><strong class="num">${formatar(valor, casas)}<small>${unidade}</small></strong></div>`).join('')
       : '<div class="vazio">No completed request yet.</div>';
 
     const est = painel.estadoMotor;
-    const motor = est?.motor_real;
+    const motor = est?.real_engine;
     let textoResidente;
     if (!motor) {
       textoResidente = est ? 'No resident (simulated engine)' : '—';
-    } else if (motor.residente_pid === null || motor.residente_pid === undefined) {
-      textoResidente = motor.contaminado === true
+    } else if (motor.resident_pid === null || motor.resident_pid === undefined) {
+      textoResidente = motor.tainted === true
         ? 'Worker unavailable · held after failure'
         : 'Worker unavailable · PID pending';
     } else {
-      const situacao = motor.contaminado === true
+      const situacao = motor.tainted === true
         ? 'held after failure'
-        : motor.contaminado === false
+        : motor.tainted === false
           ? 'verified via channel'
           : 'channel not read yet';
-      textoResidente = `PID ${motor.residente_pid} · ${situacao}`;
+      textoResidente = `PID ${motor.resident_pid} · ${situacao}`;
     }
     el('pesos-residentes').textContent = textoResidente;
-    renderizarCache(est?.cache_prefixo, r);
+    renderizarCache(est?.prefix_cache, r);
   }
 
   /**
    * Preenche o cartão do cache de prefixo (KV).
-   * @param {Object|undefined} cache `estado().cache_prefixo`.
+   * @param {Object|undefined} cache `state.prefix_cache`.
    * @param {Object|undefined} r Última requisição concluída.
    * @returns {void}
    * @llmdoc Ligado: modo (Radix por vaga no lote, sessão no B1), reaproveitamento do último pedido, nós da árvore
@@ -1081,34 +1081,34 @@
     const etiqueta = el('cache-etiqueta');
     const principal = el('cache-prefixo');
     const detalhe = el('cache-detalhe');
-    el('cartao-cache').title = cache?.origem ? `Enabled by ${cache.origem}` : cache?.motivo || '';
-    if (!cache || typeof cache.disponivel !== 'boolean') {
+    el('cartao-cache').title = cache?.origin ? `Enabled by ${cache.origin}` : cache?.reason || '';
+    if (!cache || typeof cache.available !== 'boolean') {
       etiqueta.textContent = '—';
       etiqueta.dataset.nivel = '';
       principal.textContent = 'Not reported by the engine';
       detalhe.textContent = '';
       return;
     }
-    etiqueta.textContent = cache.disponivel ? 'On' : 'Off';
-    etiqueta.dataset.nivel = cache.disponivel ? 'ok' : '';
-    if (!cache.disponivel) {
+    etiqueta.textContent = cache.available ? 'On' : 'Off';
+    etiqueta.dataset.nivel = cache.available ? 'ok' : '';
+    if (!cache.available) {
       principal.textContent = 'Off in the current profile';
       detalhe.textContent = 'Every request recomputes the full prompt.';
       return;
     }
     const prompt = numero(campo(r, ['prompt', 'tokens_prompt']));
-    const reusado = numero(campo(r, ['reaproveitado', 'tokens_reaproveitados']));
+    const reusado = numero(campo(r, ['reused', 'reused_tokens']));
     principal.innerHTML = r && prompt !== null && reusado !== null
       ? `Last request: <span class="num">${formatar(reusado, 0)}</span> of <span class="num">${formatar(prompt, 0)}</span> prompt tokens reused` +
         (prompt > 0 ? ` <small>(${formatar((reusado / prompt) * 100, 0)}%)</small>` : '')
       : 'Last request: —';
-    const partes = [cache.modo === 'vaga' ? 'Radix tree, per slot' : cache.modo === 'sessao' ? 'Session prefix' : 'Prefix reuse'];
-    const posicoes = Array.isArray(cache.posicoes_por_vaga) ? cache.posicoes_por_vaga.map(numero) : null;
-    if (numero(cache.nos_radix) !== null) partes.push(`${formatar(numero(cache.nos_radix), 0)} Radix nodes`);
+    const partes = [cache.mode === 'slot' ? 'Radix tree, per slot' : cache.mode === 'session' ? 'Session prefix' : 'Prefix reuse'];
+    const posicoes = Array.isArray(cache.positions_per_slot) ? cache.positions_per_slot.map(numero) : null;
+    if (numero(cache.radix_nodes) !== null) partes.push(`${formatar(numero(cache.radix_nodes), 0)} Radix nodes`);
     if (posicoes) partes.push(`${posicoes.filter((p) => p > 0).length}/${posicoes.length} slots holding a prefix`);
-    else if (numero(cache.posicao_guardada) !== null) partes.push(`${formatarTokens(numero(cache.posicao_guardada))} tokens stored`);
-    if (numero(cache.reaproveitamentos) !== null) {
-      partes.push(`${formatar(numero(cache.reaproveitamentos), 0)} hits · ${formatarTokens(numero(cache.tokens_reaproveitados))} tokens since load`);
+    else if (numero(cache.stored_position) !== null) partes.push(`${formatarTokens(numero(cache.stored_position))} tokens stored`);
+    if (numero(cache.reuses) !== null) {
+      partes.push(`${formatar(numero(cache.reuses), 0)} hits · ${formatarTokens(numero(cache.reused_tokens))} tokens since load`);
     }
     detalhe.textContent = partes.join(' · ');
   }
@@ -1118,14 +1118,14 @@
    * @param {Object|null} est Objeto de estado recebido do SSE.
    * @param {Object|null} catalogo Catálogo retornado por `GET /api/modelos`.
    * @returns {{id: string, nome: string}} Par `{ id, nome }` ou strings vazias quando ausente.
-   * @llmdoc Prioriza `est.modelo_ativo.id` / `est.modelo` (verdade em tempo real) e cai em `catalogo.modelo_ativo`.
+   * @llmdoc Prioriza `est.active_model.id` / `est.model` (verdade em tempo real) e cai em `catalogo.active_model`.
    */
   function obterModeloVivoPainel(est, catalogo) {
-    const ativo = est && est.modelo_ativo && typeof est.modelo_ativo === 'object' ? est.modelo_ativo : null;
-    const idBruto = (ativo && ativo.id) || (est && (est.modelo || est.modelo_nome)) ||
-      (catalogo && catalogo.modelo_ativo) || '';
+    const ativo = est && est.active_model && typeof est.active_model === 'object' ? est.active_model : null;
+    const idBruto = (ativo && ativo.id) || (est && (est.model || est.model_name)) ||
+      (catalogo && catalogo.active_model) || '';
     const id = String(idBruto).toLowerCase() === 'redline' ? '' : String(idBruto || '');
-    const nomeBruto = (est && est.modelo_nome) || (ativo && ativo.nome) || id;
+    const nomeBruto = (est && est.model_name) || (ativo && ativo.name) || id;
     const nome = String(nomeBruto).toLowerCase() === 'redline' ? id : String(nomeBruto || '');
     return { id, nome };
   }
@@ -1134,15 +1134,15 @@
    * Verifica se o motor ou a conexão impedem iniciar uma troca de modelo ou de perfil no momento.
    * @param {Object|null} est Estado vivo do motor recebido via SSE.
    * @returns {boolean} `true` quando os seletores devem permanecer travados.
-   * @llmdoc Mantém os seletores liberados em `ocioso` e também em `erro` sem pedidos ativos (caminho de recuperação do
+   * @llmdoc Mantém os seletores liberados em `idle` e também em `error` sem pedidos ativos (caminho de recuperação do
    *         motor), mas trava se o SSE estiver desconectado, houver pedidos em curso/fila, partida ou troca rodando.
    */
   function motorOcupadoParaTroca(est) {
     if (!est || conexao.estado !== 'vivo') return true;
-    if (est.estado !== 'ocioso' && est.estado !== 'erro') return true;
-    if (Number(est.em_curso) > 0 || Number(est.fila) > 0) return true;
-    if (est.troca_modelo && est.troca_modelo.em_andamento) return true;
-    if (est.partida_motor && est.partida_motor.fase === 'starting') return true;
+    if (est.state !== 'idle' && est.state !== 'error') return true;
+    if (Number(est.in_flight) > 0 || Number(est.queue) > 0) return true;
+    if (est.model_switch && est.model_switch.in_progress) return true;
+    if (est.engine_start && est.engine_start.phase === 'starting') return true;
     return false;
   }
 
@@ -1161,28 +1161,28 @@
     const est = painel.estadoMotor;
     const catalogo = painel.catalogoModelos;
     const online = conexao.estado === 'vivo' || Boolean(window.REDLINE_EXP_EXEMPLO);
-    const modelos = catalogo && Array.isArray(catalogo.modelos) ? catalogo.modelos : [];
+    const modelos = catalogo && Array.isArray(catalogo.models) ? catalogo.models : [];
     const { id: idVivo, nome: nomeVivo } = obterModeloVivoPainel(est, catalogo);
-    const troca = (est && est.troca_modelo && est.troca_modelo.em_andamento ? est.troca_modelo : null) ||
-      (catalogo && catalogo.troca && catalogo.troca.em_andamento ? catalogo.troca : null);
+    const troca = (est && est.model_switch && est.model_switch.in_progress ? est.model_switch : null) ||
+      (catalogo && catalogo.switch && catalogo.switch.in_progress ? catalogo.switch : null);
     const trocando = Boolean(troca);
     const ocupado = motorOcupadoParaTroca(est);
-    const podeTrocarBase = !window.REDLINE_EXP_EXEMPLO && online && Boolean(catalogo && catalogo.troca_habilitada) && !ocupado;
+    const podeTrocarBase = !window.REDLINE_EXP_EXEMPLO && online && Boolean(catalogo && catalogo.switch_enabled) && !ocupado;
 
     /* ---- Seletor de Modelo ---- */
     let destinosModelo = 0;
     const opcoesModelo = modelos.map((item) => {
       const dims = [];
-      if (item.camadas) dims.push(`${item.camadas}L`);
-      if (item.especialistas) dims.push(`${item.especialistas}E${item.top_k ? ` top-${item.top_k}` : ''}`);
-      if (item.precisao) dims.push(item.precisao);
-      const desligada = item.disponivel === false && item.id !== idVivo;
+      if (item.layers) dims.push(`${item.layers}L`);
+      if (item.experts) dims.push(`${item.experts}E${item.top_k ? ` top-${item.top_k}` : ''}`);
+      if (item.precision) dims.push(item.precision);
+      const desligada = item.available === false && item.id !== idVivo;
       if (!desligada && item.id !== idVivo) destinosModelo += 1;
       return {
         valor: item.id,
-        texto: item.nome + (item.disponivel === false ? ' (unavailable)' : ''),
+        texto: item.name + (item.available === false ? ' (unavailable)' : ''),
         detalhe: dims.join(' · '),
-        dica: item.descricao || '',
+        dica: item.description || '',
         desligada,
       };
     });
@@ -1193,46 +1193,46 @@
       opcoesModelo.push({ valor: '', texto: online ? (nomeVivo || '—') : 'Offline', detalhe: '', dica: '', desligada: false });
     }
     selModelo.definirOpcoes(opcoesModelo);
-    const modeloExibido = trocando && troca.modelo ? troca.modelo : idVivo;
+    const modeloExibido = trocando && troca.model ? troca.model : idVivo;
     selModelo.definirValor(
       online ? modeloExibido : '',
       online ? (modeloExibido || nomeVivo || '—') : 'Offline'
     );
-    const modeloCatAtivo = modelos.find((m) => m.id === idVivo) || modelos.find((m) => m.ativo) || null;
+    const modeloCatAtivo = modelos.find((m) => m.id === idVivo) || modelos.find((m) => m.active) || null;
     const dicaModelo = !online
       ? 'Disconnected from the engine stream'
-      : modeloCatAtivo && modeloCatAtivo.descricao
-        ? `Active model: ${nomeVivo || idVivo}\n${modeloCatAtivo.descricao}`
+      : modeloCatAtivo && modeloCatAtivo.description
+        ? `Active model: ${nomeVivo || idVivo}\n${modeloCatAtivo.description}`
         : idVivo
           ? `Active model: ${nomeVivo || idVivo}`
           : 'Active model not reported by the engine';
     selModelo.definirEstadoVisual({
       trocando,
-      ponto: !online || (est && est.estado === 'erro') ? 'erro' : 'padrao',
+      ponto: !online || (est && est.state === 'error') ? 'erro' : 'padrao',
       titulo: dicaModelo,
     });
     selModelo.definirDesabilitado(!podeTrocarBase || destinosModelo < 1);
 
     /* ---- Seletor de Perfil (agrupado por modelo) ---- */
-    const vivo = (est && est.perfil_ativo) || (catalogo && catalogo.perfil_ativo) || null;
-    const rotuloVivo = (vivo && (vivo.rotulo || vivo.id)) || '';
-    const catalogado = !vivo || !vivo.id || vivo.catalogado !== false;
+    const vivo = (est && est.active_profile) || (catalogo && catalogo.active_profile) || null;
+    const rotuloVivo = (vivo && (vivo.label || vivo.id)) || '';
+    const catalogado = !vivo || !vivo.id || vivo.cataloged !== false;
     const idModeloBase = idVivo || (modeloCatAtivo ? modeloCatAtivo.id : '');
     const valorVivo = idModeloBase && vivo && vivo.id ? `${idModeloBase}${SEPARADOR_MODELO_PERFIL}${vivo.id}` : '';
     let destinosPerfil = 0;
 
     const gruposPerfil = modelos.map((m) => {
-      const ehModeloVivo = m.id === idModeloBase || (!idModeloBase && m.ativo);
-      const perfis = Array.isArray(m.perfis) ? m.perfis : [];
+      const ehModeloVivo = m.id === idModeloBase || (!idModeloBase && m.active);
+      const perfis = Array.isArray(m.profiles) ? m.profiles : [];
       const opcoes = perfis.map((p) => {
         const valor = `${m.id}${SEPARADOR_MODELO_PERFIL}${p.id}`;
-        const desligada = (!p.trocavel || (m.disponivel === false && !ehModeloVivo)) && valor !== valorVivo;
+        const desligada = (!p.switchable || (m.available === false && !ehModeloVivo)) && valor !== valorVivo;
         if (!desligada && valor !== valorVivo) destinosPerfil += 1;
         return {
           valor,
-          texto: (p.rotulo || p.id) + (p.trocavel ? '' : p.em_prova ? ' (in validation)' : ' (not switchable)'),
-          detalhe: p.producao || '',
-          dica: `${m.id} · production ${p.producao} · ${p.vagas} concurrent requests, ${formatar(p.contexto, 0)} tokens each`,
+          texto: (p.label || p.id) + (p.switchable ? '' : p.under_test ? ' (in validation)' : ' (not switchable)'),
+          detalhe: p.production || '',
+          dica: `${m.id} · production ${p.production} · ${p.slots} concurrent requests, ${formatar(p.context, 0)} tokens each`,
           desligada,
         };
       });
@@ -1240,12 +1240,12 @@
         opcoes.push({
           valor: valorVivo,
           texto: rotuloVivo + (catalogado ? '' : ' (not in catalog)'),
-          detalhe: vivo && vivo.producao ? vivo.producao : '',
+          detalhe: vivo && vivo.production ? vivo.production : '',
           dica: '',
           desligada: false,
         });
       }
-      return { rotulo: m.nome + (ehModeloVivo ? ' (active)' : ''), opcoes };
+      return { rotulo: m.name + (ehModeloVivo ? ' (active)' : ''), opcoes };
     }).filter((g) => g.opcoes.length > 0);
 
     if (!gruposPerfil.length) {
@@ -1261,8 +1261,8 @@
       });
     }
     selPerfil.definirOpcoes(gruposPerfil);
-    const perfilExibido = trocando && troca.modelo && troca.perfil
-      ? `${troca.modelo}${SEPARADOR_MODELO_PERFIL}${troca.perfil}`
+    const perfilExibido = trocando && troca.model && troca.profile
+      ? `${troca.model}${SEPARADOR_MODELO_PERFIL}${troca.profile}`
       : valorVivo;
     selPerfil.definirValor(
       online ? perfilExibido : '',
@@ -1273,7 +1273,7 @@
       : rotuloVivo
         ? `Active profile: ${rotuloVivo} per slot${catalogado ? '' : ' (not declared by any production of this model)'}` +
           (destinosPerfil ? '\nSelect a profile of this model or of another model to switch.' : '\nNo other switchable profile is registered.')
-        : 'Active profile not reported by the engine. Source: perfil_ativo of the state';
+        : 'Active profile not reported by the engine. Source: active_profile of the state';
     selPerfil.definirEstadoVisual({
       catalogado: !online || catalogado,
       trocando,
@@ -1292,11 +1292,11 @@
     try {
       painel.catalogoModelos = await buscarJSON('/api/modelos');
     } catch (erro) {
-      console.error('Falha ao ler /api/modelos', erro);
+      console.error('Failed to read /api/modelos', erro);
     }
     renderizarSeletoresTopo();
-    if (painel.catalogoModelos && painel.catalogoModelos.troca && painel.catalogoModelos.troca.em_andamento) {
-      const promessa = window.ModalREDLINE.acompanharTroca(painel.catalogoModelos.troca);
+    if (painel.catalogoModelos && painel.catalogoModelos.switch && painel.catalogoModelos.switch.in_progress) {
+      const promessa = window.ModalREDLINE.acompanharTroca(painel.catalogoModelos.switch);
       if (promessa) promessa.then(carregarCatalogoModelos);
     }
   }
@@ -1314,7 +1314,7 @@
     const est = painel.estadoMotor;
     const catalogo = painel.catalogoModelos;
     const { id: modeloOrigem } = obterModeloVivoPainel(est, catalogo);
-    const vivo = (est && est.perfil_ativo) || (catalogo && catalogo.perfil_ativo) || null;
+    const vivo = (est && est.active_profile) || (catalogo && catalogo.active_profile) || null;
     const perfil = perfilDestino || null;
     const mesmoModelo = Boolean(modeloOrigem && modeloDestino === modeloOrigem);
     const mesmoPerfil = !perfil || Boolean(vivo && vivo.id === perfil);
@@ -1323,24 +1323,24 @@
       renderizarSeletoresTopo();
       return;
     }
-    const modelos = catalogo && Array.isArray(catalogo.modelos) ? catalogo.modelos : [];
+    const modelos = catalogo && Array.isArray(catalogo.models) ? catalogo.models : [];
     const modeloCat = modelos.find((m) => m.id === modeloDestino) || null;
-    const perfisDestino = modeloCat && Array.isArray(modeloCat.perfis) ? modeloCat.perfis : [];
+    const perfisDestino = modeloCat && Array.isArray(modeloCat.profiles) ? modeloCat.profiles : [];
     const perfilObj = perfil
       ? perfisDestino.find((p) => p.id === perfil) || null
-      : perfisDestino.find((p) => p.padrao) || null;
+      : perfisDestino.find((p) => p.default) || null;
     await window.ModalREDLINE.trocarModelo({
       titulo: mesmoModelo ? 'Switch profile' : 'Switch model',
       origem: {
         modelo: modeloOrigem || null,
-        perfilRotulo: vivo ? (vivo.rotulo || vivo.id || null) : null,
-        producao: vivo ? vivo.producao : null,
+        perfilRotulo: vivo ? (vivo.label || vivo.id || null) : null,
+        producao: vivo ? vivo.production : null,
       },
       destino: {
         modelo: modeloDestino,
         perfil,
-        perfilRotulo: perfilObj ? perfilObj.rotulo : perfil,
-        producao: perfilObj ? perfilObj.producao : null,
+        perfilRotulo: perfilObj ? perfilObj.label : perfil,
+        producao: perfilObj ? perfilObj.production : null,
       },
     });
     await carregarCatalogoModelos();
@@ -1355,39 +1355,39 @@
    */
   function acompanharTrocaEmCurso() {
     const est = painel.estadoMotor;
-    if (window.REDLINE_EXP_EXEMPLO || !est || !est.troca_modelo) return;
-    const promessa = window.ModalREDLINE.acompanharTroca(est.troca_modelo);
+    if (window.REDLINE_EXP_EXEMPLO || !est || !est.model_switch) return;
+    const promessa = window.ModalREDLINE.acompanharTroca(est.model_switch);
     if (promessa) promessa.then(carregarCatalogoModelos);
   }
 
   /**
    * Atualiza topo: modelo, perfil de vagas, modo dos pesos, estado, tok/s e tempo no ar.
    * @returns {void}
-   * @llmdoc O decode do topo é o do gráfico ao vivo (`vazao_ao_vivo`), medido nos últimos 3 s. O modo dos pesos vem de
-   *         `gdn_mxfp4_modo` do estado (MODOS_PESOS); sem o campo, fica "—".
+   * @llmdoc O decode do topo é o do gráfico ao vivo (`live_throughput`), medido nos últimos 3 s. O modo dos pesos vem de
+   *         `gdn_mxfp4_mode` do estado (MODOS_PESOS); sem o campo, fica "—".
    */
   function renderizarTopo() {
     const est = painel.estadoMotor;
     renderizarSeletoresTopo();
     const modoPesos = el('topo-modo-pesos');
-    const codigo = est ? est.gdn_mxfp4_modo : undefined;
+    const codigo = est ? est.gdn_mxfp4_mode : undefined;
     const modo = Number.isInteger(codigo) ? (MODOS_PESOS[codigo] || ['Unknown', `Unknown weights mode ${codigo}`]) : null;
     modoPesos.textContent = modo ? modo[0] : '—';
-    modoPesos.title = modo ? modo[1] : 'No data. Source: gdn_mxfp4_modo of the state';
+    modoPesos.title = modo ? modo[1] : 'No data. Source: gdn_mxfp4_mode of the state';
     modoPesos.style.color = Number.isInteger(codigo) && codigo !== 0 ? 'var(--destaque)' : '';
-    const nomeEstado = est && est.estado;
+    const nomeEstado = est && est.state;
     const topoEstado = el('topo-estado');
-    const troca = est && est.troca_modelo && est.troca_modelo.em_andamento ? est.troca_modelo : null;
-    const partida = est && est.partida_motor ? est.partida_motor : null;
-    topoEstado.textContent = troca ? `Switching to ${troca.modelo || troca.producao}${troca.perfil_rotulo ? ` · ${troca.perfil_rotulo}` : ''}`
-      : partida && partida.fase === 'starting' ? 'Engine starting'
+    const troca = est && est.model_switch && est.model_switch.in_progress ? est.model_switch : null;
+    const partida = est && est.engine_start ? est.engine_start : null;
+    topoEstado.textContent = troca ? `Switching to ${troca.model || troca.production}${troca.profile_label ? ` · ${troca.profile_label}` : ''}`
+      : partida && partida.phase === 'starting' ? 'Engine starting'
         : nomeEstado ? (ROTULOS_ESTADO[nomeEstado] || nomeEstado) : '—';
-    topoEstado.style.color = nomeEstado === 'erro' ? 'var(--perigo)' : nomeEstado === 'gerando' ? 'var(--destaque)' : nomeEstado === 'lendo' ? 'var(--serie-2)' : '';
-    definirNumero(el('topo-tok'), decodeAgora(), 1, FONTES.vazao_ao_vivo);
+    topoEstado.style.color = nomeEstado === 'error' ? 'var(--perigo)' : nomeEstado === 'generating' ? 'var(--destaque)' : nomeEstado === 'reading' ? 'var(--serie-2)' : '';
+    definirNumero(el('topo-tok'), decodeAgora(), 1, FONTES.live_throughput);
     const noAr = painel.noAr ? painel.noAr.segundos + (Date.now() / 1000 - painel.noAr.recebidoEm) : null;
     el('topo-no-ar').textContent = formatarDuracao(noAr);
     el('topo-no-ar').classList.toggle('ausente', noAr === null);
-    el('topo-no-ar').title = noAr === null ? 'No data. Source: core, tempo_no_ar_s or iniciado_em of the state' : '';
+    el('topo-no-ar').title = noAr === null ? 'No data. Source: core, uptime_s or started_at of the state' : '';
   }
 
   /**
@@ -1398,51 +1398,51 @@
    */
   function renderizarEstadoModelo() {
     const est = painel.estadoMotor || {};
-    const nome = est.estado;
+    const nome = est.state;
     const fila = profundidadeFila();
     document.querySelectorAll('#pilulas .pilula').forEach((p) => {
       const alvo = p.dataset.estado;
-      p.classList.toggle('ativa', alvo === nome || (alvo === 'fila' && fila > 0));
+      p.classList.toggle('ativa', alvo === nome || (alvo === 'queued' && fila > 0));
     });
     el('pilula-fila').textContent = fila > 0 ? `· ${fila}` : '';
-    const req = est.requisicao_atual || null;
-    const sequencias = Array.isArray(est.sequencias) ? est.sequencias : [];
-    const progresso = req ? numero(req.progresso) : null;
-    const tokens = req ? numero(nome === 'gerando' ? req.tokens_saida : req.tokens) : null;
+    const req = est.current_request || null;
+    const sequencias = Array.isArray(est.sequences) ? est.sequences : [];
+    const progresso = req ? numero(req.progress) : null;
+    const tokens = req ? numero(nome === 'generating' ? req.output_tokens : req.tokens) : null;
     const barra = el('progresso-barra');
     const caixa = el('progresso');
-    const ativoProgresso = ['lendo', 'gerando', 'fila'].includes(nome);
+    const ativoProgresso = ['reading', 'generating', 'queued'].includes(nome);
     let legenda;
     // Mantém o trilho sempre reservado no grid para evitar salto vertical (flicker) ao alternar Idle <-> Prefill/Decode.
     caixa.hidden = false;
     caixa.dataset.ativo = ativoProgresso ? 'sim' : 'nao';
     caixa.dataset.indeterminado = 'nao';
-    if ((nome === 'lendo' || nome === 'gerando') && sequencias.length > 1) {
-      const lendo = sequencias.filter((s) => s.estado === 'entrando' || s.estado === 'lendo').length;
+    if ((nome === 'reading' || nome === 'generating') && sequencias.length > 1) {
+      const lendo = sequencias.filter((s) => s.state === 'admitting' || s.state === 'reading').length;
       caixa.dataset.indeterminado = 'sim';
       barra.style.width = '0';
-      legenda = `${sequencias.length} of ${numero(est.vagas) ?? '—'} slots busy · ${lendo} prefill · ${sequencias.length - lendo} decode`;
-    } else if (nome === 'lendo' || nome === 'gerando') {
-      const taxa = nome === 'gerando' ? decodeAgora() : null;
+      legenda = `${sequencias.length} of ${numero(est.slots) ?? '—'} slots busy · ${lendo} prefill · ${sequencias.length - lendo} decode`;
+    } else if (nome === 'reading' || nome === 'generating') {
+      const taxa = nome === 'generating' ? decodeAgora() : null;
       if (progresso === null) caixa.dataset.indeterminado = 'sim';
       barra.style.width = `${Math.round(Math.max(0, Math.min(1, progresso ?? 0)) * 100)}%`;
-      legenda = (nome === 'lendo' ? 'Prefill' : 'Decode') +
-        (tokens !== null ? ` · ${formatar(tokens, 0)} ${nome === 'lendo' ? 'prompt tokens' : 'tokens generated'}` : '') +
+      legenda = (nome === 'reading' ? 'Prefill' : 'Decode') +
+        (tokens !== null ? ` · ${formatar(tokens, 0)} ${nome === 'reading' ? 'prompt tokens' : 'tokens generated'}` : '') +
         (taxa !== null ? ` · ${formatar(taxa, 1)} tok/s` : '') +
         (progresso !== null ? ` · <span class="num">${formatar(progresso * 100, 0)}%</span>` : '');
-    } else if (nome === 'fila') {
+    } else if (nome === 'queued') {
       barra.style.width = '0';
-      legenda = est.motor_real?.sessao === 'preparando' ? 'Preparing the engine swap · weights already resident'
-        : `Queued · ${htmlNumero(fila, 0, FONTES.fila)} waiting`;
-    } else if (nome === 'erro') {
+      legenda = est.real_engine?.session === 'preparing' ? 'Preparing the engine swap · weights already resident'
+        : `Queued · ${htmlNumero(fila, 0, FONTES.queue)} waiting`;
+    } else if (nome === 'error') {
       barra.style.width = '0';
-      legenda = `<span style="color: var(--perigo)">${escapar(est.motor_real?.ultimo_erro?.split('\n')[0].slice(0, 180) || est.mensagem || est.erro || 'Engine error')}</span>`;
-    } else if (nome === 'ocioso') {
+      legenda = `<span style="color: var(--perigo)">${escapar(est.real_engine?.last_error?.split('\n')[0].slice(0, 180) || est.message || est.error || 'Engine error')}</span>`;
+    } else if (nome === 'idle') {
       barra.style.width = '0';
-      legenda = `Ready${numero(est.vagas) > 1 ? ` · ${est.vagas} slots` : ''}`;
+      legenda = `Ready${numero(est.slots) > 1 ? ` · ${est.slots} slots` : ''}`;
     } else {
       barra.style.width = '0';
-      legenda = '<span class="ausente" title="No data. Source: estado() in the /api/metricas SSE">no engine state</span>';
+      legenda = '<span class="ausente" title="No data. Source: state in the /api/metricas SSE">no engine state</span>';
     }
     const legendaEl = el('progresso-legenda');
     legendaEl.innerHTML = legenda;
@@ -1453,18 +1453,18 @@
   /**
    * Renderiza a faixa fixa com todas as vagas do motor (`Slot 1..Slot N`), mantendo-as sempre visíveis.
    * @param {Object} est Estado atual do motor vindo de `/api/metricas`.
-   * @param {Array<Object>} sequencias Requisições ativas por vaga em `est.sequencias`.
+   * @param {Array<Object>} sequencias Requisições ativas por vaga em `est.sequences`.
    * @returns {void}
-   * @llmdoc Mostra continuamente todas as vagas configuradas (`est.vagas`, ex. 8 slots) com cor fixa (`corVaga`),
+   * @llmdoc Mostra continuamente todas as vagas configuradas (`est.slots`, ex. 8 slots) com cor fixa (`corVaga`),
    *         estado vivo (`Prefill` / `Decode` / `Busy` / `Idle`), taxa atual da vaga ou tokens de KV residentes em
-   *         `cache_prefixo.posicoes_por_vaga`. Sem conexão SSE viva (`conexao.estado !== 'vivo'`), nunca exibe taxas
+   *         `prefix_cache.positions_per_slot`. Sem conexão SSE viva (`conexao.estado !== 'vivo'`), nunca exibe taxas
    *         ou fases antigas do último pacote como atuais (marca `Offline` / `disconnected`). Limpa `innerHTML` ao
    *         ocultar para `vagas <= 1` (A1/A2/A5/A6/A9).
    */
   function renderizarGradeVagas(est, sequencias) {
     const grade = document.getElementById('grade-vagas');
     if (!grade) return;
-    const nVagas = Math.max(0, Math.floor(numero(est.vagas) ?? 0));
+    const nVagas = Math.max(0, Math.floor(numero(est.slots) ?? 0));
     if (nVagas <= 1) {
       grade.hidden = true;
       grade.innerHTML = '';
@@ -1476,18 +1476,18 @@
     const vivoPorVaga = new Map();
     if (conectado) {
       for (const s of sequencias) {
-        const idx = numero(s && s.vaga);
+        const idx = numero(s && s.slot);
         if (Number.isInteger(idx) && idx >= 0 && idx < nVagas) porVaga.set(idx, s);
       }
-      const pedidosVivos = Array.isArray(painel.vazao?.pedidos) ? painel.vazao.pedidos.map(normalizarPedidoVivo) : [];
+      const pedidosVivos = Array.isArray(painel.vazao?.requests) ? painel.vazao.requests.map(normalizarPedidoVivo) : [];
       for (const p of pedidosVivos) {
         if (p.ativo && Number.isInteger(p.vaga) && p.vaga >= 0 && p.vaga < nVagas) vivoPorVaga.set(p.vaga, p);
       }
     }
     const posCache = conectado
-      ? (Array.isArray(est.cache_prefixo?.posicoes_por_vaga)
-        ? est.cache_prefixo.posicoes_por_vaga
-        : (Array.isArray(est.modelo_ativo?.cache_radix?.posicoes_por_vaga) ? est.modelo_ativo.cache_radix.posicoes_por_vaga : []))
+      ? (Array.isArray(est.prefix_cache?.positions_per_slot)
+        ? est.prefix_cache.positions_per_slot
+        : (Array.isArray(est.active_model?.radix_cache?.positions_per_slot) ? est.active_model.radix_cache.positions_per_slot : []))
       : [];
     const itens = [];
     for (let i = 0; i < nVagas; i += 1) {
@@ -1501,9 +1501,9 @@
         ? (kvPos !== null && kvPos > 0 ? `${formatarTokens(kvPos)} KV cached` : 'empty')
         : 'disconnected';
       if (conectado && (seq || pv)) {
-        const estSeq = seq?.estado || pv?.fase || '';
-        const ehPrefill = estSeq === 'entrando' || estSeq === 'lendo' || estSeq === 'prefill';
-        const ehDecode = estSeq === 'gerando' || estSeq === 'concluindo' || estSeq === 'decode';
+        const estSeq = seq?.state || pv?.fase || '';
+        const ehPrefill = estSeq === 'admitting' || estSeq === 'reading' || estSeq === 'prefill';
+        const ehDecode = estSeq === 'generating' || estSeq === 'finishing' || estSeq === 'decode';
         if (ehPrefill) {
           fase = 'lendo';
           rotuloFase = 'Prefill';
@@ -1516,7 +1516,7 @@
         }
         const taxaDec = pv ? valorRecente(pv.decode, painel.agora, 3) : null;
         const taxaPre = pv ? valorRecente(pv.prefill, painel.agora, 3) : null;
-        const tokSaida = numero(seq?.tokens_saida) ?? pv?.decodeTokens;
+        const tokSaida = numero(seq?.output_tokens) ?? pv?.decodeTokens;
         const tokPrompt = numero(seq?.tokens) ?? pv?.prefillTokens;
         const partes = [];
         if (ehPrefill) {
@@ -1549,7 +1549,7 @@
    * Atualiza valor, secundária e sparkline de cada cartão de hardware; esconde os cartões sem amostra.
    * @returns {void}
    * @llmdoc Cartão sem amostra recente sai da grade; o título da seção lista os escondidos, com o motivo do coletor
-   *         (`fontes_sistema[].motivo`) na dica. Memória da GPU exige os dois contadores.
+   *         (`system_sources[].reason`) na dica. Memória da GPU exige os dois contadores.
    */
   function renderizarCartoes() {
     const escondidos = [];
@@ -1557,21 +1557,21 @@
       const cartao = el(`cartao-${c.id}`);
       const valorEl = cartao.querySelector('[data-papel="valor"]');
       const secundaria = cartao.querySelector('[data-papel="secundaria"]');
-      const principal = c.tipo === 'memoria' ? 'gpu_mem_dedicada_gb' : c.principal;
+      const principal = c.tipo === 'memoria' ? 'gpu_mem_dedicated_gb' : c.principal;
       const disponivel = c.tipo === 'memoria'
-        ? Number.isFinite(ultimo(principal)) && Number.isFinite(ultimo('gpu_mem_compartilhada_gb'))
+        ? Number.isFinite(ultimo(principal)) && Number.isFinite(ultimo('gpu_mem_shared_gb'))
         : Number.isFinite(ultimo(principal));
       cartao.hidden = !disponivel;
       if (!disponivel) {
-        const faltante = c.tipo === 'memoria' && Number.isFinite(ultimo(principal)) ? 'gpu_mem_compartilhada_gb' : principal;
-        escondidos.push({ titulo: c.titulo, motivo: painel.fontesSistema[faltante]?.motivo || 'no recent sample' });
+        const faltante = c.tipo === 'memoria' && Number.isFinite(ultimo(principal)) ? 'gpu_mem_shared_gb' : principal;
+        escondidos.push({ titulo: c.titulo, motivo: painel.fontesSistema[faltante]?.reason || 'no recent sample' });
         continue;
       }
       if (c.tipo === 'memoria') {
-        const dedicada = ultimo('gpu_mem_dedicada_gb');
-        const compartilhada = ultimo('gpu_mem_compartilhada_gb');
-        definirNumero(valorEl, dedicada + compartilhada, 1, `${FONTES.gpu_mem_dedicada_gb}; ${FONTES.gpu_mem_compartilhada_gb}`);
-        secundaria.innerHTML = `ded ${htmlNumero(dedicada, 1, FONTES.gpu_mem_dedicada_gb)} · sh ${htmlNumero(compartilhada, 1, FONTES.gpu_mem_compartilhada_gb)}`;
+        const dedicada = ultimo('gpu_mem_dedicated_gb');
+        const compartilhada = ultimo('gpu_mem_shared_gb');
+        definirNumero(valorEl, dedicada + compartilhada, 1, `${FONTES.gpu_mem_dedicated_gb}; ${FONTES.gpu_mem_shared_gb}`);
+        secundaria.innerHTML = `ded ${htmlNumero(dedicada, 1, FONTES.gpu_mem_dedicated_gb)} · sh ${htmlNumero(compartilhada, 1, FONTES.gpu_mem_shared_gb)}`;
       } else {
         const v = ultimo(c.principal);
         definirNumero(valorEl, v, c.casas, FONTES[c.principal]);
@@ -1609,16 +1609,16 @@
   /**
    * Desenha o arco de ocupação do contexto e o texto "usado de máximo".
    * @returns {void}
-   * @llmdoc Usa `estado().contexto_usado` e `contexto_max`; sem eles mostra "—" e o trilho vazio.
+   * @llmdoc Usa `state.context_used` e `max_context`; sem eles mostra "—" e o trilho vazio.
    */
   function renderizarContexto() {
     const est = painel.estadoMotor || {};
-    const usado = numero(est.contexto_usado) ?? ultimo('contexto_usado');
-    const maximo = numero(est.contexto_max);
+    const usado = numero(est.context_used) ?? ultimo('context_used');
+    const maximo = numero(est.max_context);
     const fracao = usado !== null && maximo ? usado / maximo : null;
     Graficos.desenharArco(el('arco-contexto'), fracao);
-    definirNumero(el('contexto-pct'), fracao === null ? null : fracao * 100, 1, 'engine: estado().contexto_usado and contexto_max');
-    el('contexto-detalhe').innerHTML = `${htmlNumero(usado, 0, FONTES.contexto_usado)} of ${htmlNumero(maximo, 0, 'engine: estado().contexto_max')}`;
+    definirNumero(el('contexto-pct'), fracao === null ? null : fracao * 100, 1, 'engine: state.context_used and max_context');
+    el('contexto-detalhe').innerHTML = `${htmlNumero(usado, 0, FONTES.context_used)} of ${htmlNumero(maximo, 0, 'engine: state.max_context')}`;
   }
 
   /**
@@ -1676,7 +1676,7 @@
    * @returns {void}
    * @llmdoc Colunas: hora, status, prompt, reaproveitado, saída, prefill tok/s, decode tok/s, TTFT, MTP e duração. O
    *         reaproveitado é o da linha (base efetiva do cache de prefixo), também no motor real. O prefill tok/s é o
-   *         `prefill_tok_s` que o motor mediu no `fim` (só os tokens calculados, sem os reaproveitados); sem ele a
+   *         `prefill_tok_s` que o motor mediu no evento `fim` (só os tokens calculados, sem os reaproveitados); sem ele a
    *         célula fica "—" com a fonte, sem derivar de TTFT.
    */
   function renderizarRequisicoes() {
@@ -1692,18 +1692,18 @@
     } else {
       const fonte = 'registry: registrar_requisicao()';
       corpo.innerHTML = lista.map((r) => {
-        const t = instante(campo(r, ['hora', 'instante']));
+        const t = instante(campo(r, ['time', 'timestamp']));
         const status = campo(r, ['status']);
-        const classeStatus = status === 'ok' || status === 200 || status === '200' ? 'ok' : (status === 'erro' || Number(status) >= 400 ? 'erro' : 'outro');
-        const mtp = emPercentual(numero(campo(r, ['mtp_aceitacao', 'mtp'])));
-        const duracao = numero(campo(r, ['duracao_ms']));
+        const classeStatus = status === 'ok' || status === 200 || status === '200' ? 'ok' : (status === 'error' || Number(status) >= 400 ? 'erro' : 'outro');
+        const mtp = emPercentual(numero(campo(r, ['mtp_acceptance', 'mtp'])));
+        const duracao = numero(campo(r, ['duration_ms']));
         const ttft = numero(campo(r, ['ttft_ms']));
         return `<tr>
           <td class="num">${t === null ? '—' : formatarHora(t)}</td>
           <td><span class="status ${classeStatus}">${escapar(status ?? '—')}</span></td>
           <td>${htmlNumero(numero(campo(r, ['prompt', 'tokens_prompt'])), 0, fonte)}</td>
-          <td>${htmlNumero(numero(campo(r, ['reaproveitado', 'tokens_reaproveitados'])), 0, fonte)}</td>
-          <td>${htmlNumero(numero(campo(r, ['saida', 'tokens_saida'])), 0, fonte)}</td>
+          <td>${htmlNumero(numero(campo(r, ['reused', 'reused_tokens'])), 0, fonte)}</td>
+          <td>${htmlNumero(numero(campo(r, ['output', 'output_tokens'])), 0, fonte)}</td>
           <td>${htmlNumero(numero(campo(r, ['prefill_tok_s'])), 0, FONTES.prefill_tok_s_requisicao)}</td>
           <td>${htmlNumero(numero(campo(r, ['tok_s', 'decode_tok_s'])), 1, fonte)}</td>
           <td>${htmlNumero(ttft, 0, fonte)}${ttft === null ? '' : ' ms'}</td>
@@ -1716,14 +1716,14 @@
 
   /**
    * Escolhe o bloco da mistura de tokens da janela pedida, aceitando nomes alternativos de chave.
-   * @param {Object|null} razao Saída de `razao_tokens()`.
-   * @param {string} janela `hora`, `dia` ou `carga`.
-   * @returns {Object|null} Bloco `{gerados, prefill_novo, em_cache}` ou null.
-   * @llmdoc Chaves aceitas: `ultima_hora|1h|hora`, `24h|ultimas_24h|dia`, `desde_carga|carga|total`.
+   * @param {Object|null} razao Campo `token_split` do SSE.
+   * @param {string} janela `hora`, `dia` ou `carga` (botões do painel).
+   * @returns {Object|null} Bloco `{generated, new_prefill, cached}` ou null.
+   * @llmdoc Chaves aceitas: `last_hour|1h`, `last_24h|24h`, `since_load|total`.
    */
   function blocoRazao(razao, janela) {
     if (!razao) return null;
-    const chaves = { hora: ['ultima_hora', '1h', 'hora'], dia: ['24h', 'ultimas_24h', 'dia'], carga: ['desde_carga', 'carga', 'total'] }[janela];
+    const chaves = { hora: ['last_hour', '1h'], dia: ['last_24h', '24h'], carga: ['since_load', 'total'] }[janela];
     for (const k of chaves) if (razao[k] && typeof razao[k] === 'object') return razao[k];
     return null;
   }
@@ -1736,12 +1736,12 @@
   function renderizarRazao() {
     const bloco = blocoRazao(painel.razao, painel.janelaRazao);
     const partes = [
-      { nome: 'Generated', valor: numero(bloco && bloco.gerados), cor: '--serie-1' },
-      { nome: 'Prefill computed', valor: numero(bloco && bloco.prefill_novo), cor: '--serie-2' },
-      { nome: 'Prefill from cache', valor: numero(bloco && bloco.em_cache), cor: '--serie-3' },
+      { nome: 'Generated', valor: numero(bloco && bloco.generated), cor: '--serie-1' },
+      { nome: 'Prefill computed', valor: numero(bloco && bloco.new_prefill), cor: '--serie-2' },
+      { nome: 'Prefill from cache', valor: numero(bloco && bloco.cached), cor: '--serie-3' },
     ];
     const total = partes.every((p) => p.valor !== null) ? partes.reduce((s, p) => s + p.valor, 0) : null;
-    const fonte = 'registry: razao_tokens() in the /api/metricas SSE or /api/historico';
+    const fonte = 'registry: token_split in the /api/metricas SSE';
     el('razao-barra').innerHTML = total ? partes.map((p) => `<span style="width:${(p.valor / total) * 100}%; background: var(${p.cor})" title="${p.nome}: ${formatar(p.valor, 0)}"></span>`).join('') : '';
     el('razao-barra').title = bloco ? '' : `No data. Source: ${fonte}`;
     el('razao-legenda').innerHTML = partes.map((p) => `<div><span><i style="background: var(${p.cor})"></i>${p.nome}</span>
@@ -1756,17 +1756,17 @@
    */
   function renderizarArmazenamento() {
     const a = painel.armazenamento || {};
-    const fonte = 'registry: armazenamento field in /api/historico or the SSE';
-    const tamanho = numero(a.bytes ?? a.tamanho_bytes) ?? (numero(a.tamanho_mb) !== null ? numero(a.tamanho_mb) * 1048576 : null);
-    const segundosRetencao = numero(a.retencao_s?.requisicoes);
-    const retencao = segundosRetencao === null ? numero(a.retencao_dias) : segundosRetencao / 86400;
-    const crescimento = numero(a.crescimento_bytes_dia) ?? (numero(a.crescimento_mb_dia) !== null ? numero(a.crescimento_mb_dia) * 1048576 : null);
+    const fonte = 'registry: storage field in the /api/metricas SSE snapshot';
+    const tamanho = numero(a.bytes ?? a.size_bytes) ?? (numero(a.size_mb) !== null ? numero(a.size_mb) * 1048576 : null);
+    const segundosRetencao = numero(a.retention_s?.requests);
+    const retencao = segundosRetencao === null ? numero(a.retention_days) : segundosRetencao / 86400;
+    const crescimento = numero(a.growth_bytes_per_day) ?? (numero(a.growth_mb_per_day) !== null ? numero(a.growth_mb_per_day) * 1048576 : null);
     const linha = (rotulo, texto, ausente) => `<li><span class="rotulo">${rotulo}</span><span class="valor num ${ausente ? 'ausente' : ''}" ${ausente ? `title="No data. Source: ${fonte}"` : ''}>${texto}</span></li>`;
     el('armazenamento').innerHTML =
       linha('Size', formatarBytes(tamanho), tamanho === null) +
       linha('Request retention', retencao === null ? '—' : `${formatar(retencao, 0)} days`, retencao === null) +
       linha('Observed growth', crescimento === null ? '—' : `${formatarBytes(crescimento)}/day`, crescimento === null) +
-      (a.caminho ? `<li><span class="rotulo">File</span><span class="num" style="font-size:11px">${escapar(a.caminho)}</span></li>` : '');
+      (a.path ? `<li><span class="rotulo">File</span><span class="num" style="font-size:11px">${escapar(a.path)}</span></li>` : '');
   }
 
   /**
@@ -1840,12 +1840,12 @@
    * Avalia os alertas que dependem do pacote ao vivo: motor em erro.
    * @param {string|undefined} estadoAnterior Estado do motor no pacote anterior.
    * @returns {void}
-   * @llmdoc Alerta uma vez na passagem para `erro`. A temperatura da GPU é só leitura no cartão, sem alerta.
+   * @llmdoc Alerta uma vez na passagem para `error`. A temperatura da GPU é só leitura no cartão, sem alerta.
    */
   function avaliarAlertas(estadoAnterior) {
     const est = painel.estadoMotor;
-    if (est && est.estado === 'erro' && estadoAnterior !== 'erro') {
-      alertar(`erro-motor-${Date.now()}`, 'perigo', `Engine error: ${est.mensagem || est.erro || 'state "erro" without a message'}.`);
+    if (est && est.state === 'error' && estadoAnterior !== 'error') {
+      alertar(`erro-motor-${Date.now()}`, 'perigo', `Engine error: ${est.message || est.error || 'state "error" without a message'}.`);
     }
   }
 
@@ -1856,7 +1856,7 @@
    * @llmdoc Na primeira carga só memoriza as vistas; queda conta abaixo de 75% da mediana de ao menos 5 anteriores.
    */
   function avaliarRequisicoesNovas(lista) {
-    const chave = (r) => String(campo(r, ['id']) ?? `${campo(r, ['hora', 'instante'])}|${campo(r, ['prompt'])}|${campo(r, ['saida'])}`);
+    const chave = (r) => String(campo(r, ['id']) ?? `${campo(r, ['time', 'timestamp'])}|${campo(r, ['prompt'])}|${campo(r, ['output'])}`);
     if (!painel.vistas) {
       painel.vistas = new Set(lista.map(chave));
       return;
@@ -1865,7 +1865,7 @@
     for (const r of novas.reverse()) {
       painel.vistas.add(chave(r));
       const status = campo(r, ['status']);
-      if (status === 'erro' || Number(status) >= 400) {
+      if (status === 'error' || Number(status) >= 400) {
         alertar(`erro-req-${chave(r)}`, 'perigo', `Request ended with status ${status}.`);
         continue;
       }
@@ -1884,25 +1884,25 @@
 
   /**
    * Processa um pacote do SSE: normaliza, acumula séries locais e redesenha.
-   * @param {Object} dados Pacote `{instantaneo, estado, vazao_ao_vivo, ...}`.
+   * @param {Object} dados Pacote `{snapshot, state, token_split, uptime_s, system_sources, live_throughput}`.
    * @returns {void}
-   * @llmdoc Aceita também `metricas` no lugar de `instantaneo` e campos extras `razao_tokens`, `armazenamento`,
-   *         `tempo_no_ar_s` ou `iniciado_em`, no pacote ou no estado.
+   * @llmdoc Aceita também `metrics` no lugar de `snapshot` e os campos `token_split`, `storage`, `uptime_s` ou
+   *         `started_at` no pacote ou no estado.
    */
   function processarPacote(dados) {
-    const retrato = dados.instantaneo ?? dados.metricas ?? {};
-    const agora = instante(retrato.agora ?? dados.instante ?? dados.t) ?? Date.now() / 1000;
+    const retrato = dados.snapshot ?? dados.metrics ?? {};
+    const agora = instante(retrato.now ?? dados.timestamp ?? dados.t) ?? Date.now() / 1000;
     painel.agora = agora;
-    painel.fontesSistema = dados.fontes_sistema || {};
-    painel.vazao = dados.vazao_ao_vivo && typeof dados.vazao_ao_vivo === 'object' ? dados.vazao_ao_vivo : null;
+    painel.fontesSistema = dados.system_sources || {};
+    painel.vazao = dados.live_throughput && typeof dados.live_throughput === 'object' ? dados.live_throughput : null;
     const metricas = normalizarInstantaneo(retrato, agora);
-    const estadoAnterior = painel.estadoMotor && painel.estadoMotor.estado;
-    painel.estadoMotor = dados.estado && typeof dados.estado === 'object' ? dados.estado : null;
+    const estadoAnterior = painel.estadoMotor && painel.estadoMotor.state;
+    painel.estadoMotor = dados.state && typeof dados.state === 'object' ? dados.state : null;
     painel.ultimos = {};
     painel.seriesServidor = {};
     for (const [nome, m] of Object.entries(metricas)) {
       const fonte = painel.fontesSistema[nome];
-      painel.ultimos[nome] = fonte?.disponivel === false || (m.medidoEm != null && agora - m.medidoEm > 4)
+      painel.ultimos[nome] = fonte?.available === false || (m.medidoEm != null && agora - m.medidoEm > 4)
         ? null : m.valor;
       painel.seriesServidor[nome] = m.serie;
     }
@@ -1915,19 +1915,19 @@
     }
 
     const est = painel.estadoMotor || {};
-    const noAr = numero(dados.tempo_no_ar_s ?? est.tempo_no_ar_s);
-    const iniciado = instante(dados.iniciado_em ?? est.iniciado_em);
+    const noAr = numero(dados.uptime_s ?? est.uptime_s);
+    const iniciado = instante(dados.started_at ?? est.started_at);
     painel.noAr = noAr !== null ? { segundos: noAr, recebidoEm: Date.now() / 1000 }
       : iniciado !== null ? { segundos: agora - iniciado, recebidoEm: Date.now() / 1000 } : null;
-    const razao = dados.razao_tokens ?? est.razao_tokens;
+    const razao = dados.token_split ?? est.token_split;
     if (razao) painel.razao = razao;
-    const armazenamento = retrato.armazenamento ?? dados.armazenamento ?? est.armazenamento;
+    const armazenamento = retrato.storage ?? dados.storage ?? est.storage;
     if (armazenamento) painel.armazenamento = armazenamento;
 
     renderizarAoVivo();
     acompanharTrocaEmCurso();
     avaliarAlertas(estadoAnterior);
-    if ((estadoAnterior === 'gerando' || estadoAnterior === 'lendo') && est.estado !== estadoAnterior && est.estado !== 'gerando') {
+    if ((estadoAnterior === 'generating' || estadoAnterior === 'reading') && est.state !== estadoAnterior && est.state !== 'generating') {
       carregarRequisicoes();
     }
   }
@@ -1937,8 +1937,8 @@
    * @param {*} bruto Resposta JSON.
    * @param {string} janela Janela pedida.
    * @returns {{series: Object<string, Array>, inicio: number, fim: number, baldeS: number}} Histórico normalizado.
-   * @llmdoc Aceita `{series: {nome: [...]}}` ou lista de baldes `[{t, nome: valor}]` (em `baldes`, `pontos`
-   *         ou na raiz); guarda `armazenamento` e `razao_tokens` se vierem junto.
+   * @llmdoc Aceita `{nome: [[t, média, máximo]]}` (forma do servidor), `{series: {nome: [...]}}` ou lista de baldes
+   *         `[{t, nome: valor}]` (em `baldes`, `pontos` ou na raiz); guarda `storage` e `token_split` se vierem junto.
    */
   function normalizarHistorico(bruto, janela) {
     const corpo = bruto && bruto.historico ? bruto.historico : bruto;
@@ -1953,21 +1953,21 @@
     } else {
       const baldes = Array.isArray(corpo) ? corpo : (corpo && (corpo.baldes || corpo.pontos)) || [];
       for (const b of baldes) {
-        const t = instante(b.t ?? b.instante ?? b.inicio);
+        const t = instante(b.t ?? b.timestamp ?? b.start);
         if (t === null) continue;
         for (const [nome, v] of Object.entries(b)) {
-          if (['t', 'instante', 'inicio'].includes(nome)) continue;
+          if (['t', 'timestamp', 'start'].includes(nome)) continue;
           const valor = v && typeof v === 'object' ? numero(v.media ?? v.valor ?? v.v) : numero(v);
           (series[nome] || (series[nome] = [])).push({ t, v: valor });
         }
       }
       for (const lista of Object.values(series)) lista.sort((a, b) => a.t - b.t);
     }
-    const fim = instante(corpo && corpo.fim) ?? agora;
-    const inicio = instante(corpo && corpo.inicio) ?? fim - DURACAO_JANELA_S[janela];
-    const baldeS = numero(corpo && (corpo.balde_s ?? corpo.baldeS ?? corpo.balde)) ?? BALDE_HISTORICO_S[janela];
-    if (corpo && corpo.armazenamento) painel.armazenamento = corpo.armazenamento;
-    if (corpo && corpo.razao_tokens) painel.razao = corpo.razao_tokens;
+    const fim = instante(corpo && corpo.end) ?? agora;
+    const inicio = instante(corpo && corpo.start) ?? fim - DURACAO_JANELA_S[janela];
+    const baldeS = numero(corpo && (corpo.bucket_s ?? corpo.baldeS ?? corpo.bucket)) ?? BALDE_HISTORICO_S[janela];
+    if (corpo && corpo.storage) painel.armazenamento = corpo.storage;
+    if (corpo && corpo.token_split) painel.razao = corpo.token_split;
     return { series, inicio, fim, baldeS };
   }
 
@@ -1999,7 +1999,7 @@
       painel.falhaHistorico = null;
     } catch (erro) {
       painel.falhaHistorico = erro.message;
-      console.error('Falha ao ler /api/historico', erro);
+      console.error('Failed to read /api/historico', erro);
     }
     renderizarVazao();
     renderizarDadosVazao();
@@ -2010,20 +2010,20 @@
   /**
    * Carrega as requisições recentes, avalia alertas e redesenha a tabela.
    * @returns {Promise<void>}
-   * @llmdoc Aceita lista na raiz ou em `requisicoes`; ordena da mais recente para a mais antiga.
+   * @llmdoc Aceita lista na raiz ou em `requests`; ordena da mais recente para a mais antiga.
    */
   async function carregarRequisicoes() {
     try {
       const bruto = await buscarJSON('/api/requisicoes');
-      const lista = Array.isArray(bruto) ? bruto : bruto && Array.isArray(bruto.requisicoes) ? bruto.requisicoes : null;
+      const lista = Array.isArray(bruto) ? bruto : bruto && Array.isArray(bruto.requests) ? bruto.requests : null;
       if (!lista) throw new Error('response without a request list');
-      lista.sort((a, b) => (instante(campo(b, ['hora', 'instante'])) ?? 0) - (instante(campo(a, ['hora', 'instante'])) ?? 0));
+      lista.sort((a, b) => (instante(campo(b, ['time', 'timestamp'])) ?? 0) - (instante(campo(a, ['time', 'timestamp'])) ?? 0));
       avaliarRequisicoesNovas(lista);
       painel.requisicoes = lista;
       painel.falhaRequisicoes = null;
     } catch (erro) {
       painel.falhaRequisicoes = erro.message;
-      console.error('Falha ao ler /api/requisicoes', erro);
+      console.error('Failed to read /api/requisicoes', erro);
     }
     renderizarRequisicoes();
     renderizarResumo();
@@ -2058,7 +2058,7 @@
     try {
       dados = JSON.parse(texto);
     } catch (erro) {
-      console.error('Pacote SSE inválido em /api/metricas', erro, texto);
+      console.error('Invalid SSE packet on /api/metricas', erro, texto);
       return;
     }
     conexao.ultimaMensagem = Date.now();

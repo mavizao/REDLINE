@@ -249,13 +249,13 @@ class ResidenteLoteSimulado:
                 em `recusas` (resposta exata) para os testes.
         """
         if not self._trava.acquire(blocking=False):
-            self._morrer("duas linhas ao mesmo tempo no canal da troca")
+            self._morrer("two lines at the same time on the exchange channel")
         try:
             if self.morto is not None:
-                raise ErroProtocoloLote("motor simulado já saiu: %s" % self.morto)
+                raise ErroProtocoloLote("simulated engine already exited: %s" % self.morto)
             self.linhas.append(linha)
             if self.falhar_em is not None and linha.startswith(self.falhar_em):
-                self._morrer("falha injetada em %r" % self.falhar_em)
+                self._morrer("injected failure at %r" % self.falhar_em)
             try:
                 return self._responder(linha.split())
             except _RecusaVaga as recusa:
@@ -264,7 +264,7 @@ class ResidenteLoteSimulado:
             except _RecusaLinhaInteira as recusa:
                 self.recusas.append("recusado %s" % recusa)
             except (ValueError, IndexError, KeyError, TypeError) as erro:
-                self._morrer("linha fora do contrato %r: %s" % (linha[:80], erro))
+                self._morrer("line outside the contract %r: %s" % (linha[:80], erro))
             return self.recusas[-1]
         finally:
             self._trava.release()
@@ -278,7 +278,7 @@ class ResidenteLoteSimulado:
         @llmdoc Imita o HOST que sai com código 1 e contamina o residente.
         """
         self.morto = motivo
-        raise ErroProtocoloLote("motor simulado saiu: %s" % motivo)
+        raise ErroProtocoloLote("simulated engine exited: %s" % motivo)
 
     def _publicar(self, linha: str) -> None:
         """Escreve uma linha no stderr simulado, se houver.
@@ -312,7 +312,7 @@ class ResidenteLoteSimulado:
         if fixa is None:
             return resposta_da_sequencia(ids_prompt, self.tokens_resposta)
         if not fixa or not all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in fixa):
-            raise ValueError("resposta fixa do dublê precisa ser lista não vazia de IDs positivos")
+            raise ValueError("the test double fixed response must be a non-empty list of positive IDs")
         return list(fixa) + [EOS_SIMULADO] * 8
 
     def _vaga_legivel(self, partes: list[str]) -> int:
@@ -540,7 +540,7 @@ class MotorLoteSimulado(Motor):
         @llmdoc O condutor sobe já no construtor (não há troca a abrir no simulado).
         """
         if capacidade < 1:
-            raise ValueError("capacidade do lote precisa ser >= 1")
+            raise ValueError("batch capacity must be >= 1")
         self.capacidade = capacidade
         self.contexto_max = int(contexto_max)
         self.modelo = modelo

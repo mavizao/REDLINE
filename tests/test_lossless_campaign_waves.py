@@ -43,7 +43,7 @@ def test_onda1_lookup_truncar_se_prefixo_e_clonar_ate_paridade_exata() -> None:
     """
     lib = _obter_lib_prefill_hip(exigir=False)
     if lib is None or not hasattr(lib, "mk_lookup_truncar_se_prefixo") or not hasattr(lib, "mk_lookup_clonar_ate"):
-        pytest.skip("prefill.so com mk_lookup_truncar_se_prefixo / mk_lookup_clonar_ate não compilado neste host")
+        pytest.skip("prefill.so with mk_lookup_truncar_se_prefixo / mk_lookup_clonar_ate not compiled on this host")
 
     rng = np.random.default_rng(20261218)
     n_base = 130_816
@@ -161,7 +161,7 @@ def test_onda1_selecionar_slot_ckpt_multi_lru_e_guarda_salvar_ram_qwen4_e_flash(
 
     prompt_novo = toks_base[:256] + [7777] * 32
     escolhido_q4, reap_q4, ram_q4 = mq4._selecionar_slot(prompt_novo, resetar_sempre=False)
-    assert escolhido_q4 is s1, "Deve escolher in-place a vaga LRU (s1, ultimo_acesso=10.0) sem Fork H2H"
+    assert escolhido_q4 is s1, "Must pick the LRU slot (s1, ultimo_acesso=10.0) in place without an H2H Fork"
     assert reap_q4 == 256 and ram_q4 is None
     assert escolhido_q4.ckpt_pos_pendente == 256
     assert escolhido_q4.fork_h2h_pendente is None
@@ -407,13 +407,13 @@ def test_onda2_dflash2_verificar_bloco_fase2_lds_paridade_0ulp_e_d_r32_1_gpu() -
             lote misto greedy + estocástico e detecção fail-loud de logit `NaN` (`erro_out == 1`).
     """
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível neste host")
+        pytest.skip("ROCm GPU unavailable on this host")
     from redline.engine.dflash2_draft import _ptr_void, carregar_biblioteca_dflash2_hip
 
     try:
         lib, _ = carregar_biblioteca_dflash2_hip()
     except FileNotFoundError:
-        pytest.skip("dflash2_draft.so não compilado neste host")
+        pytest.skip("dflash2_draft.so not compiled on this host")
 
     dev = torch.device("cuda:0")
     stream_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
@@ -627,7 +627,7 @@ def test_onda3_qwen4_duplo_sk4n3_l16_paridade_0ulp_gpu() -> None:
     assert pos_if_l16 < pos_k_l16 < pos_k_l32
 
     if not torch.cuda.is_available():
-        pytest.skip("GPU ROCm indisponível neste host")
+        pytest.skip("ROCm GPU unavailable on this host")
     import os
 
     raiz = Path(__file__).resolve().parents[1]
@@ -638,7 +638,7 @@ def test_onda3_qwen4_duplo_sk4n3_l16_paridade_0ulp_gpu() -> None:
     ]
     so_path = next((p for p in cand if p.is_file()), None)
     if so_path is None:
-        pytest.skip("qwen4_decode.so não compilado neste host")
+        pytest.skip("qwen4_decode.so not compiled on this host")
 
     lib = ctypes.CDLL(str(so_path))
     vp, ci = ctypes.c_void_p, ctypes.c_int
@@ -701,7 +701,7 @@ def test_blindagens_revisao_final_a7_a8_a10_a11_cpu(monkeypatch: pytest.MonkeyPa
         cat_4h = mod_df.extrair_caracteristicas_alvo(t_4h, modo_tap="hc_mean")
         assert tuple(cat_4h.shape) == (1, 3, 5 * h_alvo)
 
-    with pytest.raises(ValueError, match="Largura ambígua"):
+    with pytest.raises(ValueError, match="Ambiguous width"):
         mod_df.extrair_caracteristicas_alvo([torch.ones((3, 1024), dtype=torch.float32)], modo_tap="hc_mean")
 
     # A10: `poda2_lm_head.caminho` respeita `REDLINE_PODA2_DIR` / `REDLINE_MODELS_DIR` e mensagem cita `redline.engine.poda2_lm_head`.
@@ -768,7 +768,7 @@ def test_blindagens_revisao_final_a7_a8_a10_a11_cpu(monkeypatch: pytest.MonkeyPa
     temps_ok = torch.ones((1,), dtype=torch.float32)
     gmask_ok = torch.zeros((1,), dtype=torch.int32)
 
-    with pytest.raises(ValueError, match="cand_ids_draft deve ter dtype torch.int32"):
+    with pytest.raises(ValueError, match="cand_ids_draft must have dtype torch.int32"):
         motor.verificar_bloco_hip(
             logits_ok,
             ids_bloco_draft=ids_ok,
@@ -787,7 +787,7 @@ def test_blindagens_revisao_final_a7_a8_a10_a11_cpu(monkeypatch: pytest.MonkeyPa
             greedy_mask_dev=gmask_ok,
             uniforms_verif_dev=torch.zeros((1, 4), dtype=torch.float32),
         )
-    with pytest.raises(ValueError, match="diverge de self.V"):
+    with pytest.raises(ValueError, match="differs from self.V"):
         motor.verificar_bloco_hip(
             torch.zeros((1, 4, 32), dtype=torch.bfloat16),
             ids_bloco_draft=ids_ok,
@@ -796,7 +796,7 @@ def test_blindagens_revisao_final_a7_a8_a10_a11_cpu(monkeypatch: pytest.MonkeyPa
             temps_dev=temps_ok,
             greedy_mask_dev=gmask_ok,
         )
-    with pytest.raises(ValueError, match="ids_bloco_draft deve ter dtype torch.int32"):
+    with pytest.raises(ValueError, match="ids_bloco_draft must have dtype torch.int32"):
         motor.verificar_greedy_hip(
             torch.zeros((1, 4), dtype=torch.int32),
             ids_bloco_draft=torch.zeros((1, 4), dtype=torch.int64),

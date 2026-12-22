@@ -547,13 +547,13 @@ def test_auditoria_estatica_megagrafo_temp_abi_v6() -> None:
         "u64_para_uniform01_f64(",
         "prefix_max_inclusivo_cta1024_f64(",
     ):
-        assert simbolo in codigo_puro, f"Símbolo ABI v6 ausente: {simbolo}"
+        assert simbolo in codigo_puro, f"ABI v6 symbol missing: {simbolo}"
 
     for linha in codigo_puro.splitlines():
         if "atomicAdd(" in linha:
             assert (
                 "hist[" in linha or "&st.cand_cnt" in linha or "&s_cnt" in linha
-            ), f"atomicAdd fora de hist[]/&st.cand_cnt/&s_cnt: {linha}"
+            ), f"atomicAdd outside hist[]/&st.cand_cnt/&s_cnt: {linha}"
 
     # A4 + A8 + A10 + A14: ancoragem direta das fórmulas críticas no núcleo compartilhado `executar_linha_leviathan_ou_greedy_cta1024`
     # (usado por `kernel_fn_amostrar_leviathan_b1_linhas` e `_lote_linhas`) e `kernel_fn_consolidar_leviathan_preparar_draft_b1`.
@@ -685,7 +685,7 @@ def test_prova_estatistica_leviathan_delta_zero_kernel(
             logits_4, ids_target, pos_atual=10, params_u32=params, contexto_max=4096
         )
         tok0 = alvos[0]
-        assert p_alvo[tok0] > 0.0, f"[{nome_cenario}] Token fora do suporte filtrado sorteado: tok={tok0}"
+        assert p_alvo[tok0] > 0.0, f"[{nome_cenario}] Token outside the filtered support was sampled: tok={tok0}"
         contagens[tok0] += 1
 
     p_emp = contagens / float(n_amostras)
@@ -693,13 +693,13 @@ def test_prova_estatistica_leviathan_delta_zero_kernel(
     k_suporte = int(np.sum(p_alvo > 0.0))
     # Erro padrão da distância TV sob multinomial exata: E[TV] <= sqrt(K / (2 * pi * N)).
     limite_tv = max(0.015, 3.2 * math.sqrt(k_suporte / (4.0 * n_amostras)))
-    assert tv <= limite_tv, f"[{nome_cenario}] TV={tv:.5f} excede limite estatístico {limite_tv:.5f} (K={k_suporte})"
+    assert tv <= limite_tv, f"[{nome_cenario}] TV={tv:.5f} exceeds statistical limit {limite_tv:.5f} (K={k_suporte})"
 
     # Checa também o z-score específico do token draft `d0` (prova ausência de viés de aceitação!).
     p_d0 = float(p_alvo[draft_d0])
     se_d0 = math.sqrt(max(p_d0 * (1.0 - p_d0), 1e-12) / n_amostras)
     assert abs(float(p_emp[draft_d0]) - p_d0) <= max(4.5 * se_d0, 1e-4), (
-        f"[{nome_cenario}] Viés no draft d0={draft_d0}: emp={p_emp[draft_d0]:.5f} vs alvo={p_d0:.5f}"
+        f"[{nome_cenario}] Bias on draft d0={draft_d0}: emp={p_emp[draft_d0]:.5f} vs target={p_d0:.5f}"
     )
 
 
@@ -741,10 +741,10 @@ def test_prova_estatistica_cadeia_t4_e_fallback_pytorch() -> None:
         assert hits_l[l] > 500
         taxa_emp = hits_l[l] / float(n_am)
         se = math.sqrt(max(prob_chegar * (1.0 - prob_chegar), 1e-12) / n_am)
-        assert abs(taxa_emp - prob_chegar) <= max(4.5 * se, 1e-3), f"Linha {l}: taxa={taxa_emp} vs {prob_chegar}"
+        assert abs(taxa_emp - prob_chegar) <= max(4.5 * se, 1e-3), f"Row {l}: rate={taxa_emp} vs {prob_chegar}"
         p_emp_l = cont_l[l] / float(hits_l[l])
         tv_l = 0.5 * float(np.sum(np.abs(p_emp_l - p_alvos[l])))
-        assert tv_l <= 0.035, f"Linha {l}: TV={tv_l:.4f} acima do erro padrão (hits={hits_l[l]})"
+        assert tv_l <= 0.035, f"Row {l}: TV={tv_l:.4f} above the standard error (hits={hits_l[l]})"
         if l < 3:
             prob_chegar *= float(p_alvos[l][drafts[l]])
 
@@ -762,7 +762,7 @@ def test_prova_estatistica_cadeia_t4_e_fallback_pytorch() -> None:
         toks, _nb = m._amostrar_especulativo_t4(logits_t, drafts, temperatura, top_p, top_k=top_k, min_p=min_p)
         cont_fb[toks[0]] += 1
     tv_fb = 0.5 * float(np.sum(np.abs(cont_fb / float(n_fb) - p_alvos[0])))
-    assert tv_fb <= 0.025, f"Fallback PyTorch `_amostrar_especulativo_t4` TV={tv_fb:.4f} acima do esperado"
+    assert tv_fb <= 0.025, f"PyTorch fallback `_amostrar_especulativo_t4` TV={tv_fb:.4f} above expected"
 
 
 # =================================================================================================
@@ -1215,11 +1215,11 @@ def test_equivalencia_rollback_e_estados_2grafos_vs_megagrafo_temp() -> None:
 
     for nome, cand in (("megagrafo_temp", sim_mg), ("megagrafo_temp_overlap", sim_ov)):
         assert cand.historico_commit_rollback == sim_2g.historico_commit_rollback, (
-            f"[{nome}] Divergência em commit/rollback/draft_sync/pos_draft!"
+            f"[{nome}] Mismatch in commit/rollback/draft_sync/pos_draft!"
         )
-        assert torch.equal(cand.gdn_s_slot, sim_2g.gdn_s_slot), f"[{nome}] Estado GDN S divergiu após rollback!"
-        assert torch.equal(cand.gdn_conv_slot, sim_2g.gdn_conv_slot), f"[{nome}] GDN conv_state divergiu!"
-        assert torch.equal(cand.ple_conv_slot, sim_2g.ple_conv_slot), f"[{nome}] PLE conv_state divergiu!"
+        assert torch.equal(cand.gdn_s_slot, sim_2g.gdn_s_slot), f"[{nome}] GDN S state diverged after rollback!"
+        assert torch.equal(cand.gdn_conv_slot, sim_2g.gdn_conv_slot), f"[{nome}] GDN conv_state diverged!"
+        assert torch.equal(cand.ple_conv_slot, sim_2g.ple_conv_slot), f"[{nome}] PLE conv_state diverged!"
         assert cand.trab.pos_atual == sim_2g.trab.pos_atual
         assert cand.trab.tok_atual == sim_2g.trab.tok_atual
         assert cand.trab.gerados == sim_2g.trab.gerados
@@ -1359,7 +1359,7 @@ def test_ordem_despacho_corpo_megagrafo_b1_temp_e_fallback_captura() -> None:
     m._restaurar_estados_recorrentes_slots = lambda _bkp: None
 
     def _falhar_captura(*_a: Any, **_kw: Any) -> None:
-        raise RuntimeError("captura sintetica bloqueada")
+        raise RuntimeError("synthetic capture blocked")
 
     m._corpo_megagrafo_b1_temp_hipgraph_flash = _falhar_captura
     m.torch.cuda.stream = lambda _s: SimpleNamespace(__enter__=lambda self: None, __exit__=lambda self, *a: False)
@@ -1404,7 +1404,7 @@ def test_fail_loud_nan_e_pos_inf_megagrafo_temp_d_r32_1() -> None:
     ger_antes = list(sim.trab.gerados)
     for pac_ruim in ([-1, 2, 3, 4, 0, 0, 0, 0], [5, -1, 3, 4, 0, 0, 0, 0], [5, 2, 3, 4, 0, 0, 0, 0]):
         sim.bufs["np_saida_megagrafo_b1"][:] = np.array(pac_ruim, dtype=np.int32)
-        with pytest.raises(RuntimeError, match="logit não-finito"):
+        with pytest.raises(RuntimeError, match="non-finite logit"):
             sim.motor._consumir_pacote_mg_b1_e_overlap(
                 [sim.trab],
                 [[0, 0, 0]],
@@ -1446,9 +1446,9 @@ def test_paridade_empate_bf16_fronteira_top_k_fallback_t4() -> None:
             aceitos_d4 += 1
 
     # Draft `d0 = 4` está empatado em 1.5 mas FORA dos 3 menores índices `{0, 1, 2}` -> p(4) == 0 exato!
-    assert aceitos_d4 == 0, f"Draft excluído (v=4) não pode ser aceito com top_k=3, aceitos={aceitos_d4}"
-    assert emitidos_d4.issubset({0, 1, 2}), f"Fallback emitiu token empatado fora de {{0,1,2}}: {emitidos_d4}"
-    assert {0, 1, 2}.issubset(emitidos_d4), f"Suporte {{0,1,2}} incompleto em 400 amostras: {emitidos_d4}"
+    assert aceitos_d4 == 0, f"Excluded draft (v=4) must not be accepted with top_k=3, accepted={aceitos_d4}"
+    assert emitidos_d4.issubset({0, 1, 2}), f"Fallback emitted a tied token outside {{0,1,2}}: {emitidos_d4}"
+    assert {0, 1, 2}.issubset(emitidos_d4), f"Support {{0,1,2}} incomplete over 400 samples: {emitidos_d4}"
 
     # Também valida que com `d0 = 2` (dentro de `{0, 1, 2}`), `d0 = 2` É aceito com probabilidade > 0.
     aceitos_d2 = 0
@@ -1456,7 +1456,7 @@ def test_paridade_empate_bf16_fronteira_top_k_fallback_t4() -> None:
         _, nb = m_fb._amostrar_especulativo_t4(logits_4, [2, 2, 2], 0.8, 1.0, top_k=3, min_p=0.0)
         if nb > 0:
             aceitos_d2 += 1
-    assert aceitos_d2 > 20, f"Draft incluído (v=2) deveria ser aceito com prob > 0, aceitos={aceitos_d2}"
+    assert aceitos_d2 > 20, f"Included draft (v=2) should be accepted with prob > 0, accepted={aceitos_d2}"
 
 
 def test_espelho_cpu_residuo_exato_top_k_ge_v_e_fail_loud_l3() -> None:

@@ -572,17 +572,17 @@ inline constexpr DimensoesModeloMI300 DIMENSOES_QWEN4_35B_A3B = {
 
 // Verificação estática de coerência em tempo de compilação para os dois modelos reais.
 static_assert(DIMENSOES_QWEN38_FLASH_NEXT.validar_invariantes(),
-              "Qwen3.8-Flash-Next deve satisfazer todas as invariantes arquiteturais e MFMA do MI300X");
+              "Qwen3.8-Flash-Next must satisfy all architectural and MFMA invariants of the MI300X");
 static_assert(DIMENSOES_QWEN4_35B_A3B.validar_invariantes(),
-              "Qwen4-35B-A3B deve satisfazer todas as invariantes arquiteturais e MFMA do MI300X");
+              "Qwen4-35B-A3B must satisfy all architectural and MFMA invariants of the MI300X");
 static_assert(DIMENSOES_QWEN38_FLASH_NEXT.blocos_gdn() == 36 && DIMENSOES_QWEN38_FLASH_NEXT.blocos_qsa() == 12,
-              "Qwen3.8-Flash-Next possui 36 blocos GDN e 12 blocos QSA");
+              "Qwen3.8-Flash-Next has 36 GDN blocks and 12 QSA blocks");
 static_assert(DIMENSOES_QWEN4_35B_A3B.blocos_gdn() == 30 && DIMENSOES_QWEN4_35B_A3B.blocos_qsa() == 10,
-              "Qwen4-35B-A3B possui 30 blocos GDN e 10 blocos QSA");
+              "Qwen4-35B-A3B has 30 GDN blocks and 10 QSA blocks");
 static_assert(DIMENSOES_QWEN38_FLASH_NEXT.ng_h() == 20 && DIMENSOES_QWEN38_FLASH_NEXT.ng_i() == 5,
-              "Qwen3.8-Flash-Next tem NG_H=20 e NG_I=5");
+              "Qwen3.8-Flash-Next has NG_H=20 and NG_I=5");
 static_assert(DIMENSOES_QWEN4_35B_A3B.ng_h() == 16 && DIMENSOES_QWEN4_35B_A3B.ng_i() == 4,
-              "Qwen4-35B-A3B tem NG_H=16 e NG_I=4");
+              "Qwen4-35B-A3B has NG_H=16 and NG_I=4");
 
 /**
  * Indica se um identificador numérico corresponde a um modelo suportado no MI300X.

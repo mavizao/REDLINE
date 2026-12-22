@@ -61,9 +61,9 @@ def _remover_comentarios_cpp(texto: str) -> str:
 
 def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     pos = fonte.find(assinatura_inicio)
-    assert pos >= 0, f"Assinatura ausente em dflash2_mi300.hip: {assinatura_inicio}"
+    assert pos >= 0, f"Signature missing in dflash2_mi300.hip: {assinatura_inicio}"
     abre = fonte.find("{", pos)
-    assert abre >= 0, f"Chave de abertura ausente para: {assinatura_inicio}"
+    assert abre >= 0, f"Opening brace missing for: {assinatura_inicio}"
     nivel = 0
     for idx in range(abre, len(fonte)):
         ch = fonte[idx]
@@ -73,7 +73,7 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
             nivel -= 1
             if nivel == 0:
                 return fonte[pos : idx + 1]
-    raise AssertionError(f"Chaves desbalanceadas para: {assinatura_inicio}")
+    raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
 def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
@@ -113,13 +113,13 @@ def _carregar_lib_p2() -> tuple[ctypes.CDLL, Path]:
     caminho_env = os.environ.get("MK_DFLASH2_SO", "").strip()
     if caminho_env:
         caminho = Path(caminho_env)
-        assert caminho.is_file(), f"Biblioteca DFlash2 não encontrada em MK_DFLASH2_SO={caminho}"
+        assert caminho.is_file(), f"DFlash2 library not found at MK_DFLASH2_SO={caminho}"
     else:
         caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
         if not caminho.is_file():
             pytest.skip(
-                "MK_DFLASH2_SO não definido e native/gfx942/dflash2_mi300.so ausente; "
-                "pulando testes de biblioteca compilada."
+                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
+                "skipping compiled-library tests."
             )
     lib = ctypes.CDLL(str(caminho))
     vp = ctypes.c_void_p
@@ -193,7 +193,7 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
     _, caminho_so = _carregar_lib_p2()
     ferr = _localizar_ferramentas_llvm()
     if ferr is None:
-        pytest.skip("Ferramentas LLVM ROCm não disponíveis neste host.")
+        pytest.skip("ROCm LLVM tools not available on this host.")
     objcopy, bundler, readelf, objdump = ferr
 
     with tempfile.TemporaryDirectory() as td:
@@ -202,7 +202,7 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
         subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
         lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
         alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"Alvo gfx942 ausente no fatbin de {caminho_so}"
+        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
         subprocess.run(
             [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
             check=True,
@@ -225,7 +225,7 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
     if cur:
         kernels.append(cur)
 
-    assert len(kernels) == 45, f"Esperados 45 kernels no ELF gfx942, encontrados {len(kernels)}"
+    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF, found {len(kernels)}"
     campos_obrigatorios = (
         ".name",
         ".vgpr_count",
@@ -235,7 +235,7 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
     )
     for k in kernels:
         for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Metadado ELF obrigatório ausente ({campo}) em {k}"
+            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
 
     mapa = {k[".name"]: k for k in kernels}
     for alvo_nome in (
@@ -244,14 +244,14 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
         "kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16",
     ):
         encontrados = [n for n in mapa if alvo_nome in n]
-        assert len(encontrados) == 1, f"Kernel esperado ausente/duplicado no ELF: {alvo_nome}"
+        assert len(encontrados) == 1, f"Expected kernel missing/duplicated in the ELF: {alvo_nome}"
 
     for k in kernels:
         nome = k[".name"]
-        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 em {nome}"
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 em {nome}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 em {nome}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 em {nome}"
+        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 in {nome}"
+        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {nome}"
+        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {nome}"
+        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {nome}"
 
     assert re.findall(r"ds_bpermute\S*", dis) == []
     assert re.findall(r"scratch_(?:load|store)\S*", dis) == []
@@ -275,13 +275,13 @@ def test_negativos_attn_swa_splitkv_dev_cpu() -> None:
     for idx in range(10):
         a = _args_base()
         a[idx] = PTR_NULO
-        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Esperado -1 para ptr idx={idx}"
+        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Expected -1 for ptr idx={idx}"
 
     # 2) Aliasing proibido (`saida == q/k_ruido/v_ruido/k_cache/v_cache` e `split_o == split_ml`)
     for dst_i, src_i in ((5, 0), (5, 1), (5, 2), (5, 3), (5, 4), (6, 7)):
         a = _args_base()
         a[dst_i] = a[src_i]
-        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Esperado -1 para alias ({dst_i}, {src_i})"
+        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Expected -1 for alias ({dst_i}, {src_i})"
 
     # 3) Dimensões e parâmetros escalares inválidos
     casos_invalidos = [
@@ -305,7 +305,7 @@ def test_negativos_attn_swa_splitkv_dev_cpu() -> None:
     for pos, val in casos_invalidos:
         a = _args_base()
         a[pos] = val
-        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Esperado -1 para pos={pos}, val={val}"
+        assert lib.mk_dflash2_attn_swa_splitkv_dev_bf16(*a) == -1, f"Expected -1 for pos={pos}, val={val}"
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +585,7 @@ def test_paridade_splitkv_swa_flash_next_e_qwen4_cpu(
         q_in, k_ruido, v_ruido, k_cache, v_cache, pos_dev, slots_dev, is_causal=is_causal
     )
     diff = (obtido.float() - esperado.float()).abs().max().item()
-    assert diff <= 2e-2, f"Divergência máxima {diff} acima da tolerância BF16 (n_q={n_q}, is_causal={is_causal}, pos={pos_bloco})"
+    assert diff <= 2e-2, f"Max divergence {diff} above BF16 tolerance (n_q={n_q}, is_causal={is_causal}, pos={pos_bloco})"
 
 
 def test_splitkv_swa_slot_invalido_e_propagacao_nan_cpu() -> None:
@@ -689,7 +689,7 @@ def test_prova_exaustiva_swizzles_lds_zero_conflito_cpu() -> None:
     # 1) `lds.w[16][16][8]` (`col_w ^ (r >> 1)`): leitura 16 lanes (`off16=0..15`) cobre os 16 pares de bancos (32 bancos)
     for col_w in range(8):
         bancos_8b = {((r & 1) * 8 + (col_w ^ (r >> 1))) % 16 for r in range(16)}
-        assert len(bancos_8b) == 16, f"Conflito de leitura em lds.w para col_w={col_w}: {bancos_8b}"
+        assert len(bancos_8b) == 16, f"Read conflict in lds.w for col_w={col_w}: {bancos_8b}"
     # Bijeção escrita <-> leitura em `lds.w`
     for r in range(16):
         escritos = {((j << 1) ^ (r >> 1), ((j << 1) ^ (r >> 1)) ^ 1) for j in range(4)}
@@ -716,7 +716,7 @@ def test_prova_exaustiva_swizzles_lds_zero_conflito_cpu() -> None:
                 k_sw_grp = grupo ^ ((d >> 2) & 3) ^ ((d >> 4) & 3)
                 end_8b = d * 4 + k_sw_grp
                 bancos_8b.add(end_8b % 16)
-            assert len(bancos_8b) == 16, f"Conflito em s_v para dt={dt}, grupo={grupo}: {bancos_8b}"
+            assert len(bancos_8b) == 16, f"Conflict in s_v for dt={dt}, group={grupo}: {bancos_8b}"
 
 
 def test_orcamento_buffers_splitkv_runtime_cpu() -> None:
@@ -763,4 +763,4 @@ def test_orcamento_buffers_splitkv_runtime_cpu() -> None:
             buf.attn_split_o.numel() * buf.attn_split_o.element_size()
             + buf.attn_split_ml.numel() * buf.attn_split_ml.element_size()
         )
-        assert nbytes <= int(4.5 * 1024 * 1024), f"Scratch Split-KV acima de 4.5 MiB para (B={B}, T={T}): {nbytes}"
+        assert nbytes <= int(4.5 * 1024 * 1024), f"Split-KV scratch above 4.5 MiB for (B={B}, T={T}): {nbytes}"

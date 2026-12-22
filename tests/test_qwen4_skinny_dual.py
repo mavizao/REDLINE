@@ -85,7 +85,7 @@ def _extrair_assinaturas_c_hip(codigo_puro: str) -> dict[str, list[Any]]:
                 elif p.startswith("int32_t ") or p.startswith("int "):
                     tipos.append(ctypes.c_int32)
                 else:
-                    raise AssertionError(f"Tipo C inesperado em {nome}: {p!r}")
+                    raise AssertionError(f"Unexpected C type in {nome}: {p!r}")
         resultado[nome] = tipos
     return resultado
 
@@ -120,7 +120,7 @@ def test_contrato_abi_v17_e_ancoragem_hip(tmp_path: Path, monkeypatch: pytest.Mo
         assert proibido not in codigo_puro
 
     for podado in SIMBOLOS_PODADOS_T4_T5A:
-        assert podado not in codigo_puro, f"Símbolo podado ainda presente no .hip: {podado}"
+        assert podado not in codigo_puro, f"Pruned symbol still present in the .hip: {podado}"
 
     assinaturas_hip = _extrair_assinaturas_c_hip(codigo_puro)
     assert len(assinaturas_hip) == 58
@@ -160,7 +160,7 @@ def test_contrato_abi_v17_e_ancoragem_hip(tmp_path: Path, monkeypatch: pytest.Mo
 
     for nome, tipos_hip in assinaturas_hip.items():
         fn = getattr(stub_v17, nome)
-        assert fn.argtypes == tipos_hip, f"Divergência ctypes em {nome}: {fn.argtypes} != {tipos_hip}"
+        assert fn.argtypes == tipos_hip, f"ctypes mismatch in {nome}: {fn.argtypes} != {tipos_hip}"
         assert fn.restype is ctypes.c_int32
 
 
@@ -432,11 +432,11 @@ def test_megagrafo_b1_zero_rocblas_t5b_ativo() -> None:
 
     def _proibir_linear(*_a: Any, **_kw: Any) -> Any:
         chamadas_rocblas.append("F.linear")
-        raise AssertionError("F.linear (rocBLAS) não pode ser chamado no Mega-Grafo B=1 com T5b ativo!")
+        raise AssertionError("F.linear (rocBLAS) must not be called in the B=1 Mega-Graph with T5b active!")
 
     def _proibir_mm(*_a: Any, **_kw: Any) -> Any:
         chamadas_rocblas.append("torch.mm")
-        raise AssertionError("torch.mm (rocBLAS) não pode ser chamado no Mega-Grafo B=1 com T5b ativo!")
+        raise AssertionError("torch.mm (rocBLAS) must not be called in the B=1 Mega-Graph with T5b active!")
 
     motor.torch.nn.functional.linear = _proibir_linear
     motor.torch.mm = _proibir_mm

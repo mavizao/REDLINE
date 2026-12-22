@@ -80,6 +80,7 @@ from redline.engine.prefill import (
     preparar_entrada_multimodal,
     selecionar_midias_cauda_prefill,
 )
+from redline.engine.gpu_arch import detectar_alvo_gpu, fp8_hardware_eh_fnuz, pasta_core_padrao_gpu
 from redline.engine.vision_tower import mesclar_embeddings_multimodais, montar_cos_sin_mrope_3d
 from redline.engine.host_resources import (
     CachePrefixoTier2RAM,
@@ -92,7 +93,7 @@ from redline.engine.host_resources import (
 
 
 PASTA_MODELO_QWEN4_PADRAO = Path("./models/qwen4-35b-a3b-fp8")
-PASTA_CORE_PADRAO = Path("./build/gfx942")
+PASTA_CORE_PADRAO = pasta_core_padrao_gpu(falhar_desconhecida=False)
 PASTA_DFLASH2_QWEN4_PADRAO = Path(
     "./models/dflash2/qwen4-35b-a3b-radixark"
 )
@@ -250,7 +251,7 @@ def _interpretar_flag_bool_qwen4(nome_env: str, valor: Any = None, *, padrao: bo
     if texto in ("0", "false", "nao", "não", "no", "off"):
         return False
     raise ValueError(
-        f"{nome_env} inválido: {bruto!r} (esperado 1/true/sim/yes/on ou 0/false/nao/no/off)"
+        f"{nome_env} invalid: {bruto!r} (expected 1/true/sim/yes/on or 0/false/nao/no/off)"
     )
 
 
@@ -272,8 +273,8 @@ def _interpretar_qwen4_chunk_prefill_preemptivo(valor: Any = None) -> int:
         return CHUNK_PREFILL_PREEMPTIVO_QWEN4_PADRAO
     if isinstance(bruto, bool):
         raise ValueError(
-            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO inválido: {bruto!r} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO invalid: {bruto!r} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         )
     texto = str(bruto).strip()
     if texto == "":
@@ -282,13 +283,13 @@ def _interpretar_qwen4_chunk_prefill_preemptivo(valor: Any = None) -> int:
         num = int(texto)
     except ValueError as exc:
         raise ValueError(
-            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO inválido: {bruto!r} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO invalid: {bruto!r} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         ) from exc
     if num < CHUNK_GDN_WY or num % CHUNK_GDN_WY != 0:
         raise ValueError(
-            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO inválido: {num} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"QWEN4_CHUNK_PREFILL_PREEMPTIVO invalid: {num} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         )
     return num
 
@@ -305,7 +306,7 @@ def _interpretar_qwen4_decode_passos_por_chunk_preemptivo(valor: Any = None) -> 
     if bruto is None:
         return DECODE_PASSOS_POR_CHUNK_PREEMPTIVO_QWEN4_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {bruto!r} (esperado inteiro >= 1)")
+        raise ValueError(f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {bruto!r} (expected integer >= 1)")
     texto = str(bruto).strip()
     if texto == "":
         return DECODE_PASSOS_POR_CHUNK_PREEMPTIVO_QWEN4_PADRAO
@@ -313,10 +314,10 @@ def _interpretar_qwen4_decode_passos_por_chunk_preemptivo(valor: Any = None) -> 
         num = int(texto)
     except ValueError as exc:
         raise ValueError(
-            f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {bruto!r} (esperado inteiro >= 1)"
+            f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {bruto!r} (expected integer >= 1)"
         ) from exc
     if num < 1:
-        raise ValueError(f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {num} (esperado inteiro >= 1)")
+        raise ValueError(f"QWEN4_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {num} (expected integer >= 1)")
     return num
 
 
@@ -332,16 +333,16 @@ def _interpretar_qwen4_a6_orcamento_decode_fracao(valor: Any = None) -> float:
     if bruto is None:
         return A6_ORCAMENTO_DECODE_FRACAO_QWEN4_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO inválido: {bruto!r}")
+        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO invalid: {bruto!r}")
     texto = str(bruto).strip()
     if texto == "":
         return A6_ORCAMENTO_DECODE_FRACAO_QWEN4_PADRAO
     try:
         num = float(texto)
     except ValueError as exc:
-        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO inválido: {bruto!r}") from exc
+        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO invalid: {bruto!r}") from exc
     if not math.isfinite(num) or num < 0.0 or num > 2.0:
-        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO fora da faixa [0.0, 2.0]: {num}")
+        raise ValueError(f"QWEN4_A6_ORCAMENTO_DECODE_FRACAO out of range [0.0, 2.0]: {num}")
     return num
 
 
@@ -362,9 +363,9 @@ def _ler_dflash2_max_b_qwen4(bruto_env: str | None = None) -> int:
     try:
         val = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"MK_QWEN4_DFLASH2_MAX_B inválido: {bruto!r} (esperado inteiro em 1..{MAX_B_LOTE_QWEN4}).") from exc
+        raise ValueError(f"MK_QWEN4_DFLASH2_MAX_B invalid: {bruto!r} (expected integer in 1..{MAX_B_LOTE_QWEN4}).") from exc
     if not (1 <= val <= MAX_B_LOTE_QWEN4):
-        raise ValueError(f"MK_QWEN4_DFLASH2_MAX_B fora do intervalo [1, {MAX_B_LOTE_QWEN4}]: {val}.")
+        raise ValueError(f"MK_QWEN4_DFLASH2_MAX_B out of range [1, {MAX_B_LOTE_QWEN4}]: {val}.")
     return val
 
 
@@ -385,9 +386,9 @@ def _ler_dflash2_al_min_qwen4(bruto_env: str | None = None) -> float:
     try:
         val = float(bruto)
     except ValueError as exc:
-        raise ValueError(f"MK_QWEN4_DFLASH2_AL_MIN inválido: {bruto!r} (esperado float em [0.0, 8.0]).") from exc
+        raise ValueError(f"MK_QWEN4_DFLASH2_AL_MIN invalid: {bruto!r} (expected float in [0.0, 8.0]).") from exc
     if not math.isfinite(val) or not (0.0 <= val <= 8.0):
-        raise ValueError(f"MK_QWEN4_DFLASH2_AL_MIN fora do intervalo [0.0, 8.0]: {val}.")
+        raise ValueError(f"MK_QWEN4_DFLASH2_AL_MIN out of range [0.0, 8.0]: {val}.")
     return val
 
 
@@ -407,9 +408,9 @@ def _ler_dflash2_histerese_passos_min(bruto_env: str | None = None) -> int:
     try:
         val = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN inválido: {bruto!r} (esperado inteiro >= 1).") from exc
+        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN invalid: {bruto!r} (expected integer >= 1).") from exc
     if val < 1:
-        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN fora do intervalo [1, +inf): {val}.")
+        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN out of range [1, +inf): {val}.")
     return val
 
 
@@ -445,10 +446,10 @@ def _ler_dflash2_rehabilitar_cooldown_base(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_REHABILITAR_COOLDOWN_BASE inválido: {bruto!r} (esperado inteiro >= 0)."
+            f"DFLASH2_REHABILITAR_COOLDOWN_BASE invalid: {bruto!r} (expected integer >= 0)."
         ) from exc
     if val < 0:
-        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_BASE fora do intervalo [0, +inf): {val}.")
+        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_BASE out of range [0, +inf): {val}.")
     return val
 
 
@@ -469,10 +470,10 @@ def _ler_dflash2_rehabilitar_sonda_passos(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_REHABILITAR_SONDA_PASSOS inválido: {bruto!r} (esperado inteiro >= 1)."
+            f"DFLASH2_REHABILITAR_SONDA_PASSOS invalid: {bruto!r} (expected integer >= 1)."
         ) from exc
     if val < 1:
-        raise ValueError(f"DFLASH2_REHABILITAR_SONDA_PASSOS fora do intervalo [1, +inf): {val}.")
+        raise ValueError(f"DFLASH2_REHABILITAR_SONDA_PASSOS out of range [1, +inf): {val}.")
     return val
 
 
@@ -494,10 +495,10 @@ def _ler_dflash2_min_novos_reativar(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_MIN_NOVOS_REATIVAR inválido: {bruto!r} (esperado inteiro >= 0)."
+            f"DFLASH2_MIN_NOVOS_REATIVAR invalid: {bruto!r} (expected integer >= 0)."
         ) from exc
     if val < 0:
-        raise ValueError(f"DFLASH2_MIN_NOVOS_REATIVAR fora do intervalo [0, +inf): {val}.")
+        raise ValueError(f"DFLASH2_MIN_NOVOS_REATIVAR out of range [0, +inf): {val}.")
     return val
 
 
@@ -525,13 +526,13 @@ def _resolver_flags_dflash2_qwen4_env(
             ckpt_auto = resolver_caminho_checkpoint_dflash2("qwen4")
             usar_dflash2 = True
             if log_fn is not None:
-                log_fn(f"[motor-q4] MK_QWEN4_DFLASH2=auto: checkpoint detectado em {ckpt_auto}.")
+                log_fn(f"[engine-q4] MK_QWEN4_DFLASH2=auto: checkpoint detected at {ckpt_auto}.")
         except FileNotFoundError:
             usar_dflash2 = False
             if log_fn is not None:
-                log_fn("[motor-q4] MK_QWEN4_DFLASH2=auto: nenhum checkpoint DFlash2 encontrado; mantendo MTP3.")
+                log_fn("[engine-q4] MK_QWEN4_DFLASH2=auto: no DFlash2 checkpoint found; keeping MTP3.")
     else:
-        raise ValueError(f"MK_QWEN4_DFLASH2 inválido: {modo_df_q4!r} (esperado 0, 1 ou auto).")
+        raise ValueError(f"MK_QWEN4_DFLASH2 invalid: {modo_df_q4!r} (expected 0, 1 or auto).")
 
     sonda_1passo = _interpretar_flag_bool_qwen4("MK_QWEN4_DFLASH2_SONDA_1PASSO", padrao=False)
     return usar_dflash2, sonda_1passo
@@ -604,18 +605,18 @@ def _ler_buckets_lote_qwen4(vagas: int, bruto_env: str | None = None) -> tuple[i
     else:
         partes = [p.strip() for p in bruto.split(",") if p.strip()]
         if not partes:
-            raise ValueError(f"MK_QWEN4_BUCKETS_LOTE vazio após normalização: {bruto!r}")
+            raise ValueError(f"MK_QWEN4_BUCKETS_LOTE empty after normalization: {bruto!r}")
         valores: list[int] = []
         for p in partes:
             try:
                 v = int(p)
             except ValueError as exc:
                 raise ValueError(
-                    f"MK_QWEN4_BUCKETS_LOTE contém valor não inteiro: {p!r} (esperado 1..{MAX_B_LOTE_QWEN4})"
+                    f"MK_QWEN4_BUCKETS_LOTE contains a non-integer value: {p!r} (expected 1..{MAX_B_LOTE_QWEN4})"
                 ) from exc
             if not (1 <= v <= MAX_B_LOTE_QWEN4):
                 raise ValueError(
-                    f"MK_QWEN4_BUCKETS_LOTE contém bucket fora da faixa: {v} (esperado 1..{MAX_B_LOTE_QWEN4})"
+                    f"MK_QWEN4_BUCKETS_LOTE contains an out-of-range bucket: {v} (expected 1..{MAX_B_LOTE_QWEN4})"
                 )
             valores.append(v)
         valores.append(1)
@@ -642,10 +643,10 @@ def _normalizar_top_k_u32(top_k: Any, vocab: int = VOCAB_QWEN4) -> int:
     @llmdoc Garante que nenhum valor negativo ou `>= vocab` sofra wrap para `uint32` no kernel GPU.
     """
     if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)):
-        raise ValueError(f"top_k deve ser inteiro >= 0, recebido {top_k!r}")
+        raise ValueError(f"top_k must be an integer >= 0, got {top_k!r}")
     top_k_i = int(top_k)
     if top_k_i < 0:
-        raise ValueError(f"top_k deve ser >= 0, recebido {top_k_i}")
+        raise ValueError(f"top_k must be >= 0, got {top_k_i}")
     if top_k_i == 0 or top_k_i >= int(vocab):
         return 0
     return top_k_i
@@ -668,10 +669,10 @@ def _validar_filtros_extras_amostragem(
     """
     top_k_norm = _normalizar_top_k_u32(top_k, vocab=vocab)
     if isinstance(min_p, bool) or not isinstance(min_p, (int, float, np.number)):
-        raise ValueError(f"min_p deve ser número finito em [0.0, 1.0), recebido {min_p!r}")
+        raise ValueError(f"min_p must be a finite number in [0.0, 1.0), got {min_p!r}")
     min_p_f = float(min_p)
     if not math.isfinite(min_p_f) or min_p_f < 0.0 or min_p_f >= 1.0:
-        raise ValueError(f"min_p deve ser finito em [0.0, 1.0), recebido {min_p!r}")
+        raise ValueError(f"min_p must be finite in [0.0, 1.0), got {min_p!r}")
     return top_k_norm, min_p_f
 
 
@@ -684,13 +685,13 @@ def _validar_presence_penalty(presence_penalty: Any = 0.0) -> float:
     @llmdoc Fail-loud alinhado ao contrato OpenAI/Anthropic/vLLM antes de admitir a requisição na GPU.
     """
     if isinstance(presence_penalty, bool) or not isinstance(presence_penalty, (int, float, np.number)):
-        raise ValueError(f"presence_penalty deve ser número finito em [-2.0, 2.0], recebido {presence_penalty!r}")
+        raise ValueError(f"presence_penalty must be a finite number in [-2.0, 2.0], got {presence_penalty!r}")
     try:
         pp_f = float(presence_penalty)
     except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(f"presence_penalty inválido: {presence_penalty!r}") from exc
+        raise ValueError(f"presence_penalty invalid: {presence_penalty!r}") from exc
     if not math.isfinite(pp_f) or pp_f < -2.0 or pp_f > 2.0:
-        raise ValueError(f"presence_penalty deve estar em [-2.0, 2.0], recebido {presence_penalty!r}")
+        raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {presence_penalty!r}")
     return 0.0 if pp_f == 0.0 else pp_f
 
 
@@ -712,7 +713,7 @@ def _resolver_presence_penalty_padrao_env(*, raciocinio_ativo: bool = True) -> f
             try:
                 num = float(bruto.strip())
             except ValueError as exc:
-                raise ValueError(f"{nome_env} inválido: {bruto!r} (esperado número em [-2.0, 2.0])") from exc
+                raise ValueError(f"{nome_env} invalid: {bruto!r} (expected number in [-2.0, 2.0])") from exc
             return _validar_presence_penalty(num)
     return 0.0
 
@@ -819,22 +820,59 @@ def _empacotar_params_amostragem_req(
     return (1 | bit_spec, inv_temp_u32, top_p_u32, min_p_u32, top_k_u32, s64 & 0xFFFFFFFF, (s64 >> 32) & 0xFFFFFFFF, ctx_u32)
 
 
-def _carregar_lib_spec_arvore(pasta_core: Path, log: Any) -> tuple[Any | None, Path | None]:
-    """Carrega `spec_arvore_mi300.so`, valida ABI (`== 1`) e configura assinaturas `ctypes`.
+def _candidatos_so_qwen4(
+    nome_so: str,
+    pasta_core: Path | None,
+    *,
+    torch_mod: Any | None = None,
+) -> tuple[str, Path, list[Path]]:
+    """Monta a lista de candidatos para um `.so` nativo estritamente para a arquitetura GPU alvo.
 
-    @param pasta_core Diretório prioritário onde procurar `spec_arvore_mi300.so`.
+    @param nome_so Nome do binário compilado (ex.: `'qwen4_decode.so'`, `'speculative_tree.so'`, `'dflash2_draft.so'`).
+    @param pasta_core Diretório prioritário opcional informado pelo chamador.
+    @param torch_mod Módulo `torch` opcional para detecção da arquitetura GPU.
+    @return Tupla `(alvo, pasta_padrao, candidatos)` sem jamais fazer fallback para `gfx942` quando `alvo == 'gfx950'`.
+    @llmdoc Centraliza a resolução de caminhos `.so` via `detectar_alvo_gpu` e `pasta_core_padrao_gpu`.
+    """
+    alvo = detectar_alvo_gpu(torch_mod)
+    pasta_padrao = pasta_core_padrao_gpu(torch_mod=torch_mod)
+    raiz_repo = Path(__file__).resolve().parents[2]
+    candidatos: list[Path] = []
+    if pasta_core is not None:
+        candidatos.append(Path(pasta_core) / nome_so)
+    for cand in (
+        pasta_padrao / nome_so,
+        raiz_repo / "kernels" / alvo / nome_so,
+        raiz_repo / "native" / alvo / nome_so,
+    ):
+        if cand not in candidatos:
+            candidatos.append(cand)
+    return alvo, pasta_padrao, candidatos
+
+
+def _carregar_lib_spec_arvore(
+    pasta_core: Path | None,
+    log: Any,
+    *,
+    torch_mod: Any | None = None,
+) -> tuple[Any | None, Path | None]:
+    """Carrega `speculative_tree.so`, valida ABI (`== 1`) e configura assinaturas `ctypes`.
+
+    @param pasta_core Diretório prioritário onde procurar `speculative_tree.so` (opcional; usa `pasta_core_padrao_gpu`).
     @param log Callback `log(msg)` para diagnóstico.
-    @return Tupla `(cdll, caminho_resolvido)` ou `(None, None)` em fallback gracioso para `T=4`.
+    @param torch_mod Módulo `torch` opcional para detecção da arquitetura GPU.
+    @return Tupla `(cdll, caminho_resolvido)` ou `(None, None)` em fallback gracioso para `T=4` em `gfx942`.
+    @throws FileNotFoundError Quando `alvo != 'gfx942'` (ex.: `gfx950`) e `speculative_tree.so` está ausente.
+    @throws RuntimeError Quando `alvo != 'gfx942'` e `speculative_tree.so` encontrado falha na carga/validação ABI.
     @llmdoc Valida `mk_spec_abi_versao() == 1` e os 5 símbolos obrigatórios de `T=8` e Tree `M=16`
             (`mk_gdn_passo_t8_bf16_q4`, `mk_gdn_arvore_m16_bf16`, `mk_qsa_arvore_m16_bf16`,
-            `mk_arvore_montar_e_planejar`, `mk_arvore_verificar_greedy`).
+            `mk_arvore_montar_e_planejar`, `mk_arvore_verificar_greedy`). Nunca cai em `gfx942` quando `alvo == 'gfx950'`.
     """
-    candidatos = [
-        Path(pasta_core) / "speculative_tree.so",
-        CAMINHO_SPEC_ARVORE_SO_PADRAO,
-        Path(__file__).resolve().parents[2] / "native" / "gfx942" / "speculative_tree.so",
-    ]
+    alvo, pasta_padrao, candidatos = _candidatos_so_qwen4(
+        "speculative_tree.so", pasta_core, torch_mod=torch_mod
+    )
     vistos: set[Path] = set()
+    ultimo_erro: str | None = None
     u32 = ctypes.c_uint32
     i32 = ctypes.c_int32
     i64 = ctypes.c_int64
@@ -873,35 +911,48 @@ def _carregar_lib_spec_arvore(pasta_core: Path, log: Any) -> tuple[Any | None, P
         try:
             lib = ctypes.CDLL(str(arq))
         except OSError as exc:
-            log(f"[motor-q4] Aviso: falha ao abrir {arq} ({exc}); seguindo em fallback T=4.")
+            ultimo_erro = f"failed to open {arq} ({exc})"
+            log(f"[engine-q4] Warning: {ultimo_erro}; continuing in fallback T=4.")
             continue
         if not hasattr(lib, "mk_spec_abi_versao"):
-            log(f"[motor-q4] Aviso: {arq} sem mk_spec_abi_versao; seguindo em fallback T=4.")
+            ultimo_erro = f"{arq} missing mk_spec_abi_versao"
+            log(f"[engine-q4] Warning: {ultimo_erro}; continuing in fallback T=4.")
             continue
         lib.mk_spec_abi_versao.argtypes = []
         lib.mk_spec_abi_versao.restype = u32
         abi = int(lib.mk_spec_abi_versao())
         if abi < SPEC_ARVORE_ABI_VERSAO:
-            log(
-                f"[motor-q4] Aviso: {arq} com ABI={abi} (mínima={SPEC_ARVORE_ABI_VERSAO}); "
-                "seguindo em fallback T=4."
-            )
+            ultimo_erro = f"{arq} with ABI={abi} (minimum={SPEC_ARVORE_ABI_VERSAO})"
+            log(f"[engine-q4] Warning: {ultimo_erro}; continuing in fallback T=4.")
             continue
         ausentes = [nome for nome in assinaturas if not hasattr(lib, nome)]
         if ausentes:
-            log(
-                f"[motor-q4] Aviso: {arq} sem símbolos {', '.join(ausentes)}; seguindo em fallback T=4."
-            )
+            ultimo_erro = f"{arq} missing symbols {', '.join(ausentes)}"
+            log(f"[engine-q4] Warning: {ultimo_erro}; continuing in fallback T=4.")
             continue
         for nome, (argtypes, restype) in assinaturas.items():
             fn = getattr(lib, nome)
             fn.argtypes = argtypes
             fn.restype = restype
         lib._mk_spec_abi_versao = abi
-        log(f"[motor-q4] spec_arvore_mi300.so carregado com ABI={abi} ({arq}): T=8 Lookup + Tree M=16 ativos.")
+        log(f"[engine-q4] speculative_tree.so loaded for {alvo} with ABI={abi} ({arq}): T=8 Lookup + Tree M=16 active.")
         return lib, arq
 
-    log("[motor-q4] spec_arvore_mi300.so ausente; operando em fallback gracioso T=4 MTP3.")
+    if alvo != "gfx942":
+        locais = ", ".join(str(c) for c in candidatos)
+        esperado = pasta_padrao / "speculative_tree.so"
+        if ultimo_erro is not None:
+            raise RuntimeError(
+                f"Failed to load speculative_tree.so for GPU target {alvo} "
+                f"(expected at {esperado}; checked: {locais}): {ultimo_erro}."
+            )
+        raise FileNotFoundError(
+            f"speculative_tree.so missing for GPU target {alvo} "
+            f"(expected at {esperado}; checked: {locais}). "
+            f"Compile kernels/{alvo}/speculative_tree.hip with --offload-arch={alvo}."
+        )
+
+    log(f"[engine-q4] speculative_tree.so missing for {alvo}; running in graceful fallback T=4 MTP3.")
     return None, None
 
 
@@ -967,23 +1018,30 @@ def _gerar_poda2_lm_head_q4(torch: Any, w_lm: Any, *, bloco: int = 16384) -> dic
     }
 
 
-def _carregar_lib_qwen4_decode(pasta_core: Path, log: Any) -> tuple[Any | None, Path | None]:
-    """Carrega `qwen4_decode_aux.so`, valida ABI (`== 17`) e configura assinaturas `ctypes` do decode rápido.
+def _carregar_lib_qwen4_decode(
+    pasta_core: Path | None,
+    log: Any,
+    *,
+    torch_mod: Any | None = None,
+) -> tuple[Any | None, Path | None]:
+    """Carrega `qwen4_decode.so`, valida ABI (`== 17`) e configura assinaturas `ctypes` do decode rápido.
 
-    @param pasta_core Diretório prioritário onde procurar `qwen4_decode_aux.so`.
+    @param pasta_core Diretório prioritário onde procurar `qwen4_decode.so` (opcional; usa `pasta_core_padrao_gpu`).
     @param log Callback `log(msg)` para diagnóstico.
-    @return Tupla `(cdll, caminho_resolvido)` ou `(None, None)` em fallback gracioso.
+    @param torch_mod Módulo `torch` opcional para detecção da arquitetura GPU.
+    @return Tupla `(cdll, caminho_resolvido)` ou `(None, None)` em fallback gracioso em `gfx942`.
+    @throws FileNotFoundError Quando `alvo != 'gfx942'` (ex.: `gfx950`) e `qwen4_decode.so` está ausente.
+    @throws RuntimeError Quando `alvo != 'gfx942'` e `qwen4_decode.so` encontrado falha na carga/validação ABI.
     @llmdoc Valida `mk_q4_decode_abi_versao() == 17` e os 55 símbolos `extern "C" int` obrigatórios + 1 opcional C5B
             (= 56 `extern "C" int`, 57 `mk_q4_*` totais) incluindo T5b (`mk_q4_gemm_skinny_duplo_bf16`) e
             T6-Qwen4 (`mk_q4_qsa_atencao_decode_curto_1pass_bf16`, `mk_q4_qsa_batched_curto_1pass_bf16` e
-            `mk_q4_draft_prologo_norm_bf16`).
+            `mk_q4_draft_prologo_norm_bf16`). Nunca cai em `gfx942` quando `alvo == 'gfx950'`.
     """
-    candidatos = [
-        Path(pasta_core) / "qwen4_decode.so",
-        CAMINHO_QWEN4_DECODE_SO_PADRAO,
-        Path(__file__).resolve().parents[2] / "native" / "gfx942" / "qwen4_decode.so",
-    ]
+    alvo, pasta_padrao, candidatos = _candidatos_so_qwen4(
+        "qwen4_decode.so", pasta_core, torch_mod=torch_mod
+    )
     vistos: set[Path] = set()
+    ultimo_erro: str | None = None
     u32 = ctypes.c_uint32
     i32 = ctypes.c_int32
     u64 = ctypes.c_uint64
@@ -1058,23 +1116,27 @@ def _carregar_lib_qwen4_decode(pasta_core: Path, log: Any) -> tuple[Any | None, 
         try:
             lib = ctypes.CDLL(str(arq))
         except OSError as exc:
-            log(f"[motor-q4] Aviso: falha ao abrir {arq} ({exc}); decode seguirá sem qwen4_decode_aux.")
+            ultimo_erro = f"failed to open {arq} ({exc})"
+            log(f"[engine-q4] Warning: {ultimo_erro}; decode will proceed without qwen4_decode.so.")
             continue
         if not hasattr(lib, "mk_q4_decode_abi_versao"):
-            log(f"[motor-q4] Aviso: {arq} sem mk_q4_decode_abi_versao; ignorando.")
+            ultimo_erro = f"{arq} missing mk_q4_decode_abi_versao"
+            log(f"[engine-q4] Warning: {ultimo_erro}; ignoring.")
             continue
         lib.mk_q4_decode_abi_versao.argtypes = []
         lib.mk_q4_decode_abi_versao.restype = u32
         abi = int(lib.mk_q4_decode_abi_versao())
         if abi != QWEN4_DECODE_ABI_VERSAO:
-            log(
-                f"[motor-q4] Aviso: {arq} com ABI={abi} (esperada={QWEN4_DECODE_ABI_VERSAO}); "
-                "recompile kernels/gfx942/qwen4_decode.hip."
+            ultimo_erro = (
+                f"{arq} with ABI={abi} (expected={QWEN4_DECODE_ABI_VERSAO}); "
+                f"recompile kernels/{alvo}/qwen4_decode.hip"
             )
+            log(f"[engine-q4] Warning: {ultimo_erro}.")
             continue
         ausentes = [nome for nome in assinaturas if not hasattr(lib, nome)]
         if ausentes:
-            log(f"[motor-q4] Aviso: {arq} sem símbolos {', '.join(ausentes)}; ignorando.")
+            ultimo_erro = f"{arq} missing symbols {', '.join(ausentes)}"
+            log(f"[engine-q4] Warning: {ultimo_erro}; ignoring.")
             continue
         for nome, (argtypes, restype) in assinaturas.items():
             fn = getattr(lib, nome)
@@ -1107,12 +1169,27 @@ def _carregar_lib_qwen4_decode(pasta_core: Path, log: Any) -> tuple[Any | None, 
                 fn = getattr(lib, nome)
                 fn.argtypes = argtypes
                 fn.restype = restype
-        log(f"[motor-q4] qwen4_decode_aux.so carregado com ABI={abi} ({arq}): decode fundido + HIP Graph ativos.")
+        log(f"[engine-q4] qwen4_decode.so loaded for {alvo} with ABI={abi} ({arq}): fused decode + HIP Graph active.")
         return lib, arq
 
+    if alvo != "gfx942":
+        locais = ", ".join(str(c) for c in candidatos)
+        esperado = pasta_padrao / "qwen4_decode.so"
+        if ultimo_erro is not None:
+            raise RuntimeError(
+                f"Failed to load qwen4_decode.so for GPU target {alvo} "
+                f"(expected at {esperado}; checked: {locais}): {ultimo_erro}."
+            )
+        raise FileNotFoundError(
+            f"qwen4_decode.so missing for GPU target {alvo} "
+            f"(expected at {esperado}; checked: {locais}). "
+            f"Compile kernels/{alvo}/qwen4_decode.hip "
+            f"(hipcc -O3 -shared -fPIC --offload-arch={alvo})."
+        )
+
     log(
-        "[motor-q4] qwen4_decode_aux.so ausente; compile kernels/gfx942/qwen4_decode.hip "
-        "(hipcc -O3 -shared -fPIC --offload-arch=gfx942) para habilitar HIP Graph e decode sem sync."
+        f"[engine-q4] qwen4_decode.so missing for {alvo}; compile kernels/{alvo}/qwen4_decode.hip "
+        f"(hipcc -O3 -shared -fPIC --offload-arch={alvo}) to enable HIP Graph and sync-free decode."
     )
     return None, None
 
@@ -1165,11 +1242,11 @@ def _shuffle_fp8_16x16_lote(peso_u8_3d: Any) -> Any:
             para cada fatia `b in 0..B-1`), eliminando milhares de lançamentos minúsculos na carga dos experts MoE.
     """
     if peso_u8_3d.ndim != 3:
-        raise ValueError(f"shuffle16x16 em lote exige tensor 3D, recebido {tuple(peso_u8_3d.shape)}")
+        raise ValueError(f"batched shuffle16x16 requires a 3D tensor, got {tuple(peso_u8_3d.shape)}")
     lote, linhas, colunas = int(peso_u8_3d.shape[0]), int(peso_u8_3d.shape[1]), int(peso_u8_3d.shape[2])
     if linhas % 16 != 0 or colunas % 32 != 0:
         raise ValueError(
-            f"shuffle16x16 em lote exige N%16==0 e K%32==0, recebido ({lote}, {linhas}, {colunas})"
+            f"batched shuffle16x16 requires N%16==0 and K%32==0, got ({lote}, {linhas}, {colunas})"
         )
     return (
         peso_u8_3d.contiguous()
@@ -1195,9 +1272,9 @@ def _resolver_teto_paginas_qsa(teto_padrao: int = PAGINAS_POOL_QSA_TETO) -> int:
     try:
         valor = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"QWEN4_PAGINAS_POOL_QSA_TETO inválido: {bruto!r}") from exc
+        raise ValueError(f"QWEN4_PAGINAS_POOL_QSA_TETO invalid: {bruto!r}") from exc
     if valor < 16:
-        raise ValueError(f"QWEN4_PAGINAS_POOL_QSA_TETO deve ser >= 16, recebido {valor}")
+        raise ValueError(f"QWEN4_PAGINAS_POOL_QSA_TETO must be >= 16, got {valor}")
     return valor
 
 
@@ -1815,7 +1892,7 @@ class AlocadorPaginasQSAQwen4:
                 alocação normal inicia `refcount=1`, e somente páginas com `refcount == 0` voltam a `_livres`.
         """
         if total_paginas < 16:
-            raise ValueError(f"Pool paginado QSA Qwen4 exige >= 16 páginas, recebido {total_paginas}")
+            raise ValueError(f"Qwen4 QSA paged pool requires >= 16 pages, got {total_paginas}")
         self.total_paginas = int(total_paginas)
         self.torch = torch
         self._livres: list[int] = list(range(self.total_paginas - 1, -1, -1))
@@ -1887,12 +1964,12 @@ class AlocadorPaginasQSAQwen4:
             p = int(p_raw)
             if p < 0 or p >= self.total_paginas:
                 raise RuntimeError(
-                    f"Invariante QSA Qwen4 violado: página física {p} fora do intervalo [0, {self.total_paginas})"
+                    f"Qwen4 QSA invariant violated: physical page {p} out of range [0, {self.total_paginas})"
                 )
             rc_ant = self._refcount.get(p, 0)
             if rc_ant != 0:
                 raise RuntimeError(
-                    f"Invariante QSA Qwen4 violado: página física {p} retirada de _livres já possuía refcount={rc_ant}"
+                    f"Qwen4 QSA invariant violated: physical page {p} taken from _livres already had refcount={rc_ant}"
                 )
             self._refcount[p] = 1
 
@@ -1909,7 +1986,7 @@ class AlocadorPaginasQSAQwen4:
         if rc == 0:
             if 0 <= p < self.total_paginas:
                 raise RuntimeError(
-                    f"Invariante QSA Qwen4 violado: liberação dupla / underflow de refcount da página física {p}"
+                    f"Qwen4 QSA invariant violated: double free / refcount underflow of physical page {p}"
                 )
             return False
         if rc == 1:
@@ -1940,8 +2017,8 @@ class AlocadorPaginasQSAQwen4:
             rc_atual = self._refcount.get(p, 0)
             if rc_atual < qtd:
                 raise RuntimeError(
-                    f"Invariante QSA Qwen4 violado: liberação dupla / underflow de refcount da página física {p} "
-                    f"(refcount={rc_atual}, decremento={qtd})"
+                    f"Qwen4 QSA invariant violated: double free / refcount underflow of physical page {p} "
+                    f"(refcount={rc_atual}, decrement={qtd})"
                 )
         return demanda
 
@@ -1983,11 +2060,11 @@ class AlocadorPaginasQSAQwen4:
         for p in pags_copia:
             if p < 0 or p >= self.total_paginas:
                 raise ValueError(
-                    f"Página física {p} fora do intervalo válido [0, {self.total_paginas}) em compartilhar_paginas_cow"
+                    f"Physical page {p} out of valid range [0, {self.total_paginas}) in compartilhar_paginas_cow"
                 )
             if self._refcount.get(p, 0) <= 0:
                 raise ValueError(
-                    f"Página física {p} não alocada (refcount=0); impossível compartilhar via CoW"
+                    f"Physical page {p} not allocated (refcount=0); cannot share via CoW"
                 )
         # Valida atomicamente as páginas antigas de `estado_dst` ANTES de mutar qualquer `_refcount`:
         # além de proibir underflow (Cenário A), exige que toda página em `pags_copia` permaneça viva
@@ -1998,9 +2075,9 @@ class AlocadorPaginasQSAQwen4:
                 dec_dst = demanda_dst.get(p, 0)
                 if dec_dst > 0 and self._refcount.get(p, 0) - dec_dst < 1:
                     raise RuntimeError(
-                        f"Invariante QSA Qwen4 violado em compartilhar_paginas_cow: página física {p} "
-                        f"consta em origem e destino com refcount insuficiente "
-                        f"(refcount={self._refcount.get(p, 0)}, decremento_dst={dec_dst})"
+                        f"Qwen4 QSA invariant violated in compartilhar_paginas_cow: physical page {p} "
+                        f"is present in both source and destination with insufficient refcount "
+                        f"(refcount={self._refcount.get(p, 0)}, decrement_dst={dec_dst})"
                     )
         # Incrementa refcounts antes de liberar as páginas antigas já validadas (evita trânsito por rc==0).
         for p in pags_copia:
@@ -2241,9 +2318,9 @@ class AlocadorPaginasQSAQwen4:
             self.drenar_quarentena(forcar_sync=True, paginas_min=meta)
         if len(self._livres) < meta:
             raise RuntimeError(
-                f"Pool paginado QSA Qwen4 esgotado: faltam {meta} páginas ({meta * PAGINA_QSA} tokens), "
-                f"livres={len(self._livres)}/{self.total_paginas} (quarentena={self._total_paginas_quarentena}, "
-                f"compartilhadas={self._paginas_compartilhadas})"
+                f"Qwen4 QSA paged pool exhausted: missing {meta} pages ({meta * PAGINA_QSA} tokens), "
+                f"free={len(self._livres)}/{self.total_paginas} (quarantine={self._total_paginas_quarentena}, "
+                f"shared={self._paginas_compartilhadas})"
             )
         return houve_devolucao_folga
 
@@ -2275,7 +2352,7 @@ class AlocadorPaginasQSAQwen4:
         idx = int(idx_pag_logico)
         if idx < 0 or idx >= len(estado.paginas):
             raise IndexError(
-                f"idx_pag_logico={idx} fora do intervalo [0, {len(estado.paginas)}) no slot {estado.slot_id}"
+                f"idx_pag_logico={idx} out of range [0, {len(estado.paginas)}) in slot {estado.slot_id}"
             )
         p_ant = int(estado.paginas[idx])
         if self._refcount.get(p_ant, 0) <= 1:
@@ -2409,7 +2486,7 @@ class CarregadorPesosQwen4MI300:
         arq_idx = self.pasta_modelo / "model.safetensors.index.json"
         if not arq_cfg.is_file() or not arq_idx.is_file():
             raise FileNotFoundError(
-                f"Checkpoint Qwen4 incompleto em {self.pasta_modelo} (falta config.json ou index.json)"
+                f"Incomplete Qwen4 checkpoint at {self.pasta_modelo} (missing config.json or index.json)"
             )
 
         self.config = json.loads(arq_cfg.read_text(encoding="utf-8"))
@@ -2436,7 +2513,7 @@ class CarregadorPesosQwen4MI300:
                 chave_ple0 = k
                 break
         if chave_ple0 is None:
-            raise KeyError("Nenhum shard PLE (`*.ple.*.shard_0.weight`) encontrado no weight_map")
+            raise KeyError("No PLE shard (`*.ple.*.shard_0.weight`) found in weight_map")
         prefixo_ple_shard = chave_ple0[: -len("0.weight")]
 
         with safe_open(str(self.pasta_modelo / self.weight_map[chave_ple0]), framework="pt", device="cpu") as f:
@@ -2466,7 +2543,7 @@ class CarregadorPesosQwen4MI300:
         t0 = time.monotonic()
         self.moe_eh_fnuz, self.ple_eh_fnuz, prefixo_ple_shard = self._detectar_formato_fp8(safe_open)
         self._log(
-            f"[carregador-q4] Iniciando carga direta de {self.pasta_modelo} em HBM3 "
+            f"[loader-q4] Starting direct load of {self.pasta_modelo} into HBM3 "
             f"(mtp={self.tem_mtp}, moe_fnuz={self.moe_eh_fnuz}, ple_fnuz={self.ple_eh_fnuz}, "
             f"rope_pos={self.rope_posicoes:,}, zero ATOM/aiter)..."
         )
@@ -2549,7 +2626,7 @@ class CarregadorPesosQwen4MI300:
                 for s_idx, chave in lista_ple:
                     forma = f.get_slice(chave).get_shape()
                     if len(forma) != 2 or int(forma[1]) != PLE_COLUNAS_QWEN4:
-                        raise ValueError(f"Shard PLE Qwen4 {s_idx} com forma inesperada: {forma}")
+                        raise ValueError(f"Qwen4 PLE shard {s_idx} has unexpected shape: {forma}")
                     linhas_por_shard_ple[s_idx] = (int(forma[0]), chave)
 
         formas_ple: list[tuple[int, int, str]] = []
@@ -2560,7 +2637,7 @@ class CarregadorPesosQwen4MI300:
             linhas_totais_ple += n_lin
 
         self._log(
-            f"[carregador-q4] Alocando tabela PLE Engram diretamente em HBM3: "
+            f"[loader-q4] Allocating PLE Engram table directly in HBM3: "
             f"{linhas_totais_ple:,} x {PLE_COLUNAS_QWEN4} = {(linhas_totais_ple * PLE_COLUNAS_QWEN4) / 1024**3:.2f} GiB..."
         )
         self.tabela_ple_gpu = t.empty((linhas_totais_ple, PLE_COLUNAS_QWEN4), dtype=t.uint8, device="cuda:0")
@@ -2577,10 +2654,16 @@ class CarregadorPesosQwen4MI300:
 
         itens_shards = sorted(por_arquivo.items())
         carregador_par = CarregadorShardsParalelo(perfil=self.perfil_host, torch_mod=t)
-        fator_escala_moe = 1.0 if self.moe_eh_fnuz else 2.0
+        self._hw_fp8_fnuz = fp8_hardware_eh_fnuz(t)
+        if not self._hw_fp8_fnuz and self.moe_eh_fnuz:
+            raise RuntimeError(
+                "Checkpoint MoE em FP8 E4M3FNUZ não é suportado diretamente em hardware OCP FP8 (gfx950)."
+            )
+        fator_escala_moe = (1.0 if self.moe_eh_fnuz else 2.0) if self._hw_fp8_fnuz else 1.0
         self._log(
-            f"[carregador-q4] Leitura paralela de {len(itens_shards)} shards com "
-            f"{carregador_par.max_workers} threads CPU (experts MoE empilhados em lote na CPU + H2D vetorizado)..."
+            f"[loader-q4] Parallel read of {len(itens_shards)} shards with "
+            f"{carregador_par.max_workers} CPU threads (hw_fnuz={self._hw_fp8_fnuz}, "
+            f"fator_escala_moe={fator_escala_moe}, MoE experts stacked in batches on CPU + vectorized H2D)..."
         )
 
         def _despachar_lote_gpu(
@@ -2692,7 +2775,7 @@ class CarregadorPesosQwen4MI300:
         def _progresso_shards(concluidos: int, total: int, _decorrido_s: float) -> None:
             if concluidos % 8 == 0 or concluidos == total:
                 self._log(
-                    f"[carregador-q4] Shards lidos: {concluidos}/{total} ({time.monotonic() - t0:.1f}s)"
+                    f"[loader-q4] Shards read: {concluidos}/{total} ({time.monotonic() - t0:.1f}s)"
                 )
 
         carregador_par.carregar_shards(
@@ -2708,10 +2791,10 @@ class CarregadorPesosQwen4MI300:
         t.cuda.synchronize()
         livre_fim, total_gpu = t.cuda.mem_get_info(0)
         self._log(
-            f"[carregador-q4] Carga paralela ({carregador_par.max_workers} threads) completa em "
+            f"[loader-q4] Parallel load ({carregador_par.max_workers} threads) completed in "
             f"{time.monotonic() - t0:.1f}s "
-            f"(HBM3 livre={(livre_fim / 1024**3):.2f} / {(total_gpu / 1024**3):.2f} GiB, "
-            f"PLE 100% residente em HBM3)"
+            f"(HBM3 free={(livre_fim / 1024**3):.2f} / {(total_gpu / 1024**3):.2f} GiB, "
+            f"PLE 100% resident in HBM3)"
         )
         return self.tensores_gpu, self.tabela_ple_gpu, self.tem_mtp, self.ple_eh_fnuz
 
@@ -2775,7 +2858,12 @@ class CarregadorPesosQwen4MI300:
         @llmdoc Aplica saneamento `0x80->0x00` + `shuffle16x16` + escalas `* 2.0` quando o checkpoint é E4M3FN.
         """
         t = self.torch
-        fator_escala = 1.0 if self.moe_eh_fnuz else 2.0
+        hw_fnuz = getattr(self, "_hw_fp8_fnuz", fp8_hardware_eh_fnuz(t))
+        if not hw_fnuz and self.moe_eh_fnuz:
+            raise RuntimeError(
+                "Checkpoint MoE em FP8 E4M3FNUZ não é suportado diretamente em hardware OCP FP8 (gfx950)."
+            )
+        fator_escala = (1.0 if self.moe_eh_fnuz else 2.0) if hw_fnuz else 1.0
         if sub == "gate.weight":
             bancos_moe_gate[prefixo_moe][0:EXPERTS_QWEN4].copy_(tensor_cpu.to(dtype=t.bfloat16), non_blocking=False)
         elif sub == "shared_expert_gate.weight":
@@ -2803,7 +2891,7 @@ class CarregadorPesosQwen4MI300:
             campo = p_exp[3]
             if campo == "weight":
                 u8_gpu = tensor_cpu.view(t.uint8).to(device="cuda:0")
-                if not self.moe_eh_fnuz:
+                if hw_fnuz and not self.moe_eh_fnuz:
                     u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(u8_gpu)
                 shuf = _shuffle_fp8_16x16(u8_gpu)
                 if proj == "gate_proj":
@@ -2891,9 +2979,10 @@ class CarregadorPesosQwen4MI300:
         """
         e0 = eids[0]
         n_exp = len(eids)
+        hw_fnuz = getattr(self, "_hw_fp8_fnuz", fp8_hardware_eh_fnuz(self.torch))
         if campo == "weight":
             u8_gpu = t_stack.to(device="cuda:0", non_blocking=True)
-            if not self.moe_eh_fnuz:
+            if hw_fnuz and not self.moe_eh_fnuz:
                 u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(u8_gpu)
             shuf = _shuffle_fp8_16x16_lote(u8_gpu)
             if proj == "gate_proj":
@@ -3120,7 +3209,7 @@ class MotorQwen4MI300:
         self,
         *,
         pasta_modelo: Path = PASTA_MODELO_QWEN4_PADRAO,
-        pasta_core: Path = PASTA_CORE_PADRAO,
+        pasta_core: Path | None = None,
         contexto_max: int = CONTEXTO_MAXIMO_QWEN4,
         vagas: int = 8,
         habilitar_lookup_compartilhado: bool = True,
@@ -3130,6 +3219,7 @@ class MotorQwen4MI300:
 
         @param pasta_modelo Caminho do checkpoint `Qwen4-35B-A3B-FP8`.
         @param pasta_core Diretório contendo os binários HIP compilados (`qwen4_decode.so`, `prefill.so`, `dflash2_draft.so`).
+                          Quando `None`, resolve dinamicamente via `pasta_core_padrao_gpu(torch_mod=torch)`.
         @param contexto_max Contexto máximo por vaga em tokens (múltiplo de 16 até `1.048.576`).
         @param vagas Número de slots independentes em cache LRU (`1..16`, padrão `8`).
         @param log Callback opcional `log(msg)`.
@@ -3140,19 +3230,16 @@ class MotorQwen4MI300:
         """
         if contexto_max < 256 or contexto_max > CONTEXTO_MAXIMO_QWEN4 or contexto_max % PAGINA_QSA != 0:
             raise ValueError(
-                f"contexto_max deve ser múltiplo de {PAGINA_QSA} em [256, {CONTEXTO_MAXIMO_QWEN4}], "
-                f"recebido {contexto_max}"
+                f"contexto_max must be a multiple of {PAGINA_QSA} in [256, {CONTEXTO_MAXIMO_QWEN4}], "
+                f"got {contexto_max}"
             )
         if vagas < 1 or vagas > 16:
-            raise ValueError(f"vagas deve estar em [1, 16], recebido {vagas}")
+            raise ValueError(f"vagas must be in [1, 16], got {vagas}")
 
         self.pasta_modelo = Path(pasta_modelo)
-        self.pasta_core = Path(pasta_core)
         self.contexto_max = int(contexto_max)
         self.vagas = int(vagas)
         self.colunas_qsa = self.contexto_max // PAGINA_QSA
-        self._teto_paginas_qsa = _resolver_teto_paginas_qsa()
-        self.paginas_qsa = min(self.vagas * self.colunas_qsa, self._teto_paginas_qsa)
         self._log = log or (lambda msg: print(msg, flush=True))
         self._trava_gpu = threading.Lock()
         self._cond_slots = threading.Condition(self._trava_gpu)
@@ -3164,7 +3251,13 @@ class MotorQwen4MI300:
 
         self.torch = torch
         if not torch.cuda.is_available():
-            raise RuntimeError("GPU ROCm indisponível neste host")
+            raise RuntimeError("ROCm GPU unavailable on this host")
+
+        self.pasta_core = pasta_core_padrao_gpu(torch_mod=torch) if pasta_core is None else Path(pasta_core)
+
+        teto_padrao_gpu = 524288 if not fp8_hardware_eh_fnuz(torch) else PAGINAS_POOL_QSA_TETO
+        self._teto_paginas_qsa = _resolver_teto_paginas_qsa(teto_padrao_gpu)
+        self.paginas_qsa = min(self.vagas * self.colunas_qsa, self._teto_paginas_qsa)
 
         self._lib_hip = _obter_lib_prefill_hip(self.pasta_core)
         self._lib_lookup = (
@@ -3172,8 +3265,12 @@ class MotorQwen4MI300:
             if (self._lib_hip is not None and hasattr(self._lib_hip, "mk_lookup_criar"))
             else None
         )
-        self._lib_spec, self._caminho_spec_so = _carregar_lib_spec_arvore(self.pasta_core, self._log)
-        self._lib_dec, self._caminho_dec_so = _carregar_lib_qwen4_decode(self.pasta_core, self._log)
+        self._lib_spec, self._caminho_spec_so = _carregar_lib_spec_arvore(
+            self.pasta_core, self._log, torch_mod=torch
+        )
+        self._lib_dec, self._caminho_dec_so = _carregar_lib_qwen4_decode(
+            self.pasta_core, self._log, torch_mod=torch
+        )
         self._usar_hip_graph: bool = (
             self._lib_dec is not None
             and self._lib_hip is not None
@@ -3257,7 +3354,11 @@ class MotorQwen4MI300:
         self._grafos_target_dflash2_b1: dict[tuple[int, bool, bool], Any] = {}
         self._grafos_target_dflash2_lote: dict[tuple[int, int, bool, bool], Any] = {}
         self._grafos_megagrafo_dflash2_b1: dict[tuple[int, bool, int, bool], Any] = {}
+        self._megagrafo_dflash2_b1_regimes_falhos: set[tuple[int, bool, int, bool]] = set()
         self._grafos_megagrafo_dflash2_lote: dict[tuple[int, int, bool, int, bool], Any] = {}
+        self._megagrafo_dflash2_lote_regimes_falhos: set[tuple[int, int, bool, int, bool]] = set()
+        self._lib_dflash2_verif: Any = None
+        self._lib_dflash2_verif_tentado: bool = False
         self._dflash2_staging: dict[tuple[int, int], _StagingDFlash2Qwen4] = {}
         self._total_passos_dflash2: int = 0
         self._total_tokens_aceitos_dflash2: int = 0
@@ -3278,7 +3379,7 @@ class MotorQwen4MI300:
         self._perfil_host = PerfilRecursosHost.detectar(reserva_ram_gb=24.0)
         self._log(self._perfil_host.resumo_log())
 
-        self._log("[motor-q4] Carregando tokenizador oficial do Qwen4-35B-A3B-FP8...")
+        self._log("[engine-q4] Loading the official Qwen4-35B-A3B-FP8 tokenizer...")
         pasta_tok = self.pasta_modelo / "tokenizer-compat"
         origem_tok = pasta_tok if (pasta_tok / "tokenizer.json").is_file() else self.pasta_modelo
         self.tokenizador = AutoTokenizer.from_pretrained(str(origem_tok), local_files_only=True)
@@ -3380,11 +3481,11 @@ class MotorQwen4MI300:
             if self._lm_head_poda2 is not None:
                 bytes_poda = sum(int(v.numel()) * int(v.element_size()) for v in self._lm_head_poda2.values())
                 self._log(
-                    f"[motor-q4] CABECA-PODA (poda2 INT8 exata) gerada em {time.monotonic() - t_poda:.2f}s "
-                    f"({bytes_poda / 1024**2:.1f} MiB HBM3, 2× menos leitura em lm_head_argmax)."
+                    f"[engine-q4] CABECA-PODA (exact poda2 INT8) generated in {time.monotonic() - t_poda:.2f}s "
+                    f"({bytes_poda / 1024**2:.1f} MiB HBM3, 2× less read traffic in lm_head_argmax)."
                 )
             else:
-                self._log("[motor-q4] Aviso: lm_head incompatível com poda2 INT8; mantendo lm_head_argmax BF16.")
+                self._log("[engine-q4] Warning: lm_head incompatible with poda2 INT8; keeping lm_head_argmax BF16.")
 
         # Carrega a torre visual standalone BF16 (`out_hidden_size=2048`, ~0,9 GiB HBM3) se `vision_config` existir.
         self._cfg_visao, self._torre_visual, self._prep_visao = carregar_torre_visual_opcional(
@@ -3498,8 +3599,11 @@ class MotorQwen4MI300:
         self._buf_paginas_prefixo_versao_hg: int = -1
         self._slot_ptrs_b1_atual: int | None = None
         self._grafos_target: dict[tuple[int, bool, bool], Any] = {}
+        self._grafos_target_chaves_falhas: set[tuple[int, bool, bool]] = set()
         self._grafos_draft_sync: dict[tuple[int, bool], Any] = {}
+        self._grafos_draft_sync_chaves_falhas: set[tuple[int, bool]] = set()
         self._grafos_draft_cadeia: dict[bool, Any] = {}
+        self._grafos_draft_cadeia_chaves_falhas: set[bool] = set()
         self._grafos_megagrafo_b1: dict[bool, Any] = {}
         self._megagrafo_b1_regimes_falhos: set[bool] = set()
         self._grafos_megagrafo_b1_temp: dict[bool, Any] = {}
@@ -3507,7 +3611,9 @@ class MotorQwen4MI300:
         self._passos_megagrafo_b1_temp: int = 0
         self._estado_megagrafo_b1_pendente: tuple[EstadoSlotQwen4, int] | None = None
         self._grafos_target_lote: dict[tuple[int, bool], Any] = {}
+        self._grafos_target_lote_chaves_falhas: set[tuple[int, bool]] = set()
         self._grafos_draft_lote: dict[tuple[int, bool], Any] = {}
+        self._grafos_draft_lote_chaves_falhas: set[tuple[int, bool]] = set()
         self._grafos_megagrafo_lote: dict[tuple[int, bool], Any] = {}
         self._megagrafo_lote_regimes_falhos: set[tuple[int, bool]] = set()
         self._grafos_megagrafo_lote_temp: dict[tuple[int, bool], Any] = {}
@@ -3616,14 +3722,14 @@ class MotorQwen4MI300:
         torch.cuda.synchronize()
         livre_fim, total_fim = torch.cuda.mem_get_info(0)
         self._log(
-            f"[motor-q4] MotorQwen4MI300 pronto! vagas={self.vagas}x{self.contexto_max:,} "
-            f"(pool QSA={self.paginas_qsa:,} pags = {self.paginas_qsa * PAGINA_QSA:,} tok), "
+            f"[engine-q4] MotorQwen4MI300 ready! vagas={self.vagas}x{self.contexto_max:,} "
+            f"(pool QSA={self.paginas_qsa:,} pages = {self.paginas_qsa * PAGINA_QSA:,} tok), "
             f"buckets_lote={list(self._buckets_lote)}, mtp={self._tem_mtp}, hip_nativo={self._lib_hip is not None}, "
             f"decode_aux={self._lib_dec is not None}, hip_graph={self._usar_hip_graph}, "
             f"spec_arvore={self._lib_spec is not None}, "
             f"tier2_ram={self._perfil_host.orcamento_cache_ram_bytes / 1024**3:.1f} GiB, "
             f"PLE=HBM3 ({self.tabela_ple_gpu.numel() / 1024**3:.2f} GiB), "
-            f"HBM3 usada={((total_fim - livre_fim) / 1024**3):.2f} / {(total_fim / 1024**3):.2f} GiB"
+            f"HBM3 used={((total_fim - livre_fim) / 1024**3):.2f} / {(total_fim / 1024**3):.2f} GiB"
         )
 
     def _extrair_eos_ids(self) -> set[int]:
@@ -4478,11 +4584,11 @@ class MotorQwen4MI300:
             max_l = int(bruto_max_l) if bruto_max_l else LM_HEAD_PODA2_TOPK_MAX_L_QWEN4_PADRAO
         except ValueError as exc:
             raise ValueError(
-                f"QWEN4_LM_HEAD_PODA2_TOPK_MAX_L inválido: {bruto_max_l!r} (esperado inteiro >= 1)."
+                f"QWEN4_LM_HEAD_PODA2_TOPK_MAX_L invalid: {bruto_max_l!r} (expected integer >= 1)."
             ) from exc
         if max_l < 1:
             raise ValueError(
-                f"QWEN4_LM_HEAD_PODA2_TOPK_MAX_L inválido: {max_l} (esperado inteiro >= 1)."
+                f"QWEN4_LM_HEAD_PODA2_TOPK_MAX_L invalid: {max_l} (expected integer >= 1)."
             )
         if int(L) > max_l:
             return False
@@ -4520,7 +4626,7 @@ class MotorQwen4MI300:
         if not tokens or not self._tem_presence_penalty_hip():
             return
         if not (0 <= int(slot_id) < int(self.vagas)):
-            raise ValueError(f"slot_id={slot_id} fora de [0, {self.vagas}) em _marcar_presenca_tokens_host")
+            raise ValueError(f"slot_id={slot_id} out of [0, {self.vagas}) in _marcar_presenca_tokens_host")
         validos = [int(tk) for tk in tokens if 0 <= int(tk) < VOCAB_QWEN4]
         if not validos:
             return
@@ -4528,7 +4634,7 @@ class MotorQwen4MI300:
         buf_cnt = getattr(self, "_buf_presenca_tmp_cnt_gpu", None)
         buf_slot = getattr(self, "_buf_presenca_tmp_slot_gpu", None)
         if buf_toks is None or buf_cnt is None or buf_slot is None:
-            raise RuntimeError("Buffers temporários de presence_penalty ausentes em _marcar_presenca_tokens_host")
+            raise RuntimeError("presence_penalty temporary buffers missing in _marcar_presenca_tokens_host")
         t = self.torch
         cap = int(buf_toks.shape[0])
         with t.inference_mode():
@@ -4554,7 +4660,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (host) falhou")
+                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (host) failed")
 
     def _inicializar_presenca_slot_gpu(
         self,
@@ -4715,7 +4821,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_gdn_commit_replay_slots falhou")
+            raise RuntimeError("mk_q4_gdn_commit_replay_slots failed")
         for s_val in alvos:
             sujos.discard(s_val)
         return n_slots
@@ -4942,7 +5048,7 @@ class MotorQwen4MI300:
         aceitos_c = int(aceitos_pend)
         if not (1 <= aceitos_c <= T_PASSO_MTP):
             raise RuntimeError(
-                f"Mega-Grafo B=1 pendente com aceitos inválido={aceitos_c} (esperado 1..{T_PASSO_MTP})"
+                f"Mega-Graph B=1 pending with invalid aceitos={aceitos_c} (expected 1..{T_PASSO_MTP})"
             )
         buf_h_slots = getattr(self, "_buf_h_alvo_por_slot", None)
         buf_x_tgt = getattr(self, "_buf_x_target_final", None)
@@ -5035,7 +5141,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError(f"mk_q4_lm_head_poda2_argmax_bf16 ({contexto}) falhou")
+                raise RuntimeError(f"mk_q4_lm_head_poda2_argmax_bf16 ({contexto}) failed")
             return
         if (
             lib_dec.mk_q4_lm_head_argmax_bf16(
@@ -5050,7 +5156,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError(f"mk_q4_lm_head_argmax_bf16 ({contexto}) falhou")
+            raise RuntimeError(f"mk_q4_lm_head_argmax_bf16 ({contexto}) failed")
 
     def _executar_lm_head_logits_rapido(
         self,
@@ -5084,7 +5190,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError(f"mk_q4_lm_head_logits_lote_bf16 ({contexto}) falhou")
+            raise RuntimeError(f"mk_q4_lm_head_logits_lote_bf16 ({contexto}) failed")
 
     def _executar_gemm_skinny_bf16(
         self,
@@ -5153,7 +5259,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError(f"mk_q4_gemm_skinny_bf16 ({contexto}) falhou")
+                    raise RuntimeError(f"mk_q4_gemm_skinny_bf16 ({contexto}) failed")
                 return dst
         if out_buf is not None and int(out_buf.shape[0]) >= L and int(out_buf.shape[1]) == N:
             dst = out_buf[:L]
@@ -5251,7 +5357,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError(f"mk_q4_gemm_skinny_duplo_bf16 ({contexto}) falhou")
+                    raise RuntimeError(f"mk_q4_gemm_skinny_duplo_bf16 ({contexto}) failed")
                 return dst1, dst2
         if fallback_skinny:
             c1 = self._executar_gemm_skinny_bf16(a, w1, out_buf1, stream, f"{contexto} #1")
@@ -5305,7 +5411,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError(f"mk_q4_out_proj_hc_injetar_sk2_bf16 ({contexto}) falhou")
+                raise RuntimeError(f"mk_q4_out_proj_hc_injetar_sk2_bf16 ({contexto}) failed")
             return
         if (
             lib_dec.mk_q4_out_proj_hc_injetar_bf16(
@@ -5318,7 +5424,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError(f"mk_q4_out_proj_hc_injetar_bf16 ({contexto}) falhou")
+            raise RuntimeError(f"mk_q4_out_proj_hc_injetar_bf16 ({contexto}) failed")
 
     def _mapa_kv_qsa(self) -> dict[str, Any]:
         """Retorna mapa `{chave: tensor_pool}` de todas as camadas QSA (target + draft) para snapshot/restauração Tier 2.
@@ -5718,8 +5824,8 @@ class MotorQwen4MI300:
             slabs_aloc = cache_ram.pre_aquecer_slabs_u8_startup(alvo_bytes=mb_alvo * 1024 * 1024)
             if slabs_aloc > 0:
                 self._log(
-                    f"[motor-q4] Tier-2 RAM pré-aquecido no startup: {slabs_aloc} slabs pinned "
-                    f"({slabs_aloc * 32} MiB) em {(time.monotonic() - t0) * 1000.0:.1f} ms (0 thread background)."
+                    f"[engine-q4] Tier-2 RAM prewarmed at startup: {slabs_aloc} slabs pinned "
+                    f"({slabs_aloc * 32} MiB) in {(time.monotonic() - t0) * 1000.0:.1f} ms (0 background threads)."
                 )
         try:
             est_mapa_0 = self._mapa_estados_gdn_ple(slot_id=0)
@@ -5741,9 +5847,9 @@ class MotorQwen4MI300:
                     anel.append({"estados": est_stg, "h_alvo": None, "evento_d2h": None})
                     bytes_stg = sum(int(v.numel()) * int(v.element_size()) for v in est_stg.values())
                     self._log(
-                        f"[motor-q4] Tier-2 staging HBM3 pré-alocado: 1/{TIER2_STAGING_SLOTS_GPU_PADRAO} buffer "
-                        f"({bytes_stg / (1024.0 * 1024.0):.1f} MiB; teto {TIER2_STAGING_SLOTS_GPU_PADRAO} buffers = "
-                        f"{(bytes_stg * TIER2_STAGING_SLOTS_GPU_PADRAO) / (1024.0 * 1024.0):.1f} MiB fora do pool KV)."
+                        f"[engine-q4] Tier-2 HBM3 staging preallocated: 1/{TIER2_STAGING_SLOTS_GPU_PADRAO} buffer "
+                        f"({bytes_stg / (1024.0 * 1024.0):.1f} MiB; cap {TIER2_STAGING_SLOTS_GPU_PADRAO} buffers = "
+                        f"{(bytes_stg * TIER2_STAGING_SLOTS_GPU_PADRAO) / (1024.0 * 1024.0):.1f} MiB outside the KV pool)."
                     )
                 except Exception:
                     pass
@@ -5836,8 +5942,8 @@ class MotorQwen4MI300:
                     break
         if alocados > 0:
             self._log(
-                f"[motor-q4] Buffers pinned ckpt_prompt pré-alocados no startup: {alocados}/{len(self._slots)} slots "
-                f"({bytes_tot / (1024.0 * 1024.0):.1f} MiB) em {(time.monotonic() - t0) * 1000.0:.1f} ms."
+                f"[engine-q4] Pinned ckpt_prompt buffers preallocated at startup: {alocados}/{len(self._slots)} slots "
+                f"({bytes_tot / (1024.0 * 1024.0):.1f} MiB) in {(time.monotonic() - t0) * 1000.0:.1f} ms."
             )
 
     def _sincronizar_d2h_tier2_seguro(self) -> None:
@@ -6116,7 +6222,7 @@ class MotorQwen4MI300:
                 self._sincronizar_d2h_tier2_seguro()
                 if stg_usado is not None:
                     stg_usado["evento_d2h"] = None
-                self._log(f"[motor-q4] Aviso: falha ao salvar slot {estado.slot_id} no Tier 2 RAM: {exc}")
+                self._log(f"[engine-q4] Warning: failed to save slot {estado.slot_id} to Tier 2 RAM: {exc}")
                 entrada = None
 
             if entrada is not None:
@@ -6222,7 +6328,7 @@ class MotorQwen4MI300:
                 except Exception as exc_c:
                     self._sincronizar_d2h_tier2_seguro()
                     self._log(
-                        f"[motor-q4] Aviso: falha ao salvar multi-ckpt {pos_c} do slot {estado.slot_id} no Tier 2 RAM: {exc_c}"
+                        f"[engine-q4] Warning: failed to save multi-ckpt {pos_c} of slot {estado.slot_id} to Tier 2 RAM: {exc_c}"
                     )
         return evento_kv_d2h
 
@@ -7302,8 +7408,8 @@ class MotorQwen4MI300:
                 or tuple(slot_src.paginas[:n_pags]) != plano.paginas_origem_snapshot
             ):
                 raise LookupError(
-                    f"Slot origem {slot_src.slot_id} mutado ou invalidado antes do Fork H2H "
-                    f"(geracao_atual={slot_src.geracao}, esperada={plano.geracao_origem})"
+                    f"Source slot {slot_src.slot_id} mutated or invalidated before the H2H Fork "
+                    f"(geracao_atual={slot_src.geracao}, expected={plano.geracao_origem})"
                 )
 
         _validar_origem()
@@ -7762,7 +7868,7 @@ class MotorQwen4MI300:
             detalhe_tok = f" (sem_div_tokens_ate={n_comum})"
         try:
             log_fn(
-                f"[motor-q4] recuo_prefixo: n_prompt={n_prompt} reap={reap_escolhido} ({pct:.1f}%) "
+                f"[engine-q4] recuo_prefixo: n_prompt={n_prompt} reap={reap_escolhido} ({pct:.1f}%) "
                 f"modo={modo} slot_cand={melhor_st.slot_id}(len={n_cand}) "
                 f"primeiro_tok_div={melhor_pos_div}{detalhe_tok}"
             )
@@ -7796,7 +7902,7 @@ class MotorQwen4MI300:
         """
         livres = [st for st in self._slots if not st.ocupado]
         if not livres:
-            raise RuntimeError("Todos os slots do MotorQwen4MI300 estão ocupados")
+            raise RuntimeError("All MotorQwen4MI300 slots are busy")
         if not resetar_sempre:
             melhor_slot_direto: EstadoSlotQwen4 | None = None
             melhor_pref_direto = 0
@@ -8245,11 +8351,11 @@ class MotorQwen4MI300:
                     lib.mk_hc_norm_bf16_q4(x_c.data_ptr(), w_norm_c.data_ptr(), normed_flat.data_ptr(), L, stream)
                     != 0
                 ):
-                    raise RuntimeError("mk_hc_norm_bf16_q4 falhou")
+                    raise RuntimeError("mk_hc_norm_bf16_q4 failed")
             down = F.linear(normed_flat, w_down).contiguous()
             if hasattr(lib, "mk_hc_silu_div4_inplace_bf16"):
                 if lib.mk_hc_silu_div4_inplace_bf16(down.data_ptr(), int(down.numel()), stream) != 0:
-                    raise RuntimeError("mk_hc_silu_div4_inplace_bf16 falhou")
+                    raise RuntimeError("mk_hc_silu_div4_inplace_bf16 failed")
                 silu_down = down
             else:
                 down_div = (down.float() * 0.25).to(dtype=t.bfloat16)
@@ -8257,7 +8363,7 @@ class MotorQwen4MI300:
             up = F.linear(silu_down, w_up).contiguous()
             mixed = t.empty((L, OCULTO_QWEN4), dtype=t.bfloat16, device=x.device)
             if lib.mk_hc_mix_bf16_q4(normed_flat.data_ptr(), up.data_ptr(), mixed.data_ptr(), L, stream) != 0:
-                raise RuntimeError("mk_hc_mix_bf16_q4 falhou")
+                raise RuntimeError("mk_hc_mix_bf16_q4 failed")
             raw_inject = F.linear(normed_flat, w_inject) if w_inject is not None else None
             return mixed, raw_inject
 
@@ -8296,7 +8402,7 @@ class MotorQwen4MI300:
                 lib.mk_hc_injetar_inplace_bf16_q4(x_c.data_ptr(), sb_c.data_ptr(), rw_c.data_ptr(), L, stream)
                 != 0
             ):
-                raise RuntimeError("mk_hc_injetar_inplace_bf16_q4 falhou")
+                raise RuntimeError("mk_hc_injetar_inplace_bf16_q4 failed")
             return x_c
 
         r_div = (raw_inject.float() * 0.25).to(dtype=t.bfloat16).float()
@@ -8355,7 +8461,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_hc_injetar_norm_bf16_q4 falhou")
+                    raise RuntimeError("mk_hc_injetar_norm_bf16_q4 failed")
                 return x_c, normed_prox
 
         x_novo = self._hc_injetar_q4(x, saida_bloco, raw_inject)
@@ -8407,7 +8513,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_ple_hash_gather_dequant_bf16_q4 falhou")
+                raise RuntimeError("mk_ple_hash_gather_dequant_bf16_q4 failed")
         else:
             seq_ext = [int(tok_m2), int(tok_m1)] + [int(v) for v in tokens_bloco]
             ids_hash = _hash_ple_numpy(
@@ -8507,7 +8613,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_conv1d_silu_bf16_q4 falhou")
+                raise RuntimeError("mk_gdn_conv1d_silu_bf16_q4 failed")
         else:
             qkv_t = qkvzba[:, :GDN_CONV_C_QWEN4].transpose(0, 1).contiguous()
             entrada_conv = t.cat([hist_conv, qkv_t], dim=1)
@@ -8560,7 +8666,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError(f"{nome_fn} falhou")
+                raise RuntimeError(f"{nome_fn} failed")
             saida = F.linear(gated, self.pesos_gpu[f"{p}.out_proj.weight"])
             return saida, novo_S, novo_hist_conv, qkvzba[:, :GDN_CONV_C_QWEN4]
 
@@ -8624,7 +8730,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_preparar_chunks_bf16_q4 falhou")
+                raise RuntimeError("mk_gdn_preparar_chunks_bf16_q4 failed")
 
             kk_bf = t.bmm(k_c, k_c.transpose(1, 2)).contiguous()
             qk_bf = t.bmm(q_c, k_c.transpose(1, 2)).contiguous()
@@ -8666,7 +8772,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_wy_prep_inv_attn_bf16 falhou")
+                raise RuntimeError("mk_gdn_wy_prep_inv_attn_bf16 failed")
 
             q_dec_bf = (
                 sc_pre["gdn_q_dec"][: N_mat * CS * GDN_D_QWEN4].view(N_mat, CS, GDN_D_QWEN4)
@@ -8706,7 +8812,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_escalar_wy_bf16 falhou")
+                raise RuntimeError("mk_gdn_escalar_wy_bf16 failed")
 
             w_bf = t.bmm(t_inv_bf, k_sc_bf).contiguous()
             u_bf = t.bmm(t_inv_bf, v_sc_bf).contiguous()
@@ -8735,7 +8841,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma falhou")
+                raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
 
             gated = (
                 sc_pre["gdn_gated"][:L]
@@ -8753,7 +8859,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_gdn_gate_rmsnorm_bf16_q4 falhou")
+                raise RuntimeError("mk_gdn_gate_rmsnorm_bf16_q4 failed")
 
             saida = F.linear(gated, self.pesos_gpu[f"{p}.out_proj.weight"])
             return saida, novo_S, novo_hist_conv, qkvzba[:, :GDN_CONV_C_QWEN4]
@@ -8867,7 +8973,7 @@ class MotorQwen4MI300:
         slot_ef = int(slot)
         if usar_raw_cauda and (slot_ef < 0 or slot_ef >= n_slots_raw):
             raise ValueError(
-                f"slot fora do intervalo em raw_key_cache circular Qwen4 ({p}): slot={slot_ef}, n_slots={n_slots_raw}"
+                f"slot out of range in Qwen4 circular raw_key_cache ({p}): slot={slot_ef}, n_slots={n_slots_raw}"
             )
 
         k_flat = k_cache.view(-1, QSA_HKV_QWEN4, QSA_D_QWEN4)
@@ -8884,8 +8990,8 @@ class MotorQwen4MI300:
         n_pags_uso = (fim_pos + PAGINA_QSA - 1) // PAGINA_QSA
         if int(paginas_slot.shape[0]) < n_pags_uso:
             raise ValueError(
-                f"paginas_slot insuficiente para fim_pos={fim_pos}: "
-                f"recebido={int(paginas_slot.shape[0])}, exigido>={n_pags_uso}"
+                f"paginas_slot insufficient for fim_pos={fim_pos}: "
+                f"got={int(paginas_slot.shape[0])}, required>={n_pags_uso}"
             )
         pags_i64 = (
             paginas_slot
@@ -8913,7 +9019,7 @@ class MotorQwen4MI300:
             # de K/V/raw + idx_q em 1 único kernel de 0-spill, seguido por compressão `pool_comp` em 1 kernel HIP.
             if int(cos_chunk.shape[0]) < L or int(sin_chunk.shape[0]) < L:
                 raise ValueError(
-                    f"cos_chunk/sin_chunk insuficiente para L={L}: "
+                    f"cos_chunk/sin_chunk insufficient for L={L}: "
                     f"cos={tuple(cos_chunk.shape)}, sin={tuple(sin_chunk.shape)}"
                 )
             stream = t.cuda.current_stream().cuda_stream
@@ -8995,7 +9101,7 @@ class MotorQwen4MI300:
                 stream,
             )
             if rc_pre != 0:
-                raise RuntimeError(f"mk_qsa_prefill_norm_rope_scatter_bf16 falhou com código HIP {rc_pre}")
+                raise RuntimeError(f"mk_qsa_prefill_norm_rope_scatter_bf16 failed with HIP code {rc_pre}")
 
             w_ikn_ptr = 0
             cos_pc_ptr = 0
@@ -9015,7 +9121,7 @@ class MotorQwen4MI300:
                     max_pos_comp = max(0, (g_fim - 1) * RATIO_QSA + int(rope_deslocamento))
                     if int(self._cos_cache.shape[0]) <= max_pos_comp or int(self._sin_cache.shape[0]) <= max_pos_comp:
                         raise ValueError(
-                            f"cos_cache/sin_cache insuficiente para pool_comp (max_pos={max_pos_comp}): "
+                            f"cos_cache/sin_cache insufficient for pool_comp (max_pos={max_pos_comp}): "
                             f"cos={tuple(self._cos_cache.shape)}, sin={tuple(self._sin_cache.shape)}"
                         )
                     cos_pc = (
@@ -9043,7 +9149,7 @@ class MotorQwen4MI300:
                     )
                     if int(cos_pc_raw.shape[0]) < (g_fim - g_ini) or int(sin_pc_raw.shape[0]) < (g_fim - g_ini):
                         raise ValueError(
-                            f"cos_pc/sin_pc 3D insuficiente para n_grupos={g_fim - g_ini}: "
+                            f"cos_pc/sin_pc 3D insufficient for n_grupos={g_fim - g_ini}: "
                             f"cos={tuple(cos_pc_raw.shape)}, sin={tuple(sin_pc_raw.shape)}"
                         )
                     cos_pc = (
@@ -9083,7 +9189,7 @@ class MotorQwen4MI300:
                     stream,
                 )
                 if rc_pc != 0:
-                    raise RuntimeError(f"mk_qsa_prefill_pool_comp_cauda_bf16 falhou com código HIP {rc_pc}")
+                    raise RuntimeError(f"mk_qsa_prefill_pool_comp_cauda_bf16 failed with HIP code {rc_pc}")
             elif g_fim > g_ini:
                 rc_pc = lib.mk_qsa_prefill_pool_comp_bf16(
                     raw_cache.data_ptr(),
@@ -9100,7 +9206,7 @@ class MotorQwen4MI300:
                     stream,
                 )
                 if rc_pc != 0:
-                    raise RuntimeError(f"mk_qsa_prefill_pool_comp_bf16 falhou com código HIP {rc_pc}")
+                    raise RuntimeError(f"mk_qsa_prefill_pool_comp_bf16 failed with HIP code {rc_pc}")
         else:
             q_raw = qkv[:, 4096:8192].view(L, QSA_HQ_QWEN4, QSA_D_QWEN4)
             k_raw = qkv[:, 8192:8704].view(L, QSA_HKV_QWEN4, QSA_D_QWEN4)
@@ -9245,7 +9351,7 @@ class MotorQwen4MI300:
                             stream,
                         )
                         if rc_idx != 0:
-                            raise RuntimeError(f"mk_qsa_indexer_radix_top512 falhou com código HIP {rc_idx}")
+                            raise RuntimeError(f"mk_qsa_indexer_radix_top512 failed with HIP code {rc_idx}")
                     del scores_scratch
                     q_c = q_rope if q_rope.is_contiguous() else q_rope.contiguous()
                     # Campanha K2 (provada em silício: 7,1x–25,6x mais rápida em L <= 256 @ 128k, -11 ms TTFT/turno):
@@ -9277,7 +9383,7 @@ class MotorQwen4MI300:
                         )
                         if rc != 0:
                             raise RuntimeError(
-                                f"mk_qsa_atencao_esparsa_prefill_splitkv_bf16 falhou com código HIP {rc}"
+                                f"mk_qsa_atencao_esparsa_prefill_splitkv_bf16 failed with HIP code {rc}"
                             )
                     if not usar_splitkv_curto:
                         rc = lib.mk_qsa_atencao_esparsa_prefill_bf16(
@@ -9296,7 +9402,7 @@ class MotorQwen4MI300:
                             stream,
                         )
                         if rc != 0:
-                            raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 falhou com código HIP {rc}")
+                            raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 failed with HIP code {rc}")
                     del top_g_all
                 else:
                     if usar_hip_indexer:
@@ -9328,7 +9434,7 @@ class MotorQwen4MI300:
                                 stream,
                             )
                             if rc_idx != 0:
-                                raise RuntimeError(f"mk_qsa_indexer_radix_top512 falhou com código HIP {rc_idx}")
+                                raise RuntimeError(f"mk_qsa_indexer_radix_top512 failed with HIP code {rc_idx}")
                         elif k_top > 0:
                             pos_q = t.arange(inicio_pos + q0, inicio_pos + q1, device=device)
                             iq_sub = iq_rope[q0:q1]
@@ -9358,7 +9464,7 @@ class MotorQwen4MI300:
                             stream,
                         )
                         if rc != 0:
-                            raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 falhou com código HIP {rc}")
+                            raise RuntimeError(f"mk_qsa_atencao_esparsa_prefill_bf16 failed with HIP code {rc}")
             else:
                 offs4 = t.arange(RATIO_QSA, device=device)
                 for q0 in range(0, L, 64):
@@ -9370,13 +9476,19 @@ class MotorQwen4MI300:
                     max_g_valido = (pos_q + 1) // RATIO_QSA
                     scores = scores.masked_fill(g_idx_all[None, :] >= max_g_valido[:, None], float("-inf"))
                     top_g = t.topk(scores, k=k_top, dim=-1, largest=True, sorted=False).indices
-                    tok_sel = (top_g.unsqueeze(-1) * RATIO_QSA + offs4).view(nb, k_top * RATIO_QSA)
+                    grupo_val = top_g < max_g_valido[:, None]
+                    top_g_seg = t.where(grupo_val, top_g, t.zeros_like(top_g))
+                    tok_sel = (top_g_seg.unsqueeze(-1) * RATIO_QSA + offs4).view(nb, k_top * RATIO_QSA)
                     cauda_ini = max_g_valido * RATIO_QSA
+                    tok_sel_val = (
+                        grupo_val.unsqueeze(-1).expand(nb, k_top, RATIO_QSA).reshape(nb, k_top * RATIO_QSA)
+                        & (tok_sel < cauda_ini[:, None])
+                    )
                     cauda_pos = cauda_ini[:, None] + t.arange(3, device=device)[None, :]
                     cauda_val = cauda_pos <= pos_q[:, None]
                     cauda_pos_seg = t.where(cauda_val, cauda_pos, t.zeros_like(cauda_pos))
                     tok_todos = t.cat([tok_sel, cauda_pos_seg], dim=-1).clamp(0, fim_pos - 1)
-                    mascara_sel = t.cat([tok_sel <= pos_q[:, None], cauda_val], dim=-1)
+                    mascara_sel = t.cat([tok_sel_val, cauda_val], dim=-1)
                     tok_fis = paginas_slot[tok_todos // PAGINA_QSA] * PAGINA_QSA + (tok_todos % PAGINA_QSA)
                     k_sel = k_flat[tok_fis].permute(0, 2, 1, 3)
                     v_sel = v_flat[tok_fis].permute(0, 2, 1, 3)
@@ -9421,7 +9533,7 @@ class MotorQwen4MI300:
                 stream,
             )
             if rc_gate != 0:
-                raise RuntimeError(f"mk_qsa_prefill_attn_gate_bf16 falhou com código HIP {rc_gate}")
+                raise RuntimeError(f"mk_qsa_prefill_attn_gate_bf16 failed with HIP code {rc_gate}")
         else:
             gated = (attn_out.view(L, 4096).float() * t.sigmoid(gate.float())).to(dtype=t.bfloat16)
         return F.linear(gated, self.pesos_gpu[f"{p}.o_proj.weight"])
@@ -9486,7 +9598,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_rotear_silu_quant_a falhou")
+                    raise RuntimeError("mk_q4_moe_rotear_silu_quant_a failed")
             elif usar_fusao_silu_quant:
                 if (
                     lib_dec.mk_q4_moe_shared_silu_e_quant_a_bf16(
@@ -9501,14 +9613,14 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_shared_silu_e_quant_a_bf16 falhou")
+                    raise RuntimeError("mk_q4_moe_shared_silu_e_quant_a_bf16 failed")
             elif (
                 lib_dec.mk_q4_moe_shared_silu_mul_bf16(
                     sh_gu_view.data_ptr(), sh_act.data_ptr(), L, MOE_RT_SHGU_LINHAS, stream
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_shared_silu_mul_bf16 falhou")
+                raise RuntimeError("mk_q4_moe_shared_silu_mul_bf16 failed")
             sh_down = F.linear(sh_act, self.pesos_gpu[f"{p}.shared_expert.down_proj.weight"]).contiguous()
             if (
                 lib_dec.mk_q4_moe_shared_sigmoid_mul_f32(
@@ -9516,7 +9628,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_shared_sigmoid_mul_f32 falhou")
+                raise RuntimeError("mk_q4_moe_shared_sigmoid_mul_f32 failed")
             if not usar_fusao_rotear_silu_quant:
                 if (
                     lib_dec.mk_q4_moe_rotear_agrupar_q4(
@@ -9533,7 +9645,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_rotear_agrupar_q4 falhou")
+                    raise RuntimeError("mk_q4_moe_rotear_agrupar_q4 failed")
             R = L * TOPK_MOE_QWEN4
             w13_banco = self.pesos_gpu[f"{p}.experts.w13_weight"]
             s13_banco = self.pesos_gpu[f"{p}.experts.w13_weight_scale"]
@@ -9555,7 +9667,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_moe_quant_a_1x128_fnuz falhou")
+                        raise RuntimeError("mk_moe_quant_a_1x128_fnuz failed")
                 usar_splitn8 = (
                     L <= T_PASSO_LOOKUP_T8
                     and (
@@ -9594,7 +9706,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 falhou")
+                        raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 failed")
                 elif (
                     lib_dec.mk_q4_moe_decode_gate_up_indireto_fp8(
                         b["mixed_fp8"].data_ptr(),
@@ -9613,7 +9725,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_decode_gate_up_indireto_fp8 falhou")
+                    raise RuntimeError("mk_q4_moe_decode_gate_up_indireto_fp8 failed")
             else:
                 if (
                     lib.mk_moe_quant_gather_a_1x128_fnuz(
@@ -9627,7 +9739,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz falhou")
+                    raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz failed")
                 if (
                     lib_dec.mk_q4_moe_decode_gate_up_fp8(
                         b["a_fp8"].data_ptr(),
@@ -9645,7 +9757,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_decode_gate_up_fp8 falhou")
+                    raise RuntimeError("mk_q4_moe_decode_gate_up_fp8 failed")
             if (
                 lib_dec.mk_q4_moe_decode_down_scatter_fp8(
                     b["inter_fp8"].data_ptr(),
@@ -9666,7 +9778,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_decode_down_scatter_fp8 falhou")
+                raise RuntimeError("mk_q4_moe_decode_down_scatter_fp8 failed")
             return saida_c.to(dtype=t.bfloat16)
 
         # 1. Router + shared_expert_gate + shared_expert.gate_up_proj fundidos em 1 única GEMM `[L, 1281]`.
@@ -9776,7 +9888,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_prefill_topk_softmax_hist_bf16 falhou")
+                raise RuntimeError("mk_moe_prefill_topk_softmax_hist_bf16 failed")
             flat_e = topk_ids_v.reshape(-1)
             flat_w = topk_w_v.reshape(-1)
         else:
@@ -9810,7 +9922,7 @@ class MotorQwen4MI300:
                 stream,
             )
             if rc_silu != 0:
-                raise RuntimeError(f"mk_moe_prefill_shared_silu_mul_bf16 falhou com código HIP {rc_silu}")
+                raise RuntimeError(f"mk_moe_prefill_shared_silu_mul_bf16 failed with HIP code {rc_silu}")
             sh_down = F.linear(sh_act, self.pesos_gpu[f"{p}.shared_expert.down_proj.weight"])
             saida_acc: Any = None
         else:
@@ -9846,7 +9958,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_prefill_mapear_ordem_fp32 falhou")
+                raise RuntimeError("mk_moe_prefill_mapear_ordem_fp32 failed")
         else:
             flat_tok_base = bufs_moe.get("flat_tok_base") if bufs_moe.get("device") == device else None
             if flat_tok_base is not None and int(flat_tok_base.shape[0]) >= L * TOPK_MOE_QWEN4:
@@ -9879,7 +9991,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_quant_a_1x128_fnuz falhou")
+                    raise RuntimeError("mk_moe_quant_a_1x128_fnuz failed")
             else:
                 if (
                     lib.mk_moe_quant_gather_a_1x128_fnuz(
@@ -9893,7 +10005,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz falhou")
+                    raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz failed")
 
             if usar_hip_router:
                 if (
@@ -9908,7 +10020,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_construir_tarefas_hist_i32_gpu falhou")
+                    raise RuntimeError("mk_moe_construir_tarefas_hist_i32_gpu failed")
             else:
                 cnts_256 = t.bincount(flat_e, minlength=EXPERTS_QWEN4).contiguous()
                 inis_256 = (t.cumsum(cnts_256, dim=0) - cnts_256).contiguous()
@@ -9927,7 +10039,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_construir_tarefas_gpu falhou")
+                    raise RuntimeError("mk_moe_construir_tarefas_gpu failed")
 
             if usar_indireto_q4:
                 if (
@@ -9948,7 +10060,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto_q4 falhou")
+                    raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto_q4 failed")
             else:
                 if (
                     lib.mk_moe_grouped_gate_up_silu_quant_fp8_mfma_q4(
@@ -9967,7 +10079,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_q4 falhou")
+                    raise RuntimeError("mk_moe_grouped_gate_up_silu_quant_fp8_mfma_q4 failed")
 
             if usar_hip_shared:
                 sh_down_c = (
@@ -9996,7 +10108,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_grouped_down_scatter_fp8_mfma_q4 falhou")
+                    raise RuntimeError("mk_moe_grouped_down_scatter_fp8_mfma_q4 failed")
 
                 if usar_hip_shared:
                     rc_acc = lib.mk_moe_prefill_shared_gate_accum_bf16(
@@ -10012,7 +10124,7 @@ class MotorQwen4MI300:
                         stream,
                     )
                     if rc_acc != 0:
-                        raise RuntimeError(f"mk_moe_prefill_shared_gate_accum_bf16 falhou com código HIP {rc_acc}")
+                        raise RuntimeError(f"mk_moe_prefill_shared_gate_accum_bf16 failed with HIP code {rc_acc}")
                     return out_bf16
             except Exception:
                 if usar_hip_shared:
@@ -10189,7 +10301,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_hc_norm_down_silu_bf16 falhou")
+            raise RuntimeError("mk_q4_hc_norm_down_silu_bf16 failed")
         if w_inject is not None:
             raw_inj = self._buf_hc_raw_inj[:L]
             if (
@@ -10206,7 +10318,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_hc_up_mix_inject_bf16 falhou")
+                raise RuntimeError("mk_q4_hc_up_mix_inject_bf16 failed")
             return mixed, raw_inj
         if (
             lib_dec.mk_q4_hc_up_mix_inject_bf16(
@@ -10222,7 +10334,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_hc_up_mix_inject_bf16 falhou")
+            raise RuntimeError("mk_q4_hc_up_mix_inject_bf16 failed")
         return mixed, None
 
     def _aplicar_ple_camada1_decode_rapido(self, x: Any, s: int, L: int, stream: int) -> None:
@@ -10258,7 +10370,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_ple_hash_gather_dequant_bf16_q4 falhou")
+            raise RuntimeError("mk_ple_hash_gather_dequant_bf16_q4 failed")
         key, val = self._executar_gemm_skinny_duplo_bf16(
             emb,
             self.pesos_gpu[f"{p}.key_proj.weight"],
@@ -10291,7 +10403,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_ple_decode_batched_bf16 (B=1) falhou")
+                raise RuntimeError("mk_q4_ple_decode_batched_bf16 (B=1) failed")
             return
         hist_conv = self.estados_gpu["model.layers.1.ple.ple_conv_state"][s]
         if (
@@ -10310,7 +10422,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_ple_gate_norm_bf16 falhou")
+            raise RuntimeError("mk_q4_ple_gate_norm_bf16 failed")
         if (
             lib_dec.mk_q4_ple_conv_silu_res_bf16(
                 x.data_ptr(),
@@ -10323,7 +10435,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_ple_conv_silu_res_bf16 falhou")
+            raise RuntimeError("mk_q4_ple_conv_silu_res_bf16 failed")
 
     def _usar_qsa_curto_1pass_ativo(self, *, eh_longo: bool, batch_lote: int = 1) -> bool:
         """Indica se o QSA curto 1-pass escalar (`T6-Qwen4`) deve substituir o Split-KV denso MFMA (`K1`).
@@ -10443,7 +10555,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_pool_cauda_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_pool_cauda_bf16 failed")
         elif hasattr(lib_dec, "mk_q4_qsa_norm_rope_scatter_pool_bf16"):
             if (
                 lib_dec.mk_q4_qsa_norm_rope_scatter_pool_bf16(
@@ -10471,7 +10583,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_pool_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_pool_bf16 failed")
         else:
             if (
                 lib_dec.mk_q4_qsa_norm_rope_scatter_bf16(
@@ -10497,7 +10609,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_norm_rope_scatter_bf16 failed")
 
             if (
                 lib_dec.mk_q4_qsa_pool_comp_bf16(
@@ -10516,7 +10628,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_pool_comp_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_pool_comp_bf16 failed")
 
         if eh_longo:
             if (
@@ -10534,7 +10646,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_indexer_paginado_top512 falhou")
+                raise RuntimeError("mk_q4_qsa_indexer_paginado_top512 failed")
 
         usar_qsa_1pass = self._usar_qsa_curto_1pass_ativo(
             eh_longo=eh_longo, batch_lote=1
@@ -10554,7 +10666,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_atencao_decode_curto_1pass_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_atencao_decode_curto_1pass_bf16 failed")
         elif (
             lib_dec.mk_q4_qsa_atencao_decode_splitkv_bf16(
                 self._buf_qsa_q_rope.data_ptr(),
@@ -10574,7 +10686,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_qsa_atencao_decode_splitkv_bf16 falhou")
+            raise RuntimeError("mk_q4_qsa_atencao_decode_splitkv_bf16 failed")
 
         if x_hc_injetar is not None and raw_inject is not None:
             self._executar_out_proj_hc_injetar_q4(
@@ -10660,7 +10772,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_rotear_silu_quant_a falhou")
+                raise RuntimeError("mk_q4_moe_rotear_silu_quant_a failed")
         else:
             if usar_fusao_silu_quant:
                 if (
@@ -10676,14 +10788,14 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_shared_silu_e_quant_a_bf16 falhou")
+                    raise RuntimeError("mk_q4_moe_shared_silu_e_quant_a_bf16 failed")
             elif (
                 lib_dec.mk_q4_moe_shared_silu_mul_bf16(
                     sh_gu_view.data_ptr(), sh_act.data_ptr(), L, MOE_RT_SHGU_LINHAS, stream
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_shared_silu_mul_bf16 falhou")
+                raise RuntimeError("mk_q4_moe_shared_silu_mul_bf16 failed")
             if (
                 lib_dec.mk_q4_moe_rotear_agrupar_q4(
                     rt_shgu.data_ptr(),
@@ -10699,7 +10811,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_rotear_agrupar_q4 falhou")
+                raise RuntimeError("mk_q4_moe_rotear_agrupar_q4 failed")
 
         R = L * TOPK_MOE_QWEN4
         usar_indireto_dec = usar_fusao_silu_quant or (
@@ -10719,7 +10831,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_moe_quant_a_1x128_fnuz falhou")
+                    raise RuntimeError("mk_moe_quant_a_1x128_fnuz failed")
             flag_sn16_sk8 = bool(
                 L <= T_PASSO_LOOKUP_T8
                 and (
@@ -10755,7 +10867,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 falhou")
+                    raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 failed")
             elif flag_sn16_sk8 and ("parcial_rotas" in b):
                 if (
                     lib_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8(
@@ -10777,7 +10889,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 falhou")
+                    raise RuntimeError("mk_q4_moe_decode_gate_up_splitn8_indireto_fp8 failed")
             elif (
                 lib_dec.mk_q4_moe_decode_gate_up_indireto_fp8(
                     b["mixed_fp8"].data_ptr(),
@@ -10796,7 +10908,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_decode_gate_up_indireto_fp8 falhou")
+                raise RuntimeError("mk_q4_moe_decode_gate_up_indireto_fp8 failed")
         else:
             if (
                 lib.mk_moe_quant_gather_a_1x128_fnuz(
@@ -10810,7 +10922,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz falhou")
+                raise RuntimeError("mk_moe_quant_gather_a_1x128_fnuz failed")
             if (
                 lib_dec.mk_q4_moe_decode_gate_up_fp8(
                     b["a_fp8"].data_ptr(),
@@ -10828,7 +10940,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_decode_gate_up_fp8 falhou")
+                raise RuntimeError("mk_q4_moe_decode_gate_up_fp8 failed")
         if usar_down_f32_fundido:
             if (
                 lib_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8(
@@ -10846,7 +10958,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_moe_decode_down_scatter_rotas_f32_fp8 falhou")
+                raise RuntimeError("mk_q4_moe_decode_down_scatter_rotas_f32_fp8 failed")
         elif (
             lib_dec.mk_q4_moe_decode_down_scatter_rotas_fp8(
                 b["inter_fp8"].data_ptr(),
@@ -10864,7 +10976,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_moe_decode_down_scatter_rotas_fp8 falhou")
+            raise RuntimeError("mk_q4_moe_decode_down_scatter_rotas_fp8 failed")
         if (
             lib_dec.mk_q4_moe_shared_down_reduce_hc_injetar_bf16(
                 sh_act.data_ptr(),
@@ -10880,7 +10992,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_moe_shared_down_reduce_hc_injetar_bf16 falhou")
+            raise RuntimeError("mk_q4_moe_shared_down_reduce_hc_injetar_bf16 failed")
 
     def _corpo_target_decode_rapido(
         self,
@@ -10921,7 +11033,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_embed_broadcast_hc_bf16 (target) falhou")
+            raise RuntimeError("mk_q4_embed_broadcast_hc_bf16 (target) failed")
 
         usar_gdn_agnostico = getattr(self, "_buf_gdn_conv_ptrs_b1_gpu", None) is not None
         fn_gdn_passo = (
@@ -11004,7 +11116,7 @@ class MotorQwen4MI300:
                             )
                             != 0
                         ):
-                            raise RuntimeError("mk_q4_gdn_passo_fundido_replay_bf16 (B=1) falhou")
+                            raise RuntimeError("mk_q4_gdn_passo_fundido_replay_bf16 (B=1) failed")
                     elif (
                         self._lib_dec.mk_q4_gdn_passo_batched_bf16(
                             qkvzba_dst.data_ptr(),
@@ -11023,7 +11135,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_q4_gdn_passo_batched_bf16 (B=1) falhou")
+                        raise RuntimeError("mk_q4_gdn_passo_batched_bf16 (B=1) failed")
                 else:
                     h_slot = self.estados_gpu[f"{pg}.conv_state"][s]
                     if (
@@ -11038,7 +11150,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_gdn_conv1d_silu_bf16_q4 falhou")
+                        raise RuntimeError("mk_gdn_conv1d_silu_bf16_q4 failed")
 
                     s_slot = self.estados_gpu[f"{pg}.estado_S"][s]
                     if (
@@ -11056,7 +11168,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_gdn_passo_t*_bf16_q4 falhou")
+                        raise RuntimeError("mk_gdn_passo_t*_bf16_q4 failed")
                 self._executar_out_proj_hc_injetar_q4(
                     gated_gdn,
                     self.pesos_gpu[f"{pg}.out_proj.weight"],
@@ -11109,7 +11221,7 @@ class MotorQwen4MI300:
         elif salvar_logits_t1:
             if L > int(self._buf_logits_t1.shape[0]):
                 raise ValueError(
-                    f"Buffer _buf_logits_t1 suporta até {int(self._buf_logits_t1.shape[0])} linhas, recebido L={L}"
+                    f"Buffer _buf_logits_t1 supports up to {int(self._buf_logits_t1.shape[0])} rows, got L={L}"
                 )
             logits = F.linear(mixed_final, self.pesos_gpu["lm_head.weight"])
             self._buf_logits_t1[:L].copy_(logits[:L])
@@ -11183,7 +11295,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_draft_prologo_norm_bf16 (draft) falhou")
+                raise RuntimeError("mk_q4_draft_prologo_norm_bf16 (draft) failed")
         else:
             if (
                 lib_dec.mk_q4_embed_gemma_rmsnorm_bf16(
@@ -11198,7 +11310,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_embed_gemma_rmsnorm_bf16 (draft) falhou")
+                raise RuntimeError("mk_q4_embed_gemma_rmsnorm_bf16 (draft) failed")
             if (
                 lib_dec.mk_q4_gemma_rmsnorm_bf16(
                     x_hidden.data_ptr(),
@@ -11210,7 +11322,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_gemma_rmsnorm_bf16 (draft hidden) falhou")
+                raise RuntimeError("mk_q4_gemma_rmsnorm_bf16 (draft hidden) failed")
         if getattr(self, "_usar_gemm_duplo_zero_rocblas", False) and getattr(self, "_buf_draft_efc", None) is not None:
             e_fc = self._executar_gemm_skinny_bf16(
                 e_n,
@@ -11234,7 +11346,7 @@ class MotorQwen4MI300:
 
         x_d = self._buf_draft_xd[:L]
         if lib_dec.mk_q4_draft_somar_h_e_bf16(h_fc.data_ptr(), e_fc.data_ptr(), x_d.data_ptr(), L, stream) != 0:
-            raise RuntimeError("mk_q4_draft_somar_h_e_bf16 falhou")
+            raise RuntimeError("mk_q4_draft_somar_h_e_bf16 failed")
 
         pa = "draft::model.layers.0.attn_hyper_connection"
         mixed_a, raw_a = self._hc_misturar_decode_rapido(
@@ -11394,7 +11506,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_verificar_greedy_preparar_draft_b1 falhou")
+            raise RuntimeError("mk_q4_verificar_greedy_preparar_draft_b1 failed")
 
         if self._usar_gdn_replay_qwen4():
             if (
@@ -11417,7 +11529,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (megagrafo B=1) falhou")
+                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (megagrafo B=1) failed")
         elif (
             lib_dec.mk_q4_commit_rollback_batched(
                 self._buf_ple_conv_ptrs_b1_gpu.data_ptr(),
@@ -11438,7 +11550,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_commit_rollback_batched (megagrafo B=1) falhou")
+            raise RuntimeError("mk_q4_commit_rollback_batched (megagrafo B=1) failed")
 
         # Target greedy já verificado acima; `draft_sync` roda com `L=4` (`mixed_todos=True`), cuja ordem de redução
         # FP32 difere do caminho de 3 grafos (`L=aceitos`) e grava KV draft em `pos+aceitos..pos+3` (sobrescrito no
@@ -11465,7 +11577,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched (megagrafo B=1) falhou")
+            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched (megagrafo B=1) failed")
 
         self._corpo_draft_cadeia_rapido(eh_longo)
 
@@ -11479,7 +11591,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_b1 falhou")
+            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_b1 failed")
 
     def _executar_megagrafo_b1_rapido(self, s: int, eh_longo: bool) -> bool:
         """Executa o Mega-Grafo único `B = 1` Greedy `T = 4` MTP3 via HIP Graph (agnóstico a slot).
@@ -11524,8 +11636,8 @@ class MotorQwen4MI300:
             restaurar_bkp()
             self._grafos_megagrafo_b1[eh_longo] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único B=1 Greedy T=4 MTP3 capturado "
-                f"(agnóstico a slot, longo={eh_longo}; total={len(self._grafos_megagrafo_b1)})."
+                f"[engine-q4] Single B=1 Greedy T=4 MTP3 Mega-Graph captured "
+                f"(slot-agnostic, longo={eh_longo}; total={len(self._grafos_megagrafo_b1)})."
             )
             g.replay()
             self._registrar_gdn_replay_sujo([s])
@@ -11540,8 +11652,8 @@ class MotorQwen4MI300:
                 self._megagrafo_b1_regimes_falhos = regimes_falhos
             regimes_falhos.add(eh_longo)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo B=1 (longo={eh_longo}) falhou "
-                f"({type(exc).__name__}: {exc}); desabilitando apenas longo={eh_longo} e preservando demais variantes."
+                f"[engine-q4] Warning: Mega-Graph B=1 capture (longo={eh_longo}) failed "
+                f"({type(exc).__name__}: {exc}); disabling only longo={eh_longo} and keeping the other variants."
             )
             return False
 
@@ -11606,7 +11718,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (megagrafo B=1 temp) falhou")
+                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (megagrafo B=1 temp) failed")
         elif (
             tem_pp_hip
             and lib_dec.mk_q4_aplicar_presence_penalty_lote_bf16(
@@ -11625,7 +11737,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (megagrafo B=1 temp) falhou")
+            raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (megagrafo B=1 temp) failed")
 
         if (
             lib_dec.mk_q4_amostrar_leviathan_preparar_draft_lote(
@@ -11650,7 +11762,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_amostrar_leviathan_preparar_draft_lote (megagrafo B=1 temp) falhou")
+            raise RuntimeError("mk_q4_amostrar_leviathan_preparar_draft_lote (megagrafo B=1 temp) failed")
 
         if (
             self._tem_presence_penalty_hip()
@@ -11668,7 +11780,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (megagrafo B=1 temp) falhou")
+            raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (megagrafo B=1 temp) failed")
 
         if self._usar_gdn_replay_qwen4():
             if (
@@ -11691,7 +11803,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (megagrafo B=1 temp) falhou")
+                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (megagrafo B=1 temp) failed")
         elif (
             lib_dec.mk_q4_commit_rollback_batched(
                 self._buf_ple_conv_ptrs_b1_gpu.data_ptr(),
@@ -11712,7 +11824,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_commit_rollback_batched (megagrafo B=1 temp) falhou")
+            raise RuntimeError("mk_q4_commit_rollback_batched (megagrafo B=1 temp) failed")
 
         x_d_sync, mixed_sync = self._executar_camada_draft_decode_rapido(
             self._buf_x_target_final[:T],
@@ -11736,7 +11848,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched (megagrafo B=1 temp) falhou")
+            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched (megagrafo B=1 temp) failed")
 
         self._corpo_draft_cadeia_rapido(eh_longo)
 
@@ -11750,7 +11862,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_b1 (temp) falhou")
+            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_b1 (temp) failed")
 
     def _executar_megagrafo_b1_temp_rapido(self, s: int, eh_longo: bool) -> bool:
         """Executa o Mega-Grafo único `B = 1` em `temperatura > 0` via HIP Graph (agnóstico a slot e parâmetros).
@@ -11803,8 +11915,8 @@ class MotorQwen4MI300:
             restaurar_bkp()
             grafos[eh_longo] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único B=1 temp>0 Leviathan δ=0 capturado "
-                f"(agnóstico a slot, longo={eh_longo}; total={len(grafos)})."
+                f"[engine-q4] Single B=1 temp>0 Leviathan δ=0 Mega-Graph captured "
+                f"(slot-agnostic, longo={eh_longo}; total={len(grafos)})."
             )
             g.replay()
             self._registrar_gdn_replay_sujo([s])
@@ -11820,8 +11932,8 @@ class MotorQwen4MI300:
                 self._megagrafo_b1_temp_regimes_falhos = regimes_falhos
             regimes_falhos.add(eh_longo)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo B=1 temp>0 (longo={eh_longo}) falhou "
-                f"({type(exc).__name__}: {exc}); desabilitando apenas longo={eh_longo} temp>0."
+                f"[engine-q4] Warning: Mega-Graph B=1 temp>0 capture (longo={eh_longo}) failed "
+                f"({type(exc).__name__}: {exc}); disabling only longo={eh_longo} temp>0."
             )
             return False
 
@@ -11845,7 +11957,7 @@ class MotorQwen4MI300:
         """
         if salvar_logits_t1 and L > int(self._buf_logits_t1.shape[0]):
             raise ValueError(
-                f"Buffer _buf_logits_t1 suporta até {int(self._buf_logits_t1.shape[0])} linhas, recebido L={L}"
+                f"Buffer _buf_logits_t1 supports up to {int(self._buf_logits_t1.shape[0])} rows, got L={L}"
             )
         t = self.torch
         self._sincronizar_ptrs_slot_b1(s)
@@ -11857,7 +11969,7 @@ class MotorQwen4MI300:
             return
 
         taps_dest = self._taps_dest_mtp3_se_ativo(1, L) if L <= T_PASSO_MTP else None
-        if not self._usar_hip_graph:
+        if not self._usar_hip_graph or chave in getattr(self, "_grafos_target_chaves_falhas", ()):
             if taps_dest is not None:
                 self._corpo_target_decode_rapido(s, L, eh_longo, salvar_logits_t1, taps_dflash2_dest=taps_dest)
             else:
@@ -11900,7 +12012,7 @@ class MotorQwen4MI300:
             restaurar_bkp()
             self._grafos_target[chave] = g
             self._log(
-                f"[motor-q4] HIP Graph target B=1 capturado (agnóstico a slot, L={L}, longo={eh_longo}, "
+                f"[engine-q4] HIP Graph target B=1 captured (slot-agnostic, L={L}, longo={eh_longo}, "
                 f"logits_t1={salvar_logits_t1}; total={len(self._grafos_target)})."
             )
             g.replay()
@@ -11909,10 +12021,14 @@ class MotorQwen4MI300:
             t.cuda.synchronize()
             if restaurar_bkp is not None:
                 restaurar_bkp()
-            self._usar_hip_graph = False
+            falhas_t = getattr(self, "_grafos_target_chaves_falhas", None)
+            if falhas_t is None:
+                falhas_t = set()
+                self._grafos_target_chaves_falhas = falhas_t
+            falhas_t.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura HIP Graph target falhou ({type(exc).__name__}: {exc}); "
-                "seguindo com kernels fundidos sem grafo."
+                f"[engine-q4] Warning: HIP Graph target capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); degrading only this key to fused eager kernels."
             )
             if taps_dest is not None:
                 self._corpo_target_decode_rapido(s, L, eh_longo, salvar_logits_t1, taps_dflash2_dest=taps_dest)
@@ -11929,7 +12045,7 @@ class MotorQwen4MI300:
             grafo.replay()
             return
 
-        if not self._usar_hip_graph:
+        if not self._usar_hip_graph or chave in getattr(self, "_grafos_draft_sync_chaves_falhas", ()):
             self._corpo_draft_sync_rapido(aceitos, eh_longo)
             return
 
@@ -11964,10 +12080,14 @@ class MotorQwen4MI300:
             t.cuda.synchronize()
             if bkp_raw_ds is not None:
                 bkp_raw_ds[0][bkp_raw_ds[1]].copy_(bkp_raw_ds[2])
-            self._usar_hip_graph = False
+            falhas_ds = getattr(self, "_grafos_draft_sync_chaves_falhas", None)
+            if falhas_ds is None:
+                falhas_ds = set()
+                self._grafos_draft_sync_chaves_falhas = falhas_ds
+            falhas_ds.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura HIP Graph draft_sync falhou ({type(exc).__name__}: {exc}); "
-                "seguindo com kernels fundidos sem grafo."
+                f"[engine-q4] Warning: HIP Graph draft_sync capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); degrading only this key to fused eager kernels."
             )
             self._corpo_draft_sync_rapido(aceitos, eh_longo)
 
@@ -11979,7 +12099,7 @@ class MotorQwen4MI300:
             grafo.replay()
             return
 
-        if not self._usar_hip_graph:
+        if not self._usar_hip_graph or eh_longo in getattr(self, "_grafos_draft_cadeia_chaves_falhas", ()):
             self._corpo_draft_cadeia_rapido(eh_longo)
 
             return
@@ -12018,10 +12138,14 @@ class MotorQwen4MI300:
             t.cuda.synchronize()
             if bkp_raw_dc is not None:
                 bkp_raw_dc[0][bkp_raw_dc[1]].copy_(bkp_raw_dc[2])
-            self._usar_hip_graph = False
+            falhas_dc = getattr(self, "_grafos_draft_cadeia_chaves_falhas", None)
+            if falhas_dc is None:
+                falhas_dc = set()
+                self._grafos_draft_cadeia_chaves_falhas = falhas_dc
+            falhas_dc.add(eh_longo)
             self._log(
-                f"[motor-q4] Aviso: captura HIP Graph draft_cadeia falhou ({type(exc).__name__}: {exc}); "
-                "seguindo com kernels fundidos sem grafo."
+                f"[engine-q4] Warning: HIP Graph draft_cadeia capture failed for longo={eh_longo} "
+                f"({type(exc).__name__}: {exc}); degrading only this key to fused eager kernels."
             )
             self._corpo_draft_cadeia_rapido(eh_longo)
 
@@ -12231,7 +12355,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_ple_hash_gather_batched_bf16 falhou")
+            raise RuntimeError("mk_q4_ple_hash_gather_batched_bf16 failed")
         key, val = self._executar_gemm_skinny_duplo_bf16(
             emb,
             self.pesos_gpu[f"{p}.key_proj.weight"],
@@ -12261,7 +12385,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_ple_decode_batched_bf16 falhou")
+            raise RuntimeError("mk_q4_ple_decode_batched_bf16 failed")
 
     def _aplicar_qsa_lote_rapido(
         self,
@@ -12370,7 +12494,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_qsa_batched_curto_1pass_cauda_bf16 falhou")
+                    raise RuntimeError("mk_q4_qsa_batched_curto_1pass_cauda_bf16 failed")
             elif (
                 lib_dec.mk_q4_qsa_batched_curto_1pass_bf16(
                     qkv.data_ptr(),
@@ -12400,7 +12524,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_batched_curto_1pass_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_batched_curto_1pass_bf16 failed")
         elif usar_raw_cauda and hasattr(lib_dec, "mk_q4_qsa_batched_cauda_bf16"):
             if (
                 lib_dec.mk_q4_qsa_batched_cauda_bf16(
@@ -12440,7 +12564,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_qsa_batched_cauda_bf16 falhou")
+                raise RuntimeError("mk_q4_qsa_batched_cauda_bf16 failed")
         elif (
             lib_dec.mk_q4_qsa_batched_bf16(
                 qkv.data_ptr(),
@@ -12477,7 +12601,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_qsa_batched_bf16 falhou")
+            raise RuntimeError("mk_q4_qsa_batched_bf16 failed")
 
         self._executar_out_proj_hc_injetar_q4(
             self._buf_qsa_gated,
@@ -12486,7 +12610,7 @@ class MotorQwen4MI300:
             x_hc,
             L,
             stream,
-            "QSA lote",
+            "QSA batch",
         )
 
     def _corpo_target_lote_rapido(
@@ -12541,7 +12665,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_embed_broadcast_hc_bf16 (target lote) falhou")
+            raise RuntimeError("mk_q4_embed_broadcast_hc_bf16 (target batch) failed")
 
         for camada in range(NUM_CAMADAS_QWEN4):
             if camada == 1:
@@ -12593,7 +12717,7 @@ class MotorQwen4MI300:
                     self.pesos_gpu[f"{pg}.in_proj_qkvzba.weight"],
                     qkvzba_dst,
                     stream,
-                    "GDN in_proj lote",
+                    "GDN in_proj batch",
                 )
 
                 conv_out = self._buf_gdn_conv_out[:L]
@@ -12627,7 +12751,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError("mk_q4_gdn_passo_fundido_replay_bf16 (lote) falhou")
+                        raise RuntimeError("mk_q4_gdn_passo_fundido_replay_bf16 (batch) failed")
                 else:
                     fn_gdn_lote = (
                         lib_dec.mk_q4_gdn_passo_fundido_norm_gate_lote_bf16
@@ -12657,7 +12781,7 @@ class MotorQwen4MI300:
                         )
                         != 0
                     ):
-                        raise RuntimeError(f"{nome_gdn_lote} falhou")
+                        raise RuntimeError(f"{nome_gdn_lote} failed")
 
                 self._executar_out_proj_hc_injetar_q4(
                     gated_gdn,
@@ -12666,7 +12790,7 @@ class MotorQwen4MI300:
                     x,
                     L,
                     stream,
-                    "GDN lote",
+                    "GDN batch",
                 )
 
             pm = f"model.layers.{camada}.mlp_hyper_connection"
@@ -12705,7 +12829,7 @@ class MotorQwen4MI300:
                 self._buf_logits_lote_bf16.data_ptr(),
                 L,
                 stream,
-                f"target lote B={B} temp",
+                f"target batch B={B} temp",
             )
         elif com_argmax:
             self._executar_lm_head_argmax_rapido(
@@ -12713,7 +12837,7 @@ class MotorQwen4MI300:
                 self._buf_alvos_i32_gpu.data_ptr(),
                 L,
                 stream,
-                "target lote",
+                "target batch",
             )
 
     def _executar_camada_draft_lote_rapido(
@@ -12777,7 +12901,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_draft_prologo_norm_bf16 (draft lote) falhou")
+                raise RuntimeError("mk_q4_draft_prologo_norm_bf16 (draft batch) failed")
         else:
             if (
                 lib_dec.mk_q4_embed_gemma_rmsnorm_bf16(
@@ -12792,7 +12916,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_embed_gemma_rmsnorm_bf16 (draft lote) falhou")
+                raise RuntimeError("mk_q4_embed_gemma_rmsnorm_bf16 (draft batch) failed")
             if (
                 lib_dec.mk_q4_gemma_rmsnorm_bf16(
                     x_hidden.data_ptr(),
@@ -12804,7 +12928,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_gemma_rmsnorm_bf16 (draft lote hidden) falhou")
+                raise RuntimeError("mk_q4_gemma_rmsnorm_bf16 (draft batch hidden) failed")
         if (
             getattr(self, "_usar_gemm_duplo_zero_rocblas", False)
             and getattr(self, "_buf_draft_efc_lote", None) is not None
@@ -12814,7 +12938,7 @@ class MotorQwen4MI300:
                 self.pesos_gpu["draft::mtp.fc_embedding.weight"],
                 self._buf_draft_efc_lote,
                 stream,
-                "MTP fc_embedding lote",
+                "MTP fc_embedding batch",
             )
         else:
             e_fc = F.linear(e_n, self.pesos_gpu["draft::mtp.fc_embedding.weight"])
@@ -12827,14 +12951,14 @@ class MotorQwen4MI300:
                 self.pesos_gpu["draft::mtp.fc_hidden.weight"],
                 self._buf_draft_hfc_lote,
                 stream,
-                "MTP fc_hidden lote",
+                "MTP fc_hidden batch",
             )
         else:
             h_fc = F.linear(h_n.view(L * HC_RAMOS, OCULTO_QWEN4), self.pesos_gpu["draft::mtp.fc_hidden.weight"])
 
         x_d = self._buf_draft_xd_lote[:L]
         if lib_dec.mk_q4_draft_somar_h_e_bf16(h_fc.data_ptr(), e_fc.data_ptr(), x_d.data_ptr(), L, stream) != 0:
-            raise RuntimeError("mk_q4_draft_somar_h_e_bf16 (lote) falhou")
+            raise RuntimeError("mk_q4_draft_somar_h_e_bf16 (batch) failed")
 
         pa = "draft::model.layers.0.attn_hyper_connection"
         mixed_a, raw_a = self._hc_misturar_decode_rapido(
@@ -12925,7 +13049,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (lote) falhou")
+                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (batch) failed")
         elif (
             lib_dec.mk_q4_commit_rollback_batched(
                 self._buf_ple_conv_ptrs_lote_gpu.data_ptr(),
@@ -12946,7 +13070,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_commit_rollback_batched falhou")
+            raise RuntimeError("mk_q4_commit_rollback_batched failed")
 
         espalhar_ok = (
             getattr(self, "_usar_espalhar_estados_lote", False)
@@ -12973,7 +13097,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_espalhar_estados_lote_bf16 (sem MTP) falhou")
+                    raise RuntimeError("mk_q4_espalhar_estados_lote_bf16 (no MTP) failed")
             return
 
         x_d_sync, mixed_sync = self._executar_camada_draft_lote_rapido(
@@ -12998,14 +13122,14 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched falhou")
+            raise RuntimeError("mk_q4_selecionar_raiz_draft_batched failed")
 
         self._executar_lm_head_argmax_rapido(
             self._buf_mixed_d1_lote[:B].data_ptr(),
             self._buf_drafts_out_lote_i32_gpu[0, :B].data_ptr(),
             B,
             stream,
-            "draft lote d1",
+            "draft batch d1",
         )
 
         x_d2, mixed_d2 = self._executar_camada_draft_lote_rapido(
@@ -13022,7 +13146,7 @@ class MotorQwen4MI300:
             self._buf_drafts_out_lote_i32_gpu[1, :B].data_ptr(),
             B,
             stream,
-            "draft lote d2",
+            "draft batch d2",
         )
 
         _, mixed_d3 = self._executar_camada_draft_lote_rapido(
@@ -13039,7 +13163,7 @@ class MotorQwen4MI300:
             self._buf_drafts_out_lote_i32_gpu[2, :B].data_ptr(),
             B,
             stream,
-            "draft lote d3",
+            "draft batch d3",
         )
 
         if espalhar_ok:
@@ -13060,12 +13184,23 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_espalhar_estados_lote_bf16 falhou")
+                raise RuntimeError("mk_q4_espalhar_estados_lote_bf16 failed")
 
-    def _backup_slots_gdn_ple(self, slot_ids: list[int]) -> Any:
-        """Salva backup dos estados recorrentes GDN+PLE e metadados de replay de `slot_ids` antes de warmup+captura."""
+    def _backup_slots_gdn_ple(self, slot_ids: list[int], *, comitar_gdn: bool = True) -> Any:
+        """Salva backup dos estados recorrentes GDN+PLE e metadados de replay de `slot_ids` antes de warmup+captura.
+
+        @param slot_ids Lista de índices físicos dos slots a proteger durante warmup + captura de HIP Graph.
+        @param comitar_gdn Quando `True` (padrão, antes do target executar), comita eventual replay pendente em
+                           `estado_S`. Deve ser `False` quando o target do mesmo passo já consumiu o replay
+                           pendente em `estado_S` sem zerar `dev_gdn_replay_n` (ex.: captura do draft em lote),
+                           evitando duplo commit nas 30 camadas GDN.
+        @return Callback `_restaurar()` que restaura integralmente os estados salvos.
+        @llmdoc Protege `estado_S`, `conv_state`, `ple_conv_state`, `dev_gdn_replay_n`, `dev_gdn_buf_idx`,
+                `_gdn_replay_sujo_slots`, máscara de `presence_penalty` e cauda `raw_key_cache`.
+        """
         unicos = sorted(set(int(s) for s in slot_ids if int(s) >= 0))
-        self._garantir_gdn_comitado_slots(unicos)
+        if comitar_gdn:
+            self._garantir_gdn_comitado_slots(unicos)
         bkp_s = {
             s: [self.estados_gpu[f"model.layers.{c}.linear_attn.estado_S"][s].clone() for c in CAMADAS_GDN_QWEN4]
             for s in unicos
@@ -13127,7 +13262,7 @@ class MotorQwen4MI300:
             return
 
         taps_dest = self._taps_dest_mtp3_se_ativo(B, T_PASSO_MTP)
-        if not self._usar_hip_graph:
+        if not self._usar_hip_graph or chave in getattr(self, "_grafos_target_lote_chaves_falhas", ()):
             if taps_dest is not None:
                 self._corpo_target_lote_rapido(B, eh_longo, taps_dflash2_dest=taps_dest)
             else:
@@ -13165,7 +13300,7 @@ class MotorQwen4MI300:
             restaurar()
             self._grafos_target_lote[chave] = g
             self._log(
-                f"[motor-q4] HIP Graph target lote capturado (B={B}, L={B * T_PASSO_MTP}, "
+                f"[engine-q4] HIP Graph target batch captured (B={B}, L={B * T_PASSO_MTP}, "
                 f"longo={eh_longo}; total_lote={len(self._grafos_target_lote)})."
             )
             g.replay()
@@ -13174,10 +13309,14 @@ class MotorQwen4MI300:
             t.cuda.synchronize()
             if restaurar is not None:
                 restaurar()
-            self._usar_hip_graph = False
+            falhas_tl = getattr(self, "_grafos_target_lote_chaves_falhas", None)
+            if falhas_tl is None:
+                falhas_tl = set()
+                self._grafos_target_lote_chaves_falhas = falhas_tl
+            falhas_tl.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura HIP Graph target lote B={B} falhou ({type(exc).__name__}: {exc}); "
-                "seguindo com kernels fundidos sem grafo."
+                f"[engine-q4] Warning: HIP Graph target batch B={B} capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); degrading only this key to fused eager kernels."
             )
             if taps_dest is not None:
                 self._corpo_target_lote_rapido(B, eh_longo, taps_dflash2_dest=taps_dest)
@@ -13192,15 +13331,19 @@ class MotorQwen4MI300:
         grafo = self._grafos_draft_lote.get(chave)
         if grafo is not None:
             grafo.replay()
+            self._registrar_gdn_replay_sujo(slot_ids)
             return
 
-        if not self._usar_hip_graph:
+        if not self._usar_hip_graph or chave in getattr(self, "_grafos_draft_lote_chaves_falhas", ()):
             self._corpo_draft_lote_rapido(B, eh_longo)
+            self._registrar_gdn_replay_sujo(slot_ids)
             return
 
         restaurar = None
         try:
-            restaurar = self._backup_slots_gdn_ple(slot_ids)
+            # O target do mesmo passo já aplicou o replay pendente em `estado_S` sem zerar `dev_gdn_replay_n`;
+            # passar `comitar_gdn=False` evita duplo commit em `estado_S` nas 30 camadas GDN.
+            restaurar = self._backup_slots_gdn_ple(slot_ids, comitar_gdn=False)
             s_cap = self._stream_captura
             cur_stream = t.cuda.current_stream()
             s_cap.wait_stream(cur_stream)
@@ -13219,20 +13362,26 @@ class MotorQwen4MI300:
             restaurar()
             self._grafos_draft_lote[chave] = g
             self._log(
-                f"[motor-q4] HIP Graph draft lote capturado (B={B}, longo={eh_longo}; "
+                f"[engine-q4] HIP Graph draft batch captured (B={B}, longo={eh_longo}; "
                 f"total_draft_lote={len(self._grafos_draft_lote)})."
             )
             g.replay()
+            self._registrar_gdn_replay_sujo(slot_ids)
         except Exception as exc:
             t.cuda.synchronize()
             if restaurar is not None:
                 restaurar()
-            self._usar_hip_graph = False
+            falhas_dl = getattr(self, "_grafos_draft_lote_chaves_falhas", None)
+            if falhas_dl is None:
+                falhas_dl = set()
+                self._grafos_draft_lote_chaves_falhas = falhas_dl
+            falhas_dl.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura HIP Graph draft lote B={B} falhou ({type(exc).__name__}: {exc}); "
-                "seguindo com kernels fundidos sem grafo."
+                f"[engine-q4] Warning: HIP Graph draft batch B={B} capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); degrading only this key to fused eager kernels."
             )
             self._corpo_draft_lote_rapido(B, eh_longo)
+            self._registrar_gdn_replay_sujo(slot_ids)
 
     def _corpo_megagrafo_lote_rapido(self, B: int, eh_longo: bool) -> None:
         """Corpo unificado do Mega-Grafo batched Greedy `B in (2, 4, 8)` (`T = 4`, MTP3, 100% GPU).
@@ -13275,7 +13424,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_verificar_greedy_preparar_draft_batched falhou")
+            raise RuntimeError("mk_q4_verificar_greedy_preparar_draft_batched failed")
 
         self._corpo_draft_lote_rapido(B, eh_longo)
 
@@ -13291,7 +13440,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_batched falhou")
+            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_batched failed")
 
     def _executar_megagrafo_lote_rapido(self, B: int, eh_longo: bool, slot_ids: list[int]) -> bool:
         """Executa o Mega-Grafo único batched Greedy `B in (2, 4, 8)` via HIP Graph (agnóstico a slots).
@@ -13342,7 +13491,7 @@ class MotorQwen4MI300:
             restaurar()
             grafos[chave] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único lote capturado (B={B}, L={B * T_PASSO_MTP}, "
+                f"[engine-q4] Single batch Mega-Graph captured (B={B}, L={B * T_PASSO_MTP}, "
                 f"longo={eh_longo}; total_megagrafo_lote={len(grafos)})."
             )
             g.replay()
@@ -13359,9 +13508,9 @@ class MotorQwen4MI300:
                 self._megagrafo_lote_regimes_falhos = regimes_falhos
             regimes_falhos.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo lote (B={B}, longo={eh_longo}) falhou "
-                f"({type(exc).__name__}: {exc}); desabilitando apenas regime (B={B}, longo={eh_longo}) "
-                "e mantendo fallback de 2 grafos."
+                f"[engine-q4] Warning: Mega-Graph batch capture (B={B}, longo={eh_longo}) failed "
+                f"({type(exc).__name__}: {exc}); disabling only regime (B={B}, longo={eh_longo}) "
+                "and keeping the 2-graph fallback."
             )
             return False
 
@@ -13425,7 +13574,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (megagrafo lote temp) falhou")
+                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (megagrafo batch temp) failed")
         elif (
             tem_pp_hip
             and lib_dec.mk_q4_aplicar_presence_penalty_lote_bf16(
@@ -13444,7 +13593,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (megagrafo lote temp) falhou")
+            raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (megagrafo batch temp) failed")
 
         if (
             lib_dec.mk_q4_amostrar_leviathan_preparar_draft_lote(
@@ -13469,7 +13618,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_amostrar_leviathan_preparar_draft_lote (megagrafo lote temp) falhou")
+            raise RuntimeError("mk_q4_amostrar_leviathan_preparar_draft_lote (megagrafo batch temp) failed")
 
         if (
             self._tem_presence_penalty_hip()
@@ -13487,7 +13636,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (megagrafo lote temp) falhou")
+            raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (megagrafo batch temp) failed")
 
         self._corpo_draft_lote_rapido(B, eh_longo)
 
@@ -13503,7 +13652,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_batched (temp) falhou")
+            raise RuntimeError("mk_q4_empacotar_saida_megagrafo_batched (temp) failed")
 
     def _executar_megagrafo_lote_temp_rapido(self, B: int, eh_longo: bool, slot_ids: list[int]) -> bool:
         """Executa o Mega-Grafo único batched `B in 2..8` em `temperatura > 0` / misto via HIP Graph.
@@ -13557,7 +13706,7 @@ class MotorQwen4MI300:
             restaurar()
             grafos[chave] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único lote temp>0 capturado (B={B}, L={B * T_PASSO_MTP}, "
+                f"[engine-q4] Single batch temp>0 Mega-Graph captured (B={B}, L={B * T_PASSO_MTP}, "
                 f"longo={eh_longo}; total_megagrafo_lote_temp={len(grafos)})."
             )
             g.replay()
@@ -13574,8 +13723,8 @@ class MotorQwen4MI300:
                 self._megagrafo_lote_temp_regimes_falhos = regimes_falhos
             regimes_falhos.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo lote temp>0 (B={B}, longo={eh_longo}) falhou "
-                f"({type(exc).__name__}: {exc}); desabilitando apenas regime (B={B}, longo={eh_longo}) temp>0."
+                f"[engine-q4] Warning: Mega-Graph batch temp>0 capture (B={B}, longo={eh_longo}) failed "
+                f"({type(exc).__name__}: {exc}); disabling only regime (B={B}, longo={eh_longo}) temp>0."
             )
             return False
 
@@ -13675,13 +13824,13 @@ class MotorQwen4MI300:
         slot_0 = self._slots[0]
         ids_pre = [1 + (i % 256) for i in range(64)]
         lk_comp_bkp = self._lookup_compartilhado
-        self._log("[motor-q4] Pré-aquecendo prefill (rocBLAS + prefill_aux.so L=64 + rocprim argsort L=16384)...")
+        self._log("[engine-q4] Prewarming prefill (rocBLAS + prefill_aux.so L=64 + rocprim argsort L=16384)...")
         try:
             self._lookup_compartilhado = None
             self._executar_prefill_slot(slot_0, ids_pre, 0)
             self._preaquecer_roteamento_moe_prefill()
         except Exception as exc:
-            self._log(f"[motor-q4] Aviso: pré-aquecimento de prefill falhou ({type(exc).__name__}: {exc}); seguindo.")
+            self._log(f"[engine-q4] Warning: prefill prewarm failed ({type(exc).__name__}: {exc}); continuing.")
         finally:
             self._lookup_compartilhado = lk_comp_bkp
             t.cuda.synchronize()
@@ -13695,7 +13844,7 @@ class MotorQwen4MI300:
             self._mrope_delta_b1_gpu_val = None
             t.cuda.synchronize()
         self._log(
-            f"[motor-q4] Pré-aquecimento de prefill concluído em {time.monotonic() - t0:.2f}s "
+            f"[engine-q4] Prefill prewarm completed in {time.monotonic() - t0:.2f}s "
             f"(paginas_usadas={self._alocador_qsa.paginas_usadas})."
         )
 
@@ -13719,9 +13868,9 @@ class MotorQwen4MI300:
         t0 = time.monotonic()
         slot_0 = self._slots[0]
         self._log(
-            f"[motor-q4] Pré-aquecendo HIP Graphs no startup "
-            f"(target B=1 agnóstico a slot p/ todos os {self.vagas} slots: L=1..8 curto + L=4..8 longo greedy + "
-            f"L=1/4..8 temp>0 curto/longo, draft_mtp={self._tem_mtp}, "
+            f"[engine-q4] Prewarming HIP Graphs at startup "
+            f"(slot-agnostic target B=1 for all {self.vagas} slots: L=1..8 short + L=4..8 long greedy + "
+            f"L=1/4..8 temp>0 short/long, draft_mtp={self._tem_mtp}, "
             f"buckets_lote={list(getattr(self, '_buckets_lote', (1,)))})..."
         )
         try:
@@ -13953,7 +14102,7 @@ class MotorQwen4MI300:
 
         decorrido = time.monotonic() - t0
         self._log(
-            f"[motor-q4] Pré-aquecimento de HIP Graphs concluído em {decorrido:.2f}s "
+            f"[engine-q4] HIP Graphs prewarm completed in {decorrido:.2f}s "
             f"(target={len(self._grafos_target)}, draft_sync={len(self._grafos_draft_sync)}, "
             f"draft_cadeia={len(self._grafos_draft_cadeia)}, "
             f"lote_target={len(getattr(self, '_grafos_target_lote', {}))}, "
@@ -14003,7 +14152,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (B=1) falhou")
+                raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (B=1) failed")
             self._registrar_gdn_replay_sujo([s])
             return
         ple_conv_slot = self.estados_gpu["model.layers.1.ple.ple_conv_state"][s]
@@ -14022,7 +14171,7 @@ class MotorQwen4MI300:
             )
             != 0
         ):
-            raise RuntimeError("mk_q4_commit_conv_ple_gdn_lote falhou")
+            raise RuntimeError("mk_q4_commit_conv_ple_gdn_lote failed")
 
         if aceitos < L:
             if (
@@ -14035,7 +14184,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_rollback_gdn_s_lote falhou")
+                raise RuntimeError("mk_q4_rollback_gdn_s_lote failed")
 
     # =============================================================================================
     # PREFILL MATRICIAL + DECODE ESPECULATIVO `T=4` MTP3 + LOOKUP O(1)
@@ -14095,13 +14244,13 @@ class MotorQwen4MI300:
                 pos_mrope_t = t.as_tensor(posicoes_mrope_3d, dtype=t.long, device=dispositivo)
             if pos_mrope_t.ndim != 2 or int(pos_mrope_t.shape[0]) != 3 or int(pos_mrope_t.shape[1]) != total_prompt:
                 raise ValueError(
-                    f"posicoes_mrope_3d deve ter shape [3, {total_prompt}], recebido {tuple(pos_mrope_t.shape)}"
+                    f"posicoes_mrope_3d must have shape [3, {total_prompt}], got {tuple(pos_mrope_t.shape)}"
                 )
         emb_offset = int(inputs_embeds_offset)
         if inputs_embeds is not None:
             if emb_offset < 0 or emb_offset > inicio_pos:
                 raise ValueError(
-                    f"inputs_embeds_offset inválido ({emb_offset}) para inicio_pos={inicio_pos}"
+                    f"invalid inputs_embeds_offset ({emb_offset}) for inicio_pos={inicio_pos}"
                 )
             comp_emb_esp = total_prompt - emb_offset
             if (
@@ -14110,8 +14259,8 @@ class MotorQwen4MI300:
                 or int(inputs_embeds.shape[1]) != OCULTO_QWEN4
             ):
                 raise ValueError(
-                    f"inputs_embeds deve ter shape [{comp_emb_esp}, {OCULTO_QWEN4}] "
-                    f"(offset={emb_offset}), recebido {tuple(inputs_embeds.shape)}"
+                    f"inputs_embeds must have shape [{comp_emb_esp}, {OCULTO_QWEN4}] "
+                    f"(offset={emb_offset}), got {tuple(inputs_embeds.shape)}"
                 )
 
         pos_cow_prefill: int | None = None
@@ -14334,7 +14483,7 @@ class MotorQwen4MI300:
                 carga variável pode ser forçado fixando `QWEN4_CHUNK_PREFILL_PREEMPTIVO=16384`.
         """
         if self._encerrando or self._fechado:
-            raise RuntimeError("MotorQwen4MI300 em encerramento")
+            raise RuntimeError("MotorQwen4MI300 shutting down")
         self._materializar_estado_b1_se_pendente()
         if ctx.idx_chunk >= len(ctx.limites_chunks):
             return False
@@ -14658,8 +14807,8 @@ class MotorQwen4MI300:
                 if inicio_pos > 0:
                     if estado.h_alvo_ultimo is None:
                         raise ValueError(
-                            f"Continuação de prefixo Qwen4 com draft MTP (slot={s}, inicio_pos={inicio_pos}) "
-                            "exige `estado.h_alvo_ultimo` para recomputar a fronteira `inicio_pos - 1` do draft KV."
+                            f"Qwen4 prefix continuation with MTP draft (slot={s}, inicio_pos={inicio_pos}) "
+                            "requires `estado.h_alvo_ultimo` to recompute the `inicio_pos - 1` boundary of the draft KV."
                         )
                     h_prev_t = estado.h_alvo_ultimo.to(device=dispositivo, dtype=t.bfloat16).reshape(
                         1, HC_LARGURA_QWEN4
@@ -15037,16 +15186,29 @@ class MotorQwen4MI300:
                     aceitos = nb + 1
                     novos_toks = alvos[:aceitos]
                 else:
-                    novos_toks, nb = self._amostrar_especulativo_t4(
+                    res_gpu = self._amostrar_especulativo_lookup_nativo_gpu(
+                        s,
                         self._buf_logits_t1[:L],
-                        entrada_ids[1:],
+                        entrada_ids,
                         temperatura,
                         top_p,
                         top_k=top_k,
                         min_p=min_p,
                         presence_penalty=pp_ef,
-                        tokens_vistos=tokens_vistos,
                     )
+                    if res_gpu is not None:
+                        novos_toks, nb = res_gpu
+                    else:
+                        novos_toks, nb = self._amostrar_especulativo_t4(
+                            self._buf_logits_t1[:L],
+                            entrada_ids[1:],
+                            temperatura,
+                            top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            presence_penalty=pp_ef,
+                            tokens_vistos=tokens_vistos,
+                        )
                     aceitos = nb + 1
 
                 self._commit_rollback_gdn_ple_rapido(s, L, aceitos)
@@ -15590,7 +15752,7 @@ class MotorQwen4MI300:
             stream,
         )
         if rc != 0:
-            raise RuntimeError(f"mk_gdn_arvore_m16_bf16 falhou com código HIP {rc}")
+            raise RuntimeError(f"mk_gdn_arvore_m16_bf16 failed with HIP code {rc}")
 
         saida = F.linear(out_gated, self.pesos_gpu[f"{p}.out_proj.weight"])
         return saida, qkv_bruto
@@ -15677,7 +15839,7 @@ class MotorQwen4MI300:
                         stream,
                     )
                     if rc_idx != 0:
-                        raise RuntimeError(f"mk_qsa_indexer_radix_top512 (árvore) falhou com código HIP {rc_idx}")
+                        raise RuntimeError(f"mk_qsa_indexer_radix_top512 (tree) failed with HIP code {rc_idx}")
                 else:
                     scores = t.matmul(iq_rope.transpose(0, 1).float(), comp_raiz.float().t()).sum(dim=0) * (
                         128.0 ** -0.5
@@ -15703,7 +15865,7 @@ class MotorQwen4MI300:
             stream,
         )
         if rc != 0:
-            raise RuntimeError(f"mk_qsa_arvore_m16_bf16 falhou com código HIP {rc}")
+            raise RuntimeError(f"mk_qsa_arvore_m16_bf16 failed with HIP code {rc}")
 
         gated = (attn_out.view(N, 4096).float() * t.sigmoid(gate.float())).to(dtype=t.bfloat16)
         saida = F.linear(gated, self.pesos_gpu[f"{p}.o_proj.weight"])
@@ -16077,7 +16239,7 @@ class MotorQwen4MI300:
                     )
                 )
                 if rc_v != 0 or int(c_num_acc.value) < 1:
-                    raise RuntimeError(f"mk_arvore_verificar_greedy falhou (rc={rc_v}, aceitos={c_num_acc.value})")
+                    raise RuntimeError(f"mk_arvore_verificar_greedy failed (rc={rc_v}, aceitos={c_num_acc.value})")
 
                 aceitos = int(c_num_acc.value)
                 caminho_vencedor = [int(c_cam_win[i]) for i in range(aceitos)]
@@ -16267,20 +16429,20 @@ class MotorQwen4MI300:
                     ac_raw = int(pacote[4])
                     if not (1 <= ac_raw <= T_PASSO_MTP):
                         raise RuntimeError(
-                            f"Mega-Grafo B=1 retornou aceitos inválido={ac_raw} (esperado 1..{T_PASSO_MTP})"
+                            f"Mega-Graph B=1 returned invalid aceitos={ac_raw} (expected 1..{T_PASSO_MTP})"
                         )
                     aceitos = ac_raw
                     novos_toks = [int(pacote[k]) for k in range(aceitos)]
                     for tk_chk in novos_toks:
                         if not (0 <= tk_chk < VOCAB_QWEN4):
                             raise RuntimeError(
-                                f"Mega-Grafo B=1 retornou token inválido={tk_chk} (esperado 0..{VOCAB_QWEN4 - 1})"
+                                f"Mega-Graph B=1 returned invalid token={tk_chk} (expected 0..{VOCAB_QWEN4 - 1})"
                             )
                     prox_drafts_mtp = [int(pacote[5]), int(pacote[6]), int(pacote[7])]
                     for dk_chk in prox_drafts_mtp:
                         if not (0 <= dk_chk < VOCAB_QWEN4):
                             raise RuntimeError(
-                                f"Mega-Grafo B=1 retornou draft inválido={dk_chk} (esperado 0..{VOCAB_QWEN4 - 1})"
+                                f"Mega-Graph B=1 returned invalid draft={dk_chk} (expected 0..{VOCAB_QWEN4 - 1})"
                             )
                     if elegivel_megagrafo_temp:
                         self._passos_megagrafo_b1_temp = int(getattr(self, "_passos_megagrafo_b1_temp", 0)) + 1
@@ -16602,32 +16764,352 @@ class MotorQwen4MI300:
                 if drafts_lookup is not None:
                     prox_drafts = drafts_lookup
                 elif prox_pos + T_PASSO_MTP <= self.contexto_max:
-                    d1 = int(t.argmax(F.linear(mixed_d1, self.pesos_gpu["lm_head.weight"])[0]).item())
-                    prox_drafts.append(d1)
-                    x_cur = x_d_aceitos[-1:]
-                    tok_cur = d1
-                    pos_spec = prox_pos
-                    for _ in range(PASSOS_DRAFT_MTP - 1):
-                        ids_1 = t.tensor([tok_cur], dtype=t.long, device="cuda:0")
-                        x_cur, mixed_cur = self._executar_camada_draft_mtp_q4(
-                            x_cur,
-                            ids_1,
-                            inicio_pos=pos_spec,
-                            paginas_slot=paginas_gpu,
-                            rope_deslocamento=rope_desl_draft,
-                            slot=s,
+                    if self._lib_dec is not None and self._lib_hip is not None:
+                        self._sincronizar_ptrs_slot_b1(s)
+                        self._sincronizar_buf_paginas_slot(estado)
+                        self._buf_x_d_raiz.copy_(x_d_aceitos[-1:])
+                        self._buf_mixed_d1.copy_(mixed_d1)
+                        self._enviar_pos_draft_cadeia_b1(
+                            prox_pos,
+                            prox_pos + 1,
+                            mrope_delta=int(estado.mrope_delta),
                         )
-                        tok_cur = int(
-                            t.argmax(F.linear(mixed_cur, self.pesos_gpu["lm_head.weight"])[0]).item()
-                        )
-                        prox_drafts.append(tok_cur)
-                        pos_spec += 1
+                        eh_longo_cad = (prox_pos + 2) > LIMIAR_QSA_FLASH_CAUSAL
+                        self._executar_draft_cadeia_rapido(eh_longo_cad)
+                        self._pin_drafts_i32.copy_(self._buf_drafts_out_i32_gpu)
+                        prox_drafts = self._pin_drafts_i32_np[:PASSOS_DRAFT_MTP].tolist()
+                    else:
+                        d1 = int(t.argmax(F.linear(mixed_d1, self.pesos_gpu["lm_head.weight"])[0]).item())
+                        prox_drafts.append(d1)
+                        x_cur = x_d_aceitos[-1:]
+                        tok_cur = d1
+                        pos_spec = prox_pos
+                        for _ in range(PASSOS_DRAFT_MTP - 1):
+                            ids_1 = t.tensor([tok_cur], dtype=t.long, device="cuda:0")
+                            x_cur, mixed_cur = self._executar_camada_draft_mtp_q4(
+                                x_cur,
+                                ids_1,
+                                inicio_pos=pos_spec,
+                                paginas_slot=paginas_gpu,
+                                rope_deslocamento=rope_desl_draft,
+                                slot=s,
+                            )
+                            tok_cur = int(
+                                t.argmax(F.linear(mixed_cur, self.pesos_gpu["lm_head.weight"])[0]).item()
+                            )
+                            prox_drafts.append(tok_cur)
+                            pos_spec += 1
             else:
                 drafts_lookup = self._consultar_lookup(estado, prox_tok)
                 if drafts_lookup is not None:
                     prox_drafts = drafts_lookup
 
         return novos_toks, prox_drafts, aceitos
+
+    def _obter_lib_dflash2_verif_lookup(self) -> Any | None:
+        """Carrega sob demanda `dflash2_draft.so` apenas para o verificador GPU `mk_dflash2_verificar_bloco_dev`.
+
+        @return Biblioteca `ctypes.CDLL` configurada (ABI v6) ou `None` se `dflash2_draft.so` não estiver disponível.
+        @llmdoc Permite executar `_amostrar_especulativo_lookup_nativo_gpu` (`T = 2..8`, `temperatura > 0`) 100%
+                na GPU com zero pesos DFlash2 mesmo quando `self._dflash2_motor` é `None` (`MK_QWEN4_DFLASH2=0`).
+                Usa `_candidatos_so_qwen4` para nunca cair em `gfx942` quando o alvo detectado é `gfx950`.
+        """
+        if getattr(self, "_lib_dflash2_verif_tentado", False):
+            return getattr(self, "_lib_dflash2_verif", None)
+        self._lib_dflash2_verif_tentado = True
+        self._lib_dflash2_verif = None
+
+        t = getattr(self, "torch", None)
+        pasta_core = getattr(self, "pasta_core", None)
+        alvo, _pasta_padrao, candidatos = _candidatos_so_qwen4(
+            "dflash2_draft.so", pasta_core, torch_mod=t
+        )
+        env_so = os.environ.get("MK_DFLASH2_SO", "").strip()
+        if env_so:
+            candidatos = [Path(env_so)] + candidatos
+
+        arq_encontrado: Path | None = None
+        for cand in candidatos:
+            if cand.is_file():
+                arq_encontrado = cand.resolve()
+                break
+        if arq_encontrado is None:
+            return None
+
+        try:
+            from redline.engine.dflash2_draft import carregar_biblioteca_dflash2_hip
+
+            lib_df, _ = carregar_biblioteca_dflash2_hip(caminho_so=arq_encontrado)
+            if not hasattr(lib_df, "mk_dflash2_verificar_bloco_dev"):
+                return None
+            self._lib_dflash2_verif = lib_df
+            log_fn = getattr(self, "_log", None)
+            if callable(log_fn):
+                log_fn(
+                    f"[engine-q4] dflash2_draft.so loaded on demand for {alvo} Lookup GPU verifier "
+                    f"({arq_encontrado}; zero draft weights required)."
+                )
+            return lib_df
+        except Exception as exc:
+            log_fn = getattr(self, "_log", None)
+            if callable(log_fn):
+                log_fn(
+                    f"[engine-q4] Warning: failed to load dflash2_draft.so ({arq_encontrado}) for "
+                    f"Lookup GPU verifier ({type(exc).__name__}: {exc}); falling back to PyTorch sampler."
+                )
+            return None
+
+    def _amostrar_especulativo_lookup_nativo_gpu(
+        self,
+        slot_id: int,
+        logits_l_bf16: Any,
+        entrada_ids: Sequence[int],
+        temperatura: float,
+        top_p: float = 0.95,
+        *,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        presence_penalty: float = 0.0,
+    ) -> tuple[list[int], int] | None:
+        """Executa amostragem especulativa Leviathan `δ = 0` (`L in 2..8`) 100% GPU via `mk_dflash2_verificar_bloco_dev`.
+
+        @param slot_id Índice do slot ativo (para `presence_penalty` na bitmask GPU).
+        @param logits_l_bf16 Tensor BF16 contíguo `[L, VOCAB]` na GPU (pode ser penalizado in-place se `pp != 0`).
+        @param entrada_ids Lista `[ancora, d_0, ..., d_{L-2}]` de comprimento `L in 2..8`.
+        @param temperatura Temperatura finita `>= 0.0`.
+        @param top_p Nucleus sampling em `[0.0, 1.0]`.
+        @param top_k Limite inteiro `>= 0` (`0` desabilitado).
+        @param min_p Piso relativo em `[0.0, 1.0)`.
+        @param presence_penalty Penalidade aditiva finita em `[-2.0, 2.0]`.
+        @return Tupla `(tokens_gerados [1..L], num_bonus [0..L-1])`, ou `None` quando o caminho nativo não está disponível.
+        @throws RuntimeError Se o kernel GPU reportar `NaN`, `+Inf` ou massa degenerada (D-R32-1 fail-loud).
+        @llmdoc Elimina 50–80 `.item()` seriais, `t.sort` sobre `248.320` logits e alocação `[8, 248320]` FP32 no Lookup T=8
+                com `temperatura > 0` ou `presence_penalty != 0`, mantendo distribuição exata Leviathan `δ = 0` e 1 único
+                D2H de ~40 bytes. Funciona tanto com `self._dflash2_motor` ativo quanto sem checkpoint DFlash2
+                (`MK_QWEN4_DFLASH2=0`) carregando sob demanda `dflash2_draft.so` apenas para `mk_dflash2_verificar_bloco_dev`.
+        """
+        motor_df = getattr(self, "_dflash2_motor", None)
+        usar_motor_df = motor_df is not None and hasattr(motor_df, "verificar_bloco_hip")
+        lib_df = None if usar_motor_df else self._obter_lib_dflash2_verif_lookup()
+        if not usar_motor_df and lib_df is None:
+            return None
+        t = self.torch
+        L = len(entrada_ids)
+        if L < 2 or L > T_PASSO_LOOKUP_T8:
+            return None
+        vocab_esp = int(getattr(motor_df, "V", VOCAB_QWEN4)) if usar_motor_df else VOCAB_QWEN4
+        if (
+            getattr(logits_l_bf16, "dtype", None) != t.bfloat16
+            or not bool(getattr(logits_l_bf16, "is_cuda", False))
+            or int(logits_l_bf16.shape[-1]) != vocab_esp
+        ):
+            return None
+        pp_ef = _validar_presence_penalty(presence_penalty)
+        if pp_ef != 0.0:
+            if not self._tem_presence_penalty_hip() or self._lib_dec is None:
+                return None
+            # Aplica `presence_penalty` 100% GPU sobre `logits_l_bf16[:L]` (mesma semântica `S_0 U {d_0..d_{k-1}}`).
+            self._pin_slot_id_b1[0] = int(slot_id)
+            self._buf_slot_id_b1_gpu.copy_(self._pin_slot_id_b1, non_blocking=True)
+            self._buf_pp_b1_gpu.fill_(float(pp_ef))
+            stream = int(t.cuda.current_stream().cuda_stream)
+            rc_pp = self._lib_dec.mk_q4_aplicar_presence_penalty_lote_bf16(
+                logits_l_bf16.data_ptr(),
+                0,
+                self._buf_presenca_bits_gpu.data_ptr(),
+                self._buf_ids_target_gpu.data_ptr(),
+                1,
+                self._buf_slot_id_b1_gpu.data_ptr(),
+                self._buf_pp_b1_gpu.data_ptr(),
+                1,
+                L,
+                int(self.vagas),
+                VOCAB_QWEN4,
+                stream,
+            )
+            if rc_pp != 0:
+                raise RuntimeError(f"mk_q4_aplicar_presence_penalty_lote_bf16 (lookup T={L}) failed (rc={rc_pp})")
+
+        _, temperatura_ef, top_p_ef = _validar_parametros_amostragem(0, temperatura, top_p)
+        top_k_norm, min_p_f = _validar_filtros_extras_amostragem(top_k, min_p, vocab=VOCAB_QWEN4)
+        eh_greedy = temperatura_ef <= 0.0 or top_p_ef <= 0.0
+
+        cache_lk = getattr(self, "_bufs_lookup_verif_gpu", None)
+        if cache_lk is None:
+            cache_lk = {}
+            self._bufs_lookup_verif_gpu = cache_lk
+        b_lk = cache_lk.get(L)
+        k_sel = 16
+        if b_lk is None:
+            dev = logits_l_bf16.device
+            with t.inference_mode(False), t.no_grad():
+                q_pr = t.zeros((1, L - 1, k_sel), dtype=t.float32, device=dev)
+                q_pr[:, :, 0] = 1.0
+                b_lk = {
+                    "ids_bloco": t.zeros((1, L), dtype=t.int32, device=dev),
+                    "cand_ids": t.zeros((1, L - 1, k_sel), dtype=t.int32, device=dev),
+                    "q_probs": q_pr,
+                    "temps": t.zeros((1,), dtype=t.float32, device=dev),
+                    "top_p": t.ones((1,), dtype=t.float32, device=dev),
+                    "top_k": t.zeros((1,), dtype=t.int32, device=dev),
+                    "min_p": t.zeros((1,), dtype=t.float32, device=dev),
+                    "greedy": t.zeros((1,), dtype=t.int32, device=dev),
+                    "uniforms": t.zeros((1, 2 * L), dtype=t.float32, device=dev),
+                    "h_ids_bloco": t.zeros((1, L), dtype=t.int32, pin_memory=True),
+                    "h_cand_0": t.zeros((1, L - 1), dtype=t.int32, pin_memory=True),
+                    "h_saida_pack": t.zeros((L + 2,), dtype=t.int32, pin_memory=True),
+                    "d_saida_pack": t.zeros((L + 2,), dtype=t.int32, device=dev),
+                }
+            cache_lk[L] = b_lk
+
+        for idx_i, tok_v in enumerate(entrada_ids):
+            b_lk["h_ids_bloco"][0, idx_i] = int(tok_v)
+            if idx_i > 0:
+                b_lk["h_cand_0"][0, idx_i - 1] = int(tok_v)
+        b_lk["ids_bloco"].copy_(b_lk["h_ids_bloco"], non_blocking=True)
+        b_lk["cand_ids"][:, :, 0].copy_(b_lk["h_cand_0"], non_blocking=True)
+        b_lk["temps"].fill_(0.0 if eh_greedy else max(float(temperatura_ef), 1e-5))
+        b_lk["top_p"].fill_(float(top_p_ef))
+        b_lk["top_k"].fill_(int(top_k_norm))
+        b_lk["min_p"].fill_(float(min_p_f))
+        b_lk["greedy"].fill_(1 if eh_greedy else 0)
+        if not eh_greedy:
+            b_lk["uniforms"].uniform_(0.0, 1.0)
+
+        logits_c = logits_l_bf16.contiguous()
+        if usar_motor_df:
+            res_v = motor_df.verificar_bloco_hip(
+                logits_c,
+                B=1,
+                T=L,
+                ids_bloco_draft=b_lk["ids_bloco"],
+                cand_ids_draft=b_lk["cand_ids"],
+                q_probs_draft=b_lk["q_probs"],
+                temps_dev=b_lk["temps"],
+                top_p_dev=b_lk["top_p"],
+                top_k_dev=b_lk["top_k"],
+                min_p_dev=b_lk["min_p"],
+                greedy_mask_dev=b_lk["greedy"],
+                uniforms_verif_dev=b_lk["uniforms"],
+                modo_verif=0,
+            )
+            toks_out_t = res_v.tokens_aceitos
+            nacc_out_t = res_v.num_aceitos
+            err_out_t = res_v.erro_verif
+        else:
+            dev = logits_c.device
+            hist_comp = getattr(self, "_hist_lookup_verif_gpu", None)
+            if hist_comp is None or hist_comp.device != dev:
+                with t.inference_mode(False), t.no_grad():
+                    hist_comp = t.empty((T_PASSO_LOOKUP_T8, 65536), dtype=t.int32, device=dev)
+                    if (int(hist_comp.data_ptr()) & 15) != 0:
+                        raw_h = t.empty((T_PASSO_LOOKUP_T8 * 65536 + 4,), dtype=t.int32, device=dev)
+                        off_i32 = (4 - ((int(raw_h.data_ptr()) >> 2) & 3)) & 3
+                        hist_comp = raw_h[off_i32 : off_i32 + T_PASSO_LOOKUP_T8 * 65536].view(
+                            T_PASSO_LOOKUP_T8, 65536
+                        )
+                self._hist_lookup_verif_gpu = hist_comp
+            if "aux_p_cand" not in b_lk:
+                with t.inference_mode(False), t.no_grad():
+                    b_lk["aux_p_cand"] = t.empty((L, k_sel), dtype=t.float32, device=dev)
+                    b_lk["aux_tok"] = t.full((L, 4), -1, dtype=t.int32, device=dev)
+                    b_lk["aux_p_draft"] = t.empty((L,), dtype=t.float32, device=dev)
+                    b_lk["tokens_aceitos_out"] = t.full((1, L), -1, dtype=t.int32, device=dev)
+                    b_lk["num_aceitos_out"] = t.zeros((1,), dtype=t.int32, device=dev)
+                    b_lk["ids_ancora_prox_out"] = t.full((1,), -1, dtype=t.int32, device=dev)
+                    b_lk["erro_verif_out"] = t.zeros((1,), dtype=t.int32, device=dev)
+            null_vp = ctypes.c_void_p(0)
+            stream_vp = ctypes.c_void_p(int(t.cuda.current_stream().cuda_stream))
+            rc_ver = int(
+                lib_df.mk_dflash2_verificar_bloco_dev(
+                    ctypes.c_void_p(int(logits_c.data_ptr())),
+                    ctypes.c_void_p(int(b_lk["ids_bloco"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["cand_ids"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["q_probs"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["temps"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["top_p"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["top_k"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["min_p"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["greedy"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["uniforms"].data_ptr())),
+                    null_vp,
+                    ctypes.c_void_p(int(hist_comp[:L].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["aux_p_cand"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["aux_tok"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["aux_p_draft"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["tokens_aceitos_out"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["num_aceitos_out"].data_ptr())),
+                    ctypes.c_void_p(int(b_lk["ids_ancora_prox_out"].data_ptr())),
+                    null_vp,
+                    null_vp,
+                    null_vp,
+                    ctypes.c_void_p(int(b_lk["erro_verif_out"].data_ptr())),
+                    1,
+                    int(L),
+                    int(vocab_esp),
+                    int(k_sel),
+                    0,
+                    stream_vp,
+                )
+            )
+            if rc_ver != 0:
+                raise RuntimeError(
+                    f"mk_dflash2_verificar_bloco_dev (standalone Lookup T={L}) failed (rc={rc_ver})"
+                )
+            toks_out_t = b_lk["tokens_aceitos_out"]
+            nacc_out_t = b_lk["num_aceitos_out"]
+            err_out_t = b_lk["erro_verif_out"]
+
+        # Empacota `tokens_aceitos[0, :L]`, `num_aceitos[0]` e `erro_verif[0]` em 1 cópia D2H única!
+        b_lk["d_saida_pack"][:L].copy_(toks_out_t[0, :L])
+        b_lk["d_saida_pack"][L : L + 1].copy_(nacc_out_t[:1])
+        b_lk["d_saida_pack"][L + 1 : L + 2].copy_(err_out_t[:1])
+        b_lk["h_saida_pack"].copy_(b_lk["d_saida_pack"], non_blocking=True)
+        t.cuda.current_stream().synchronize()
+        pack = b_lk["h_saida_pack"].tolist()
+        erro_v = int(pack[L + 1])
+        ac_v = int(pack[L])
+        if erro_v != 0 or not (1 <= ac_v <= L):
+            raise RuntimeError(
+                f"Logits contain NaN/+Inf or degenerate distribution in native Lookup T={L} verification "
+                f"(D-R32-1 fail-loud, erro={erro_v}, aceitos={ac_v})"
+            )
+        return [int(pack[k]) for k in range(ac_v)], ac_v - 1
+
+    @staticmethod
+    def _selecionar_topk_estavel(t: Any, lf: Any, pesos: Any, top_k_norm: int, vocab: int) -> tuple[Any, Any]:
+        """Seleciona os `top_k_norm` maiores logits em `O(V)` preservando desempate determinístico por menor índice `v`.
+
+        @param t Módulo torch.
+        @param lf Vetor 1D FP32 de logits `[vocab]`.
+        @param pesos Vetor 1D FP64 de pesos exponenciais `[vocab]`.
+        @param top_k_norm Limite `top_k` (`0` = desabilitado, retorna ordenação completa estável).
+        @param vocab Tamanho do vocabulário.
+        @return Tupla `(indices_ordenados, pesos_ordenados)` bit-equivalente a `sort(stable=True)[:top_k_norm]`.
+        @llmdoc Evita `t.sort` completo sobre `248.320` elementos quando `0 < top_k_norm < vocab`: usa `t.topk` e só
+                reordena/desempata a fronteira se houver empate exato no valor do k-ésimo elemento.
+        """
+        if top_k_norm > 0 and top_k_norm < vocab:
+            vals_k, idx_k = t.topk(lf, k=top_k_norm, largest=True, sorted=True)
+            limiar = vals_k[-1]
+            # Se não há empate no valor de fronteira (nem empates internos que alterem a ordem do top_p),
+            # ordenação estável sobre os `k` selecionados custa O(k log k) com k <= 64.
+            n_iguais_fronteira = int((lf == limiar).sum().item())
+            if n_iguais_fronteira == 1:
+                _, perm = t.sort(vals_k, descending=True, stable=True)
+                indices = idx_k[perm]
+                return indices, pesos[indices]
+            # Caso raro de empate na fronteira: pega todos `> limiar` (ordenados) + menores índices `== limiar`.
+            maiores = t.nonzero(lf > limiar, as_tuple=False).reshape(-1)
+            if int(maiores.numel()) > 0:
+                _, perm_m = t.sort(lf[maiores], descending=True, stable=True)
+                maiores = maiores[perm_m]
+            faltam = top_k_norm - int(maiores.numel())
+            iguais = t.nonzero(lf == limiar, as_tuple=False).reshape(-1)[:faltam]
+            indices = t.cat([maiores, iguais], dim=0) if int(maiores.numel()) > 0 else iguais
+            return indices, pesos[indices]
+        _, indices = t.sort(lf, descending=True, stable=True)
+        return indices, pesos[indices]
 
     def _amostrar_logits(
         self,
@@ -16662,8 +17144,8 @@ class MotorQwen4MI300:
         pp_ef = _validar_presence_penalty(presence_penalty)
         t = self.torch
         logits_f = logits_1d.float()
-        if bool(t.isnan(logits_f).any().item()) or bool(t.isposinf(logits_f).any().item()):
-            raise RuntimeError("Logits contêm NaN ou +Inf em _amostrar_logits (D-R32-1 fail-loud)")
+        if bool((t.isnan(logits_f) | t.isposinf(logits_f)).any().item()):
+            raise RuntimeError("Logits contain NaN or +Inf in _amostrar_logits (D-R32-1 fail-loud)")
         if pp_ef != 0.0:
             logits_f = _aplicar_presence_penalty_logits(
                 t,
@@ -16674,7 +17156,7 @@ class MotorQwen4MI300:
             )
         max_z = float(logits_f.max().item())
         if not math.isfinite(max_z):
-            raise RuntimeError("Logits sem nenhum valor finito em _amostrar_logits (D-R32-1 fail-loud)")
+            raise RuntimeError("Logits with no finite value in _amostrar_logits (D-R32-1 fail-loud)")
         if temperatura <= 0.0 or top_p <= 0.0:
             return int(t.argmax(logits_f).item())
 
@@ -16686,15 +17168,11 @@ class MotorQwen4MI300:
             pesos = t.where(mascara_mp, pesos, t.zeros_like(pesos))
 
         if top_k_norm > 0 or (0.0 < top_p < 1.0):
-            # Ordenação estável por valor de logit (`stable=True`): empates na fronteira preservam estritamente menor índice `v`.
-            _, indices = t.sort(logits_f, descending=True, stable=True)
-            pesos_ord = pesos[indices]
-            if top_k_norm > 0 and top_k_norm < vocab:
-                indices = indices[:top_k_norm]
-                pesos_ord = pesos_ord[:top_k_norm]
+            # Seleção exata com desempate estável por menor índice `v` sem ordenar 248k quando `top_k < vocab`.
+            indices, pesos_ord = self._selecionar_topk_estavel(t, logits_f, pesos, top_k_norm, vocab)
             soma_km = float(pesos_ord.sum().item())
             if not (soma_km > 0.0 and math.isfinite(soma_km)):
-                raise RuntimeError("Massa de probabilidade nula/não-finita em _amostrar_logits (D-R32-1 fail-loud)")
+                raise RuntimeError("Zero/non-finite probability mass in _amostrar_logits (D-R32-1 fail-loud)")
             if 0.0 < top_p < 1.0:
                 alvo_w = float(top_p) * soma_km
                 acumulado = t.cumsum(pesos_ord, dim=-1)
@@ -16704,14 +17182,14 @@ class MotorQwen4MI300:
                 pesos_ord = t.where(manter, pesos_ord, t.zeros_like(pesos_ord))
             soma_f = float(pesos_ord.sum().item())
             if not (soma_f > 0.0 and math.isfinite(soma_f)):
-                raise RuntimeError("Massa final nula/não-finita após top_p em _amostrar_logits (D-R32-1 fail-loud)")
+                raise RuntimeError("Zero/non-finite final mass after top_p in _amostrar_logits (D-R32-1 fail-loud)")
             probs_f = (pesos_ord / soma_f).float()
             escolhido = int(t.multinomial(probs_f, num_samples=1).item())
             return int(indices[escolhido].item())
 
         soma = float(pesos.sum().item())
         if not (soma > 0.0 and math.isfinite(soma)):
-            raise RuntimeError("Massa de probabilidade nula/não-finita em _amostrar_logits (D-R32-1 fail-loud)")
+            raise RuntimeError("Zero/non-finite probability mass in _amostrar_logits (D-R32-1 fail-loud)")
         return int(t.multinomial((pesos / soma).float(), num_samples=1).item())
 
     def _amostrar_especulativo_t4(
@@ -16747,8 +17225,8 @@ class MotorQwen4MI300:
         top_k_norm, min_p_f = _validar_filtros_extras_amostragem(top_k, min_p, vocab=vocab)
         pp_ef = _validar_presence_penalty(presence_penalty)
         logits_f_all = logits_4.float()
-        if bool(t.isnan(logits_f_all).any().item()) or bool(t.isposinf(logits_f_all).any().item()):
-            raise RuntimeError("Logits contêm NaN ou +Inf em _amostrar_especulativo_t4 (D-R32-1 fail-loud)")
+        if bool((t.isnan(logits_f_all) | t.isposinf(logits_f_all)).any().item()):
+            raise RuntimeError("Logits contain NaN or +Inf in _amostrar_especulativo_t4 (D-R32-1 fail-loud)")
         if pp_ef != 0.0:
             logits_f_all = _aplicar_presence_penalty_logits(
                 t,
@@ -16760,7 +17238,7 @@ class MotorQwen4MI300:
             )
         if top_p <= 0.0 or temperatura <= 0.0:
             if not bool(t.isfinite(logits_f_all.max(dim=-1).values).all().item()):
-                raise RuntimeError("Logits sem valor finito em _amostrar_especulativo_t4 (D-R32-1 fail-loud)")
+                raise RuntimeError("Logits with no finite value in _amostrar_especulativo_t4 (D-R32-1 fail-loud)")
             alvos = t.argmax(logits_f_all, dim=-1).cpu().tolist()
             nb = 0
             for k in range(len(drafts)):
@@ -16777,7 +17255,7 @@ class MotorQwen4MI300:
             mz = float(lf.max().item())
             if not math.isfinite(mz):
                 raise RuntimeError(
-                    f"Logits sem valor finito na linha {linha_idx} em _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
+                    f"Logits with no finite value in row {linha_idx} in _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
                 )
             esc = (lf.double() - mz) / temp
             pesos = t.where(t.isfinite(esc), t.exp(esc.clamp(min=-700.0, max=0.0)), t.zeros_like(esc))
@@ -16785,16 +17263,12 @@ class MotorQwen4MI300:
             if min_p_f > 0.0:
                 pesos = t.where((lf >= mz) | (pesos >= min_p_f), pesos, t.zeros_like(pesos))
             if top_k_norm > 0 or (0.0 < top_p < 1.0):
-                # Desempate estável por menor índice `v` (`stable=True`), idêntico ao kernel GPU!
-                _, ord_i = t.sort(lf, descending=True, stable=True)
-                p_ord = pesos[ord_i]
-                if top_k_norm > 0 and top_k_norm < vocab:
-                    ord_i = ord_i[:top_k_norm]
-                    p_ord = p_ord[:top_k_norm]
+                # Desempate estável por menor índice `v`, sem ordenar 248k quando `0 < top_k_norm < vocab`.
+                ord_i, p_ord = self._selecionar_topk_estavel(t, lf, pesos, top_k_norm, vocab)
                 s_km = float(p_ord.sum().item())
                 if not (s_km > 0.0 and math.isfinite(s_km)):
                     raise RuntimeError(
-                        f"Massa nula/não-finita na linha {linha_idx} em _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
+                        f"Zero/non-finite mass in row {linha_idx} in _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
                     )
                 if 0.0 < top_p < 1.0:
                     alvo_w = float(top_p) * s_km
@@ -16809,7 +17283,7 @@ class MotorQwen4MI300:
             s_tot = float(pesos.sum().item())
             if not (s_tot > 0.0 and math.isfinite(s_tot)):
                 raise RuntimeError(
-                    f"Massa final nula/não-finita na linha {linha_idx} em _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
+                    f"Zero/non-finite final mass in row {linha_idx} in _amostrar_especulativo_t4 (D-R32-1 fail-loud)"
                 )
             return pesos / s_tot
 
@@ -16888,7 +17362,7 @@ class MotorQwen4MI300:
         )
         with self._cond_escalonador:
             if self._encerrando or self._fechado:
-                raise RuntimeError("MotorQwen4MI300 já está encerrado")
+                raise RuntimeError("MotorQwen4MI300 is already shut down")
             self._fila_trabalhos.append(trab)
             self._cond_escalonador.notify()
 
@@ -17018,9 +17492,9 @@ class MotorQwen4MI300:
         if callable(log_fn):
             tb_txt = traceback.format_exc() if sys.exc_info()[0] is not None else ""
             if tb_txt and tb_txt.strip() != "NoneType: None":
-                log_fn(f"[motor-q4] Falha no trabalho req={trab.id_req}: {mensagem}\n{tb_txt.rstrip()}")
+                log_fn(f"[engine-q4] Job failure req={trab.id_req}: {mensagem}\n{tb_txt.rstrip()}")
             else:
-                log_fn(f"[motor-q4] Falha no trabalho req={trab.id_req}: {mensagem}")
+                log_fn(f"[engine-q4] Job failure req={trab.id_req}: {mensagem}")
         trab._props_lookup_t8_cache = None
         try:
             self._acumular_lookup_compartilhado_req(trab.buf_lookup_comp, trab.sobrep_lookup_comp, [], forcar_flush=True)
@@ -17084,11 +17558,11 @@ class MotorQwen4MI300:
             valor = int(bruto)
         except ValueError as exc:
             raise ValueError(
-                f"QWEN4_LM_HEAD_PODA2_MAX_L inválido: {bruto!r} (esperado inteiro em 0..{MAX_L_DEC})"
+                f"QWEN4_LM_HEAD_PODA2_MAX_L invalid: {bruto!r} (expected integer in 0..{MAX_L_DEC})"
             ) from exc
         if not (0 <= valor <= MAX_L_DEC):
             raise ValueError(
-                f"QWEN4_LM_HEAD_PODA2_MAX_L fora do intervalo permitido: {valor} (esperado 0..{MAX_L_DEC})"
+                f"QWEN4_LM_HEAD_PODA2_MAX_L out of allowed range: {valor} (expected 0..{MAX_L_DEC})"
             )
         return valor
 
@@ -17153,7 +17627,7 @@ class MotorQwen4MI300:
 
             if trab.passos_lookup_t8 > 0 or trab.passos_arvore_m16 > 0:
                 self._log(
-                    f"[motor-q4] req={trab.id_req} tok/s={decode_tok_s:.1f} aceitacao={media_mtp:.2f} "
+                    f"[engine-q4] req={trab.id_req} tok/s={decode_tok_s:.1f} aceitacao={media_mtp:.2f} "
                     f"lote_medio={lote_medio:.2f} (passos_lookup_t8={trab.passos_lookup_t8}, "
                     f"tokens_aceitos_lookup_t8={trab.tokens_aceitos_lookup_t8}, "
                     f"passos_arvore_m16={trab.passos_arvore_m16}, "
@@ -17500,7 +17974,7 @@ class MotorQwen4MI300:
                     self._resetar_estado_slot(st, salvar_em_ram=False)
         except Exception as exc_ab:
             self._log(
-                f"[motor-q4] Aviso ao abortar prefill em curso req={trab.id_req if trab else '?'}: "
+                f"[engine-q4] Warning while aborting in-flight prefill req={trab.id_req if trab else '?'}: "
                 f"{type(exc_ab).__name__}: {exc_ab}"
             )
         finally:
@@ -17608,7 +18082,7 @@ class MotorQwen4MI300:
             msg_low = str(exc).lower()
             if re.search(r"\b(hip|cuda|device)\b", msg_low):
                 return False
-            if any(chave in msg_low for chave in ("pool", "página", "pagina", "esgotad")):
+            if any(chave in msg_low for chave in ("pool", "página", "pagina", "esgotad", "page", "exhausted")):
                 return True
         return False
 
@@ -17625,8 +18099,8 @@ class MotorQwen4MI300:
         setattr(self, attr, cont)
         if cont <= 5 or (cont % 100 == 0):
             print(
-                f"[Qwen4] Aviso: falha recuperável na preparação pré-replay overlap ({modo}, "
-                f"ocorrência #{cont}): {type(exc).__name__}: {exc}; desarmando launch-ahead neste passo.",
+                f"[Qwen4] Warning: recoverable failure in pre-replay overlap preparation ({modo}, "
+                f"occurrence #{cont}): {type(exc).__name__}: {exc}; disarming launch-ahead for this step.",
                 file=sys.stderr,
             )
         return cont
@@ -17731,7 +18205,7 @@ class MotorQwen4MI300:
             ac_raw = int(pacote[4])
             if not (1 <= ac_raw <= T_PASSO_MTP):
                 raise RuntimeError(
-                    f"Mega-Grafo B=1 retornou aceitos inválido={ac_raw} (esperado 1..{T_PASSO_MTP})"
+                    f"Mega-Graph B=1 returned invalid aceitos={ac_raw} (expected 1..{T_PASSO_MTP})"
                 )
             aceitos = ac_raw
             novos_toks = [int(pacote[k]) for k in range(aceitos)]
@@ -17739,21 +18213,21 @@ class MotorQwen4MI300:
             for tk in novos_toks:
                 if not (0 <= tk < VOCAB_QWEN4):
                     raise RuntimeError(
-                        f"Mega-Grafo B=1 retornou token emitido fora do vocabulário: {tk} (vocab={VOCAB_QWEN4})"
+                        f"Mega-Graph B=1 returned an emitted token outside the vocabulary: {tk} (vocab={VOCAB_QWEN4})"
                     )
             for dk in prox_drafts_mtp:
                 if not (0 <= dk < VOCAB_QWEN4):
                     raise RuntimeError(
-                        f"Mega-Grafo B=1 retornou draft fora do vocabulário: {dk} (vocab={VOCAB_QWEN4})"
+                        f"Mega-Graph B=1 returned a draft outside the vocabulary: {dk} (vocab={VOCAB_QWEN4})"
                     )
             for k in range(aceitos - 1):
                 if novos_toks[k] != int(props[k]):
                     raise RuntimeError(
-                        f"Mega-Grafo B=1 inconsistente: toks[{k}]={novos_toks[k]} != draft[{k}]={int(props[k])} (aceitos={aceitos})"
+                        f"Mega-Graph B=1 inconsistent: toks[{k}]={novos_toks[k]} != draft[{k}]={int(props[k])} (aceitos={aceitos})"
                     )
             if aceitos < T_PASSO_MTP and novos_toks[aceitos - 1] == int(props[aceitos - 1]):
                 raise RuntimeError(
-                    f"Mega-Grafo B=1 inconsistente: rejeição inválida com toks[{aceitos - 1}]={novos_toks[aceitos - 1]} "
+                    f"Mega-Graph B=1 inconsistent: invalid rejection with toks[{aceitos - 1}]={novos_toks[aceitos - 1]} "
                     f"== draft[{aceitos - 1}]={int(props[aceitos - 1])} (aceitos={aceitos} < {T_PASSO_MTP})"
                 )
         except Exception:
@@ -18167,42 +18641,42 @@ class MotorQwen4MI300:
                 ac_r = int(pac_r[0])
                 if not (1 <= ac_r <= T):
                     raise RuntimeError(
-                        f"Mega-Grafo lote B={B_bkt} retornou aceitos inválido={ac_r} "
-                        f"na faixa {r_idx} (esperado 1..{T})"
+                        f"Mega-Graph batch B={B_bkt} returned invalid aceitos={ac_r} "
+                        f"in lane {r_idx} (expected 1..{T})"
                     )
                 toks_r = [int(pac_r[1 + k]) for k in range(ac_r)]
                 dr_r = [int(pac_r[5]), int(pac_r[6]), int(pac_r[7])]
                 for tk in toks_r:
                     if not (0 <= tk < VOCAB_QWEN4):
                         raise RuntimeError(
-                            f"Mega-Grafo lote B={B_bkt} retornou token emitido fora do vocabulário: "
-                            f"{tk} (faixa {r_idx}, vocab={VOCAB_QWEN4})"
+                            f"Mega-Graph batch B={B_bkt} returned an emitted token outside the vocabulary: "
+                            f"{tk} (lane {r_idx}, vocab={VOCAB_QWEN4})"
                         )
                 for dk in dr_r:
                     if not (0 <= dk < VOCAB_QWEN4):
                         raise RuntimeError(
-                            f"Mega-Grafo lote B={B_bkt} retornou draft fora do vocabulário: "
-                            f"{dk} (faixa {r_idx}, vocab={VOCAB_QWEN4})"
+                            f"Mega-Graph batch B={B_bkt} returned a draft outside the vocabulary: "
+                            f"{dk} (lane {r_idx}, vocab={VOCAB_QWEN4})"
                         )
                 props_r = props_por_req[r_idx]
                 spec_r = True if usar_spec_por_req is None else bool(usar_spec_por_req[r_idx])
                 if not spec_r:
                     if ac_r != 1:
                         raise RuntimeError(
-                            f"Mega-Grafo lote B={B_bkt} inconsistente na faixa {r_idx}: "
-                            f"usar_spec=False retornou aceitos={ac_r} (esperado 1)"
+                            f"Mega-Graph batch B={B_bkt} inconsistent in lane {r_idx}: "
+                            f"usar_spec=False returned aceitos={ac_r} (expected 1)"
                         )
                 else:
                     for k in range(ac_r - 1):
                         if toks_r[k] != int(props_r[k]):
                             raise RuntimeError(
-                                f"Mega-Grafo lote B={B_bkt} inconsistente na faixa {r_idx}: "
+                                f"Mega-Graph batch B={B_bkt} inconsistent in lane {r_idx}: "
                                 f"toks[{k}]={toks_r[k]} != draft[{k}]={int(props_r[k])} (aceitos={ac_r})"
                             )
                     if ac_r < T and toks_r[ac_r - 1] == int(props_r[ac_r - 1]):
                         raise RuntimeError(
-                            f"Mega-Grafo lote B={B_bkt} inconsistente na faixa {r_idx}: "
-                            f"rejeição inválida com toks[{ac_r - 1}]={toks_r[ac_r - 1]} "
+                            f"Mega-Graph batch B={B_bkt} inconsistent in lane {r_idx}: "
+                            f"invalid rejection with toks[{ac_r - 1}]={toks_r[ac_r - 1]} "
                             f"== draft[{ac_r - 1}]={int(props_r[ac_r - 1])} (aceitos={ac_r} < {T})"
                         )
                 aceitos_mg.append(ac_r)
@@ -18684,7 +19158,7 @@ class MotorQwen4MI300:
                 self._sincronizar_gpu_defensivo()
                 for tr_v in trabs_voo:
                     if not tr_v.concluido:
-                        self._falhar_trabalho(tr_v, "MotorQwen4MI300 em encerramento", resetar_slot=True)
+                        self._falhar_trabalho(tr_v, "MotorQwen4MI300 shutting down", resetar_slot=True)
                 ativos = [tr for tr in ativos if tr not in trabs_voo]
             else:
                 try:
@@ -18741,7 +19215,7 @@ class MotorQwen4MI300:
             if encerrando:
                 self._sincronizar_gpu_defensivo()
                 if not tr_b1.concluido:
-                    self._falhar_trabalho(tr_b1, "MotorQwen4MI300 em encerramento", resetar_slot=True)
+                    self._falhar_trabalho(tr_b1, "MotorQwen4MI300 shutting down", resetar_slot=True)
                 ativos = [tr for tr in ativos if tr is not tr_b1]
             else:
                 try:
@@ -18910,19 +19384,21 @@ class MotorQwen4MI300:
                     (b_t8_cap, HC_LARGURA_QWEN4, 9 + T_PASSO_LOOKUP_T8), dtype=t.bfloat16, device=disp
                 )
         self._grafos_megagrafo_dflash2_b1 = {}
+        self._megagrafo_dflash2_b1_regimes_falhos = set()
         self._grafos_megagrafo_dflash2_lote = {}
+        self._megagrafo_dflash2_lote_regimes_falhos = set()
         self._dflash2_staging = {}
         self._total_passos_megagrafo_dflash2 = 0
         self._usar_dflash2 = True
         log_fn = getattr(self, "_log", None)
         if callable(log_fn):
             log_fn(
-                f"[motor-q4] DFlash2 Mega-Grafo HIP ativado (opt-in): camadas mixed_a={self._dflash2_camadas}, "
+                f"[engine-q4] DFlash2 HIP Mega-Graph enabled (opt-in): layers mixed_a={self._dflash2_camadas}, "
                 f"verificador={self._dflash2_verificador}, max_b={self._dflash2_max_b}, "
-                f"histerese=(al_min={self._dflash2_al_min:.2f}, passos_min={self._dflash2_histerese_passos_min}, "
+                f"hysteresis=(al_min={self._dflash2_al_min:.2f}, passos_min={self._dflash2_histerese_passos_min}, "
                 f"rehab_cd={self._dflash2_rehabilitar_cooldown_base}, sonda={self._dflash2_rehabilitar_sonda_passos}), "
                 f"overlap_host={self._dflash2_overlap_host}, "
-                f"cache_kv={motor_df.bytes_cache_kv() / 1024**2:.1f} MiB (embed/lm_head 100% compartilhados)."
+                f"cache_kv={motor_df.bytes_cache_kv() / 1024**2:.1f} MiB (embed/lm_head 100% shared)."
             )
 
     def _dflash2_rehabilitar_ativo(self) -> bool:
@@ -19645,7 +20121,7 @@ class MotorQwen4MI300:
                 pos_rel_r = int(tr.pos_atual) - pos_base_r
                 if pos_rel_r < 0:
                     raise ValueError(
-                        f"pos_relativa DFlash2 negativa ({pos_rel_r}) em _dflash2_propor_inicial_lote "
+                        f"negative DFlash2 pos_relativa ({pos_rel_r}) in _dflash2_propor_inicial_lote "
                         f"(pos_atual={tr.pos_atual}, pos_base={pos_base_r})."
                     )
                 st_df.np_ancora_ini[r] = int(tr.tok_atual)
@@ -19678,7 +20154,7 @@ class MotorQwen4MI300:
 
         if int(st_df.np_erro_topk[0]) != 0:
             raise RuntimeError(
-                "Falha numérica (NaN/+Inf) detectada em mk_dflash2_lm_head_topk16_bf16 no passo inicial DFlash2 (D-R32-1)."
+                "Numerical failure (NaN/+Inf) detected in mk_dflash2_lm_head_topk16_bf16 in the initial DFlash2 step (D-R32-1)."
             )
         blocos = [[int(v) for v in st_df.np_ids_bloco_out[r].tolist()] for r in range(n_at)]
         for r in range(n_at):
@@ -19758,7 +20234,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (Mega-Grafo DFlash2 B=1) falhou")
+                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (Mega-Graph DFlash2 B=1) failed")
 
         pos_df_buf = getattr(self, "_buf_dflash2_pos_atual", None)
         pos_bloco_atual_df = pos_df_buf[:1] if pos_df_buf is not None else self._buf_pos_gpu
@@ -19799,7 +20275,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (Mega-Grafo DFlash2 B=1) falhou")
+                    raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (Mega-Graph DFlash2 B=1) failed")
                 motor_df.verificar_bloco_hip(
                     self._buf_logits_lote_bf16[:T],
                     B=1,
@@ -19840,7 +20316,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (Mega-Grafo DFlash2 B=1) falhou")
+                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (Mega-Graph DFlash2 B=1) failed")
 
             if self._usar_gdn_replay_qwen4():
                 if (
@@ -19863,7 +20339,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (Mega-Grafo DFlash2 B=1) falhou")
+                    raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (Mega-Graph DFlash2 B=1) failed")
             elif (
                 lib_dec.mk_q4_commit_rollback_batched(
                     self._buf_ple_conv_ptrs_b1_gpu.data_ptr(),
@@ -19884,7 +20360,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_commit_rollback_batched (Mega-Grafo DFlash2 B=1) falhou")
+                raise RuntimeError("mk_q4_commit_rollback_batched (Mega-Graph DFlash2 B=1) failed")
 
             if not zero_copia_taps:
                 gbuf.taps_aceitos_dev[:T].copy_(taps_dest)
@@ -19926,7 +20402,10 @@ class MotorQwen4MI300:
             self._total_passos_megagrafo_dflash2 = int(getattr(self, "_total_passos_megagrafo_dflash2", 0)) + 1
             return True
 
-        if not getattr(self, "_usar_hip_graph", False):
+        if (
+            not getattr(self, "_usar_hip_graph", False)
+            or chave in getattr(self, "_megagrafo_dflash2_b1_regimes_falhos", ())
+        ):
             self._corpo_megagrafo_dflash2_b1(T, eh_longo, modo_verif, eh_greedy=eh_greedy)
             self._registrar_gdn_replay_sujo([s])
             self._total_passos_megagrafo_dflash2 = int(getattr(self, "_total_passos_megagrafo_dflash2", 0)) + 1
@@ -20004,7 +20483,7 @@ class MotorQwen4MI300:
             restaurar_bkp(incluir_slot_df=True)
             grafos[chave] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único DFlash2 B=1 capturado (T={T}, longo={eh_longo}, "
+                f"[engine-q4] Single DFlash2 B=1 Mega-Graph captured (T={T}, longo={eh_longo}, "
                 f"modo_verif={modo_verif}, greedy={eh_greedy}; total={len(grafos)})."
             )
             g.replay()
@@ -20015,9 +20494,15 @@ class MotorQwen4MI300:
             t.cuda.synchronize()
             if restaurar_bkp is not None:
                 restaurar_bkp(incluir_slot_df=True)
+            grafos.pop(chave, None)
+            regimes_falhos = getattr(self, "_megagrafo_dflash2_b1_regimes_falhos", None)
+            if regimes_falhos is None:
+                regimes_falhos = set()
+                self._megagrafo_dflash2_b1_regimes_falhos = regimes_falhos
+            regimes_falhos.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo DFlash2 B=1 falhou ({type(exc).__name__}: {exc}); "
-                "executando corpo GPU eager."
+                f"[engine-q4] Warning: DFlash2 B=1 Mega-Graph capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); disabling capture for this key and running the eager GPU body."
             )
             self._corpo_megagrafo_dflash2_b1(T, eh_longo, modo_verif, eh_greedy=eh_greedy)
             self._registrar_gdn_replay_sujo([s])
@@ -20087,7 +20572,7 @@ class MotorQwen4MI300:
                 )
                 != 0
             ):
-                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (Mega-Grafo DFlash2 lote) falhou")
+                raise RuntimeError("mk_q4_lm_head_poda2_topk_logits_bf16 (Mega-Graph DFlash2 batch) failed")
 
         pos_df_buf = getattr(self, "_buf_dflash2_pos_atual", None)
         pos_bloco_atual_df = pos_df_buf[:B] if pos_df_buf is not None else self._buf_pos_lote_gpu[:B]
@@ -20128,7 +20613,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (Mega-Grafo DFlash2 lote) falhou")
+                    raise RuntimeError("mk_q4_aplicar_presence_penalty_lote_bf16 (Mega-Graph DFlash2 batch) failed")
                 motor_df.verificar_bloco_hip(
                     self._buf_logits_lote_bf16[:L],
                     B=B,
@@ -20169,7 +20654,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (Mega-Grafo DFlash2 lote) falhou")
+                    raise RuntimeError("mk_q4_marcar_presenca_aceitos_lote (Mega-Graph DFlash2 batch) failed")
 
             ent_ple_commit = (
                 self._buf_dflash2_ent_ple_conv_lote_t8
@@ -20198,7 +20683,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (Mega-Grafo DFlash2 lote) falhou")
+                    raise RuntimeError("mk_q4_commit_conv_e_marcar_replay_batched (Mega-Graph DFlash2 batch) failed")
             else:
                 snaps_cap_total = int(self._s_snaps_gdn_lote.shape[1]) * int(self._s_snaps_gdn_lote.shape[2])
                 b_cap_commit = snaps_cap_total // T
@@ -20222,7 +20707,7 @@ class MotorQwen4MI300:
                     )
                     != 0
                 ):
-                    raise RuntimeError("mk_q4_commit_rollback_batched (Mega-Grafo DFlash2 lote) falhou")
+                    raise RuntimeError("mk_q4_commit_rollback_batched (Mega-Graph DFlash2 batch) failed")
 
             if not zero_copia_taps:
                 gbuf.taps_aceitos_dev.view(B, gbuf.T_max_ctx, motor_df.dim_ctx)[:, :T, :].copy_(
@@ -20271,7 +20756,10 @@ class MotorQwen4MI300:
             self._total_passos_megagrafo_dflash2 = int(getattr(self, "_total_passos_megagrafo_dflash2", 0)) + 1
             return True
 
-        if not getattr(self, "_usar_hip_graph", False):
+        if (
+            not getattr(self, "_usar_hip_graph", False)
+            or chave in getattr(self, "_megagrafo_dflash2_lote_regimes_falhos", ())
+        ):
             self._corpo_megagrafo_dflash2_lote(B, T, eh_longo, modo_verif, eh_greedy=eh_greedy)
             self._registrar_gdn_replay_sujo(slot_ids)
             self._total_passos_megagrafo_dflash2 = int(getattr(self, "_total_passos_megagrafo_dflash2", 0)) + 1
@@ -20328,7 +20816,7 @@ class MotorQwen4MI300:
             restaurar_df(incluir_slot_df=True)
             grafos[chave] = g
             self._log(
-                f"[motor-q4] Mega-Grafo único DFlash2 lote capturado (B={B}, T={T}, longo={eh_longo}, "
+                f"[engine-q4] Single DFlash2 batch Mega-Graph captured (B={B}, T={T}, longo={eh_longo}, "
                 f"modo_verif={modo_verif}, greedy={eh_greedy}; total={len(grafos)})."
             )
             g.replay()
@@ -20341,9 +20829,15 @@ class MotorQwen4MI300:
                 restaurar()
             if restaurar_df is not None:
                 restaurar_df(incluir_slot_df=True)
+            grafos.pop(chave, None)
+            regimes_falhos = getattr(self, "_megagrafo_dflash2_lote_regimes_falhos", None)
+            if regimes_falhos is None:
+                regimes_falhos = set()
+                self._megagrafo_dflash2_lote_regimes_falhos = regimes_falhos
+            regimes_falhos.add(chave)
             self._log(
-                f"[motor-q4] Aviso: captura Mega-Grafo DFlash2 lote B={B} T={T} falhou "
-                f"({type(exc).__name__}: {exc}); executando corpo GPU eager."
+                f"[engine-q4] Warning: DFlash2 batch B={B} T={T} Mega-Graph capture failed for key={chave} "
+                f"({type(exc).__name__}: {exc}); disabling capture for this key and running the eager GPU body."
             )
             self._corpo_megagrafo_dflash2_lote(B, T, eh_longo, modo_verif, eh_greedy=eh_greedy)
             self._registrar_gdn_replay_sujo(slot_ids)
@@ -20589,18 +21083,18 @@ class MotorQwen4MI300:
         if int(st_df.mv_erro_verif[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                "Falha numérica (NaN/+Inf) detectada em mk_dflash2_verificar_bloco_dev (Qwen4 B=1, D-R32-1 fail-loud)."
+                "Numerical failure (NaN/+Inf) detected in mk_dflash2_verificar_bloco_dev (Qwen4 B=1, D-R32-1 fail-loud)."
             )
         if int(st_df.mv_erro_topk[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                "Falha numérica (NaN/+Inf) detectada em mk_dflash2_lm_head_topk16_bf16 (Qwen4 B=1, D-R32-1 fail-loud)."
+                "Numerical failure (NaN/+Inf) detected in mk_dflash2_lm_head_topk16_bf16 (Qwen4 B=1, D-R32-1 fail-loud)."
             )
 
         aceitos = int(st_df.mv_num_aceitos[0])
         if not (1 <= aceitos <= T):
             st_df.ultima_assinatura_bloco = None
-            raise ValueError(f"aceitos={aceitos} fora de [1, {T}] em _executar_passo_dflash2_b1")
+            raise ValueError(f"aceitos={aceitos} out of [1, {T}] in _executar_passo_dflash2_b1")
         novos_toks: list[int] = st_df.np_tokens_aceitos[0, :aceitos].tolist()
         prox_bloco: list[int] = st_df.np_ids_bloco_out[0].tolist()
         comprometidos = entrada_ids[:aceitos]
@@ -20839,7 +21333,7 @@ class MotorQwen4MI300:
         entrada_ids = list(trab.dflash2_bloco_ids)
         for tk_chk in entrada_ids:
             if tk_chk < 0 or tk_chk >= VOCAB_QWEN4:
-                raise ValueError(f"Token DFlash2 fora do vocabulário Qwen4 [0, {VOCAB_QWEN4}): {tk_chk}")
+                raise ValueError(f"DFlash2 token outside the Qwen4 vocabulary [0, {VOCAB_QWEN4}): {tk_chk}")
 
         pos_ant = int(trab.pos_atual)
         tokens_reserva = min(pos_ant + T, self.contexto_max)
@@ -20945,12 +21439,12 @@ class MotorQwen4MI300:
         if int(st_df.mv_erro_verif[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                f"Falha numérica (NaN/+Inf) detectada em mk_dflash2_verificar_bloco_dev (Qwen4 B={B_bkt}, D-R32-1 fail-loud)."
+                f"Numerical failure (NaN/+Inf) detected in mk_dflash2_verificar_bloco_dev (Qwen4 B={B_bkt}, D-R32-1 fail-loud)."
             )
         if int(st_df.mv_erro_topk[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                f"Falha numérica (NaN/+Inf) detectada em mk_dflash2_lm_head_topk16_bf16 (Qwen4 B={B_bkt}, D-R32-1 fail-loud)."
+                f"Numerical failure (NaN/+Inf) detected in mk_dflash2_lm_head_topk16_bf16 (Qwen4 B={B_bkt}, D-R32-1 fail-loud)."
             )
 
         mv_acc = st_df.mv_num_aceitos
@@ -20972,7 +21466,7 @@ class MotorQwen4MI300:
             aceitos_r = int(mv_acc[r_idx])
             if not (1 <= aceitos_r <= T):
                 st_df.ultima_assinatura_bloco = None
-                raise ValueError(f"aceitos_r={aceitos_r} fora de 1..{T} em _executar_passo_dflash2_lote")
+                raise ValueError(f"aceitos_r={aceitos_r} out of 1..{T} in _executar_passo_dflash2_lote")
             novos_r: list[int] = np_toks[r_idx, :aceitos_r].tolist()
             pos_ant_r = pos_antes_por_req[r_idx]
             pos_next_r = pos_ant_r + aceitos_r
@@ -21343,7 +21837,7 @@ class MotorQwen4MI300:
                 ent_r = list(trab.dflash2_bloco_ids)
                 for tk_chk in ent_r:
                     if tk_chk < 0 or tk_chk >= VOCAB_QWEN4:
-                        raise ValueError(f"Token DFlash2 fora do vocabulário Qwen4 [0, {VOCAB_QWEN4}): {tk_chk}")
+                        raise ValueError(f"DFlash2 token outside the Qwen4 vocabulary [0, {VOCAB_QWEN4}): {tk_chk}")
                 entradas_por_req.append(ent_r)
                 pos_antes_por_req.append(pos_r)
                 cache_toks = st.tokens_em_cache
@@ -22285,7 +22779,7 @@ class MotorQwen4MI300:
 
                 if not (1 <= aceitos_r <= T):
                     raise ValueError(
-                        f"Invariante violada em _executar_passo_lote_batched: aceitos_r={aceitos_r} fora de 1..{T}"
+                        f"Invariant violated in _executar_passo_lote_batched: aceitos_r={aceitos_r} out of 1..{T}"
                     )
                 aceitos_por_req.append(aceitos_r)
                 novos_por_req.append(novos_r)
@@ -22322,8 +22816,8 @@ class MotorQwen4MI300:
                 ac_chk = int(aceitos_lote_np[r_chk])
                 if not (1 <= ac_chk <= T):
                     raise ValueError(
-                        f"Invariante violada antes do H2D em _executar_passo_lote_batched: "
-                        f"aceitos_lote[{r_chk}]={ac_chk} fora de 1..{T}"
+                        f"Invariant violated before H2D in _executar_passo_lote_batched: "
+                        f"aceitos_lote[{r_chk}]={ac_chk} out of 1..{T}"
                     )
             buf_h2d_d = getattr(self, "_buf_h2d_draft_lote_gpu", None)
             pin_h2d_d = getattr(self, "_pin_h2d_draft_lote", None)
@@ -22989,7 +23483,7 @@ class MotorQwen4MI300:
                                         self._sincronizar_ple_ngram_slot(trab.estado)
                                 except Exception as exc_canc:
                                     self._log(
-                                        f"[motor-q4] Aviso ao drenar cancelamento req={trab.id_req}: "
+                                        f"[engine-q4] Warning while draining cancellation req={trab.id_req}: "
                                         f"{type(exc_canc).__name__}: {exc_canc}"
                                     )
                                 finally:
@@ -23018,7 +23512,7 @@ class MotorQwen4MI300:
                     if (self._encerrando or self._fechado) and not ativos and prefill_em_curso is None:
                         while self._fila_trabalhos:
                             p = self._fila_trabalhos.popleft()
-                            p.fila_saida.put({"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"})
+                            p.fila_saida.put({"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"})
                             p.fila_saida.put(None)
                         self._em_curso_gpu = 0
                         return
@@ -23056,14 +23550,14 @@ class MotorQwen4MI300:
                             prefill_em_curso = None
                             if trab_pre is not None:
                                 self._falhar_trabalho(
-                                    trab_pre, "MotorQwen4MI300 em encerramento", resetar_slot=True
+                                    trab_pre, "MotorQwen4MI300 shutting down", resetar_slot=True
                                 )
                         for p in novos_admitir:
-                            p.fila_saida.put({"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"})
+                            p.fila_saida.put({"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"})
                             p.fila_saida.put(None)
                         novos_admitir.clear()
                         for trab in ativos:
-                            self._falhar_trabalho(trab, "MotorQwen4MI300 em encerramento", resetar_slot=False)
+                            self._falhar_trabalho(trab, "MotorQwen4MI300 shutting down", resetar_slot=False)
                         ativos.clear()
                         self._em_curso_gpu = 0
                         return
@@ -23408,8 +23902,8 @@ class MotorQwen4MI300:
                 self._sincronizar_gpu_defensivo()
                 self._voo_megagrafo_lote = None
                 self._voo_megagrafo_b1 = None
-            msg_fatal = f"Falha fatal no escalonador Qwen4: {type(exc_fatal).__name__}: {exc_fatal}"
-            self._log(f"[motor-q4] {msg_fatal}")
+            msg_fatal = f"Fatal failure in the Qwen4 scheduler: {type(exc_fatal).__name__}: {exc_fatal}"
+            self._log(f"[engine-q4] {msg_fatal}")
             if prefill_em_curso is not None:
                 trab_pre_f = prefill_em_curso.trab
                 st_pre_f = prefill_em_curso.estado
@@ -23579,14 +24073,14 @@ class MotorQwen4MI300:
         top_k, min_p = _validar_filtros_extras_amostragem(top_k, min_p)
         presence_penalty = _validar_presence_penalty(presence_penalty)
         if self._encerrando or self._fechado:
-            yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 já está encerrado"}
+            yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 is already shut down"}
             return
 
         if midias_prep is None and midias:
             if getattr(self, "_torre_visual", None) is None or getattr(self, "_prep_visao", None) is None:
                 yield {
                     "tipo": "erro",
-                    "mensagem": "Checkpoint carregado não possui torre visual habilitada para entradas multimodais",
+                    "mensagem": "Loaded checkpoint has no vision tower enabled for multimodal inputs",
                     "pedido_invalido": True,
                 }
                 return
@@ -23666,7 +24160,7 @@ class MotorQwen4MI300:
                 self._total_requisicoes += 1
 
         if estado is None:
-            yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 já está encerrado"}
+            yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 is already shut down"}
             return
 
         estado_liberado = False
@@ -23736,7 +24230,7 @@ class MotorQwen4MI300:
                         slot_corrompido = False
                 if encerrado_rest:
                     _liberar_slot(resetar=False)
-                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"}
+                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"}
                     return
 
             with self._cond_slots:
@@ -23755,7 +24249,7 @@ class MotorQwen4MI300:
 
             if self._encerrando or self._fechado:
                 _liberar_slot(resetar=False)
-                yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"}
+                yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"}
                 return
 
             # 2. Executa prefill sob `_trava_gpu` e libera a trava ANTES de emitir eventos de streaming.
@@ -23866,7 +24360,7 @@ class MotorQwen4MI300:
 
             if encerrado:
                 _liberar_slot(resetar=False)
-                yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"}
+                yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"}
                 return
 
             yield {
@@ -23915,7 +24409,7 @@ class MotorQwen4MI300:
             while not parou:
                 if self._encerrando or self._fechado:
                     _liberar_slot(resetar=False)
-                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"}
+                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"}
                     return
 
                 restantes = max_tokens - len(gerados)
@@ -24133,7 +24627,7 @@ class MotorQwen4MI300:
 
                 if encerrado:
                     _liberar_slot(resetar=False)
-                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 em encerramento"}
+                    yield {"tipo": "erro", "mensagem": "MotorQwen4MI300 shutting down"}
                     return
 
                 passos_mtp += 1
@@ -24193,7 +24687,7 @@ class MotorQwen4MI300:
 
             if passos_lookup_t8 > 0 or passos_arvore_m16 > 0:
                 self._log(
-                    f"[motor-q4] req={id_req} tok/s={decode_tok_s:.1f} aceitacao={media_mtp:.2f} "
+                    f"[engine-q4] req={id_req} tok/s={decode_tok_s:.1f} aceitacao={media_mtp:.2f} "
                     f"(passos_lookup_t8={passos_lookup_t8}, tokens_aceitos_lookup_t8={tokens_aceitos_lookup_t8}, "
                     f"passos_arvore_m16={passos_arvore_m16}, tokens_aceitos_arvore_m16={tokens_aceitos_arvore_m16})"
                 )
@@ -24263,7 +24757,7 @@ class MotorQwen4MI300:
         @llmdoc Contrato idêntico ao de `MotorStandaloneMI300.gerar_ids_brutos`.
         """
         if not prompt_ids:
-            raise ValueError("prompt_ids não pode ser vazio")
+            raise ValueError("prompt_ids must not be empty")
         max_tokens_v, temperatura_v, top_p_v = _validar_parametros_amostragem(max_tokens, temperatura, top_p)
         top_k_v, min_p_v = _validar_filtros_extras_amostragem(top_k, min_p)
         presence_penalty_v = _validar_presence_penalty(presence_penalty)
@@ -24272,12 +24766,12 @@ class MotorQwen4MI300:
         prep_mm: EntradaMultimodalPreparada | None = None
         if midias:
             if getattr(self, "_torre_visual", None) is None or getattr(self, "_prep_visao", None) is None:
-                raise RuntimeError("Checkpoint carregado não possui torre visual habilitada para processar 'midias'")
+                raise RuntimeError("Loaded checkpoint has no vision tower enabled to process 'midias'")
             prep_mm = preparar_entrada_multimodal(ids_finais, midias, self._prep_visao)
             ids_finais = prep_mm.prompt_ids
 
         if len(ids_finais) + T_PASSO_MTP > self.contexto_max:
-            raise ValueError(f"prompt ({len(ids_finais)}) excede contexto_max ({self.contexto_max})")
+            raise ValueError(f"prompt ({len(ids_finais)}) exceeds contexto_max ({self.contexto_max})")
 
         partes_texto: list[str] = []
         evento_fim: dict[str, Any] | None = None
@@ -24296,13 +24790,13 @@ class MotorQwen4MI300:
             midias_prep=prep_mm,
         ):
             if ev.get("tipo") == "erro":
-                raise RuntimeError(str(ev.get("mensagem") or "erro desconhecido na GPU"))
+                raise RuntimeError(str(ev.get("mensagem") or "unknown GPU error"))
             if ev.get("tipo") == "texto":
                 partes_texto.append(str(ev.get("delta") or ""))
             elif ev.get("tipo") == "fim":
                 evento_fim = ev
         if evento_fim is None:
-            raise RuntimeError("Geração Qwen4 encerrou sem evento fim")
+            raise RuntimeError("Qwen4 generation ended without a fim event")
         m = evento_fim["metricas"]
         return {
             "tokens_entrada": evento_fim["tokens_entrada"],
@@ -24386,7 +24880,7 @@ class MotorQwen4MI300:
                 if getattr(self, "_torre_visual", None) is None or getattr(self, "_prep_visao", None) is None:
                     yield {
                         "tipo": "erro",
-                        "mensagem": "Checkpoint carregado não possui torre visual habilitada para entradas multimodais",
+                        "mensagem": "Loaded checkpoint has no vision tower enabled for multimodal inputs",
                         "pedido_invalido": True,
                     }
                     return
@@ -24411,12 +24905,12 @@ class MotorQwen4MI300:
 
             n_entrada = len(prompt_ids)
             if n_entrada <= 0:
-                yield {"tipo": "erro", "mensagem": "prompt vazio após tokenização", "pedido_invalido": True}
+                yield {"tipo": "erro", "mensagem": "empty prompt after tokenization", "pedido_invalido": True}
                 return
             if n_entrada + T_PASSO_MTP > self.contexto_max:
                 yield {
                     "tipo": "erro",
-                    "mensagem": f"prompt ({n_entrada} tokens) excede contexto máximo ({self.contexto_max})",
+                    "mensagem": f"prompt ({n_entrada} tokens) exceeds maximum context ({self.contexto_max})",
                     "pedido_invalido": True,
                 }
                 return
@@ -24604,20 +25098,41 @@ class MotorQwen4MI300:
                 return
             self._fechado = True
             self._grafos_target.clear()
+            if getattr(self, "_grafos_target_chaves_falhas", None) is not None:
+                self._grafos_target_chaves_falhas.clear()
             self._grafos_draft_sync.clear()
+            if getattr(self, "_grafos_draft_sync_chaves_falhas", None) is not None:
+                self._grafos_draft_sync_chaves_falhas.clear()
             self._grafos_draft_cadeia.clear()
+            if getattr(self, "_grafos_draft_cadeia_chaves_falhas", None) is not None:
+                self._grafos_draft_cadeia_chaves_falhas.clear()
             if getattr(self, "_grafos_megagrafo_b1", None) is not None:
                 self._grafos_megagrafo_b1.clear()
             if getattr(self, "_grafos_megagrafo_b1_temp", None) is not None:
                 self._grafos_megagrafo_b1_temp.clear()
             if getattr(self, "_grafos_target_lote", None) is not None:
                 self._grafos_target_lote.clear()
+            if getattr(self, "_grafos_target_lote_chaves_falhas", None) is not None:
+                self._grafos_target_lote_chaves_falhas.clear()
             if getattr(self, "_grafos_draft_lote", None) is not None:
                 self._grafos_draft_lote.clear()
+            if getattr(self, "_grafos_draft_lote_chaves_falhas", None) is not None:
+                self._grafos_draft_lote_chaves_falhas.clear()
             if getattr(self, "_grafos_megagrafo_lote", None) is not None:
                 self._grafos_megagrafo_lote.clear()
             if getattr(self, "_grafos_megagrafo_lote_temp", None) is not None:
                 self._grafos_megagrafo_lote_temp.clear()
+            if getattr(self, "_grafos_megagrafo_dflash2_b1", None) is not None:
+                self._grafos_megagrafo_dflash2_b1.clear()
+            if getattr(self, "_megagrafo_dflash2_b1_regimes_falhos", None) is not None:
+                self._megagrafo_dflash2_b1_regimes_falhos.clear()
+            if getattr(self, "_grafos_megagrafo_dflash2_lote", None) is not None:
+                self._grafos_megagrafo_dflash2_lote.clear()
+            if getattr(self, "_megagrafo_dflash2_lote_regimes_falhos", None) is not None:
+                self._megagrafo_dflash2_lote_regimes_falhos.clear()
+            if getattr(self, "_bufs_lookup_verif_gpu", None) is not None:
+                self._bufs_lookup_verif_gpu.clear()
+            self._hist_lookup_verif_gpu = None
             if getattr(self, "_dflash2_taps_pend_slots", None) is not None:
                 self._dflash2_taps_pend_slots.clear()
             for st in self._slots:

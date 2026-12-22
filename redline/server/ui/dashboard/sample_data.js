@@ -2,11 +2,12 @@
  * @file Prévia do painel para desenvolvimento, habilitada apenas em arquivo local com `?exemplo=1`.
  *
  * Responsabilidades:
- * - Substituir `window.EventSource` por um emissor que manda um pacote `{instantaneo, estado, ...}` por segundo,
+ * - Substituir `window.EventSource` por um emissor que manda um pacote `{snapshot, state, ...}` por segundo,
  *   no mesmo formato do SSE de `GET /api/metricas`.
  * - Responder `GET /api/historico?janela=` e `GET /api/requisicoes` por um `fetch` interceptado.
- * - Simular o ciclo do motor (ocioso, fila, lendo, gerando e erro raro), a temperatura da GPU sob carga,
- *   a NPU sem leitura (o cartão dela fica escondido), o cache de prefixo da sessão e a `vazao_ao_vivo` por segundo
+ * - Simular o ciclo do motor (`idle`, fila, `reading`, `generating` e `error` raro, os valores públicos do `state`),
+ *   a temperatura da GPU sob carga,
+ *   a NPU sem leitura (o cartão dela fica escondido), o cache de prefixo da sessão e a `live_throughput` por segundo
  *   do pedido em curso (e do último concluído), no formato de `AmostradorVazao.retrato`.
  *
  * @package redline.server.front.painel
@@ -19,6 +20,7 @@
   window.REDLINE_EXP_EXEMPLO = true;
 
   const JANELAS_S = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800, '30d': 2592000 };
+  const BALDES_S = { '15m': 5, '1h': 15, '6h': 60, '24h': 300, '7d': 1800, '30d': 7200 };
   const inicioServidor = Date.now() / 1000 - 3 * 3600 - 17 * 60;
 
   /**
@@ -33,7 +35,7 @@
   }
 
   const sim = {
-    fase: 'ocioso',
+    fase: 'idle',
     restante: 3,
     fila: 0,
     req: null,
@@ -43,8 +45,8 @@
     series: {},
     requisicoes: [],
     contador: 0,
-    totais: { gerados: 0, prefill_novo: 0, em_cache: 0 },
-    cache: { reaproveitamentos: 0, tokens_reaproveitados: 0, posicao_guardada: 0 },
+    totais: { generated: 0, new_prefill: 0, cached: 0 },
+    cache: { reuses: 0, reused_tokens: 0, stored_position: 0 },
     vivo: null,
     vivoAnterior: null,
   };
@@ -72,9 +74,10 @@
   /**
    * Fecha a requisição atual: grava a linha de requisição, as métricas de fim e os totais da razão de tokens.
    * @param {number} t Instante do fim.
-   * @param {string} status `ok` ou `erro`.
+   * @param {string} status `ok` ou `erro` (só do simulador; a linha sai com o `status` numérico e o `reason` público
+   *        do servidor: 200 e `end_turn`, ou 500 e `error`).
    * @returns {void}
-   * @llmdoc Espelha `registrar_requisicao()` do registro.
+   * @llmdoc Espelha `registrar_requisicao()` do registro e a saída de `/api/requisicoes`.
    */
   function encerrar(t, status) {
     const r = sim.req;
@@ -83,29 +86,30 @@
       decode_tok_s: status === 'ok' ? r.decode : null,
       prefill_tok_s: r.prefill,
       ttft_ms: r.ttft,
-      tempo_por_token_ms: status === 'ok' ? 1000 / r.decode : null,
-      mtp_aceitacao: status === 'ok' ? r.mtp : null,
+      time_per_token_ms: status === 'ok' ? 1000 / r.decode : null,
+      mtp_acceptance: status === 'ok' ? r.mtp : null,
     };
     if (r.reaproveitado) {
-      sim.cache.reaproveitamentos += 1;
-      sim.cache.tokens_reaproveitados += r.reaproveitado;
+      sim.cache.reuses += 1;
+      sim.cache.reused_tokens += r.reaproveitado;
     }
-    sim.cache.posicao_guardada = Math.floor(r.prompt / 2048) * 2048;
+    sim.cache.stored_position = Math.floor(r.prompt / 2048) * 2048;
     if (sim.vivo && sim.vivo.id === r.id) {
-      sim.vivo.ativo = false;
-      sim.vivo.fim = t;
+      sim.vivo.active = false;
+      sim.vivo.end = t;
       sim.vivoAnterior = sim.vivo;
       sim.vivo = null;
     }
     sim.requisicoes.unshift({
-      id: r.id, hora: t, status, prompt: r.prompt, reaproveitado: r.reaproveitado, saida: r.saida,
-      tok_s: sim.ultima.decode_tok_s, prefill_tok_s: sim.ultima.prefill_tok_s, duracao_ms: duracao, ttft_ms: r.ttft,
-      mtp_aceitacao: sim.ultima.mtp_aceitacao,
+      id: r.id, time: t, status: status === 'ok' ? 200 : 500, reason: status === 'ok' ? 'end_turn' : 'error',
+      prompt: r.prompt, reused: r.reaproveitado, output: r.saida,
+      tok_s: sim.ultima.decode_tok_s, prefill_tok_s: sim.ultima.prefill_tok_s, duration_ms: duracao, ttft_ms: r.ttft,
+      mtp_acceptance: sim.ultima.mtp_acceptance, time_per_token_ms: sim.ultima.time_per_token_ms,
     });
     sim.requisicoes.length = Math.min(sim.requisicoes.length, 50);
-    sim.totais.gerados += r.saida;
-    sim.totais.prefill_novo += r.prompt - r.reaproveitado;
-    sim.totais.em_cache += r.reaproveitado;
+    sim.totais.generated += r.saida;
+    sim.totais.new_prefill += r.prompt - r.reaproveitado;
+    sim.totais.cached += r.reaproveitado;
     sim.contexto = r.prompt + r.saida;
     sim.req = null;
   }
@@ -114,40 +118,41 @@
    * Avança a máquina de estados do motor simulado em um segundo.
    * @param {number} t Instante simulado.
    * @returns {void}
-   * @llmdoc Ocioso → (fila) → lendo → gerando → ocioso; erro raro dura 3 s.
+   * @llmdoc `idle` → (fila) → `reading` → `generating` → `idle`; `error` raro dura 3 s. `sim.fase` guarda o valor
+   *         público do `state` (o mesmo que o servidor publica), que vai direto ao pacote.
    */
   function avancarMotor(t) {
     sim.restante -= 1;
-    if (sim.fase === 'ocioso' && sim.restante <= 0) {
+    if (sim.fase === 'idle' && sim.restante <= 0) {
       sim.req = novaRequisicao();
       sim.req.inicio = t;
-      sim.fase = 'lendo';
+      sim.fase = 'reading';
       sim.fila = Math.random() < 0.25 ? Math.ceil(entre(0, 3)) : 0;
-      sim.vivo = { id: sim.req.id, vaga: 0, ativo: true, fase: 'prefill', inicio: t, fim: null, prefill_tokens: 0, decode_tokens: 0, serie: [] };
-    } else if (sim.fase === 'lendo') {
+      sim.vivo = { id: sim.req.id, slot: 0, active: true, phase: 'prefill', start: t, end: null, prefill_tokens: 0, decode_tokens: 0, series: [] };
+    } else if (sim.fase === 'reading') {
       const r = sim.req;
       const antes = r.lidos;
       r.lidos = Math.min(r.prompt - r.reaproveitado, r.lidos + r.prefill);
-      sim.vivo.serie.push([t, Math.round((r.lidos - antes) * 10) / 10, null]);
+      sim.vivo.series.push([t, Math.round((r.lidos - antes) * 10) / 10, null]);
       sim.vivo.prefill_tokens = Math.round(r.lidos);
       if (r.lidos >= r.prompt - r.reaproveitado) {
         r.ttft = (t - r.inicio) * 1000 + entre(30, 90);
-        sim.fase = Math.random() < 0.03 ? 'erro' : 'gerando';
-        if (sim.fase === 'erro') { encerrar(t, 'erro'); sim.restante = 3; }
+        sim.fase = Math.random() < 0.03 ? 'error' : 'generating';
+        if (sim.fase === 'error') { encerrar(t, 'erro'); sim.restante = 3; }
       }
-    } else if (sim.fase === 'gerando') {
+    } else if (sim.fase === 'generating') {
       const r = sim.req;
       const antes = r.saida;
       r.saida = Math.min(r.saidaAlvo, r.saida + Math.round(r.decode + entre(-2, 2)));
-      sim.vivo.fase = 'decode';
-      sim.vivo.serie.push([t, null, r.saida - antes]);
+      sim.vivo.phase = 'decode';
+      sim.vivo.series.push([t, null, r.saida - antes]);
       sim.vivo.decode_tokens = r.saida;
       if (r.saida >= r.saidaAlvo) {
         encerrar(t, 'ok');
-        if (sim.fila > 0) { sim.fila -= 1; sim.fase = 'ocioso'; sim.restante = 1; } else { sim.fase = 'ocioso'; sim.restante = Math.round(entre(3, 14)); }
+        if (sim.fila > 0) { sim.fila -= 1; sim.fase = 'idle'; sim.restante = 1; } else { sim.fase = 'idle'; sim.restante = Math.round(entre(3, 14)); }
       }
-    } else if (sim.fase === 'erro' && sim.restante <= 0) {
-      sim.fase = 'ocioso';
+    } else if (sim.fase === 'error' && sim.restante <= 0) {
+      sim.fase = 'idle';
       sim.restante = 4;
     }
   }
@@ -158,65 +163,66 @@
    * @llmdoc NPU fica sempre null, para o painel mostrar "—" com a fonte.
    */
   function medir() {
-    const ocupado = sim.fase === 'lendo' || sim.fase === 'gerando';
+    const ocupado = sim.fase === 'reading' || sim.fase === 'generating';
     sim.temperatura += ((ocupado ? 70 : 45) - sim.temperatura) * (ocupado ? 0.035 : 0.05) + entre(-0.15, 0.15);
     const r = sim.req;
     const u = sim.ultima || {};
     return {
-      decode_tok_s: sim.fase === 'gerando' ? r.decode + entre(-1.5, 1.5) : (u.decode_tok_s ?? null),
-      prefill_tok_s: sim.fase === 'lendo' ? r.prefill + entre(-20, 20) : (u.prefill_tok_s ?? null),
+      decode_tok_s: sim.fase === 'generating' ? r.decode + entre(-1.5, 1.5) : (u.decode_tok_s ?? null),
+      prefill_tok_s: sim.fase === 'reading' ? r.prefill + entre(-20, 20) : (u.prefill_tok_s ?? null),
       ttft_ms: u.ttft_ms ?? null,
-      tempo_por_token_ms: u.tempo_por_token_ms ?? null,
-      mtp_aceitacao: u.mtp_aceitacao ?? null,
-      gpu_uso_pct: ocupado ? entre(92, 99) : entre(1, 5),
-      gpu_mem_dedicada_gb: 0.5 + entre(0, 0.02),
-      gpu_mem_compartilhada_gb: 41.8 + (ocupado ? entre(1.5, 2.2) : 0.3),
+      time_per_token_ms: u.time_per_token_ms ?? null,
+      mtp_acceptance: u.mtp_acceptance ?? null,
+      gpu_usage_pct: ocupado ? entre(92, 99) : entre(1, 5),
+      gpu_mem_dedicated_gb: 0.5 + entre(0, 0.02),
+      gpu_mem_shared_gb: 41.8 + (ocupado ? entre(1.5, 2.2) : 0.3),
       gpu_temp_c: sim.temperatura,
-      potencia_w: ocupado ? entre(82, 90) : entre(12, 18),
+      power_w: ocupado ? entre(82, 90) : entre(12, 18),
       cpu_pct: ocupado ? entre(9, 18) : entre(2, 6),
-      ram_usada_gb: 58 + (ocupado ? 2 : 0) + entre(0, 0.3),
+      ram_used_gb: 58 + (ocupado ? 2 : 0) + entre(0, 0.3),
       ram_total_gb: 128,
-      disco_leitura_mb_s: Math.random() < 0.15 ? entre(40, 900) : entre(0, 3),
-      disco_escrita_mb_s: entre(0, 2) + (Math.random() < 0.1 ? entre(5, 30) : 0),
-      npu_uso_pct: null,
-      fila: sim.fila,
-      contexto_usado: r ? r.prompt + r.saida : sim.contexto,
+      disk_read_mb_s: Math.random() < 0.15 ? entre(40, 900) : entre(0, 3),
+      disk_write_mb_s: entre(0, 2) + (Math.random() < 0.1 ? entre(5, 30) : 0),
+      npu_usage_pct: null,
+      queue: sim.fila,
+      context_used: r ? r.prompt + r.saida : sim.contexto,
     };
   }
 
   /**
    * Monta o `estado()` simulado do motor.
    * @param {number} t Instante.
-   * @returns {Object} Estado no formato do contrato, com `tempo_no_ar_s` e `cache_prefixo` da sessão.
+   * @returns {Object} Estado no formato do contrato, com o `prefix_cache` da sessão.
    * @llmdoc O progresso de geração é tokens gerados sobre o alvo da requisição.
    */
   function estadoAtual(t) {
     const r = sim.req;
     let atual = null;
-    if (r && sim.fase === 'lendo') {
-      atual = { id: r.id, tokens: r.prompt, progresso: (r.reaproveitado + r.lidos) / r.prompt,
-        consumidos: Math.round(r.reaproveitado + r.lidos), base: r.reaproveitado };
+    if (r && sim.fase === 'reading') {
+      atual = { id: r.id, tokens: r.prompt, progress: (r.reaproveitado + r.lidos) / r.prompt,
+        consumed: Math.round(r.reaproveitado + r.lidos), base: r.reaproveitado };
     }
-    if (r && sim.fase === 'gerando') atual = { id: r.id, tokens: r.prompt, tokens_saida: r.saida, progresso: r.saida / r.saidaAlvo };
+    if (r && sim.fase === 'generating') atual = { id: r.id, tokens: r.prompt, output_tokens: r.saida, progress: r.saida / r.saidaAlvo };
     return {
-      estado: sim.fase, fila: sim.fila, contexto_usado: r ? r.prompt + r.saida : sim.contexto, contexto_max: 131072,
-      modelo: 'Qwen3.8-Flash-Next', vagas: 1, gdn_mxfp4: false, gdn_mxfp4_modo: 0, requisicao_atual: atual, tempo_no_ar_s: t - inicioServidor,
-      perfil_ativo: { id: '1x131072', vagas: 1, contexto: 131072, rotulo: '1 slot × 131,072 tokens', producao: null, catalogado: false },
-      partida_motor: { fase: 'ready' }, troca_modelo: { em_andamento: false, fase: 'ocioso' }, modelo_ativo: { id: 'Qwen3.8-Flash-Next' },
-      mensagem: sim.fase === 'erro' ? 'simulated failure launching the prefill kernel' : undefined,
-      cache_prefixo: { disponivel: true, motivo: null, modo: 'sessao', origem: 'argv prefill_prefixo_reaproveitado=sessao', ...sim.cache },
+      state: sim.fase, queue: sim.fila, context_used: r ? r.prompt + r.saida : sim.contexto, max_context: 131072,
+      model: 'Qwen3.8-Flash-Next', model_name: 'Qwen3.8-Flash-Next', current_request: atual,
+      in_flight: r && (sim.fase === 'reading' || sim.fase === 'generating') ? 1 : 0, slots: 1, gdn_mxfp4: false, gdn_mxfp4_mode: 0,
+      active_profile: { id: '1x131072', slots: 1, context: 131072, label: '1 slot × 131,072 tokens', production: null, cataloged: false },
+      engine_start: { phase: 'ready' }, model_switch: { in_progress: false, phase: 'done' }, active_model: { id: 'Qwen3.8-Flash-Next' },
+      message: sim.fase === 'error' ? 'simulated failure launching the prefill kernel' : undefined,
+      prefix_cache: { available: true, reason: null, mode: 'session', origin: 'argv prefill_prefixo_reaproveitado=sessao', ...sim.cache },
     };
   }
 
   /**
-   * Monta a `vazao_ao_vivo` simulada: o pedido em curso e o último concluído.
-   * @returns {Object} `{intervalo_s, total, pedidos}` no formato de `AmostradorVazao.retrato`.
-   * @llmdoc Uma vaga: o total é a série do único pedido, com `ativos` 1 nos segundos medidos.
+   * Monta a `live_throughput` simulada: o pedido em curso e o último concluído.
+   * @returns {Object} `{interval_s, total, requests}` no formato de `AmostradorVazao.retrato`.
+   * @llmdoc Uma vaga: o total é a série do único pedido, com 1 pedido ativo nos segundos medidos.
    */
   function vazaoAtual() {
-    const pedidos = [sim.vivoAnterior, sim.vivo].filter(Boolean).map((p) => ({ ...p, serie: p.serie.slice(-180) }));
-    const total = pedidos.flatMap((p) => p.serie.map(([t, pf, dc]) => [t, pf, dc, 1])).sort((a, b) => a[0] - b[0]);
-    return { intervalo_s: 1, total, pedidos };
+    const pedidos = [sim.vivoAnterior, sim.vivo].filter(Boolean).map((p) => ({ ...p, series: p.series.slice(-180) }));
+    const total = pedidos.flatMap((p) => p.series.map(([t, pf, dc]) => [t, pf, dc, 1])).sort((a, b) => a[0] - b[0]);
+    return { interval_s: 1, total, requests: pedidos };
   }
 
   /**
@@ -235,45 +241,93 @@
   }
 
   /**
+   * Calcula os agregados do instantâneo sobre as requisições simuladas.
+   * @param {number} t Instante.
+   * @returns {Object} `{sample, p95_total_ms, p95_ttft_ms, requests_per_minute, cache_reuse_rate, reingestion_rate,
+   *          mtp_acceptance_avg}`, como `_agregados()` do registro.
+   * @llmdoc Re-ingestão é a fração das requisições sem prefixo reaproveitado; P95 por posto mais próximo.
+   */
+  function agregados(t) {
+    const lista = sim.requisicoes;
+    const p95 = (valores) => {
+      const v = valores.filter(Number.isFinite).sort((a, b) => a - b);
+      return v.length ? v[Math.min(v.length - 1, Math.ceil(0.95 * v.length) - 1)] : null;
+    };
+    const somaPrompt = lista.reduce((s, r) => s + r.prompt, 0);
+    const mtp = lista.map((r) => r.mtp_acceptance).filter(Number.isFinite);
+    return {
+      sample: lista.length,
+      p95_total_ms: p95(lista.map((r) => r.duration_ms)),
+      p95_ttft_ms: p95(lista.map((r) => r.ttft_ms)),
+      requests_per_minute: lista.filter((r) => r.time >= t - 60).length,
+      cache_reuse_rate: somaPrompt > 0 ? lista.reduce((s, r) => s + r.reused, 0) / somaPrompt : null,
+      reingestion_rate: lista.length ? lista.filter((r) => r.reused === 0).length / lista.length : null,
+      mtp_acceptance_avg: mtp.length ? mtp.reduce((s, v) => s + v, 0) / mtp.length : null,
+    };
+  }
+
+  /**
+   * Monta o bloco `storage` simulado do SQLite de métricas.
+   * @param {number} t Instante da medição.
+   * @returns {Object} `{bytes, rows, rows_last_24h, growth_bytes_per_day, retention_s, measured_at}`.
+   * @llmdoc Valores fixos plausíveis; a retenção das requisições é de 30 dias.
+   */
+  function armazenamento(t) {
+    const linhas = { samples_second: 86400, samples_minute: 10080, samples_hour: 720, requests: sim.contador };
+    return {
+      bytes: 18.4 * 1048576, rows: linhas, rows_last_24h: linhas, growth_bytes_per_day: 1.9 * 1048576,
+      retention_s: { samples_second: 86400, samples_minute: 604800, samples_hour: 2592000, requests: 2592000 },
+      measured_at: t,
+    };
+  }
+
+  /**
    * Monta o pacote SSE do instante atual.
    * @param {number} t Instante.
-   * @returns {Object} `{instante, instantaneo, estado, razao_tokens, vazao_ao_vivo}`.
-   * @llmdoc Forma `{nome: {valor, serie}}` do instantâneo.
+   * @returns {Object} `{snapshot, state, token_split, uptime_s, live_throughput}`.
+   * @llmdoc Forma `{metrics: {nome: {last, timestamp, series}}}` do `snapshot`, como `instantaneo()` do registro.
    */
   function pacote(t) {
-    const instantaneo = {};
-    for (const [nome, lista] of Object.entries(sim.series)) instantaneo[nome] = { valor: lista[lista.length - 1][1], serie: lista };
-    const fator = (f) => ({ gerados: Math.round(sim.totais.gerados * f), prefill_novo: Math.round(sim.totais.prefill_novo * f), em_cache: Math.round(sim.totais.em_cache * f) });
+    const metrics = {};
+    for (const [nome, lista] of Object.entries(sim.series)) {
+      const fimSerie = lista[lista.length - 1];
+      metrics[nome] = { last: fimSerie[1], timestamp: fimSerie[0], series: lista };
+    }
+    const fator = (f) => ({
+      generated: Math.round(sim.totais.generated * f), new_prefill: Math.round(sim.totais.new_prefill * f),
+      cached: Math.round(sim.totais.cached * f), requests: Math.round(sim.contador * f),
+    });
     return {
-      instante: t, instantaneo, estado: estadoAtual(t),
-      razao_tokens: { ultima_hora: fator(1), '24h': fator(9.4), desde_carga: fator(11.2) },
-      vazao_ao_vivo: vazaoAtual(),
+      snapshot: { now: t, metrics, aggregates: agregados(t), storage: armazenamento(t), write_error: null },
+      state: estadoAtual(t),
+      token_split: { loaded_at: inicioServidor, last_hour: fator(1), last_24h: fator(9.4), since_load: fator(11.2) },
+      uptime_s: t - inicioServidor,
+      live_throughput: vazaoAtual(),
     };
   }
 
   /**
    * Gera o histórico agregado por balde de uma janela, com padrão diário e lacunas de inatividade.
    * @param {string} janela Janela pedida.
-   * @returns {Object} `{janela, inicio, fim, balde_s, series, armazenamento}`.
-   * @llmdoc Baldes sem uso (madrugada ou pausas) ficam null, para o gráfico mostrar lacuna.
+   * @returns {Object} `{nome_da_metrica: [[t, média, máximo]]}`, a forma de `GET /api/historico`.
+   * @llmdoc Baldes sem uso (madrugada ou pausas) ficam de fora, como no servidor, e o gráfico mostra lacuna. O balde é
+   *         o mesmo que o painel presume por janela, para a lacuna não aparecer em todo ponto.
    */
   function historico(janela) {
     const duracao = JANELAS_S[janela] || 3600;
     const fim = Date.now() / 1000;
-    const balde = duracao / 120;
+    const balde = BALDES_S[janela] || 15;
     const decode = [];
     const prefill = [];
     for (let t = fim - duracao + balde; t <= fim + 1e-6; t += balde) {
       const hora = new Date(t * 1000).getHours();
       const ativo = (hora >= 8 && hora <= 23 ? 0.85 : 0.15) > Math.random();
-      decode.push([t, ativo ? 44 + Math.sin(t / 5000) * 2 + entre(-2.5, 2) - (Math.random() < 0.05 ? 12 : 0) : null]);
-      prefill.push([t, ativo ? 1500 + entre(-90, 70) : null]);
+      const d = ativo ? 44 + Math.sin(t / 5000) * 2 + entre(-2.5, 2) - (Math.random() < 0.05 ? 12 : 0) : null;
+      const p = ativo ? 1500 + entre(-90, 70) : null;
+      if (d !== null) decode.push([t, d, d + entre(0, 1.5)]);
+      if (p !== null) prefill.push([t, p, p + entre(0, 60)]);
     }
-    return {
-      janela, inicio: fim - duracao, fim, balde_s: balde,
-      series: { decode_tok_s: decode, prefill_tok_s: prefill },
-      armazenamento: { tamanho_bytes: 18.4 * 1048576, retencao_dias: 30, crescimento_bytes_dia: 1.9 * 1048576, caminho: 'dados/metricas.sqlite' },
-    };
+    return { decode_tok_s: decode, prefill_tok_s: prefill };
   }
 
   for (let i = 0; i < 18; i++) {
@@ -285,7 +339,7 @@
     sim.req = r;
     encerrar(t, 'ok');
   }
-  sim.requisicoes.sort((a, b) => b.hora - a.hora);
+  sim.requisicoes.sort((a, b) => b.time - a.time);
   for (let t = Date.now() / 1000 - 120; t < Date.now() / 1000; t += 1) passo(t);
 
   /**
@@ -353,7 +407,7 @@
     })), 80));
     if (endereco.pathname === '/api/historico') return responder(historico(endereco.searchParams.get('janela') || '1h'));
     if (endereco.pathname === '/api/requisicoes') return responder(sim.requisicoes.slice(0, 50));
-    if (!fetchOriginal) return Promise.reject(new Error(`Rota fora do simulador: ${endereco.pathname}`));
+    if (!fetchOriginal) return Promise.reject(new Error(`Route outside the simulator: ${endereco.pathname}`));
     return fetchOriginal(url, opcoes);
   };
 })();

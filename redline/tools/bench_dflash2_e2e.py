@@ -171,7 +171,7 @@ def _carregar_motor(
             contexto_max=contexto_max,
             vagas=vagas,
         )
-    raise ValueError(f"Modelo desconhecido: {modelo!r}")
+    raise ValueError(f"Unknown model: {modelo!r}")
 
 
 def _extrair_ids_reais_ou_falhar(
@@ -201,14 +201,14 @@ def _extrair_ids_reais_ou_falhar(
                 break
     if bruto_ids is None:
         raise RuntimeError(
-            f"{origem} não retornou lista real de IDs "
+            f"{origem} did not return a real list of IDs "
             "('tokens_saida_ids'/'tokens_gerados'/'ids_gerados')"
         )
     ids_gerados = [int(v) for v in bruto_ids]
     relatados = len(ids_gerados) if tokens_saida_relatados is None else int(tokens_saida_relatados)
     if (max_tokens > 0 or relatados > 0) and not ids_gerados:
         raise RuntimeError(
-            f"{origem} retornou lista vazia de IDs reais "
+            f"{origem} returned an empty list of real IDs "
             f"(max_tokens={max_tokens}, tokens_saida={relatados})"
         )
     if (
@@ -217,7 +217,7 @@ def _extrair_ids_reais_ou_falhar(
         and len(ids_gerados) != int(tokens_saida_relatados)
     ):
         raise RuntimeError(
-            f"{origem} retornou contagem divergente de IDs reais: "
+            f"{origem} returned a mismatched count of real IDs: "
             f"len(ids)={len(ids_gerados)} != tokens_saida={int(tokens_saida_relatados)}"
         )
     return ids_gerados
@@ -277,13 +277,13 @@ def _executar_requisicao_ids(
             n_toks = int(ev.get("tokens_saida", ev.get("gerados", 0)))
             ids_out = _extrair_ids_reais_ou_falhar(
                 ev,
-                origem="gerar_streaming_requisicao (evento fim)",
+                origem="gerar_streaming_requisicao (fim event)",
                 max_tokens=max_tokens,
                 tokens_saida_relatados=n_toks,
             )
     wall_s = time.perf_counter() - t0
     if not viu_fim or ids_out is None:
-        raise RuntimeError("gerar_streaming_requisicao encerrou sem evento 'fim' com IDs reais")
+        raise RuntimeError("gerar_streaming_requisicao ended without a 'fim' event carrying real IDs")
     return {
         "ids_gerados": ids_out,
         "n_tokens": len(ids_out),
@@ -474,7 +474,7 @@ def comparar_lados(dados_mtp3: dict[str, Any], dados_df: dict[str, Any]) -> list
     }
     if not mapa_mtp or not mapa_df:
         raise RuntimeError(
-            f"Conjunto vazio de resultados em comparar_lados: "
+            f"Empty result set in comparar_lados: "
             f"mtp3={len(mapa_mtp)}, dflash2={len(mapa_df)}"
         )
     chaves_mtp = set(mapa_mtp.keys())
@@ -483,7 +483,7 @@ def comparar_lados(dados_mtp3: dict[str, Any], dados_df: dict[str, Any]) -> list
         sobras_mtp = sorted(chaves_mtp - chaves_df)
         sobras_df = sorted(chaves_df - chaves_mtp)
         raise RuntimeError(
-            "Conjunto de chaves divergente entre mtp3 e dflash2 em comparar_lados: "
+            "Key set differs between mtp3 and dflash2 in comparar_lados: "
             f"somente_mtp3={sobras_mtp}, somente_dflash2={sobras_df}"
         )
     comparacoes: list[dict[str, Any]] = []
@@ -501,14 +501,14 @@ def comparar_lados(dados_mtp3: dict[str, Any], dados_df: dict[str, Any]) -> list
             ids_d = r_df.get("ids_greedy")
             if not isinstance(ids_m, list) or not isinstance(ids_d, list) or not ids_m or not ids_d:
                 raise RuntimeError(
-                    f"Comparação greedy sem IDs reais para {chave}: "
+                    f"Greedy comparison without real IDs for {chave}: "
                     f"mtp3={ids_m!r}, dflash2={ids_d!r}"
                 )
             if any(not isinstance(seq, list) or not seq for seq in ids_m) or any(
                 not isinstance(seq, list) or not seq for seq in ids_d
             ):
                 raise RuntimeError(
-                    f"Comparação greedy recebeu sequência vazia de IDs para {chave}: "
+                    f"Greedy comparison got an empty ID sequence for {chave}: "
                     f"mtp3={ids_m!r}, dflash2={ids_d!r}"
                 )
             paridade_ok = len(ids_m) == len(ids_d) and all(a == b for a, b in zip(ids_m, ids_d))
@@ -530,10 +530,10 @@ def comparar_lados(dados_mtp3: dict[str, Any], dados_df: dict[str, Any]) -> list
 
 
 def imprimir_tabela_comparacao(comparacoes: list[dict[str, Any]]) -> None:
-    print("\n| Modelo | B | Temp | Categoria | MTP3 tok/s | DFlash2 tok/s | Speedup | AL MTP3 | AL DFlash2 | Paridade |")
+    print("\n| Model | B | Temp | Category | MTP3 tok/s | DFlash2 tok/s | Speedup | AL MTP3 | AL DFlash2 | Parity |")
     print("|---|---:|---:|---|---:|---:|---:|---:|---:|---|")
     for c in comparacoes:
-        par = "N/A" if c["paridade_greedy"] is None else ("OK" if c["paridade_greedy"] else "DIVERGIU")
+        par = "N/A" if c["paridade_greedy"] is None else ("OK" if c["paridade_greedy"] else "DIVERGED")
         print(
             f"| {c['modelo']} | {c['lote']} | {c['temperatura']:.1f} | {c['categoria']} | "
             f"{c['mtp3_tok_s']:.1f} | {c['dflash2_tok_s']:.1f} | {c['speedup_pct']:+.2f}% | "
@@ -545,7 +545,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Benchmark E2E MI300X: MTP3 vs DFlash2 HIP Graph.")
     p.add_argument("--modelo", choices=("qwen4", "flash_next", "ambos"), default="ambos")
     p.add_argument("--modo", choices=("mtp3", "dflash2", "comparar"), default="comparar")
-    p.add_argument("--lotes", default="1,2,4,8", help="Lista de lotes B separados por vírgula.")
+    p.add_argument("--lotes", default="1,2,4,8", help="Comma-separated list of B batch sizes.")
     p.add_argument("--categorias", default="prosa,codigo,raciocinio")
     p.add_argument("--temperaturas", default="0.0,0.7")
     p.add_argument("--max-tokens", type=int, default=512)
@@ -555,11 +555,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--pasta-modelo", default=None)
     p.add_argument("--pasta-core", default=None)
     p.add_argument("--dflash2-path", default=None)
-    p.add_argument("--dflash2-max-b", type=int, default=2, help="Maior bucket B roteado ao Mega-Grafo DFlash2 (padrão 2).")
+    p.add_argument("--dflash2-max-b", type=int, default=2, help="Largest B bucket routed to the DFlash2 Mega-Graph (default 2).")
     p.add_argument(
         "--so",
         default=None,
-        help="Caminho opcional de dflash2_mi300.so (ABI v6; quando omitido, delega a MK_DFLASH2_SO / pasta_core).",
+        help="Optional path to dflash2_mi300.so (ABI v6; when omitted, defers to MK_DFLASH2_SO / pasta_core).",
     )
     p.add_argument("--saida-json", default=None)
     p.add_argument("--somente-plano-cpu", action="store_true")

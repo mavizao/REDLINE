@@ -532,13 +532,13 @@ def test_auditoria_estatica_f1_flash_abi_v6() -> None:
         "kFlagVagaTemp",
         "kFlagVagaGreedy",
     ):
-        assert simbolo in codigo_puro, f"Símbolo/contrato ABI v6 ausente: {simbolo}"
+        assert simbolo in codigo_puro, f"ABI v6 symbol/contract missing: {simbolo}"
 
     for linha in codigo_puro.splitlines():
         if "atomicAdd(" in linha:
             assert (
                 "hist[" in linha or "&st.cand_cnt" in linha or "&s_cnt" in linha
-            ), f"atomicAdd fora de hist[]/&st.cand_cnt/&s_cnt: {linha}"
+            ), f"atomicAdd outside hist[]/&st.cand_cnt/&s_cnt: {linha}"
 
 
 def test_sanitizacao_top_k_sem_wrap_u32_e_empacotamento_lote_misto() -> None:
@@ -546,7 +546,7 @@ def test_sanitizacao_top_k_sem_wrap_u32_e_empacotamento_lote_misto() -> None:
     # `top_k <= 0` ou `>= VOCAB_QWEN38` (inclusive `2**32 + 5`!) -> sanitizado para `0` (sem wrap!)
     for tk_desabilitado in (0, -1, -100, VOCAB_QWEN38, VOCAB_QWEN38 + 1, (1 << 32) + 5, (1 << 33) + 40):
         p = _empacotar_params_amostragem_b1(0.7, 0.9, tk_desabilitado, 0.05, seed64=42)
-        assert p[3] == 0, f"top_k={tk_desabilitado} deveria virar 0, obtido {p[3]}"
+        assert p[3] == 0, f"top_k={tk_desabilitado} should become 0, got {p[3]}"
 
     # `0 < top_k < VOCAB_QWEN38` -> preservado exatamente
     p_ok = _empacotar_params_amostragem_b1(0.7, 0.9, 50, 0.05, seed64=0x0102030405060708)
@@ -770,9 +770,9 @@ def test_prova_monte_carlo_leviathan_delta_zero_lote_heterogeneo_b4() -> None:
     tv2 = 0.5 * float(np.sum(np.abs(cnt2 / n_amostras - p2_ref)))
     # Para uniforme de 285 tokens (top_p=0.95 * 300), E[TV] ~ 0.5 * sqrt(285 / (pi*N)) ~ 0.048 -> margem 0.08
     tv3 = 0.5 * float(np.sum(np.abs(cnt3 / n_amostras - p3_ref)))
-    assert tv1 < 0.025, f"TV vaga 1 acima do esperado: {tv1}"
-    assert tv2 < 0.025, f"TV vaga 2 acima do esperado: {tv2}"
-    assert tv3 < 0.085, f"TV vaga 3 (uniforme 300) acima do esperado: {tv3}"
+    assert tv1 < 0.025, f"TV slot 1 above expected: {tv1}"
+    assert tv2 < 0.025, f"TV slot 2 above expected: {tv2}"
+    assert tv3 < 0.085, f"TV slot 3 (uniform 300) above expected: {tv3}"
 
 
 # =================================================================================================
@@ -1283,7 +1283,7 @@ def test_host_fail_loud_runtime_error_em_sentinela_d_r32_1() -> None:
     with pytest.raises(_ErroValidacaoColetaVoo) as exc_info:
         m._executar_passo_lote_hipgraph_flash(trabs, 2, t_passo=T_PASSO_MTP)
     assert isinstance(exc_info.value, RuntimeError)
-    assert "aceitos inválido=0" in str(exc_info.value)
+    assert "invalid aceitos=0" in str(exc_info.value)
 
     # Caso 2: vaga 1 retorna `aceitos=1` mas `alvo[0] = -1` -> também fail-loud `RuntimeError`!
     def _replay_fail_tok_neg() -> None:

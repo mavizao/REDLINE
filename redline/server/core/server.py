@@ -100,7 +100,7 @@ def corpo_erro(caminho: str, status: int, mensagem: str) -> dict:
         }
         tipo = "server_error" if status >= 500 else tipos_openai.get(status, "invalid_request_error")
         return {"error": {"message": mensagem, "type": tipo, "param": None, "code": None}}
-    return {"erro": mensagem}
+    return {"error": mensagem}
 
 
 def bloco_sse_erro(caminho: str, mensagem: str) -> str:
@@ -206,7 +206,7 @@ def _normalizar_lista_str(itens: Iterable[str] | str | None) -> list[str]:
     saida: list[str] = []
     for item in itens:
         if not isinstance(item, str):
-            raise ValueError(f"esperado texto na lista de segurança, recebido: {type(item).__name__}")
+            raise ValueError(f"expected text in the security list, got: {type(item).__name__}")
         limpo = item.strip()
         if limpo:
             saida.append(limpo)
@@ -225,13 +225,13 @@ def resolver_token_api(token_api: str | None = None, token_arquivo: str | os.Pat
     if token_api is not None:
         limpo = str(token_api).strip()
         if not limpo:
-            raise ValueError("token_api não pode ser vazio quando informado explicitamente")
+            raise ValueError("token_api cannot be empty when given explicitly")
         return limpo
     if token_arquivo is not None:
         caminho = Path(token_arquivo)
         conteudo = caminho.read_text(encoding="utf-8").strip()
         if not conteudo:
-            raise ValueError(f"arquivo de token vazio: {caminho}")
+            raise ValueError(f"empty token file: {caminho}")
         return conteudo
     for nome_env in ENVS_TOKEN_API:
         valor = os.environ.get(nome_env, "").strip()
@@ -274,28 +274,28 @@ def validar_politica_exposicao(
         # Confere se algum item era inválido (virou string vazia).
         invalidos = [item for item in hosts_brutos if not normalizar_host(item)]
         if invalidos:
-            raise ValueError(f"entrada inválida em hosts_permitidos: {invalidos!r}")
+            raise ValueError(f"invalid entry in hosts_permitidos: {invalidos!r}")
 
     origens_brutas = _normalizar_lista_str(origens_permitidas)
     origens_norm: frozenset[str] | None = None
     if origens_permitidas is not None:
         origens_invalidas = [item for item in origens_brutas if not normalizar_origem(item)]
         if origens_invalidas:
-            raise ValueError(f"entrada inválida em origens_permitidas: {origens_invalidas!r}")
+            raise ValueError(f"invalid entry in origens_permitidas: {origens_invalidas!r}")
         origens_norm = frozenset(normalizar_origem(item) for item in origens_brutas)
 
     if not eh_loopback:
         if not permitir_externo:
             raise ValueError(
-                f"Bind externo recusado (fail-closed) para {endereco!r}: escuta fora de loopback exige "
-                "--permitir-externo e regra de firewall explícita restringindo a porta 8080."
+                f"External bind refused (fail-closed) for {endereco!r}: listening outside loopback requires "
+                "--permitir-externo and an explicit firewall rule restricting port 8080."
             )
         if endereco_norm in ENDERECOS_CURINGA:
             if not hosts_norm:
                 raise ValueError(
-                    f"Bind em endereço curinga {endereco!r} com --permitir-externo exige --hosts-permitidos "
-                    "explícito (ex.: --hosts-permitidos 127.0.0.1,localhost,203.0.113.10) para proteção "
-                    "anti-DNS-rebinding."
+                    f"Bind on wildcard address {endereco!r} with --permitir-externo requires an explicit "
+                    "--hosts-permitidos (e.g. --hosts-permitidos 127.0.0.1,localhost,203.0.113.10) for "
+                    "anti-DNS-rebinding protection."
                 )
             hosts_efetivos = hosts_norm
         else:
@@ -303,9 +303,9 @@ def validar_politica_exposicao(
         token_valido = isinstance(token_api, str) and bool(token_api.strip())
         if not token_valido and not permitir_sem_token:
             raise ValueError(
-                f"Bind externo recusado (fail-closed) para {endereco!r}: escuta fora de loopback exige "
-                "token de autenticação (--token-arquivo ou REDLINE_EXP_API_TOKEN/REDLINE_API_TOKEN), "
-                "a menos que permitir_sem_token=True seja informado explicitamente."
+                f"External bind refused (fail-closed) for {endereco!r}: listening outside loopback requires "
+                "an authentication token (--token-arquivo or REDLINE_EXP_API_TOKEN/REDLINE_API_TOKEN), "
+                "unless permitir_sem_token=True is given explicitly."
             )
         return {
             "modo_externo": True,
@@ -356,15 +356,15 @@ def recusa_solicitacao_local(contexto: dict, acao: str) -> dict | None:
     origem = cab.get("origin")
     validador_origem = contexto.get("origem_autorizada") or origem_permitida
     if origem is not None and not validador_origem(origem):
-        return {"status": 403, "cabecalhos": {}, "json": {"erro": f"origin not allowed to {acao}"}}
+        return {"status": 403, "cabecalhos": {}, "json": {"error": f"origin not allowed to {acao}"}}
     if (cab.get("sec-fetch-site") or "").strip().lower() == "cross-site":
-        return {"status": 403, "cabecalhos": {}, "json": {"erro": "cross-site request refused"}}
+        return {"status": 403, "cabecalhos": {}, "json": {"error": "cross-site request refused"}}
     tipo_conteudo = (cab.get("content-type") or "").split(";")[0].strip().lower()
     if tipo_conteudo != "application/json":
-        return {"status": 415, "cabecalhos": {}, "json": {"erro": "Content-Type must be application/json"}}
+        return {"status": 415, "cabecalhos": {}, "json": {"error": "Content-Type must be application/json"}}
     if (cab.get("x-solicitacao-local") or "").strip() != "1":
         return {"status": 403, "cabecalhos": {},
-                "json": {"erro": f"the X-Solicitacao-Local: 1 header is required to {acao}"}}
+                "json": {"error": f"the X-Solicitacao-Local: 1 header is required to {acao}"}}
     return None
 
 
@@ -430,7 +430,7 @@ class ManipuladorREDLINE(BaseHTTPRequestHandler):
         caminho = urlsplit(self.path).path or "/"
         if self.server.validar_host and not self.server.host_autorizado(self.headers.get("Host")):
             self.close_connection = True
-            self._escrever_json(403, {}, corpo_erro(caminho, 403, "cabeçalho Host não autorizado"))
+            self._escrever_json(403, {}, corpo_erro(caminho, 403, "Host header not allowed"))
             return
         self.send_response(204)
         self._enviar_cors()
@@ -465,14 +465,14 @@ class ManipuladorREDLINE(BaseHTTPRequestHandler):
             self._escrever_json(
                 403,
                 {},
-                corpo_erro(caminho, 403, "cabeçalho Host não autorizado"),
+                corpo_erro(caminho, 403, "Host header not allowed"),
             )
             return False
         if self.command in METODOS_MUTAVEIS:
             origem = self.headers.get("Origin")
             if origem is not None and not self.server.origem_autorizada(origem):
                 self.close_connection = True
-                self._escrever_json(403, {}, corpo_erro(caminho, 403, "origem não autorizada"))
+                self._escrever_json(403, {}, corpo_erro(caminho, 403, "origin not allowed"))
                 return False
         if self.server.exige_autenticacao(caminho):
             if not self.server.token_autorizado(self.headers.get("Authorization"), self.headers.get("X-API-Key")):
@@ -483,7 +483,7 @@ class ManipuladorREDLINE(BaseHTTPRequestHandler):
                     corpo_erro(
                         caminho,
                         401,
-                        "autenticação obrigatória: informe Authorization: Bearer ou X-API-Key válido",
+                        "authentication required: provide a valid Authorization: Bearer or X-API-Key",
                     ),
                 )
                 return False
@@ -673,8 +673,8 @@ class ManipuladorREDLINE(BaseHTTPRequestHandler):
             bloco_erro = objeto.get("error")
             if isinstance(bloco_erro, dict):
                 categoria = str(bloco_erro.get("type") or bloco_erro.get("code") or "error")
-            elif isinstance(objeto.get("erro"), str):
-                categoria = str(objeto.get("codigo") or objeto.get("tipo") or "erro_api")
+            elif isinstance(objeto.get("error"), str):
+                categoria = str(objeto.get("code") or objeto.get("type") or "api_error")
             if categoria:
                 categoria = re.sub(r"[^a-zA-Z0-9_.-]+", "_", categoria)[:80]
                 caminho_log = (self.path or "/").split("?", 1)[0]
@@ -909,7 +909,7 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         """Devolve o estado do motor com a fila do núcleo.
 
         @param contexto Contexto da requisição.
-        @return Resposta JSON com `estado()` mais `perfil_ativo` e `troca_modelo`.
+        @return Resposta JSON com `estado()` mais `active_profile` e `model_switch`.
         @llmdoc `GET /api/estado`.
         """
         controlador = contexto.get("controlador_modelos") or ControladorTrocaModelo()
@@ -920,7 +920,7 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
 
         @param contexto Contexto da requisição.
         @return Resposta SSE infinita; termina quando o cliente desconecta.
-        @llmdoc `GET /api/metricas`; inclui `vazao_ao_vivo` quando o amostrador está ativo.
+        @llmdoc `GET /api/metricas`; inclui `live_throughput` quando o amostrador está ativo.
         """
         motor = contexto["motor"]
         registro = contexto["registro"]
@@ -935,15 +935,15 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
             """
             while True:
                 dados = {
-                    "instantaneo": registro.instantaneo(),
-                    "estado": controlador.estado_publico(motor.estado()),
-                    "razao_tokens": registro.razao_tokens(),
-                    "tempo_no_ar_s": time.monotonic() - iniciado,
+                    "snapshot": registro.instantaneo(),
+                    "state": controlador.estado_publico(motor.estado()),
+                    "token_split": registro.razao_tokens(),
+                    "uptime_s": time.monotonic() - iniciado,
                 }
                 if fontes_sistema is not None:
-                    dados["fontes_sistema"] = fontes_sistema()
+                    dados["system_sources"] = fontes_sistema()
                 if amostrador is not None:
-                    dados["vazao_ao_vivo"] = amostrador.retrato()
+                    dados["live_throughput"] = amostrador.retrato()
                 yield f"event: metricas\ndata: {json.dumps(dados, ensure_ascii=False)}\n\n"
                 time.sleep(intervalo_metricas_s)
 
@@ -959,7 +959,7 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         janela = contexto["consulta"].get("janela", "1h")
         if janela not in JANELAS_HISTORICO:
             return {"status": 400, "cabecalhos": {},
-                    "json": {"erro": f"invalid window: {janela}; use {', '.join(JANELAS_HISTORICO)}"}}
+                    "json": {"error": f"invalid window: {janela}; use {', '.join(JANELAS_HISTORICO)}"}}
         return {"status": 200, "cabecalhos": {}, "json": contexto["registro"].historico(janela)}
 
     def requisicoes(contexto: dict) -> dict:
@@ -975,7 +975,7 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         except ValueError:
             limite = -1
         if not 1 <= limite <= 1000:
-            return {"status": 400, "cabecalhos": {}, "json": {"erro": f"invalid limit: {texto}; use 1 to 1000"}}
+            return {"status": 400, "cabecalhos": {}, "json": {"error": f"invalid limit: {texto}; use 1 to 1000"}}
         return {"status": 200, "cabecalhos": {}, "json": contexto["registro"].requisicoes(limite)}
 
     def extrair_anexo_rota(contexto: dict) -> dict:
@@ -988,14 +988,14 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         try:
             resultado = anexos.extrair_anexo(contexto.get("corpo"))
         except anexos.ErroAnexo as erro:
-            return {"status": erro.status, "cabecalhos": {}, "json": {"erro": erro.mensagem}}
+            return {"status": erro.status, "cabecalhos": {}, "json": {"error": erro.mensagem}}
         return {"status": 200, "cabecalhos": {}, "json": resultado}
 
     def listar_modelos_rota(contexto: dict) -> dict:
         """Devolve o catálogo multi-modelo real e o estado atual da troca de modelo.
 
         @param contexto Contexto da requisição com `motor` e `controlador_modelos`.
-        @return Resposta 200 JSON com `modelo_ativo`, `modelos`, `troca` e `troca_habilitada`.
+        @return Resposta 200 JSON com `active_model`, `active_profile`, `models`, `switch` e `switch_enabled`.
         @llmdoc `GET /api/modelos`; somente leitura em CPU, sem tocar GPU.
         """
         controlador = contexto.get("controlador_modelos") or ControladorTrocaModelo()
@@ -1005,7 +1005,8 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         """Devolve o estado persistente da troca de modelo em andamento ou mais recente.
 
         @param contexto Contexto da requisição com `motor` e `controlador_modelos`.
-        @return Resposta 200 JSON com `{em_andamento, fase, modelo, producao, rotulo, erro, atualizado_em}`.
+        @return Resposta 200 JSON com `{in_progress, phase, model, production, profile, profile_label, label, error,
+                updated_at}`.
         @llmdoc `GET /api/modelo/troca`; reconcilia pelo `estado_troca_vivo`, o mesmo do `/api/estado` e do
                 `/api/modelos`: conclui quando o modelo, o perfil e a DLL do destino estão no ar e o motor está
                 saudável; com o motor em erro, a fase é `aguardando_saude`.
@@ -1031,25 +1032,25 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         try:
             status, resposta = controlador.solicitar_troca(contexto.get("corpo"), motor)
         except ErroTrocaModelo as erro:
-            return {"status": erro.status, "cabecalhos": {}, "json": {"erro": erro.mensagem}}
+            return {"status": erro.status, "cabecalhos": {}, "json": {"error": erro.mensagem}}
         return {"status": status, "cabecalhos": {}, "json": resposta}
 
     def iniciar_motor_rota(contexto: dict) -> dict:
         """Abre a troca do modelo e do perfil carregados, para o primeiro pedido não pagar o preparo.
 
         @param contexto Contexto da requisição com cabeçalhos locais (JSON, `X-Solicitacao-Local: 1`).
-        @return Resposta 200/503/500/403/415 com `{"partida_motor": ...}`.
+        @return Resposta 200/503/500/403/415 com `{"engine_start": ...}`.
         @llmdoc `POST /api/motor/iniciar`.
         """
         recusa = recusa_solicitacao_local(contexto, "start the engine")
         if recusa is not None:
             return recusa
         resultado = contexto["motor"].iniciar_motor()
-        fase = resultado.get("fase")
+        fase = resultado.get("phase")
         status = 200 if fase in FASES_PARTIDA_ACEITAS else (503 if fase == "switch_in_progress" else 500)
-        corpo = {"partida_motor": resultado}
+        corpo = {"engine_start": resultado}
         if status != 200:
-            corpo["erro"] = resultado.get("erro") or resultado.get("motivo") or f"engine start ended in phase {fase}"
+            corpo["error"] = resultado.get("error") or resultado.get("reason") or f"engine start ended in phase {fase}"
         return {"status": status, "cabecalhos": {}, "json": corpo}
 
     rotas.registrar("GET", "/api/estado", estado)

@@ -80,7 +80,7 @@ def test_multimodal_lru_cache_hits_and_evicts_and_base64_fastpath() -> None:
     r2 = preparar_entrada_multimodal(
         prompt_bruto, [{"tipo": "imagem", "mime": "image/png", "dados_b64": b64_ws}], prep
     )
-    assert prep.chamadas_img == 1, "Mesma imagem em turnos consecutivos não deve reprocessar Pillow/patchify"
+    assert prep.chamadas_img == 1, "The same image in consecutive turns must not reprocess Pillow/patchify"
     assert r1.prompt_ids == r2.prompt_ids
     assert r1.digest_midia == r2.digest_midia
     assert r1.faixas_midias == r2.faixas_midias
@@ -138,7 +138,7 @@ def test_mi300_worker_deduplicates_second_tokenization_between_check_and_stream(
 
     eventos = list(motor.gerar_streaming(pedido))
     assert any(ev.get("tipo") == "fim" for ev in eventos)
-    assert tok.chamadas == 1, "gerar_streaming deve reutilizar a contagem de conferir_pedido sem re-tokenizar"
+    assert tok.chamadas == 1, "gerar_streaming must reuse the conferir_pedido count without re-tokenizing"
 
     # Prompt diferente não deve dar falso hit
     pedido2 = dict(pedido, mensagens=[{"papel": "user", "conteudo": "different prompt " * 500}])
@@ -219,7 +219,7 @@ def test_qwen4_multimodal_prefix_hit_and_multi_ckpt_with_late_image() -> None:
         faixas_midias=faixas2,
     )
     assert escolhido is st0
-    assert reap == 40000, "Nova imagem após 40k não pode invalidar o prefixo idêntico [0, 40000)"
+    assert reap == 40000, "A new image after 40k must not invalidate the identical prefix [0, 40000)"
 
     # Segurança: se a imagem A DENTRO de [0, 40000) mudou, mesmo com prompt_ids idênticos, DEVE recusar hit!
     st0.ocupado = False
@@ -233,7 +233,7 @@ def test_qwen4_multimodal_prefix_hit_and_multi_ckpt_with_late_image() -> None:
         mv_prompt=_criar_mv_tokens_u32(prompt2),
         faixas_midias=faixas_mod,
     )
-    assert reap_mod == 0, "Imagem alterada dentro do prefixo deve impedir reuso silencioso"
+    assert reap_mod == 0, "An image changed inside the prefix must prevent silent reuse"
 
 
 def test_segment_tokenizer_cache_bit_exact_and_hits() -> None:
@@ -341,7 +341,7 @@ def test_selecionar_midias_cauda_prefill_e_vetorizacao_mrope() -> None:
     # Corte no meio de m_img deve falhar explicitamente (fail-loud)
     try:
         selecionar_midias_cauda_prefill(exp, faixas[0][0] + 1, [m_img, m_pdf1, m_pdf2], [m_vid], cfg)
-        raise AssertionError("Esperava ValueError ao cortar imagem ao meio")
+        raise AssertionError("Expected ValueError when cutting an image in half")
     except ValueError:
         pass
 
@@ -607,7 +607,7 @@ def test_qwen4_selecionar_slot_log_recuo_prefixo_longo() -> None:
 
     # 7. Robustez (A2): exceção em `_log` ou em `tokens_em_cache` corrompido não pode abortar `_selecionar_slot`
     st1.ocupado = False
-    motor._log = lambda _msg: (_ for _ in ()).throw(RuntimeError("log falhou"))
+    motor._log = lambda _msg: (_ for _ in ()).throw(RuntimeError("log failed"))
     esc_rob, reap_rob, _ = motor._selecionar_slot(prompt_frio, resetar_sempre=False)
     assert esc_rob is st1
     assert reap_rob == 0

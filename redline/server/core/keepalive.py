@@ -70,7 +70,7 @@ def intercalar_manter_vivo(blocos: Iterator[str], intervalo_s: float | None = No
     """
     intervalo = INTERVALO_MANTER_VIVO_S if intervalo_s is None else intervalo_s
     if intervalo <= 0:
-        raise ValueError("intervalo_s tem de ser positivo: %r" % (intervalo,))
+        raise ValueError("intervalo_s must be positive: %r" % (intervalo,))
     entregas: queue.Queue = queue.Queue()
     parar = threading.Event()
 
@@ -98,7 +98,7 @@ def intercalar_manter_vivo(blocos: Iterator[str], intervalo_s: float | None = No
                 if erro is None:
                     erro = excecao
                 else:
-                    _registrar_excecao_perdida(excecao, "ao fechar o fluxo da rota depois de outra falha")
+                    _registrar_excecao_perdida(excecao, "while closing the route stream after another failure")
             entregas.put(_FimDoFluxo(erro))
 
     fio = threading.Thread(target=bombear, name="manter-vivo-sse", daemon=True)
@@ -125,7 +125,7 @@ def intercalar_manter_vivo(blocos: Iterator[str], intervalo_s: float | None = No
             while not entregas.empty():
                 item = entregas.get_nowait()
                 if isinstance(item, _FimDoFluxo) and item.erro is not None:
-                    _registrar_excecao_perdida(item.erro, "ao parar o fluxo da rota depois da desconexão do cliente")
+                    _registrar_excecao_perdida(item.erro, "while stopping the route stream after the client disconnected")
 
 
 def _registrar_excecao_perdida(erro: BaseException, quando: str) -> None:
@@ -138,5 +138,5 @@ def _registrar_excecao_perdida(erro: BaseException, quando: str) -> None:
             `finally` do núcleo e a exceção subia pelo manipulador: nenhuma falha do fechamento (por exemplo do
             Registro ou da fila do núcleo) some sem registro.
     """
-    print("manter_vivo: exceção %s:" % quando, file=sys.stderr)
+    print("manter_vivo: exception %s:" % quando, file=sys.stderr)
     traceback.print_exception(type(erro), erro, erro.__traceback__, file=sys.stderr)

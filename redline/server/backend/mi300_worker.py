@@ -102,6 +102,8 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "especialistas": 512,
         "top_k": 10,
         "contexto_maximo": 131072,
+        "suporta_multimodal": True,
+        "precisao": None,
     },
     "qwen4-35b-a3b": {
         "id": "Qwen4-35B-A3B",
@@ -112,6 +114,23 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "especialistas": 256,
         "top_k": 8,
         "contexto_maximo": 131072,
+        "suporta_multimodal": True,
+        "precisao": None,
+    },
+    "mistral5-flash-422b": {
+        "id": "Mistral5-Flash-422B",
+        "nome": "Mistral5-Flash-422B",
+        "familia_ui": "mistral5-flash-422b",
+        "camadas": 52,
+        "oculto": 5632,
+        "especialistas": 512,
+        "top_k": 10,
+        "contexto_maximo": 262144,
+        "suporta_multimodal": False,
+        "precisao": "MXFP4",
+        "alvo_padrao": "gfx950",
+        "arquitetura_padrao": "CDNA4 MI350X",
+        "vram_gb_padrao": 288,
     },
 }
 
@@ -120,6 +139,9 @@ ALIASES_MODELO_MI300: dict[str, str] = {
     "flash-next": "qwen3.8-flash-next",
     "qwen4-35b-a3b": "qwen4-35b-a3b",
     "qwen4": "qwen4-35b-a3b",
+    "mistral5-flash-422b": "mistral5-flash-422b",
+    "mistral5-flash": "mistral5-flash-422b",
+    "nemochonk-flash-422b-a24b-preview": "mistral5-flash-422b",
 }
 
 
@@ -149,17 +171,17 @@ def normalizar_modelo_mi300(modelo: Any) -> dict[str, Any]:
     @llmdoc Garante que nenhum endpoint do servidor exponha `redline` como identificador de modelo.
     """
     if not isinstance(modelo, str) or not modelo.strip():
-        raise ErroConfiguracaoMI300("configuração MI300X exige campo 'modelo' não vazio")
+        raise ErroConfiguracaoMI300("MI300X configuration requires a non-empty 'modelo' field")
     chave = modelo.strip().lower()
     if chave == "redline" or "redline" in chave:
         raise ErroConfiguracaoMI300(
-            f"ID de modelo proibido no MI300X: {modelo!r}; use 'Qwen3.8-Flash-Next' ou 'Qwen4-35B-A3B'"
+            f"model ID not allowed on MI300X: {modelo!r}; use 'Qwen3.8-Flash-Next' or 'Qwen4-35B-A3B'"
         )
     canonico = ALIASES_MODELO_MI300.get(chave)
     if canonico is None:
         permitidos = ", ".join(item["id"] for item in MODELOS_MI300_OFICIAIS.values())
         raise ErroConfiguracaoMI300(
-            f"modelo MI300X desconhecido: {modelo!r}; modelos aceitos: {permitidos}"
+            f"unknown MI300X model: {modelo!r}; accepted models: {permitidos}"
         )
     return dict(MODELOS_MI300_OFICIAIS[canonico])
 
@@ -186,18 +208,18 @@ def carregar_configuracao_mi300(
     dados: dict[str, Any]
     if isinstance(config_mi300, dict):
         if not config_mi300:
-            raise ErroConfiguracaoMI300("config_mi300 não pode ser um dicionário vazio")
+            raise ErroConfiguracaoMI300("config_mi300 cannot be an empty dictionary")
         dados = dict(config_mi300)
     elif isinstance(config_mi300, (str, os.PathLike)):
         caminho = Path(config_mi300)
         if not str(caminho).strip() or not caminho.is_file():
-            raise ErroConfiguracaoMI300(f"arquivo config_mi300 não encontrado: {caminho}")
+            raise ErroConfiguracaoMI300(f"config_mi300 file not found: {caminho}")
         try:
             bruto = json.loads(caminho.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as erro:
-            raise ErroConfiguracaoMI300(f"falha ao ler config_mi300 ({caminho}): {erro}") from erro
+            raise ErroConfiguracaoMI300(f"failed to read config_mi300 ({caminho}): {erro}") from erro
         if not isinstance(bruto, dict) or not bruto:
-            raise ErroConfiguracaoMI300(f"config_mi300 precisa ser um objeto JSON não vazio: {caminho}")
+            raise ErroConfiguracaoMI300(f"config_mi300 must be a non-empty JSON object: {caminho}")
         dados = dict(bruto)
     elif config_mi300 is None:
         if origem_env_config:
@@ -208,31 +230,37 @@ def carregar_configuracao_mi300(
             dados = {"modelo": "Qwen3.8-Flash-Next", "endpoint": endpoint_efetivo}
         else:
             raise ErroConfiguracaoMI300(
-                f"configuração MI300X ausente: informe config_mi300, {ENV_CONFIG_MI300} ou {ENV_ENDPOINT_MI300}"
+                f"MI300X configuration missing: provide config_mi300, {ENV_CONFIG_MI300} or {ENV_ENDPOINT_MI300}"
             )
     else:
         raise ErroConfiguracaoMI300(
-            f"config_mi300 precisa ser dict ou caminho de arquivo JSON, recebido: {type(config_mi300).__name__}"
+            f"config_mi300 must be a dict or a JSON file path, got: {type(config_mi300).__name__}"
         )
 
     info_modelo = normalizar_modelo_mi300(dados.get("modelo"))
     contexto_bruto = dados.get("contexto_maximo", dados.get("contexto_max", info_modelo["contexto_maximo"]))
     if isinstance(contexto_bruto, bool) or not isinstance(contexto_bruto, int) or contexto_bruto < 1:
-        raise ErroConfiguracaoMI300(f"contexto_maximo inválido na configuração MI300X: {contexto_bruto!r}")
+        raise ErroConfiguracaoMI300(f"invalid contexto_maximo in the MI300X configuration: {contexto_bruto!r}")
 
     vagas_bruto = dados.get("vagas", dados.get("capacidade", 1))
     if isinstance(vagas_bruto, bool) or not isinstance(vagas_bruto, int) or vagas_bruto < 1:
-        raise ErroConfiguracaoMI300(f"vagas/capacidade inválida na configuração MI300X: {vagas_bruto!r}")
+        raise ErroConfiguracaoMI300(f"invalid vagas/capacidade in the MI300X configuration: {vagas_bruto!r}")
 
-    alvo = str(dados.get("alvo") or ALVO_PADRAO_MI300).strip()
+    from redline.engine.gpu_arch import info_gpu_alvo
+
+    gpu_def = info_gpu_alvo()
+    alvo_padrao = info_modelo.get("alvo_padrao") or gpu_def["alvo"]
+    alvo = str(dados.get("alvo") or alvo_padrao).strip()
     if not alvo:
-        raise ErroConfiguracaoMI300("alvo GPU MI300X não pode ser vazio")
+        raise ErroConfiguracaoMI300("MI300X GPU target cannot be empty")
 
-    vram_gb = dados.get("vram_gb", VRAM_GB_MI300)
+    vram_padrao = info_modelo.get("vram_gb_padrao") or gpu_def["vram_gb"]
+    vram_gb = dados.get("vram_gb", vram_padrao)
     if isinstance(vram_gb, bool) or not isinstance(vram_gb, (int, float)) or vram_gb <= 0:
-        raise ErroConfiguracaoMI300(f"vram_gb inválido na configuração MI300X: {vram_gb!r}")
+        raise ErroConfiguracaoMI300(f"invalid vram_gb in the MI300X configuration: {vram_gb!r}")
 
-    precisao = str(dados.get("precisao") or PRECISAO_NORMAL_MI300).strip()
+    precisao_padrao = info_modelo.get("precisao") or gpu_def["precisao_fp8"]
+    precisao = str(dados.get("precisao") or precisao_padrao).strip()
     precisao_cabeca = str(dados.get("precisao_cabeca_embed") or PRECISAO_CABECA_EMBED_MI300).strip()
 
     endpoint_cfg = str(dados.get("endpoint") or "").strip()
@@ -249,33 +277,33 @@ def carregar_configuracao_mi300(
             or not comando_worker
             or not all(isinstance(arg, str) and arg for arg in comando_worker)
         ):
-            raise ErroConfiguracaoMI300("comando_worker precisa ser uma lista não vazia de strings")
+            raise ErroConfiguracaoMI300("comando_worker must be a non-empty list of strings")
 
     if exigir_transporte and not endpoint_cfg and not comando_worker:
         raise ErroConfiguracaoMI300(
-            "configuração MI300X sem backend configurável: informe 'endpoint', 'socket_unix', "
-            f"'comando_worker' ou {ENV_ENDPOINT_MI300}"
+            "MI300X configuration without a configurable backend: provide 'endpoint', 'socket_unix', "
+            f"'comando_worker' or {ENV_ENDPOINT_MI300}"
         )
 
     prazo_s = dados.get("prazo_s", PRAZO_TRANSPORTE_PADRAO_S)
     if isinstance(prazo_s, bool) or not isinstance(prazo_s, (int, float)) or prazo_s <= 0:
-        raise ErroConfiguracaoMI300(f"prazo_s inválido na configuração MI300X: {prazo_s!r}")
+        raise ErroConfiguracaoMI300(f"invalid prazo_s in the MI300X configuration: {prazo_s!r}")
 
     cache_radix = dados.get("cache_radix")
     if cache_radix is not None and not isinstance(cache_radix, dict):
-        raise ErroConfiguracaoMI300("cache_radix, quando informado na configuração, precisa ser objeto JSON")
+        raise ErroConfiguracaoMI300("cache_radix, when given in the configuration, must be a JSON object")
 
     caminho_tokenizador = dados.get("caminho_tokenizador")
     if caminho_tokenizador is not None:
         if not isinstance(caminho_tokenizador, (str, os.PathLike)) or not str(caminho_tokenizador).strip():
-            raise ErroConfiguracaoMI300("caminho_tokenizador, quando informado, precisa ser caminho não vazio")
+            raise ErroConfiguracaoMI300("caminho_tokenizador, when given, must be a non-empty path")
         caminho_tokenizador = str(caminho_tokenizador).strip()
 
     return {
         "modelo_info": info_modelo,
         "modelo": info_modelo["id"],
         "alvo": alvo,
-        "arquitetura": str(dados.get("arquitetura") or ARQUITETURA_MI300),
+        "arquitetura": str(dados.get("arquitetura") or info_modelo.get("arquitetura_padrao") or gpu_def["arquitetura"]),
         "vram_gb": int(vram_gb) if float(vram_gb).is_integer() else float(vram_gb),
         "precisao": precisao,
         "precisao_cabeca_embed": precisao_cabeca,
@@ -382,10 +410,19 @@ def _carregar_tokenizador_opcional(caminho: str | os.PathLike[str] | None) -> An
         return None
     alvo = Path(caminho)
     if not alvo.exists():
-        raise ErroConfiguracaoMI300(f"caminho_tokenizador configurado não existe: {alvo}")
+        raise ErroConfiguracaoMI300(f"configured caminho_tokenizador does not exist: {alvo}")
     erros: list[str] = []
+    arquivo_tekken = alvo / "tekken.json" if alvo.is_dir() else alvo
+    if arquivo_tekken.is_file() and arquivo_tekken.name == "tekken.json":
+        try:
+            from redline.engine.tekken_tokenizer import TokenizadorTekkenV15
+
+            tok_tekken = TokenizadorTekkenV15(arquivo_tekken)
+            return _AdaptadorTokenizadorHF(tok_tekken, usa_encode_ids=False)
+        except Exception as exc:
+            erros.append(f"tekken: {exc}")
     arquivo_json = alvo / "tokenizer.json" if alvo.is_dir() else alvo
-    if arquivo_json.is_file() and arquivo_json.suffix == ".json":
+    if arquivo_json.is_file() and arquivo_json.suffix == ".json" and arquivo_json.name != "tekken.json":
         try:
             from tokenizers import Tokenizer  # type: ignore[import-not-found]
 
@@ -401,7 +438,7 @@ def _carregar_tokenizador_opcional(caminho: str | os.PathLike[str] | None) -> An
     except Exception as exc:
         erros.append(f"transformers: {exc}")
     raise ErroConfiguracaoMI300(
-        f"Falha ao carregar caminho_tokenizador={alvo} ({'; '.join(erros)})"
+        f"Failed to load caminho_tokenizador={alvo} ({'; '.join(erros)})"
     )
 
 
@@ -415,11 +452,11 @@ def _inteiro_evento(valor: Any, campo: str) -> int:
     @llmdoc Impede que payloads malformados escapem como `ValueError`/`TypeError` sem marcar o motor em erro.
     """
     if isinstance(valor, bool) or valor is None:
-        raise ErroMotorMI300(f"campo inteiro inválido {campo!r} no evento do backend MI300X: {valor!r}")
+        raise ErroMotorMI300(f"invalid integer field {campo!r} in the MI300X backend event: {valor!r}")
     try:
         return int(valor)
     except (TypeError, ValueError) as erro:
-        raise ErroMotorMI300(f"campo inteiro inválido {campo!r} no evento do backend MI300X: {valor!r}") from erro
+        raise ErroMotorMI300(f"invalid integer field {campo!r} in the MI300X backend event: {valor!r}") from erro
 
 
 def _numero_evento(valor: Any, campo: str) -> float:
@@ -432,13 +469,13 @@ def _numero_evento(valor: Any, campo: str) -> float:
     @llmdoc Protege o cálculo de métricas e progresso contra payloads malformados do worker.
     """
     if isinstance(valor, bool) or valor is None:
-        raise ErroMotorMI300(f"campo numérico inválido {campo!r} no evento do backend MI300X: {valor!r}")
+        raise ErroMotorMI300(f"invalid numeric field {campo!r} in the MI300X backend event: {valor!r}")
     try:
         numero = float(valor)
     except (TypeError, ValueError) as erro:
-        raise ErroMotorMI300(f"campo numérico inválido {campo!r} no evento do backend MI300X: {valor!r}") from erro
+        raise ErroMotorMI300(f"invalid numeric field {campo!r} in the MI300X backend event: {valor!r}") from erro
     if not math.isfinite(numero):
-        raise ErroMotorMI300(f"campo numérico não finito {campo!r} no evento do backend MI300X: {valor!r}")
+        raise ErroMotorMI300(f"non-finite numeric field {campo!r} in the MI300X backend event: {valor!r}")
     return numero
 
 
@@ -455,7 +492,7 @@ def _objeto_evento(valor: Any, campo: str) -> dict[str, Any]:
         return {}
     if not isinstance(valor, dict):
         raise ErroMotorMI300(
-            f"campo {campo!r} do evento do backend MI300X deve ser objeto JSON, recebido: {type(valor).__name__}"
+            f"field {campo!r} of the MI300X backend event must be a JSON object, got: {type(valor).__name__}"
         )
     return dict(valor)
 
@@ -504,6 +541,183 @@ def _extrair_cache_radix(bruto: Any) -> dict[str, Any] | None:
     return dict(bruto)
 
 
+# Chave pública (inglês) de cada campo da telemetria `cache_radix` que o worker MI300X relata. O worker e o motor
+# continuam com as chaves dele (protocolo do worker); a tradução é feita só quando o bloco entra numa resposta da API
+# (`info_modelo()`/`estado()`, como `radix_cache`). Chave fora do mapa (já em inglês) passa igual.
+_CHAVES_TELEMETRIA_EN: dict[str, str] = {
+    "acertos_fork_h2h": "h2h_fork_hits",
+    "acertos_prefixo": "prefix_hits",
+    "alocados": "allocated",
+    "arquitetura": "architecture",
+    "ativo": "active",
+    "ativos": "active_count",
+    "blocos_compartilhados": "shared_blocks",
+    "blocos_reusados_pool": "pool_reused_blocks",
+    "blocos_unicos_dedup": "dedup_unique_blocks",
+    "buckets_lote": "batch_buckets",
+    "bytes_alocados": "allocated_bytes",
+    "bytes_economizados_dedup": "dedup_saved_bytes",
+    "bytes_economizados_dedup_total": "dedup_saved_bytes_total",
+    "bytes_reserva_slabs_u8": "u8_slab_reserve_bytes",
+    "bytes_transferidos_d2h": "d2h_transferred_bytes",
+    "bytes_transferidos_h2d": "h2d_transferred_bytes",
+    "bytes_usados": "used_bytes",
+    "cache_tier2_ram": "tier2_ram_cache",
+    "capturas": "captures",
+    "carga_shards": "shard_loading",
+    "cgroup_limitado": "cgroup_limited",
+    "ckpts_multi_ativos": "multi_ckpts_active",
+    "consultas": "queries",
+    "contexto_max": "max_context",
+    "cpus_host": "host_cpus",
+    "decode_aux_ativo": "decode_aux_active",
+    "dflash2_al_min_efetivo_por_vaga": "dflash2_al_min_effective_per_slot",
+    "dflash2_al_min_efetivo_temp": "dflash2_al_min_effective_temp",
+    "dflash2_al_piso_relativo": "dflash2_al_relative_floor",
+    "dflash2_ativo": "dflash2_active",
+    "dflash2_camadas_tap": "dflash2_tap_layers",
+    "dflash2_histerese_passos_min": "dflash2_hysteresis_min_steps",
+    "dflash2_min_novos_reativar": "dflash2_min_new_to_reactivate",
+    "dflash2_mtp3_ema_por_vaga": "dflash2_mtp3_ema_per_slot",
+    "dflash2_razao_mtp3": "dflash2_mtp3_ratio",
+    "dflash2_rehabilitar_cooldown_base": "dflash2_rehabilitate_cooldown_base",
+    "dflash2_rehabilitar_cooldown_max": "dflash2_rehabilitate_cooldown_max",
+    "dflash2_rehabilitar_sonda_passos": "dflash2_rehabilitate_probe_steps",
+    "dflash2_verificador": "dflash2_verifier",
+    "em_curso_gpu": "gpu_in_flight",
+    "entradas": "entries",
+    "falhas": "failures",
+    "fallbacks_fronteira_bpe": "bpe_boundary_fallbacks",
+    "fechado": "closed",
+    "fracao_ram_cache": "ram_cache_fraction",
+    "grafos_capturados_draft": "captured_graphs_draft",
+    "grafos_capturados_lote_draft": "captured_graphs_batch_draft",
+    "grafos_capturados_lote_target": "captured_graphs_batch_target",
+    "grafos_capturados_target": "captured_graphs_target",
+    "grafos_draft": "draft_graphs",
+    "grafos_megagrafo_b1": "megagraph_b1_graphs",
+    "grafos_megagrafo_b1_temp": "megagraph_b1_temp_graphs",
+    "grafos_megagrafo_lote": "megagraph_batch_graphs",
+    "grafos_megagrafo_lote_temp": "megagraph_batch_temp_graphs",
+    "grafos_target": "target_graphs",
+    "habilitado": "enabled",
+    "hip_graph_ativo": "hip_graph_active",
+    "imagens": "images",
+    "livres": "free",
+    "lm_head_poda2_ativo": "lm_head_poda2_active",
+    "lookup_compartilhado": "shared_lookup",
+    "lotes_ingeridos": "ingested_batches",
+    "max_entradas": "max_entries",
+    "max_tokens_anel": "max_ring_tokens",
+    "media_aceitos_arvore_m16": "avg_accepted_tree_m16",
+    "media_aceitos_dflash2": "avg_accepted_dflash2",
+    "media_aceitos_lookup_t8": "avg_accepted_lookup_t8",
+    "media_lookup_t8": "avg_lookup_t8",
+    "megagrafo_b1_habilitado": "megagraph_b1_enabled",
+    "megagrafo_b1_temp_habilitado": "megagraph_b1_temp_enabled",
+    "megagrafo_lote_habilitado": "megagraph_batch_enabled",
+    "megagrafo_lote_temp_habilitado": "megagraph_batch_temp_enabled",
+    "megagrafo_temp_habilitado": "megagraph_temp_enabled",
+    "modo": "mode",
+    "moe_f32_lote_habilitado": "moe_f32_batch_enabled",
+    "moe_f32_lote_max_l": "moe_f32_batch_max_l",
+    "moe_sn40_sk5_habilitado": "moe_sn40_sk5_enabled",
+    "mtp_ativo": "mtp_active",
+    "mtp_tokens_por_passo": "mtp_tokens_per_step",
+    "orcamento_bytes": "budget_bytes",
+    "orcamento_cache_ram_bytes": "ram_cache_budget_bytes",
+    "orcamento_cache_ram_gib": "ram_cache_budget_gib",
+    "overlap_host_lote_habilitado": "host_overlap_batch_enabled",
+    "paginas_compartilhadas_total": "shared_pages_total",
+    "paginas_em_quarentena": "quarantined_pages",
+    "paginas_livres": "free_pages",
+    "paginas_totais": "total_pages",
+    "paginas_usadas": "used_pages",
+    "passos_arvore_m16": "tree_m16_steps",
+    "passos_dflash2": "dflash2_steps",
+    "passos_dflash2_rebaixado_histerese": "dflash2_hysteresis_demoted_steps",
+    "passos_lookup_t8": "lookup_t8_steps",
+    "passos_megagrafo_b1": "megagraph_b1_steps",
+    "passos_megagrafo_b1_temp": "megagraph_b1_temp_steps",
+    "passos_megagrafo_lote": "megagraph_batch_steps",
+    "passos_megagrafo_lote_temp": "megagraph_batch_temp_steps",
+    "passos_overlap_dflash2": "dflash2_overlap_steps",
+    "passos_overlap_host_b1": "host_overlap_b1_steps",
+    "passos_overlap_host_lote": "host_overlap_batch_steps",
+    "passos_por_bucket": "steps_per_bucket",
+    "passos_t8": "t8_steps",
+    "pdf_visual": "visual_pdf",
+    "pid_worker": "worker_pid",
+    "ple_hbm3_fracao": "ple_hbm3_fraction",
+    "ple_modo": "ple_mode",
+    "pool_ckpts_gdn": "gdn_ckpt_pool",
+    "posicoes_por_vaga": "positions_per_slot",
+    "preprocessamento_cpu": "cpu_preprocessing",
+    "ram_disponivel_bytes": "ram_available_bytes",
+    "ram_disponivel_gib": "ram_available_gib",
+    "raw_key_cauda_por_slot": "raw_key_tail_per_slot",
+    "reativacoes_curtas_dflash2": "dflash2_short_reactivations",
+    "reciclagens": "recycles",
+    "recursos_host": "host_resources",
+    "repromocoes_dflash2": "dflash2_repromotions",
+    "repromocoes_dflash2_sucesso": "dflash2_repromotions_success",
+    "reserva_ram_bytes": "ram_reserve_bytes",
+    "reserva_ram_gib": "ram_reserve_gib",
+    "restauracoes_tier2_ram": "tier2_ram_restores",
+    "rewinds_dflash2": "dflash2_rewinds",
+    "shards_carregados": "loaded_shards",
+    "slabs_u8_consumidos_total": "u8_slabs_consumed_total",
+    "slabs_u8_preaquecidos_total": "u8_slabs_prewarmed_total",
+    "slabs_u8_prontos": "u8_slabs_ready",
+    "slots_dflash2_rebaixados_histerese": "dflash2_hysteresis_demoted_slots",
+    "spec_arvore_ativo": "spec_tree_active",
+    "t8_habilitado": "t8_enabled",
+    "taps_ressinc_dflash2": "dflash2_tap_resyncs",
+    "tarefas_concluidas": "completed_tasks",
+    "tarefas_submetidas": "submitted_tasks",
+    "teto_paginas_qsa": "qsa_page_ceiling",
+    "textos_longos_divididos": "long_texts_split",
+    "threads_carga_pesos": "weight_loading_threads",
+    "threads_tokenizacao": "tokenization_threads",
+    "tokens_aceitos_arvore_m16": "tree_m16_accepted_tokens",
+    "tokens_aceitos_dflash2": "dflash2_accepted_tokens",
+    "tokens_aceitos_lookup_t8": "lookup_t8_accepted_tokens",
+    "tokens_ativos_anel": "ring_active_tokens",
+    "tokens_em_cache": "cached_tokens",
+    "tokens_em_ram": "ram_tokens",
+    "tokens_fork_h2h_total": "h2h_fork_tokens_total",
+    "tokens_ingeridos": "ingested_tokens",
+    "tokens_reaproveitados_total": "reused_tokens_total",
+    "total_requisicoes": "total_requests",
+    "trigramas_indexados": "indexed_trigrams",
+    "ultimo_consulta_ms": "last_query_ms",
+    "ultimo_restore_ms": "last_restore_ms",
+    "ultimo_tempo_ms": "last_time_ms",
+    "ultimo_tempo_s": "last_time_s",
+    "usar_buffer_pinned": "use_pinned_buffer",
+    "vagas": "slots",
+    "vagas_ocupadas": "busy_slots",
+}
+
+
+def _telemetria_em_ingles(valor: Any) -> Any:
+    """Traduz recursivamente as chaves da telemetria do worker para as chaves públicas em inglês.
+
+    @param valor Bloco `cache_radix` (ou parte dele) como o worker relatou, ou None.
+    @return Cópia com as chaves de dicionário trocadas por `_CHAVES_TELEMETRIA_EN`; valores e listas preservados,
+            exceto o rótulo `modo` do pool (`continuous_batch_paginado_...`), que sai com `paged` no lugar de
+            `paginado`.
+    @llmdoc Só para a saída da API; a lógica interna lê o bloco cru em `self._cache_radix`.
+    """
+    if isinstance(valor, dict):
+        return {(_CHAVES_TELEMETRIA_EN.get(k, k) if isinstance(k, str) else k):
+                (v.replace("paginado", "paged") if k == "modo" and isinstance(v, str) else _telemetria_em_ingles(v))
+                for k, v in valor.items()}
+    if isinstance(valor, list):
+        return [_telemetria_em_ingles(v) for v in valor]
+    return valor
+
+
 class TransporteIPCWorkerMI300:
     """Transporte IPC real para o worker MI300X via socket Unix, TCP, HTTP ou subprocesso NDJSON.
 
@@ -527,7 +741,7 @@ class TransporteIPCWorkerMI300:
         @llmdoc Conexões só são abertas durante a inferência; nunca executa comandos em GPU na inicialização.
         """
         if not endpoint and not comando_worker:
-            raise ErroConfiguracaoMI300("TransporteIPCWorkerMI300 exige endpoint ou comando_worker")
+            raise ErroConfiguracaoMI300("TransporteIPCWorkerMI300 requires endpoint or comando_worker")
         self.endpoint = endpoint
         self.comando_worker = list(comando_worker) if comando_worker else None
         self.prazo_s = float(prazo_s)
@@ -551,7 +765,7 @@ class TransporteIPCWorkerMI300:
             if esquema in ("http", "https"):
                 yield from self._executar_http(requisicao)
                 return
-            raise ErroMotorMI300(f"esquema de endpoint MI300X não suportado: {self.endpoint!r}")
+            raise ErroMotorMI300(f"unsupported MI300X endpoint scheme: {self.endpoint!r}")
         yield from self._executar_subprocesso(requisicao)
 
     def _decodificar_linha_ndjson(self, linha: str, origem: str) -> dict[str, Any]:
@@ -566,9 +780,9 @@ class TransporteIPCWorkerMI300:
         try:
             evento = json.loads(linha)
         except json.JSONDecodeError as erro:
-            raise ErroMotorMI300(f"resposta JSON inválida do backend MI300X ({origem}): {erro}") from erro
+            raise ErroMotorMI300(f"invalid JSON response from the MI300X backend ({origem}): {erro}") from erro
         if not isinstance(evento, dict):
-            raise ErroMotorMI300(f"evento fora do contrato do backend MI300X ({origem}): esperado objeto JSON")
+            raise ErroMotorMI300(f"MI300X backend event outside the contract ({origem}): expected a JSON object")
         return evento
 
     def _ler_linhas_ndjson(self, fluxo: Any, origem: str) -> Iterator[dict[str, Any]]:
@@ -588,7 +802,7 @@ class TransporteIPCWorkerMI300:
             recebeu = True
             yield self._decodificar_linha_ndjson(linha, origem)
         if not recebeu:
-            raise ErroMotorMI300(f"backend MI300X ({origem}) encerrou sem responder")
+            raise ErroMotorMI300(f"MI300X backend ({origem}) ended without responding")
 
     def _executar_socket_unix(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
         """Executa a troca NDJSON sobre um socket Unix local (`unix:///caminho.sock`).
@@ -600,9 +814,9 @@ class TransporteIPCWorkerMI300:
         """
         caminho_sock = self.endpoint[len("unix://"):] if self.endpoint else ""
         if not caminho_sock:
-            raise ErroMotorMI300("endpoint unix:// sem caminho de socket")
+            raise ErroMotorMI300("unix:// endpoint without a socket path")
         if not hasattr(socket, "AF_UNIX"):
-            raise ErroMotorMI300("socket Unix indisponível nesta plataforma")
+            raise ErroMotorMI300("Unix socket unavailable on this platform")
         cliente = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         cliente.settimeout(self.prazo_s)
         try:
@@ -612,13 +826,13 @@ class TransporteIPCWorkerMI300:
                 cliente.sendall(carga)
                 cliente.shutdown(socket.SHUT_WR)
             except OSError as erro:
-                raise ErroMotorMI300(f"falha ao conectar no worker MI300X ({caminho_sock}): {erro}") from erro
+                raise ErroMotorMI300(f"failed to connect to the MI300X worker ({caminho_sock}): {erro}") from erro
             with cliente.makefile("rb") as leitura:
                 yield from self._ler_linhas_ndjson(leitura, caminho_sock)
         except ErroMotorMI300:
             raise
         except OSError as erro:
-            raise ErroMotorMI300(f"erro de I/O no worker MI300X ({caminho_sock}): {erro}") from erro
+            raise ErroMotorMI300(f"I/O error on the MI300X worker ({caminho_sock}): {erro}") from erro
         finally:
             cliente.close()
 
@@ -632,12 +846,12 @@ class TransporteIPCWorkerMI300:
         """
         partes = urlsplit(self.endpoint or "")
         if not partes.hostname or not partes.port:
-            raise ErroMotorMI300(f"endpoint TCP MI300X inválido (use tcp://host:porta): {self.endpoint!r}")
+            raise ErroMotorMI300(f"invalid MI300X TCP endpoint (use tcp://host:port): {self.endpoint!r}")
         destino = f"{partes.hostname}:{partes.port}"
         try:
             cliente = socket.create_connection((partes.hostname, partes.port), timeout=self.prazo_s)
         except OSError as erro:
-            raise ErroMotorMI300(f"falha ao conectar no worker MI300X ({destino}): {erro}") from erro
+            raise ErroMotorMI300(f"failed to connect to the MI300X worker ({destino}): {erro}") from erro
         try:
             cliente.settimeout(self.prazo_s)
             carga = (json.dumps(requisicao, ensure_ascii=False) + "\n").encode("utf-8")
@@ -648,7 +862,7 @@ class TransporteIPCWorkerMI300:
         except ErroMotorMI300:
             raise
         except OSError as erro:
-            raise ErroMotorMI300(f"erro de I/O no worker MI300X ({destino}): {erro}") from erro
+            raise ErroMotorMI300(f"I/O error on the MI300X worker ({destino}): {erro}") from erro
         finally:
             cliente.close()
 
@@ -677,18 +891,18 @@ class TransporteIPCWorkerMI300:
                     return
                 corpo = resposta.read().decode("utf-8", errors="replace").strip()
                 if not corpo:
-                    raise ErroMotorMI300(f"worker MI300X ({self.endpoint}) respondeu corpo vazio")
+                    raise ErroMotorMI300(f"MI300X worker ({self.endpoint}) replied with an empty body")
                 if "\n" in corpo and not corpo.startswith("["):
                     yield from self._ler_linhas_ndjson(corpo.splitlines(), self.endpoint or "http")
                     return
                 try:
                     decodificado = json.loads(corpo)
                 except json.JSONDecodeError as erro:
-                    raise ErroMotorMI300(f"JSON inválido do worker MI300X ({self.endpoint}): {erro}") from erro
+                    raise ErroMotorMI300(f"invalid JSON from the MI300X worker ({self.endpoint}): {erro}") from erro
                 if isinstance(decodificado, list):
                     for item in decodificado:
                         if not isinstance(item, dict):
-                            raise ErroMotorMI300("worker MI300X devolveu item não-objeto na lista de eventos")
+                            raise ErroMotorMI300("MI300X worker returned a non-object item in the event list")
                         yield item
                 elif isinstance(decodificado, dict):
                     yield decodificado
@@ -697,7 +911,7 @@ class TransporteIPCWorkerMI300:
         except ErroMotorMI300:
             raise
         except (urllib.error.URLError, OSError, TimeoutError) as erro:
-            raise ErroMotorMI300(f"backend MI300X ({self.endpoint}) não respondeu: {erro}") from erro
+            raise ErroMotorMI300(f"MI300X backend ({self.endpoint}) did not respond: {erro}") from erro
 
     def _ler_stdout_subprocesso_posix(self, stdout: Any, origem: str) -> Iterator[dict[str, Any]]:
         """Lê eventos NDJSON de `proc.stdout` usando `selectors.DefaultSelector` respeitando `prazo_s`.
@@ -717,12 +931,12 @@ class TransporteIPCWorkerMI300:
                 restante = prazo_leitura - time.monotonic()
                 if restante <= 0:
                     raise ErroMotorMI300(
-                        f"timeout ({self.prazo_s:.2f}s) aguardando resposta do worker MI300X ({origem})"
+                        f"timeout ({self.prazo_s:.2f}s) waiting for a response from the MI300X worker ({origem})"
                     )
                 eventos_io = seletor.select(timeout=restante)
                 if not eventos_io:
                     raise ErroMotorMI300(
-                        f"timeout ({self.prazo_s:.2f}s) aguardando resposta do worker MI300X ({origem})"
+                        f"timeout ({self.prazo_s:.2f}s) waiting for a response from the MI300X worker ({origem})"
                     )
                 bloco = os.read(fd, 4096)
                 if not bloco:
@@ -763,7 +977,7 @@ class TransporteIPCWorkerMI300:
                 stderr=subprocess.PIPE,
             )
         except OSError as erro:
-            raise ErroMotorMI300(f"falha ao iniciar worker MI300X ({origem}): {erro}") from erro
+            raise ErroMotorMI300(f"failed to start the MI300X worker ({origem}): {erro}") from erro
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         thread_stderr, buffer_stderr = _drenar_stderr(proc.stderr, LIMITE_STDERR_BYTES)
         recebeu = False
@@ -783,10 +997,10 @@ class TransporteIPCWorkerMI300:
             thread_stderr.join(timeout=2.0)
             detalhe = bytes(buffer_stderr).decode("utf-8", errors="replace").strip()
             if codigo != 0:
-                raise ErroMotorMI300(f"worker MI300X saiu com código {codigo}: {detalhe or 'sem stderr'}")
+                raise ErroMotorMI300(f"MI300X worker exited with code {codigo}: {detalhe or 'no stderr'}")
             if not recebeu:
                 sufixo = f": {detalhe}" if detalhe else ""
-                raise ErroMotorMI300(f"backend MI300X ({origem}) encerrou sem responder{sufixo}")
+                raise ErroMotorMI300(f"MI300X backend ({origem}) ended without responding{sufixo}")
         except ErroMotorMI300:
             if proc.poll() is None:
                 proc.kill()
@@ -794,7 +1008,7 @@ class TransporteIPCWorkerMI300:
         except (OSError, subprocess.SubprocessError) as erro:
             if proc.poll() is None:
                 proc.kill()
-            raise ErroMotorMI300(f"erro ao comunicar com worker MI300X: {erro}") from erro
+            raise ErroMotorMI300(f"error communicating with the MI300X worker: {erro}") from erro
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -1068,15 +1282,14 @@ def _validar_midias_pedido(
 
 
 class MotorMI300(Motor):
-    """Motor de inferência MI300X (gfx942 Linux) compatível com o contrato HTTP/SSE do servidor.
+    """Motor de inferência MI300X/MI350X (`gfx942`/`gfx950` Linux) compatível com o contrato HTTP/SSE do servidor.
 
-    @llmdoc Comunica-se com o worker nativo MI300X (`runtime/forward_composto_mi300.py`) via transporte IPC
-            ou transporte injetado em testes. Sempre expõe IDs reais (`Qwen3.8-Flash-Next` ou `Qwen4-35B-A3B`),
-            precisão `FP8 E4M3FNUZ` / `BF16` (cabeça/embed), `gfx942`, `vram_gb: 192`, capacidades multimodais
-            (`imagens`, `videos`, `pdf_visual`, sem `audio`) e métricas Radix HBM3+RAM.
+    @llmdoc Comunica-se com o worker nativo (`worker_daemon.py`) via transporte IPC ou transporte injetado em
+            testes. Sempre expõe IDs reais (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, `Mistral5-Flash-422B`),
+            precisão por modelo/silício (`FP8 E4M3FNUZ` / `FP8 E4M3FN` / `MXFP4`) e `BF16` (cabeça/embed),
+            capacidades multimodais derivadas da telemetria viva ou do catálogo do modelo ativo (desabilitadas
+            em `Mistral5-Flash-422B`) e métricas Radix HBM3+RAM.
     """
-
-    suporta_multimodal: bool = True
 
     def __init__(
         self,
@@ -1107,11 +1320,12 @@ class MotorMI300(Motor):
         )
         if vagas is not None:
             if isinstance(vagas, bool) or not isinstance(vagas, int) or vagas < 1:
-                raise ErroConfiguracaoMI300(f"vagas inválidas para MotorMI300: {vagas!r}")
+                raise ErroConfiguracaoMI300(f"invalid vagas for MotorMI300: {vagas!r}")
             cfg["vagas"] = vagas
 
         self._config = cfg
         self._modelo_info = dict(cfg["modelo_info"])
+        self._suporta_multimodal_override: bool | None = None
         self.modelo = cfg["modelo"]
         self.alvo = cfg["alvo"]
         self.arquitetura = cfg["arquitetura"]
@@ -1153,85 +1367,179 @@ class MotorMI300(Motor):
             )
 
         self._estado: dict[str, Any] = {
-            "estado": "ocioso",
-            "fila": 0,
-            "em_curso": 0,
-            "contexto_usado": 0,
-            "contexto_max": self.contexto_max,
-            "contexto_maximo": self.contexto_maximo,
-            "modelo": self.modelo,
-            "modelo_nome": self.modelo,
-            "requisicao_atual": None,
-            "erro_ultimo": None,
+            "state": "ocioso",
+            "queue": 0,
+            "in_flight": 0,
+            "context_used": 0,
+            "max_context": self.contexto_max,
+            "maximum_context": self.contexto_maximo,
+            "model": self.modelo,
+            "model_name": self.modelo,
+            "current_request": None,
+            "last_error": None,
+        }
+
+    def _multimodal_efetivo(self, cache_radix: dict[str, Any] | None = None) -> dict[str, bool]:
+        """Resolve o bloco `multimodal` efetivo a partir da telemetria viva ou do catálogo do modelo ativo.
+
+        @param cache_radix Bloco `cache_radix` opcional já lido sob trava; se `None`, lê `self._cache_radix`.
+        @return Dicionário com `active`, `images`, `videos`, `visual_pdf` e `audio` (todos booleanos).
+        @llmdoc Prioridade: (1) override explícito via `motor.suporta_multimodal = ...`; (2) telemetria viva
+                `cache_radix["multimodal"]` do worker (se `ativo`/`active` for `False`, todas as mídias ficam
+                `False`); (3) catálogo do modelo ativo (`False` para `Mistral5-Flash-422B` sem torre visual).
+        """
+        override = getattr(self, "_suporta_multimodal_override", None)
+        if override is not None:
+            ativo_ov = bool(override)
+            return {
+                "active": ativo_ov,
+                "images": ativo_ov,
+                "videos": ativo_ov,
+                "visual_pdf": ativo_ov,
+                "audio": False,
+            }
+
+        cr = cache_radix
+        if cr is None:
+            trava = getattr(self, "_trava_estado", None)
+            if trava is not None:
+                with trava:
+                    cr_raw = getattr(self, "_cache_radix", None)
+                    cr = dict(cr_raw) if isinstance(cr_raw, dict) else None
+            else:
+                cr_raw = getattr(self, "_cache_radix", None)
+                cr = dict(cr_raw) if isinstance(cr_raw, dict) else None
+
+        modelo_info = getattr(self, "_modelo_info", None) or {}
+        suporta_modelo = bool(modelo_info.get("suporta_multimodal", False))
+
+        if isinstance(cr, dict) and isinstance(cr.get("multimodal"), dict):
+            mm = cr["multimodal"]
+            ativo_raw = mm.get("ativo", mm.get("active"))
+            if isinstance(ativo_raw, bool):
+                ativo = ativo_raw
+            else:
+                ativo = bool(
+                    mm.get("imagens", mm.get("images", False))
+                    or mm.get("videos", False)
+                    or mm.get("pdf_visual", mm.get("visual_pdf", False))
+                )
+            if not ativo:
+                return {
+                    "active": False,
+                    "images": False,
+                    "videos": False,
+                    "visual_pdf": False,
+                    "audio": False,
+                }
+            return {
+                "active": True,
+                "images": bool(mm.get("imagens", mm.get("images", True))),
+                "videos": bool(mm.get("videos", True)),
+                "visual_pdf": bool(mm.get("pdf_visual", mm.get("visual_pdf", True))),
+                "audio": bool(mm.get("audio", False)),
+            }
+
+        return {
+            "active": suporta_modelo,
+            "images": suporta_modelo,
+            "videos": suporta_modelo,
+            "visual_pdf": suporta_modelo,
+            "audio": False,
+        }
+
+    @property
+    def suporta_multimodal(self) -> bool:
+        """Indica se o modelo/worker ativo suporta entradas multimodais (`multimodal.active`).
+
+        @return `True` apenas quando o bloco multimodal efetivo está ativo; `False` para `Mistral5-Flash-422B`
+                ou quando a telemetria viva reporta `multimodal.ativo == False`.
+        @llmdoc Lido por `motor_suporta_multimodal`, tradutores OpenAI/Anthropic e `conferir_pedido`.
+        """
+        return bool(self._multimodal_efetivo()["active"])
+
+    @suporta_multimodal.setter
+    def suporta_multimodal(self, valor: bool) -> None:
+        self._suporta_multimodal_override = bool(valor)
+
+    def capacidades(self) -> dict[str, Any]:
+        """Devolve as capacidades efetivas do modelo/worker ativo (incluindo `multimodal` dinâmico).
+
+        @return Dicionário com `multimodal`, `slots`, `max_context`, `target` e `precision`.
+        @llmdoc Reflete a telemetria viva do worker (ou o catálogo do modelo ativo antes do primeiro evento).
+        """
+        return {
+            "multimodal": self._multimodal_efetivo(),
+            "slots": self.capacidade,
+            "max_context": self.contexto_max,
+            "target": self.alvo,
+            "precision": self.precisao,
         }
 
     def info_modelo(self) -> dict[str, Any]:
-        """Devolve metadados completos do modelo e do hardware MI300X ativo.
+        """Devolve metadados completos do modelo e do hardware MI300X/MI350X ativo.
 
-        @return Dicionário com ID real (`Qwen3.8-Flash-Next` ou `Qwen4-35B-A3B`), precisão `FP8 E4M3FNUZ`
-                e `BF16` (cabeça/embed), alvo `gfx942`, `vram_gb: 192`, `contexto_maximo` e `cache_radix`.
-        @llmdoc Nunca retorna `redline`; usado em `estado()`, `/v1/models` e `/api/modelos`.
+        @return Dicionário com ID real (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` ou `Mistral5-Flash-422B`), precisão,
+                `BF16` (cabeça/embed), alvo GPU, `vram_gb`, `maximum_context`, `multimodal` dinâmico e `radix_cache`
+                (a telemetria do worker com as chaves em inglês, `_telemetria_em_ingles`).
+        @llmdoc Nunca retorna `redline`; usado em `estado()`, `/v1/models` e `/api/modelos`. As chaves são as públicas
+                da API (em inglês).
         """
         with self._trava_estado:
             cache_radix = dict(self._cache_radix) if self._cache_radix is not None else None
         return {
             "id": self.modelo,
-            "nome": self.modelo,
-            "familia_ui": self._modelo_info["familia_ui"],
-            "camadas": self._modelo_info["camadas"],
-            "oculto": self._modelo_info["oculto"],
-            "especialistas": self._modelo_info["especialistas"],
+            "name": self.modelo,
+            "ui_family": self._modelo_info["familia_ui"],
+            "layers": self._modelo_info["camadas"],
+            "hidden": self._modelo_info["oculto"],
+            "experts": self._modelo_info["especialistas"],
             "top_k": self._modelo_info["top_k"],
-            "alvo": self.alvo,
-            "arquitetura": self.arquitetura,
+            "target": self.alvo,
+            "architecture": self.arquitetura,
             "vram_gb": self.vram_gb,
-            "precisao": self.precisao,
-            "precisao_cabeca_embed": self.precisao_cabeca_embed,
-            "contexto_maximo": self.contexto_maximo,
-            "contexto_max": self.contexto_max,
-            "vagas": self.capacidade,
-            "motor_nativo": self.motor_nativo,
-            "multimodal": {
-                "imagens": True,
-                "videos": True,
-                "pdf_visual": True,
-                "audio": False,
-            },
-            "cache_radix": cache_radix,
+            "precision": self.precisao,
+            "head_embed_precision": self.precisao_cabeca_embed,
+            "maximum_context": self.contexto_maximo,
+            "max_context": self.contexto_max,
+            "slots": self.capacidade,
+            "native_engine": self.motor_nativo,
+            "multimodal": self._multimodal_efetivo(cache_radix),
+            "radix_cache": _telemetria_em_ingles(cache_radix),
         }
 
     def estado(self) -> dict[str, Any]:
         """Devolve o estado instantâneo do motor MI300X, seguro para chamada concorrente.
 
-        @return Dicionário no contrato de `Motor.estado()`, enriquecido com `modelo_ativo`, alvo `gfx942`,
+        @return Dicionário no contrato de `Motor.estado()`, enriquecido com `active_model`, alvo `gfx942`,
                 precisão, VRAM e métricas de cache Radix HBM3+RAM quando disponíveis.
         @llmdoc Lido por `GET /api/estado`, `GET /health` e SSE `/api/metricas`.
         """
         info = self.info_modelo()
         with self._trava_estado:
             copia = dict(self._estado)
-            if copia["requisicao_atual"] is not None:
-                copia["requisicao_atual"] = dict(copia["requisicao_atual"])
+            if copia["current_request"] is not None:
+                copia["current_request"] = dict(copia["current_request"])
             sequencias: list[dict[str, Any]] = []
             for item in sorted(self._requisicoes_ativas.values(), key=lambda x: int(x.get("vaga", 0))):
                 info_s = dict(item["info"])
-                info_s["estado"] = item["fase"]
-                info_s["vaga"] = int(item.get("vaga", 0))
+                info_s["state"] = item["fase"]
+                info_s["slot"] = int(item.get("vaga", 0))
                 sequencias.append(info_s)
-        copia["modelo"] = self.modelo
-        copia["modelo_nome"] = self.modelo
-        copia["modelo_ativo"] = info
-        copia["alvo"] = self.alvo
-        copia["vagas"] = self.capacidade
+        copia["model"] = self.modelo
+        copia["model_name"] = self.modelo
+        copia["active_model"] = info
+        copia["target"] = self.alvo
+        copia["slots"] = self.capacidade
         copia["vram_gb"] = self.vram_gb
-        copia["precisao"] = self.precisao
-        copia["precisao_cabeca_embed"] = self.precisao_cabeca_embed
-        copia["raciocinio_padrao"] = bool(self.raciocinio_padrao)
-        copia["cache_radix"] = info["cache_radix"]
+        copia["precision"] = self.precisao
+        copia["head_embed_precision"] = self.precisao_cabeca_embed
+        copia["default_reasoning"] = bool(self.raciocinio_padrao)
+        copia["radix_cache"] = info["radix_cache"]
         if sequencias:
-            copia["sequencias"] = sequencias
-        cr = info["cache_radix"] if isinstance(info.get("cache_radix"), dict) else {}
-        pid_worker = cr.get("pid_worker")
+            copia["sequences"] = sequencias
+        cr = info["radix_cache"] if isinstance(info.get("radix_cache"), dict) else {}
+        pid_worker = cr.get("worker_pid")
         pid_valido = isinstance(pid_worker, int) and not isinstance(pid_worker, bool) and pid_worker > 0
         worker_vivo = False
         if pid_valido:
@@ -1288,46 +1596,46 @@ class MotorMI300(Motor):
             elif not endpoint_cfg:
                 # Transporte in-process injetado em testes (sem endpoint externo nem `comando_worker`).
                 worker_vivo = True
-        em_erro = copia.get("estado") == "erro"
+        em_erro = copia.get("state") == "erro"
         contaminado = bool(em_erro or (bool(cr) and not worker_vivo))
-        copia["motor_real"] = {
-            "residente_pid": int(pid_worker) if worker_vivo else None,
-            "contaminado": contaminado,
-            "alvo": self.alvo,
+        copia["real_engine"] = {
+            "resident_pid": int(pid_worker) if worker_vivo else None,
+            "tainted": contaminado,
+            "target": self.alvo,
             "vram_gb": self.vram_gb,
         }
-        pos_vagas = cr.get("posicoes_por_vaga")
-        copia["cache_prefixo"] = {
-            "disponivel": bool(worker_vivo and not em_erro),
-            "modo": "vaga",
-            "origem": "MI300X HBM3 + Tier 2 RAM",
-            "posicoes_por_vaga": list(pos_vagas) if isinstance(pos_vagas, list) else None,
-            "posicao_guardada": cr.get("tokens_em_cache"),
-            "reaproveitamentos": cr.get("acertos_prefixo"),
-            "tokens_reaproveitados": cr.get("tokens_reaproveitados_total"),
+        pos_vagas = cr.get("positions_per_slot")
+        copia["prefix_cache"] = {
+            "available": bool(worker_vivo and not em_erro),
+            "mode": "vaga",
+            "origin": "MI300X HBM3 + Tier 2 RAM",
+            "positions_per_slot": list(pos_vagas) if isinstance(pos_vagas, list) else None,
+            "stored_position": cr.get("cached_tokens"),
+            "reuses": cr.get("prefix_hits"),
+            "reused_tokens": cr.get("reused_tokens_total"),
         }
         return copia
 
     def _recomputar_estado_ativo_travado(self, chave_preferida: int | None = None) -> None:
-        """Recalcula `estado`, `em_curso` e `requisicao_atual` a partir das requisições ativas (sob trava).
+        """Recalcula `state`, `in_flight` e `current_request` a partir das requisições ativas (sob trava).
 
         @param chave_preferida Chave interna da requisição que acabou de progredir, se ainda ativa.
         @return None
         @llmdoc Deve ser chamada apenas com `self._trava_estado` adquirida.
         """
-        self._estado["em_curso"] = self._em_curso
+        self._estado["in_flight"] = self._em_curso
         if not self._requisicoes_ativas:
-            self._estado["requisicao_atual"] = None
+            self._estado["current_request"] = None
             return
         if any(item["fase"] == "gerando" for item in self._requisicoes_ativas.values()):
-            self._estado["estado"] = "gerando"
+            self._estado["state"] = "gerando"
         else:
-            self._estado["estado"] = "lendo"
+            self._estado["state"] = "lendo"
         if chave_preferida is not None and chave_preferida in self._requisicoes_ativas:
             alvo = self._requisicoes_ativas[chave_preferida]
         else:
             alvo = next(iter(self._requisicoes_ativas.values()))
-        self._estado["requisicao_atual"] = dict(alvo["info"])
+        self._estado["current_request"] = dict(alvo["info"])
 
     def _registrar_inicio_requisicao(self, id_req: str, tokens_entrada: int) -> int:
         """Registra uma requisição ativa sob trava e incrementa `self._em_curso`.
@@ -1353,10 +1661,10 @@ class MotorMI300(Motor):
                 "info": {
                     "id": id_req,
                     "tokens": tokens_entrada,
-                    "progresso": 0.0,
+                    "progress": 0.0,
                     "base": 0,
-                    "consumidos": 0,
-                    "tokens_saida": 0,
+                    "consumed": 0,
+                    "output_tokens": 0,
                 },
             }
             self._recomputar_estado_ativo_travado(chave_req)
@@ -1385,7 +1693,7 @@ class MotorMI300(Motor):
             if cache_radix is not None:
                 self._cache_radix = _extrair_cache_radix(cache_radix)
             if contexto_usado is not None:
-                self._estado["contexto_usado"] = contexto_usado
+                self._estado["context_used"] = contexto_usado
             entrada = self._requisicoes_ativas.get(chave_req)
             if entrada is not None:
                 if fase is not None:
@@ -1400,8 +1708,8 @@ class MotorMI300(Motor):
         @param chave_req Chave interna devolvida por `_registrar_inicio_requisicao`.
         @param erro_fatal Mensagem de erro de backend se esta requisição falhou, ou None.
         @return None
-        @llmdoc Só volta `estado="ocioso"` e `requisicao_atual=None` quando `self._em_curso == 0`; se o último
-                pedido concluir sem erro, limpa eventual estado `"erro"` para `"ocioso"`, preservando `erro_ultimo`
+        @llmdoc Só volta `state="ocioso"` e `current_request=None` quando `self._em_curso == 0`; se o último
+                pedido concluir sem erro, limpa eventual estado `"erro"` para `"ocioso"`, preservando `last_error`
                 como diagnóstico.
         """
         with self._trava_estado:
@@ -1411,18 +1719,19 @@ class MotorMI300(Motor):
             if removida is not None:
                 self._em_curso = max(0, self._em_curso - 1)
             if erro_fatal is not None:
-                self._estado["erro_ultimo"] = erro_fatal
+                self._estado["last_error"] = erro_fatal
             if self._em_curso > 0:
                 self._recomputar_estado_ativo_travado()
             else:
-                self._estado["em_curso"] = 0
-                self._estado["requisicao_atual"] = None
-                self._estado["estado"] = "erro" if erro_fatal is not None else "ocioso"
+                self._estado["in_flight"] = 0
+                self._estado["current_request"] = None
+                self._estado["state"] = "erro" if erro_fatal is not None else "ocioso"
 
     def _atualizar_estado(self, **campos: Any) -> None:
         """Atualiza campos internos de estado sob trava de thread.
 
-        @param campos Pares chave=valor a aplicar; `requisicao` atualiza `requisicao_atual`.
+        @param campos Pares chave=valor a aplicar (chaves públicas do `estado()`); `requisicao` atualiza
+               `current_request`.
         @return None
         @llmdoc Único ponto de escrita em `self._estado` e `self._cache_radix`.
         """
@@ -1433,9 +1742,9 @@ class MotorMI300(Motor):
             requisicao = campos.pop("requisicao", None)
             self._estado.update(campos)
             if requisicao is not None:
-                if self._estado["requisicao_atual"] is None:
-                    self._estado["requisicao_atual"] = {}
-                self._estado["requisicao_atual"].update(requisicao)
+                if self._estado["current_request"] is None:
+                    self._estado["current_request"] = {}
+                self._estado["current_request"].update(requisicao)
 
     def _validar_midias_com_cache(
         self,
@@ -1522,29 +1831,35 @@ class MotorMI300(Motor):
         @llmdoc Compartilhado por `conferir_pedido` e `gerar_streaming` sem re-decodificar base64.
         """
         if not isinstance(pedido, dict):
-            raise ValueError("pedido precisa ser um objeto")
+            raise ValueError("request must be an object")
         mensagens = pedido.get("mensagens")
         if not isinstance(mensagens, list) or not mensagens:
-            raise ValueError("pedido sem mensagens")
+            raise ValueError("request without messages")
         for mensagem in mensagens:
             if not isinstance(mensagem, dict) or mensagem.get("papel") not in PAPEIS:
-                raise ValueError(f"mensagem com papel inválido (use {PAPEIS})")
+                raise ValueError(f"message with invalid role (use {PAPEIS})")
             if not isinstance(mensagem.get("conteudo"), str):
-                raise ValueError("mensagem sem conteudo de texto")
+                raise ValueError("message without text content")
         validar_historico(mensagens)
         max_tokens = pedido.get("max_tokens")
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
         ):
-            raise ValueError("max_tokens precisa ser inteiro positivo")
+            raise ValueError("max_tokens must be a positive integer")
         parar = pedido.get("parar") or []
         if not isinstance(parar, list) or not all(isinstance(p, str) and p for p in parar):
-            raise ValueError("parar precisa ser lista de textos não vazios")
+            raise ValueError("parar must be a list of non-empty strings")
         sistema = pedido.get("sistema") or ""
         if not isinstance(sistema, str):
-            raise ValueError("sistema precisa ser texto")
+            raise ValueError("sistema must be text")
+        midias_brutas = pedido.get("midias")
+        if midias_brutas and not self.suporta_multimodal:
+            raise PedidoInvalido(
+                RECUSA_CONTEUDO_INVALIDO,
+                f"multimodal media inputs are not supported by active model {getattr(self, 'modelo', 'unknown')!r}",
+            )
         midias_validadas, tokens_visuais = self._validar_midias_com_cache(
-            pedido.get("midias"), mensagens=mensagens, consumir=consumir_cache_midia
+            midias_brutas, mensagens=mensagens, consumir=consumir_cache_midia
         )
         return preparar_ferramentas(pedido), midias_validadas, tokens_visuais
 
@@ -1698,6 +2013,11 @@ class MotorMI300(Motor):
         tokens_texto = self._contar_tokens_texto(
             mensagens, sistema, preparo, escolha_ferramenta, variaveis_template
         )
+        if midias and not self.suporta_multimodal:
+            raise PedidoInvalido(
+                RECUSA_CONTEUDO_INVALIDO,
+                f"multimodal media inputs are not supported by active model {getattr(self, 'modelo', 'unknown')!r}",
+            )
         _, tokens_visuais = self._validar_midias_com_cache(
             midias, mensagens=mensagens, consumir=False, popular_cache=False
         )
@@ -1790,41 +2110,41 @@ class MotorMI300(Motor):
             elif hasattr(self._transporte, "executar"):
                 bruto = self._transporte.executar(requisicao)
             else:
-                raise ErroMotorMI300("transporte MI300X inválido: esperado callable ou objeto com método executar()")
+                raise ErroMotorMI300("invalid MI300X transport: expected a callable or an object with an executar() method")
         except ErroMotorMI300:
             raise
         except Exception as erro:
-            raise ErroMotorMI300(f"falha na comunicação com o backend MI300X: {erro}") from erro
+            raise ErroMotorMI300(f"communication failure with the MI300X backend: {erro}") from erro
 
         if bruto is None:
-            raise ErroMotorMI300("backend MI300X não respondeu (retorno nulo)")
+            raise ErroMotorMI300("MI300X backend did not respond (null return)")
         if isinstance(bruto, dict):
             yield bruto
             return
         if isinstance(bruto, (str, bytes)):
-            raise ErroMotorMI300("backend MI300X devolveu texto cru em vez de eventos estruturados")
+            raise ErroMotorMI300("MI300X backend returned raw text instead of structured events")
         try:
             iterador = iter(bruto)
         except TypeError as erro:
-            raise ErroMotorMI300(f"backend MI300X devolveu objeto não iterável: {type(bruto).__name__}") from erro
+            raise ErroMotorMI300(f"MI300X backend returned a non-iterable object: {type(bruto).__name__}") from erro
 
         recebeu = False
         try:
             for item in iterador:
                 if not isinstance(item, dict):
-                    raise ErroMotorMI300(f"evento do backend MI300X fora do contrato: {type(item).__name__}")
+                    raise ErroMotorMI300(f"MI300X backend event outside the contract: {type(item).__name__}")
                 recebeu = True
                 yield item
         except ErroMotorMI300:
             raise
         except Exception as erro:
-            raise ErroMotorMI300(f"falha durante streaming do backend MI300X: {erro}") from erro
+            raise ErroMotorMI300(f"failure while streaming from the MI300X backend: {erro}") from erro
         finally:
             fechar = getattr(iterador, "close", None)
             if fechar is not None:
                 fechar()
         if not recebeu:
-            raise ErroMotorMI300("backend MI300X encerrou o fluxo sem emitir eventos")
+            raise ErroMotorMI300("MI300X backend ended the stream without emitting events")
 
     def gerar(self, pedido: dict[str, Any]) -> Iterator[dict[str, Any]]:
         """Processa um pedido no motor MI300X e devolve o fluxo de eventos do contrato.
@@ -1935,7 +2255,7 @@ class MotorMI300(Motor):
                     if tipo is None and any(k in bruto for k in ("texto", "raciocinio", "delta")):
                         motivo_final = str(bruto.get("motivo") or "fim_turno")
                         if motivo_final not in MOTIVOS_FIM:
-                            raise ErroMotorMI300(f"motivo de fim desconhecido do backend MI300X: {motivo_final!r}")
+                            raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo_final!r}")
                         tokens_entrada = _inteiro_evento(
                             bruto.get("tokens_entrada", bruto.get("tokens_prompt", tokens_entrada)),
                             "tokens_entrada",
@@ -1957,7 +2277,7 @@ class MotorMI300(Motor):
                             chave_req,
                             fase="gerando",
                             contexto_usado=tokens_entrada,
-                            info={"id": id_req, "tokens": tokens_entrada, "progresso": 1.0},
+                            info={"id": id_req, "tokens": tokens_entrada, "progress": 1.0},
                         )
                         yield {"tipo": "fase", "fase": "gerando"}
                         t_primeiro_token = self._relogio()
@@ -1984,6 +2304,7 @@ class MotorMI300(Motor):
                     if tipo == "erro":
                         if bruto.get("pedido_invalido") is True:
                             evento_recusa = dict(bruto)
+                            evento_recusa["pedido_invalido"] = True
                             if not evento_recusa.get("recusa"):
                                 msg_min = str(evento_recusa.get("mensagem") or "").lower()
                                 if any(
@@ -1995,6 +2316,7 @@ class MotorMI300(Motor):
                                         "limite de token",
                                         "max_tokens",
                                         "too long",
+                                        "prompt exceeds",
                                     )
                                 ):
                                     evento_recusa["recusa"] = RECUSA_CONTEXTO_EXCEDIDO
@@ -2002,7 +2324,7 @@ class MotorMI300(Motor):
                                     evento_recusa["recusa"] = RECUSA_CONTEUDO_INVALIDO
                             yield evento_recusa
                             return
-                        mensagem_erro = str(bruto.get("mensagem") or "erro desconhecido no backend MI300X")
+                        mensagem_erro = str(bruto.get("mensagem") or "unknown error in the MI300X backend")
                         raise ErroMotorMI300(mensagem_erro)
 
                     if tipo == "inicio":
@@ -2020,10 +2342,10 @@ class MotorMI300(Motor):
                             info={
                                 "id": id_req,
                                 "tokens": tokens_entrada,
-                                "progresso": 0.0,
+                                "progress": 0.0,
                                 "base": tokens_reaproveitados,
-                                "consumidos": tokens_reaproveitados,
-                                "tokens_saida": 0,
+                                "consumed": tokens_reaproveitados,
+                                "output_tokens": 0,
                             },
                         )
                         yield {
@@ -2053,7 +2375,7 @@ class MotorMI300(Motor):
                                 chave_req,
                                 fase="gerando",
                                 contexto_usado=tokens_entrada,
-                                info={"consumidos": tokens_entrada, "base": tokens_reaproveitados, "progresso": 1.0},
+                                info={"consumed": tokens_entrada, "base": tokens_reaproveitados, "progress": 1.0},
                             )
                             yield {"tipo": "fase", "fase": "gerando"}
                         else:
@@ -2073,7 +2395,7 @@ class MotorMI300(Motor):
                                 chave_req,
                                 fase="lendo",
                                 contexto_usado=consumidos_ev,
-                                info={"progresso": progresso, "consumidos": consumidos_ev, "base": base_ev},
+                                info={"progress": progresso, "consumed": consumidos_ev, "base": base_ev},
                             )
                             yield {"tipo": "fase", "fase": "lendo", "progresso": progresso}
                         continue
@@ -2093,7 +2415,7 @@ class MotorMI300(Motor):
                                 self._atualizar_requisicao(
                                     chave_req,
                                     contexto_usado=tokens_entrada + tokens_saida,
-                                    info={"tokens_saida": tokens_saida},
+                                    info={"output_tokens": tokens_saida},
                                 )
                                 yield {"tipo": "raciocinio", "delta": delta}
                         elif tipo == "texto":
@@ -2103,7 +2425,7 @@ class MotorMI300(Motor):
                                 self._atualizar_requisicao(
                                     chave_req,
                                     contexto_usado=tokens_entrada + tokens_saida,
-                                    info={"tokens_saida": tokens_saida},
+                                    info={"output_tokens": tokens_saida},
                                 )
                                 yield {"tipo": "texto", "delta": delta}
                         else:
@@ -2120,7 +2442,7 @@ class MotorMI300(Motor):
                         emitiu_fim = True
                         motivo_final = str(bruto.get("motivo") or "fim_turno")
                         if motivo_final not in MOTIVOS_FIM:
-                            raise ErroMotorMI300(f"motivo de fim desconhecido do backend MI300X: {motivo_final!r}")
+                            raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo_final!r}")
                         if "tokens_entrada" in bruto:
                             tokens_entrada = _inteiro_evento(bruto["tokens_entrada"], "tokens_entrada")
                         if "tokens_saida" in bruto:
@@ -2134,10 +2456,10 @@ class MotorMI300(Motor):
                     if tipo == "cache_radix":
                         continue
 
-                    raise ErroMotorMI300(f"tipo de evento desconhecido do backend MI300X: {tipo!r}")
+                    raise ErroMotorMI300(f"unknown event type from the MI300X backend: {tipo!r}")
 
                 if not emitiu_fim:
-                    raise ErroMotorMI300("backend MI300X encerrou a geração sem evento 'fim'")
+                    raise ErroMotorMI300("MI300X backend ended generation without a 'fim' event")
 
                 t_fim = self._relogio()
                 duracao_s = max(t_fim - t_inicio, 1e-6)
@@ -2209,7 +2531,7 @@ class MotorMI300(Motor):
                 erro_fatal = str(erro)
                 raise
             except (TypeError, ValueError, KeyError) as erro:
-                erro_motor = ErroMotorMI300(f"payload malformado do backend MI300X: {erro}")
+                erro_motor = ErroMotorMI300(f"malformed payload from the MI300X backend: {erro}")
                 erro_fatal = str(erro_motor)
                 raise erro_motor from erro
             finally:
@@ -2219,10 +2541,25 @@ class MotorMI300(Motor):
         # `interpretar_eventos` trata ferramentas e raciocínio de forma uniforme com o resto do servidor.
         fluxo = _fluxo_bruto()
         if preparo.ferramentas or raciocinio_aberto:
+            # A68: o motor Mistral 5 consome `prefixo_forcado` em Tekken (`[TOOL_CALLS]`) e emite
+            # eventos `chamada` nativos (nunca completa sintaxe ChatML `<tool_call>`). Não semear
+            # o prefixo ChatML no `InterpretadorChamadas` evita vazar `<tool_call>\n<function=...>`
+            # caso uma chamada forçada seja truncada por `max_tokens`.
+            eh_mistral = "mistral" in str(getattr(self, "modelo", "") or "").lower()
+            preparo_interp = (
+                PreparoFerramentas(
+                    ferramentas=preparo.ferramentas,
+                    esquemas=preparo.esquemas,
+                    prefixo="",
+                    chamada_unica=preparo.chamada_unica,
+                )
+                if (eh_mistral and preparo.prefixo)
+                else preparo
+            )
             # Só aciona SeparadorRaciocinio se o backend ainda não tiver separado `raciocinio` explicitamente.
             # Para suportar ambos sem buffering prévio, envolve em um adaptador que só aplica separação se
             # o primeiro delta não vier já classificado como `raciocinio`.
-            yield from _envolver_raciocinio_e_ferramentas(fluxo, preparo, raciocinio_aberto)
+            yield from _envolver_raciocinio_e_ferramentas(fluxo, preparo_interp, raciocinio_aberto)
         else:
             yield from fluxo
 

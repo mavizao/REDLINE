@@ -235,7 +235,7 @@ def _extrair_assinaturas_c_hip(codigo: str) -> dict[str, list[Any]]:
                 elif p.startswith("int32_t ") or p.startswith("int "):
                     tipos.append(ctypes.c_int32)
                 else:
-                    raise AssertionError(f"Tipo C inesperado em {nome}: {p!r}")
+                    raise AssertionError(f"Unexpected C type in {nome}: {p!r}")
         resultado[nome] = tipos
     return resultado
 
@@ -307,7 +307,7 @@ def test_abi_v17_assinaturas_ctypes_1_para_1_com_hip(
 
     for nome, argtypes_hip in assinaturas_hip.items():
         fn = getattr(stub_v17, nome)
-        assert fn.argtypes == argtypes_hip, f"Divergência ctypes em {nome}: {fn.argtypes} != {argtypes_hip}"
+        assert fn.argtypes == argtypes_hip, f"ctypes mismatch in {nome}: {fn.argtypes} != {argtypes_hip}"
         assert fn.restype is ctypes.c_int32
 
 
@@ -352,7 +352,7 @@ def test_equivalencia_out_proj_hc_injetar_cpu(L: int) -> None:
 
     assert torch.isfinite(x_hip).all()
     max_diff = (x_hip.float() - x_ref.float()).abs().max().item()
-    assert max_diff <= 2e-2, f"Divergência inesperada em out_proj+hc_injetar (L={L}): {max_diff}"
+    assert max_diff <= 2e-2, f"Unexpected mismatch in out_proj+hc_injetar (L={L}): {max_diff}"
 
 
 def _eh_melhor_topk_f32_cpu(v: float, i: int, bv: float, bi: int) -> bool:
@@ -541,7 +541,7 @@ def test_cabeca_poda2_int8_exata_cpu_e_despacho_ab(L: int) -> None:
     poda_ids, cand_cnts = _emular_poda2_3fases_cpu(mixed, w_lm, poda2)
     assert torch.equal(poda_ids, ref_ids)
     n_tiles = (V_teste + 15) // 16
-    assert all(c <= max(4, n_tiles // 10) for c in cand_cnts), f"Poda insuficiente: {cand_cnts}/{n_tiles}"
+    assert all(c <= max(4, n_tiles // 10) for c in cand_cnts), f"Insufficient pruning: {cand_cnts}/{n_tiles}"
 
     if L == 1:
         # 2. Empate exato em tiles diferentes: menor índice vence (`id = 31` vence `id = 1000`).
@@ -2180,7 +2180,7 @@ def test_lookup_habilitado_em_temperatura_positiva_batched_b2(
 
     # A3 host fail-loud: se `aceitos` ficar fora de `1..T` antes do H2D, deve lançar `ValueError`.
     monkeypatch.setattr(motor, "_amostrar_especulativo_t4", lambda *_a, **_kw: ([5], -1))
-    with pytest.raises(ValueError, match="fora de 1..4"):
+    with pytest.raises(ValueError, match="out of 1..4"):
         motor._executar_passo_lote_batched([tr0, tr1])
 
 
@@ -2329,7 +2329,7 @@ def test_a5_excecao_em_concluir_admissao_preemptivo_nao_mata_escalonador() -> No
         trab: _TrabalhoQwen4, estado: EstadoSlotQwen4, reaproveitados: int, res_pre: dict[str, Any]
     ) -> bool:
         if trab.id_req == "req_falha_concluir":
-            raise RuntimeError("falha simulada em _concluir_admissao_trabalho")
+            raise RuntimeError("simulated failure in _concluir_admissao_trabalho")
         return concluir_orig(trab, estado, reaproveitados, res_pre)
 
     def _avancar(lista_ativos: list[_TrabalhoQwen4]) -> None:
@@ -2395,7 +2395,7 @@ def test_a5_excecao_em_concluir_admissao_preemptivo_nao_mata_escalonador() -> No
         # Requisição falha recebeu erro explícito (sem AttributeError!), slot liberado e resetado sem RAM.
         erros_falha = [e for e in res["falha"] if e.get("tipo") == "erro"]
         assert len(erros_falha) == 1
-        assert "falha simulada em _concluir_admissao_trabalho" in erros_falha[0]["mensagem"]
+        assert "simulated failure in _concluir_admissao_trabalho" in erros_falha[0]["mensagem"]
         assert "AttributeError" not in erros_falha[0]["mensagem"]
         assert any(salvar is False for _sid, salvar in resets)
 
@@ -2819,7 +2819,7 @@ def test_v19_lote_copias_h2d_compactadas_espalhar_estados_e_paginas_versionadas(
 
     class _AlocSemGpu:
         def obter_paginas_gpu(self, _st: Any) -> Any:
-            raise AssertionError("obter_paginas_gpu não deve ser chamado com _pin_paginas_lote ativo")
+            raise AssertionError("obter_paginas_gpu must not be called with _pin_paginas_lote active")
 
     motor._alocador_qsa = _AlocSemGpu()
     st0 = EstadoSlotQwen4(slot_id=2, paginas=[10, 11], geracao=3, bt_versao=0)
@@ -3321,10 +3321,10 @@ def test_v19_lote_sem_mtp_erro_draft_invalida_h_alvo_e_fallback_copias_separadas
         def _falhar_draft(*_a: Any, **_kw: Any) -> None:
             m_err._slots[0].draft_pendente_ids = [7]
             m_err._slots[0].draft_pendente_x = [torch.zeros((1, 16), dtype=torch.bfloat16)]
-            raise RuntimeError("falha draft simulada")
+            raise RuntimeError("simulated draft failure")
 
         m_err._executar_draft_lote_rapido = _falhar_draft  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError, match="falha draft simulada"):
+        with pytest.raises(RuntimeError, match="simulated draft failure"):
             m_err._executar_passo_lote_batched(trabs_err)
         assert m_err._slots[0].h_alvo_ultimo is None
         assert m_err._slots[1].h_alvo_ultimo is None
@@ -3687,13 +3687,13 @@ def test_v20_megagrafo_lote_fail_loud_fronteira_2048_e_falha_isolada() -> None:
     # 1. Fail-loud nos modos de corrupção (incluindo rejeição inválida `ac_r < 4` com `toks[ac_r - 1] == props[ac_r - 1]`)
     #    sem mutar estado ou contadores.
     casos_invalidos = [
-        ("aceitos inválido", [0, 101, 102, 103, 104, 10, 11, 12]),
-        ("aceitos inválido", [5, 101, 102, 103, 104, 10, 11, 12]),
-        ("token emitido fora do vocabulário", [2, 101, VOCAB_QWEN4, 103, 104, 10, 11, 12]),
-        ("draft fora do vocabulário", [1, 105, 102, 103, 104, -1, 11, 12]),
-        ("inconsistente", [3, 101, 999, 105, 104, 10, 11, 12]),
-        ("rejeição inválida", [1, 101, 102, 103, 104, 10, 11, 12]),
-        ("rejeição inválida", [3, 101, 102, 103, 104, 10, 11, 12]),
+        ("invalid aceitos", [0, 101, 102, 103, 104, 10, 11, 12]),
+        ("invalid aceitos", [5, 101, 102, 103, 104, 10, 11, 12]),
+        ("emitted token outside the vocabulary", [2, 101, VOCAB_QWEN4, 103, 104, 10, 11, 12]),
+        ("draft outside the vocabulary", [1, 105, 102, 103, 104, -1, 11, 12]),
+        ("inconsistent", [3, 101, 999, 105, 104, 10, 11, 12]),
+        ("invalid rejection", [1, 101, 102, 103, 104, 10, 11, 12]),
+        ("invalid rejection", [3, 101, 102, 103, 104, 10, 11, 12]),
     ]
     for msg_esp, linha_corrompida in casos_invalidos:
         m, trabs, _reg, _stub = _montar_motor_megagrafo_lote_cpu(2, 2)
@@ -3728,7 +3728,7 @@ def test_v20_megagrafo_lote_fail_loud_fronteira_2048_e_falha_isolada() -> None:
         )
         m_f._executar_draft_lote_rapido = lambda *_a, ev=ev_f: ev.append("draft")  # type: ignore[method-assign]
         m_f._executar_passo_lote_batched(trabs_f)
-        assert ev_f == ["target", "draft"], f"pos={pos_recusada} deveria recusar Mega-Grafo em lote"
+        assert ev_f == ["target", "draft"], f"pos={pos_recusada} should refuse the batched Mega-Graph"
         if pos_recusada >= 2045:
             assert regimes_target == [True]
 
@@ -3812,7 +3812,7 @@ def test_v20_megagrafo_lote_fail_loud_fronteira_2048_e_falha_isolada() -> None:
             # Confirma que o grafo já estava no cache antes do replay falhar.
             assert (2, True) in m_rep._grafos_megagrafo_lote
             seq_rep.append("replay_erro")
-            raise RuntimeError("falha simulada em g.replay()")
+            raise RuntimeError("simulated failure in g.replay()")
 
     class _CudaFalhaReplay:
         def current_stream(self) -> Any:
@@ -3857,7 +3857,7 @@ def test_v20_megagrafo_lote_fail_loud_fronteira_2048_e_falha_isolada() -> None:
             return None
 
         def CUDAGraph(self) -> Any:
-            raise RuntimeError("captura CUDAGraph indisponivel simulada")
+            raise RuntimeError("simulated CUDAGraph capture unavailable")
 
     m_iso.torch = SimpleNamespace(cuda=_CudaFalha())
     m_iso._corpo_megagrafo_lote_rapido = lambda *_a: None  # type: ignore[method-assign]
@@ -4208,7 +4208,7 @@ def test_v21_overlap_host_gpu_lote_ordem_drenagem_erro_pos_replay_e_optout(
     assert m_dr_err._voo_megagrafo_lote is None
     assert sync_dr_err[0] == 1
     assert len(falhas_dr_err) == 2
-    assert all(res_slot is True and "aceitos inválido=0" in msg for _id, msg, res_slot in falhas_dr_err)
+    assert all(res_slot is True and "invalid aceitos=0" in msg for _id, msg, res_slot in falhas_dr_err)
     assert ativos_dre == []
 
     # 3b-ter. Revisão #2:
@@ -4326,7 +4326,7 @@ def test_v21_overlap_host_gpu_lote_ordem_drenagem_erro_pos_replay_e_optout(
     def _injetar_erro_apos_replay(self_m: Any, nome: str, val: Any) -> None:
         if nome == "_voo_megagrafo_lote" and val is not None and chamada_voo[0] == 0:
             chamada_voo[0] += 1
-            raise RuntimeError("falha simulada apos replay()")
+            raise RuntimeError("simulated failure after replay()")
         orig_setattr(self_m, nome, val)
 
     m_err.torch = SimpleNamespace(
@@ -4337,7 +4337,7 @@ def test_v21_overlap_host_gpu_lote_ordem_drenagem_erro_pos_replay_e_optout(
     orig_cls_setattr = MotorQwen4MI300.__setattr__
     try:
         MotorQwen4MI300.__setattr__ = _injetar_erro_apos_replay  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError, match="falha simulada apos replay"):
+        with pytest.raises(RuntimeError, match="simulated failure after replay"):
             m_err._executar_passo_lote_batched(tr_err)
     finally:
         MotorQwen4MI300.__setattr__ = orig_cls_setattr  # type: ignore[method-assign]
@@ -5006,14 +5006,14 @@ def test_v23_invariante_cache_invalida_antes_de_mutar_e_fallback_erro_pool_launc
 
     class _FatiaFalha:
         def copy_(self, *_a: Any, **_kw: Any) -> None:
-            raise RuntimeError("falha simulada H2D paginas lote")
+            raise RuntimeError("simulated H2D failure batch pages")
 
     class _BufFalha2D:
         def __getitem__(self, _idx: Any) -> _FatiaFalha:
             return _FatiaFalha()
 
     motor._buf_paginas_lote_gpu = _BufFalha2D()
-    with pytest.raises(RuntimeError, match="falha simulada H2D paginas lote"):
+    with pytest.raises(RuntimeError, match="simulated H2D failure batch pages"):
         motor._sincronizar_paginas_lote(0, st0)
     assert motor._buf_paginas_lote_chaves[0] is None
 
@@ -5029,7 +5029,7 @@ def test_v23_invariante_cache_invalida_antes_de_mutar_e_fallback_erro_pool_launc
     m_ptr._gdn_s_ptrs_mat_np = np.arange(30 * 4, dtype=np.int64).reshape(30, 4) + 2000
     m_ptr._buf_ptrs_b1_gpu = _FatiaFalha()
     m_ptr._pin_ptrs_b1 = object()
-    with pytest.raises(RuntimeError, match="falha simulada H2D paginas lote"):
+    with pytest.raises(RuntimeError, match="simulated H2D failure batch pages"):
         m_ptr._sincronizar_ptrs_slot_b1(1)
     assert m_ptr._slot_ptrs_b1_atual == -1
 
@@ -5056,7 +5056,7 @@ def test_v23_invariante_cache_invalida_antes_de_mutar_e_fallback_erro_pool_launc
     )
 
     def _falhar_pool(_st: Any, _toks: int) -> None:
-        raise RuntimeError("pool paginado esgotado simulado")
+        raise RuntimeError("simulated paged pool exhausted")
 
     m_oom._garantir_paginas_decode = _falhar_pool  # type: ignore[method-assign]
     m_oom._consumir_pacote_mg_lote_e_overlap(
@@ -5225,7 +5225,7 @@ def test_v24_alvo1_blindagem_excecao_pre_replay_lote_e_b1(capsys: pytest.Capture
     motor._grafos_megagrafo_lote[(2, False)] = SimpleNamespace(
         replay=lambda: replays.__setitem__(0, replays[0] + 1)
     )
-    motor._sincronizar_paginas_lote_em_bloco = lambda _f: (_ for _ in ()).throw(RuntimeError("pool de paginas esgotado pre-replay"))  # type: ignore[method-assign]
+    motor._sincronizar_paginas_lote_em_bloco = lambda _f: (_ for _ in ()).throw(RuntimeError("page pool exhausted pre-replay"))  # type: ignore[method-assign]
     sync_gpu = [0]
     motor._sincronizar_gpu_defensivo = lambda: sync_gpu.__setitem__(0, sync_gpu[0] + 1)  # type: ignore[method-assign]
 
@@ -5243,7 +5243,7 @@ def test_v24_alvo1_blindagem_excecao_pre_replay_lote_e_b1(capsys: pytest.Capture
     assert sync_gpu[0] == 0
     assert motor._voo_megagrafo_lote is None
     assert motor._falhas_prep_overlap_lote == 1
-    assert "pool de paginas esgotado pre-replay" in capsys.readouterr().err
+    assert "page pool exhausted pre-replay" in capsys.readouterr().err
     assert trabs[0].gerados == [101, 105] and trabs[1].gerados == [205]
     assert trabs[0].pos_atual == 12 and trabs[1].pos_atual == 11
     assert trabs[0].estado.tokens_em_cache == [50, 100, 101]
@@ -5484,12 +5484,12 @@ def test_v24_bob_m2_atomicidade_estagio3_excecao_emissao_faixa0() -> None:
 
         def _falhar_faixa0(trab: _TrabalhoQwen4, _toks: list[int]) -> bool:
             if trab is trabs[0]:
-                raise RuntimeError("falha tokenizador faixa 0")
+                raise RuntimeError("tokenizer failure on range 0")
             return False
 
         motor._consumir_tokens_trabalho = _falhar_faixa0  # type: ignore[method-assign]
 
-        with pytest.raises(RuntimeError, match="falha tokenizador faixa 0"):
+        with pytest.raises(RuntimeError, match="tokenizer failure on range 0"):
             motor._consumir_pacote_mg_lote_e_overlap(
                 trabs,
                 4,
@@ -5578,8 +5578,8 @@ def test_v24_bob_m3_pre_replay_propaga_bug_e_hip_e_loga_recuperavel_rate_limited
     # 2) B=1: `AttributeError`, `IndexError`, `ValueError` e `RuntimeError("HIP ...")` propagam no pré-replay!
     for exc_fatal in (
         AttributeError("bug b1"),
-        IndexError("offset fora dos limites"),
-        ValueError("dimensao invalida"),
+        IndexError("offset out of bounds"),
+        ValueError("invalid dimension"),
         RuntimeError("HIP error: memory access fault"),
     ):
         m1 = MotorQwen4MI300.__new__(MotorQwen4MI300)
@@ -5645,7 +5645,7 @@ def test_v24_bob_m3_pre_replay_propaga_bug_e_hip_e_loga_recuperavel_rate_limited
     m_rl.torch = torch
     capsys.readouterr()
     for _ in range(205):
-        m_rl._registrar_falha_prep_overlap("lote", MemoryError("pool temporariamente sem pagina"))
+        m_rl._registrar_falha_prep_overlap("lote", MemoryError("pool temporarily without a page"))
     linhas_err = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
     assert len(linhas_err) == 7  # #1, #2, #3, #4, #5, #100, #200
     assert "#1)" in linhas_err[0] and "#5)" in linhas_err[4]
@@ -5689,10 +5689,10 @@ def test_v24_bob_b1_b2_b3_t8_uniforme_e_invalidacao_raiz_replay() -> None:
     motor._buf_saida_megagrafo_lote_gpu[0] = torch.tensor([1, 105, 0, 0, 0, 301, 302, 303], dtype=torch.int32)
     motor._buf_saida_megagrafo_lote_gpu[1] = torch.tensor([1, 205, 0, 0, 0, 401, 402, 403], dtype=torch.int32)
     motor._grafos_megagrafo_lote[(2, False)] = SimpleNamespace(
-        replay=lambda: (_ for _ in ()).throw(RuntimeError("falha replay lote"))
+        replay=lambda: (_ for _ in ()).throw(RuntimeError("batch replay failure"))
     )
     motor._sincronizar_gpu_defensivo = lambda: None  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="falha replay lote"):
+    with pytest.raises(RuntimeError, match="batch replay failure"):
         motor._consumir_pacote_mg_lote_e_overlap(
             trabs,
             2,
@@ -5740,7 +5740,7 @@ def test_v24_bob_b1_b2_b3_t8_uniforme_e_invalidacao_raiz_replay() -> None:
     m1._pin_saida_megagrafo_b1 = torch.zeros((8,), dtype=torch.int32)
     m1._pin_saida_megagrafo_b1_np = m1._pin_saida_megagrafo_b1.numpy()
     m1._enviar_inputs_target_b1 = lambda **_kw: True  # type: ignore[method-assign]
-    m1._grafos_megagrafo_b1 = {False: SimpleNamespace(replay=lambda: (_ for _ in ()).throw(RuntimeError("falha replay b1")))}
+    m1._grafos_megagrafo_b1 = {False: SimpleNamespace(replay=lambda: (_ for _ in ()).throw(RuntimeError("b1 replay failure")))}
     m1._sincronizar_gpu_defensivo = lambda: None  # type: ignore[method-assign]
     m1._acumular_lookup_compartilhado_req = lambda *_a, **_kw: None  # type: ignore[method-assign]
     trab1 = _TrabalhoQwen4(
@@ -5762,7 +5762,7 @@ def test_v24_bob_b1_b2_b3_t8_uniforme_e_invalidacao_raiz_replay() -> None:
         x_d_raiz=torch.ones((1, HC_LARGURA_QWEN4), dtype=torch.bfloat16),
         mixed_d1_raiz=torch.ones((1, OCULTO_QWEN4), dtype=torch.bfloat16),
     )
-    with pytest.raises(RuntimeError, match="falha replay b1"):
+    with pytest.raises(RuntimeError, match="b1 replay failure"):
         m1._consumir_pacote_mg_b1_e_overlap(
             trab1, st1, [50, 51, 52, 53], (51, 52, 53), 4, False, permitir_overlap=True
         )
@@ -5947,9 +5947,9 @@ def test_v24_bob_fast_path_h2d_b1_refs_e_mrope_delta() -> None:
     assert buf_pos_i32_gpu[:2].tolist() == [136, 136]
     assert int(buf_pos_i32_gpu[4].item()) == -12
     # Também valida que "chip" não dispara falso positivo em `_eh_erro_prep_overlap_recuperavel`!
-    assert m._eh_erro_prep_overlap_recuperavel(RuntimeError("pool de paginas do chip esgotado")) is True
+    assert m._eh_erro_prep_overlap_recuperavel(RuntimeError("chip page pool exhausted")) is True
     assert m._eh_erro_prep_overlap_recuperavel(RuntimeError("HIP error: invalid device")) is False
-    assert m._eh_erro_prep_overlap_recuperavel(IndexError("fora do limite")) is False
+    assert m._eh_erro_prep_overlap_recuperavel(IndexError("out of bounds")) is False
 
 
 def test_frente_d_coalescencia_admissao_curta_b8_e_respeito_a6() -> None:
@@ -6159,13 +6159,13 @@ def test_frente_e_arvore_leviathan_temp_distribuicao_exata_delta0() -> None:
     for tok_i in range(8):
         p_emp = cont_raiz[tok_i] / n_amostras
         assert abs(p_emp - float(p_alvo_raiz[tok_i])) < 0.02, (
-            f"Desvio na raiz tok={tok_i}: emp={p_emp:.4f} vs alvo={float(p_alvo_raiz[tok_i]):.4f}"
+            f"Deviation at the root tok={tok_i}: emp={p_emp:.4f} vs target={float(p_alvo_raiz[tok_i]):.4f}"
         )
     assert n_no1 > 2000
     for tok_i in range(8):
         p_emp1 = cont_no1[tok_i] / n_no1
         assert abs(p_emp1 - float(p_alvo_no1[tok_i])) < 0.025, (
-            f"Desvio no nó 1 tok={tok_i}: emp={p_emp1:.4f} vs alvo={float(p_alvo_no1[tok_i]):.4f}"
+            f"Deviation at node 1 tok={tok_i}: emp={p_emp1:.4f} vs target={float(p_alvo_no1[tok_i]):.4f}"
         )
     # Com 2 filhos top-2 na raiz, aceitação média > 1.8 tokens/passo!
     assert (soma_aceitos / n_amostras) > 1.8
@@ -6275,7 +6275,7 @@ def test_onda2_qwen4_d2h_assincrono_pos_replay_b1_lote_folga32_e_hc_down_out() -
         m_hc._hc_misturar_decode_rapido(x_t[:L_t], wn, wd, wu, None, L_t, 0)
     assert len(chamadas_hc) == 12
     for nome_k, down_p, _parc_p, _L_t in chamadas_hc:
-        assert down_p == m_hc._buf_hc_down.data_ptr() and down_p != 0, f"{nome_k} passou down_out=0!"
+        assert down_p == m_hc._buf_hc_down.data_ptr() and down_p != 0, f"{nome_k} let down_out=0 through!"
 
 
 def test_onda2_qwen4_paridade_bit_exata_scratch_prefill_curto_envenenado() -> None:
@@ -6438,8 +6438,8 @@ def test_onda2_qwen4_paridade_bit_exata_scratch_prefill_curto_envenenado() -> No
         mix_sem, raw_sem = m_sem._hc_misturar_q4(x_in, w_norm, w_down, w_up, w_inj)
         assert not torch.isnan(mix_com._t).any()
         assert not torch.isnan(raw_com._t).any()
-        assert torch.equal(mix_com._t, mix_sem._t), f"Divergência em mixed para L={L_val}"
-        assert torch.equal(raw_com._t, raw_sem._t), f"Divergência em raw_inject para L={L_val}"
+        assert torch.equal(mix_com._t, mix_sem._t), f"Mismatch in mixed for L={L_val}"
+        assert torch.equal(raw_com._t, raw_sem._t), f"Mismatch in raw_inject for L={L_val}"
 
     # Verifica também que todos os 21 buffers de `_scratch_prefill_curto` possuem data_ptr distintos (0 aliasing)
     # e dimensões suficientes para o pior caso `L = LIMIAR_SCRATCH_PREFILL_CURTO_QWEN4` (`1024`)!

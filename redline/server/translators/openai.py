@@ -73,7 +73,7 @@ aposentado `redline` é recusado com 404 `model_not_found` e a lista dos ids vá
 `catalogo_modelos.recusa_modelo_legado`). Campos desconhecidos também são
 ignorados, como faz a API oficial com campos opcionais. As mensagens de erro
 devolvidas ao cliente são em inglês (superfície pública REDLINE), e as métricas
-do motor saem na extensão `x_redline` do último chunk de uso.
+do motor saem na extensão `x_redline.metrics` do último chunk de uso, com as chaves em inglês.
 
 @package redline.server.translators
 @llmdoc Tradutor OpenAI: Chat Completions (com e sem fluxo), Completions legado,
@@ -112,12 +112,14 @@ from ..backend.base import (
     numero_finito_ou_none,
     padroes_amostragem_modo,
     sanitizar_marcadores_visao,
+    valor_publico_en,
 )
 from ..backend.tools import ferramenta_template, preparar_ferramentas, serializar_argumentos, validar_historico
 from ..core.attachments import ErroAnexo, extrair_texto_pdf_ou_sinalizar_escaneado, sanitizar_nome_arquivo
 from ..core.model_catalog import ControladorTrocaModelo, id_modelo_ativo, motor_saudavel, recusa_modelo_legado
 from ..core.queue import ErroTrocaModeloEmAndamento
 from ..core.keepalive import intercalar_manter_vivo
+from ..metrics.registry import nome_metrica_en
 
 MODELO = MODELO_PADRAO
 """Identificador padrão de fallback quando o motor não expõe nome próprio."""
@@ -154,11 +156,11 @@ PREFIXO_ID_CHAMADA = "call_"
 _PAPEIS_ACEITOS = ("system", "developer", "user", "assistant", "tool")
 
 ESFORCOS_OPENAI = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh",
-                   "xhigh": "xhigh"}
-"""`reasoning_effort` da API OpenAI → esforço do template (`xhigh`, `medium`, `low`); None = raciocínio desligado.
+                   "xhigh": "xhigh", "max": "xhigh"}
+"""`reasoning_effort` da API OpenAI → esforço canônico do template (`xhigh`, `medium`, `low`); None = desligado.
 
-O template do checkpoint só conhece três esforços: `minimal` cai no mais curto e `high` no mais longo (o padrão do
-template). `none` vira `enable_thinking` falso.
+Os três níveis canônicos do servidor são `low`, `medium` e `xhigh` (no Tekken do Mistral 5 traduzidos 1:1 para
+`low`, `high` e `max`). `minimal` cai em `low`, `high`/`max` caem em `xhigh` e `none` desliga o raciocínio.
 """
 
 CHAVES_KWARGS_TEMPLATE = ("enable_thinking", "reasoning_effort")
@@ -1163,7 +1165,8 @@ def _fluxo_chat(geracao: _Geracao, identificador: str, criado: int, incluir_uso:
         fim = {"id": identificador, "object": "chat.completion.chunk", "created": criado, "model": modelo_resposta,
                "choices": [], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados)}
         if geracao.metricas:
-            fim["x_redline"] = {"metricas": geracao.metricas}
+            # As métricas do motor chegam com os nomes do protocolo motor<->servidor; na resposta saem em inglês.
+            fim["x_redline"] = {"metrics": {nome_metrica_en(nome): valor for nome, valor in geracao.metricas.items()}}
         yield _bloco_sse(fim)
     yield _bloco_sse("[DONE]")
 
@@ -1365,7 +1368,7 @@ def modelos(contexto: dict) -> dict:
     @return Lista no formato da OpenAI com os IDs reais dos modelos Qwen (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`).
     @throws Exception falha de `motor.estado()` (por exemplo `ValueError` de campos do modo `-fast` inválidos), que o
             núcleo devolve como 500: listar o modelo padrão como ativo seria mentir sobre o motor.
-    @llmdoc O modelo ativo sempre aparece em primeiro lugar (`ativo: true`); nunca expõe `redline` como modelo.
+    @llmdoc O modelo ativo sempre aparece em primeiro lugar (`active: true`); nunca expõe `redline` como modelo.
     """
     motor = contexto.get("motor") if isinstance(contexto, dict) else None
     estado = motor.estado() if motor is not None else None
@@ -1377,20 +1380,23 @@ def saude(contexto: dict) -> dict:
     """Manipulador de `GET /health`.
 
     @param contexto Contexto da rota (usa `motor`).
-    @return 200 com `{"status": "ok", "motor": <estado>}`; 503 em erro no formato da OpenAI.
+    @return 200 com `{"status": "ok", "engine": <estado>, "queue": <fila>}`, com o estado no valor público em inglês
+            (`valor_publico_en("estado_motor", ...)`: `idle`, `reading`, `generating`...); 503 em erro no formato da
+            OpenAI.
     @llmdoc Motor não saudável (`motor_saudavel`, o mesmo predicado que segura a conclusão da troca de modelo) ou
-            exceção em `estado()` responde 503.
+            exceção em `estado()` responde 503. A saúde compara o estado interno; só a resposta leva o valor traduzido.
     """
     try:
         estado = contexto["motor"].estado()
     except Exception as excecao:
         return _resposta_erro(ErroOpenAI(503, f"Engine unavailable: {excecao}", tipo="server_error",
                                          codigo="engine_unavailable"))
-    situacao = estado.get("estado")
+    situacao = estado.get("state")
     if not motor_saudavel(estado):
         return _resposta_erro(ErroOpenAI(503, "The engine is in an error state.", tipo="server_error",
                                          codigo="engine_unavailable"))
-    return {"status": 200, "cabecalhos": {}, "json": {"status": "ok", "motor": situacao, "fila": estado.get("fila")}}
+    return {"status": 200, "cabecalhos": {},
+            "json": {"status": "ok", "engine": valor_publico_en("estado_motor", situacao), "queue": estado.get("queue")}}
 
 
 def registrar_rotas(rotas: Any) -> None:

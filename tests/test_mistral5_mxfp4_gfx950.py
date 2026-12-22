@@ -1,0 +1,1640 @@
+"""Suíte oficial CPU + GPU real (`gfx950`) para o suporte 100% lossless do Mistral 5 Flash MXFP4 no REDLINE.
+
+Responsabilidades:
+- Validar em CPU (sem GPU):
+  - Analisador de `hybrid_layer_pattern` (52 blocos = 40 GDP + 12 DSA) e índice de sufixos `_IndiceSufixoM5` (Lookup T=8);
+  - Tokenizador `TokenizadorTekkenV15` (`tekken.json`, chat template v15, `sistema`, esquema IPC `chamadas`/`id_chamada`,
+    `prefixo_forcado`, precedência `enable_thinking=False` sobre `reasoning_effort`, normalização `medium`/`xhigh`,
+    validação fail-loud e carregamento em `mi300_worker._carregar_tokenizador_opcional`);
+  - Contrato IPC completo de `MotorMistral5MI350.gerar_streaming_requisicao` (`fim_turno`, `max_tokens`, `parada`
+    com métricas reais não-zero, eventos `chamada` a partir de `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`, `prefixo_forcado`,
+    recusa de `midias` com `pedido_invalido=True`, clamp e erro de contexto, `_decodificar_seguro_utf8` com UTF-8
+    inválido + flush de raciocínio em `[/THINK]`);
+  - Cache Radix O(n) com hash encadeado + validação exata + evicção LRU por bytes + isolamento de fronteira MTP,
+    helper `_checar_rc` fail-loud e proteção contra `temperatura <= 0.0` em `_probabilidades_de_logits`;
+  - Registro completo de `Mistral5-Flash-422B` em `model_catalog.py`, `model_switcher.py`, `mi300_worker.py`,
+    `worker_daemon.py` e `__main__.py`.
+- Validar em GPU real MI350X (`gfx950` CDNA4, quando `mistral5.so` estiver presente):
+  - Paridade numérica `0-ULP / <=1 ULP` e fail-loud `D-R32-1` (NaN) dos kernels nativos testados:
+    `mk_m5_gemm_bf16_mfma_m16_nt`, `mk_m5_gemm_bf16_mfma_m16_sk_nt`, `mk_m5_gemv_bf16_nt`,
+    `mk_m5_wide_write_read_norm_bf16`, `mk_m5_moe_rotear_sigmoid_topk10`, `mk_m5_mtp_combinar_eh_bf16`,
+    `mk_m5_poda2_construir_sombra_i8`, `mk_m5_poda2_greedy_bf16`, `mk_m5_mtp_batch_prep_pass0`,
+    `mk_m5_dsa_indexer_k_write_fp8` / `mk_m5_dsa_indexer_scores_fp8` (com NaN),
+    `mk_m5_dsa_kv_write_fp8` / `mk_m5_dsa_attn_splitkv_fp8` (com NaN) e os 4 novos caminhos de prefill:
+    `mk_m5_gdp_prefill_wy_bf16`, `mk_m5_dsa_attn_prefill_mfma_fp8`,
+    `mk_m5_dsa_indexer_scores_prefill_mfma_fp8` e
+    `mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16` / `mk_m5_moe_grouped_bm64_w2_scatter_f32` /
+    `mk_m5_moe_reduzir10_rmsnorm_bf16`.
+
+@package tests.test_mistral5_mxfp4_gfx950
+@llmdoc Testes de regressão CPU + silício CDNA4 para `Mistral5-Flash-422B` no REDLINE.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from redline.__main__ import detect_model_family
+from redline.engine.mistral5_engine import (
+    MotorMistral5MI350,
+    _IndiceSufixoM5,
+    _analisar_blocos_mistral5,
+    _checar_rc,
+    _decodificar_seguro_utf8,
+)
+from redline.engine.tekken_tokenizer import (
+    ID_ARGS_TEKKEN,
+    ID_BOS_TEKKEN,
+    ID_CALL_ID_TEKKEN,
+    ID_CHAMADA_FERR_TEKKEN,
+    ID_CONTEUDO_FERR_TEKKEN,
+    ID_EOS_TEKKEN,
+    ID_FIM_INST_TEKKEN,
+    ID_FIM_PENSAR_TEKKEN,
+    ID_FIM_RESULTADO_FERR_TEKKEN,
+    ID_FIM_SISTEMA_TEKKEN,
+    ID_INST_TEKKEN,
+    ID_PENSAR_TEKKEN,
+    ID_RESULTADO_FERR_TEKKEN,
+    ID_SISTEMA_TEKKEN,
+    TokenizadorTekkenV15,
+    normalizar_esforco_raciocinio,
+)
+from redline.engine.worker_daemon import _detectar_modelo_mistral5
+from redline.server.backend.base import MOTIVOS_FIM
+from redline.server.backend.mi300_worker import (
+    _carregar_tokenizador_opcional,
+    carregar_configuracao_mi300,
+    normalizar_modelo_mi300,
+)
+from redline.server.core.model_catalog import MODELOS_CATALOGO
+from redline.tools.model_switcher import MODELOS_PERMITIDOS_MI300, PERFIS_PERMITIDOS_MI300
+
+PADRAO_OFICIAL_MISTRAL5 = (
+    "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM-M-"
+)
+
+
+def _criar_tekken_sintetico(pasta: Path) -> Path:
+    """Cria um arquivo `tekken.json` mínimo válido compatível com `TokenizadorTekkenV15` para testes CPU.
+
+    @param pasta Diretório temporário onde gravar `tekken.json`.
+    @return Caminho completo para o `tekken.json` criado.
+    @llmdoc Constrói 256 tokens BPE de 1 byte + 40 tokens especiais (vocab total = 296) sem depender de disco externo.
+    """
+    especiais = [
+        {"rank": 0, "token_str": "<unk>", "is_control": True},
+        {"rank": 1, "token_str": "<s>", "is_control": True},
+        {"rank": 2, "token_str": "</s>", "is_control": True},
+        {"rank": 3, "token_str": "[INST]", "is_control": True},
+        {"rank": 4, "token_str": "[/INST]", "is_control": True},
+        {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": True},
+        {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": True},
+        {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": True},
+        {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": True},
+        {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": True},
+        {"rank": 11, "token_str": "<pad>", "is_control": True},
+        {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": True},
+        {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": True},
+        {"rank": 19, "token_str": "[TOOL_CONTENT]", "is_control": True},
+        {"rank": 32, "token_str": "[ARGS]", "is_control": True},
+        {"rank": 33, "token_str": "[CALL_ID]", "is_control": True},
+        {"rank": 34, "token_str": "[THINK]", "is_control": True},
+        {"rank": 35, "token_str": "[/THINK]", "is_control": True},
+        {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": True},
+        {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": True},
+    ]
+    num_esp = 40
+    vocab = [
+        {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii")}
+        for i in range(256)
+    ]
+    dados = {
+        "config": {
+            "version": "v15-test",
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "default_vocab_size": num_esp + 256,
+            "default_num_special_tokens": num_esp,
+        },
+        "special_tokens": especiais,
+        "vocab": vocab,
+    }
+    arq = pasta / "tekken.json"
+    arq.write_text(json.dumps(dados), encoding="utf-8")
+    return arq
+
+
+def test_analisar_blocos_mistral5_52_blocos() -> None:
+    """Confere a decomposição exata dos 52 blocos (40 GDP, 12 DSA, 4 Dense, 36 MoE, 12 none).
+
+    @return None
+    @llmdoc Espelha o mapeamento real de `NemoChonk-Flash-422B-A24B-Preview` (`layers.5.*` une DSA + MoE).
+    """
+    blocos = _analisar_blocos_mistral5(PADRAO_OFICIAL_MISTRAL5)
+    assert len(blocos) == 52
+    assert sum(1 for b in blocos if b["mixer"] == "gdp") == 40
+    assert sum(1 for b in blocos if b["mixer"] == "dsa") == 12
+    assert sum(1 for b in blocos if b["ffn"] == "dense") == 4
+    assert sum(1 for b in blocos if b["ffn"] == "moe") == 36
+    assert sum(1 for b in blocos if b["ffn"] == "none") == 12
+    # Blocos 0, 1, 50, 51 são Dense FFN
+    assert [b["block_idx"] for b in blocos if b["ffn"] == "dense"] == [0, 1, 50, 51]
+    # Primeiro bloco DSA (block_idx=3) carrega mixer e MoE sob o mesmo mixer_layer_id=5
+    assert blocos[3]["mixer"] == "dsa"
+    assert blocos[3]["ffn"] == "moe"
+    assert blocos[3]["mixer_layer_id"] == 5
+    assert blocos[3]["ffn_layer_id"] == 5
+
+
+def test_indice_sufixo_lookup_t8() -> None:
+    """Valida proposta O(1) de sufixos por 4-grama/3-grama e atualização incremental.
+
+    @return None
+    @llmdoc Garante que `_IndiceSufixoM5` retorne lista vazia sem match útil e até 7 tokens com match.
+    """
+    base = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    idx = _IndiceSufixoM5(base)
+    assert idx.propor(k_max=7, min_match=3) == []
+    idx.anexar([20, 30, 40, 50])
+    assert idx.propor(k_max=7, min_match=3) == [60, 70, 80, 90, 100, 110, 120]
+
+
+def test_tekken_v15_e_carregamento_mi300_worker(tmp_path: Path) -> None:
+    """Valida `TokenizadorTekkenV15` e sua detecção automática em `mi300_worker._carregar_tokenizador_opcional`.
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Cobre round-trip UTF-8 (acentos), chat template Mistral v15 e integração no servidor HTTP.
+    """
+    _criar_tekken_sintetico(tmp_path)
+    tok = TokenizadorTekkenV15(tmp_path)
+    ids = tok.encode("Brasília 42!", add_special_tokens=True)
+    assert ids[0] == ID_BOS_TEKKEN
+    assert tok.decode(ids, skip_special_tokens=True) == "Brasília 42!"
+
+    chat_ids = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=False)
+    assert chat_ids[0] == ID_BOS_TEKKEN
+    assert ID_INST_TEKKEN in chat_ids
+    assert chat_ids[-2:] == [tok.id_pensar_abre, tok.id_pensar_fecha]
+
+    chat_think = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=True)
+    assert chat_think[-1] == ID_FIM_INST_TEKKEN
+
+    adaptador = _carregar_tokenizador_opcional(tmp_path)
+    assert adaptador is not None
+    cod = adaptador.codificar("REDLINE")
+    assert len(cod) == len("REDLINE")
+
+
+def test_registro_mistral5_catalogo_switcher_cli(tmp_path: Path) -> None:
+    """Valida registro de `Mistral5-Flash-422B` em todo o plano de controle do REDLINE.
+
+    @param tmp_path Diretório temporário simulando checkpoint com `params.json`.
+    @return None
+    @llmdoc Garante auto-detecção por `params.json`, perfis válidos e normalização de aliases.
+    """
+    (tmp_path / "params.json").write_text(
+        json.dumps({"dim": 5632, "hybrid_layer_pattern": PADRAO_OFICIAL_MISTRAL5}),
+        encoding="utf-8",
+    )
+    mid, ctx = detect_model_family(tmp_path)
+    assert mid == "Mistral5-Flash-422B"
+    assert ctx == 262144
+    assert _detectar_modelo_mistral5(str(tmp_path)) is True
+
+    cat = next((m for m in MODELOS_CATALOGO if m["id"] == "Mistral5-Flash-422B"), None)
+    assert cat is not None
+    assert cat["camadas"] == 52 and cat["oculto"] == 5632 and cat["especialistas"] == 512
+    assert "Mistral5-Flash-422B" in MODELOS_PERMITIDOS_MI300
+    assert (8, 262144) in PERFIS_PERMITIDOS_MI300["Mistral5-Flash-422B"]
+
+    norm = normalizar_modelo_mi300("NemoChonk-Flash-422B-A24B-Preview")
+    assert norm["id"] == "Mistral5-Flash-422B"
+    cfg = carregar_configuracao_mi300(
+        {"modelo": "Mistral5-Flash-422B", "endpoint": "unix:///tmp/m5.sock"},
+        exigir_transporte=True,
+    )
+    assert cfg["modelo"] == "Mistral5-Flash-422B"
+    assert cfg["contexto_maximo"] == 262144
+
+
+def _criar_motor_stub_cpu(tmp_path: Path, *, contexto_maximo: int = 256) -> MotorMistral5MI350:
+    """Instancia um `MotorMistral5MI350` mínimo em CPU para testar contrato IPC, Radix e decodificação UTF-8.
+
+    @param tmp_path Diretório temporário contendo `tekken.json` sintético.
+    @param contexto_maximo Limite de contexto configurado no stub.
+    @return Instância leve de `MotorMistral5MI350` sem alocar GPU.
+    @llmdoc Permite cobertura determinística 100% CPU de `gerar_streaming_requisicao` e `_buscar_prefixo_radix`.
+    """
+    _criar_tekken_sintetico(tmp_path)
+    motor = object.__new__(MotorMistral5MI350)
+    motor.tokenizador = TokenizadorTekkenV15(tmp_path)
+    motor.contexto_maximo = int(contexto_maximo)
+    motor.vagas = 2
+    motor.tam_pagina = 64
+    motor._lock = threading.Lock()
+    motor._vaga_cond = threading.Condition(motor._lock)
+    motor._vagas_livres = [0, 1]
+    motor._ultima_vaga_bt0 = -1
+    motor._fechado = False
+    motor._radix_prefixos = {}
+    motor._radix_max_entradas = 4
+    motor._radix_max_bytes = 1024 * 1024
+    motor._radix_bytes_atuais = 0
+    motor._paginas_livres = list(range(16))
+    motor._num_paginas_kv = 16
+    motor._metricas_radix = {
+        "hits": 0,
+        "misses": 0,
+        "tokens_reusados": 0,
+        "paginas_livres": 16,
+        "paginas_totais": 16,
+        "radix_bytes": 0,
+        "radix_max_bytes": motor._radix_max_bytes,
+        "radix_entradas": 0,
+    }
+    return motor
+
+
+def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) -> None:
+    """Valida `sistema`, `chamadas`/`id_chamada`, `prefixo_forcado`, `enable_thinking=False` e normalização de esforço.
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Cobre os achados A11/A40, A13/A41, A14 e A29/A58 diretamente no tokenizador Tekken v15.
+    """
+    _criar_tekken_sintetico(tmp_path)
+    tok = TokenizadorTekkenV15(tmp_path)
+
+    # A29/A58: enable_thinking=False vence reasoning_effort; medium->high, xhigh->max; inválido falha alto
+    assert normalizar_esforco_raciocinio("high", enable_thinking=False) == "none"
+    assert normalizar_esforco_raciocinio("medium") == "high"
+    assert normalizar_esforco_raciocinio("xhigh") == "max"
+    assert normalizar_esforco_raciocinio("low", enable_thinking=True) == "low"
+    with pytest.raises(ValueError, match="Unsupported reasoning_effort"):
+        normalizar_esforco_raciocinio("ultra")
+
+    ids_sem_pensar = tok.formatar_chat_ids(
+        [{"role": "user", "content": "Oi"}],
+        enable_thinking=False,
+        reasoning_effort="high",
+    )
+    txt_sem_pensar = tok.decode(ids_sem_pensar, skip_special_tokens=False)
+    assert '{"reasoning_effort":"none"}' in txt_sem_pensar
+    assert ids_sem_pensar[-2:] == [ID_PENSAR_TEKKEN, ID_FIM_PENSAR_TEKKEN]
+
+    ids_med = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort="medium")
+    assert '{"reasoning_effort":"high"}' in tok.decode(ids_med, skip_special_tokens=False)
+    ids_xh = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort="xhigh")
+    assert '{"reasoning_effort":"max"}' in tok.decode(ids_xh, skip_special_tokens=False)
+
+    # A11/A40: `sistema` gera bloco [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] no início
+    ids_sis = tok.formatar_chat_ids(
+        [{"papel": "usuario", "conteudo": "Pergunta"}],
+        sistema="Seja objetivo.",
+    )
+    assert ID_SISTEMA_TEKKEN in ids_sis and ID_FIM_SISTEMA_TEKKEN in ids_sis
+    assert "[SYSTEM_PROMPT]Seja objetivo.[/SYSTEM_PROMPT]" in tok.decode(ids_sis, skip_special_tokens=False)
+
+    # A13/A41: esquema IPC REDLINE `chamadas` + `id_chamada`
+    msgs_ipc = [
+        {"papel": "usuario", "conteudo": "Clima em SP?"},
+        {
+            "papel": "assistente",
+            "conteudo": "",
+            "chamadas": [{"id": "call_sp_1", "nome": "clima", "argumentos": {"cidade": "SP"}}],
+        },
+        {"papel": "tool", "id_chamada": "call_sp_1", "conteudo": '{"temp":25}'},
+    ]
+    ids_ipc = tok.formatar_chat_ids(msgs_ipc, enable_thinking=False)
+    assert ID_CHAMADA_FERR_TEKKEN in ids_ipc
+    assert ID_CALL_ID_TEKKEN in ids_ipc
+    assert ID_ARGS_TEKKEN in ids_ipc
+    assert ID_RESULTADO_FERR_TEKKEN in ids_ipc
+    assert ID_CONTEUDO_FERR_TEKKEN in ids_ipc
+    assert ID_FIM_RESULTADO_FERR_TEKKEN in ids_ipc
+    dec_ipc = tok.decode(ids_ipc, skip_special_tokens=False)
+    assert '[TOOL_CALLS]clima[CALL_ID]call_sp_1[ARGS]{"cidade": "SP"}' in dec_ipc
+    assert '[TOOL_RESULTS][CALL_ID]call_sp_1[TOOL_CONTENT]{"temp":25}[/TOOL_RESULTS]' in dec_ipc
+
+    # A14: prefixo_forcado vindo de `tools.py` força reasoning_effort="none" e mapeia para tokens Tekken
+    ids_req = tok.formatar_chat_ids(
+        [{"role": "user", "content": "Chame a ferramenta"}],
+        enable_thinking=True,
+        reasoning_effort="max",
+        prefixo_forcado="<tool_call>\n",
+    )
+    assert '{"reasoning_effort":"none"}' in tok.decode(ids_req, skip_special_tokens=False)
+    assert ids_req[-3:] == [ID_PENSAR_TEKKEN, ID_FIM_PENSAR_TEKKEN, ID_CHAMADA_FERR_TEKKEN]
+
+    ids_esp = tok.formatar_chat_ids(
+        [{"role": "user", "content": "Chame clima"}],
+        enable_thinking=True,
+        prefixo_forcado="<tool_call>\n<function=clima>\n",
+    )
+    assert ids_esp[-1] == ID_ARGS_TEKKEN
+    assert "[THINK][/THINK][TOOL_CALLS]clima[ARGS]" in tok.decode(ids_esp, skip_special_tokens=False)
+
+
+def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_path: Path) -> None:
+    """Valida contrato IPC de `gerar_streaming_requisicao`: motivos, parada, tool calls, prefixo, midias e contexto.
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Cobre A10/A39, A11/A40, A14/A41, A16/A49, A18 e A26 100% em CPU.
+    """
+    motor = _criar_motor_stub_cpu(tmp_path, contexto_maximo=128)
+    tok = motor.tokenizador
+
+    # A26: recusa de `midias` (por argumento nomeado ou na requisição) com pedido_invalido=True
+    evs_m1 = list(motor.gerar_streaming_requisicao({"mensagens": [{"papel": "usuario", "conteudo": "Oi"}]}, midias=[{"tipo": "imagem"}]))
+    assert len(evs_m1) == 1 and evs_m1[0]["tipo"] == "erro" and evs_m1[0]["pedido_invalido"] is True
+    evs_m2 = list(motor.gerar_streaming_requisicao({"mensagens": [{"papel": "usuario", "conteudo": "Oi"}], "midias": [{"tipo": "imagem"}]}))
+    assert len(evs_m2) == 1 and evs_m2[0]["tipo"] == "erro" and evs_m2[0]["pedido_invalido"] is True
+
+    # A16/A49: prompt >= contexto_maximo emite evento erro com pedido_invalido=True antes de `inicio`
+    evs_ctx = list(motor.gerar_streaming_requisicao({"ids_entrada": [50] * 128, "max_tokens": 4}))
+    assert len(evs_ctx) == 1 and evs_ctx[0]["tipo"] == "erro" and evs_ctx[0]["pedido_invalido"] is True
+
+    # A16: n_in + max_tokens > contexto_maximo faz clamp sem erro `+10`
+    capturado: dict[str, Any] = {}
+
+    def _stub_gen_fim_turno(ids_in: list[int], **kwargs: Any):
+        capturado["ids_in"] = list(ids_in)
+        capturado["max_tokens"] = kwargs["max_tokens"]
+        saida = [*tok.encode("Ola"), ID_EOS_TEKKEN]
+        yield {
+            "tipo": "tokens",
+            "ids": saida,
+            "tokens_reaproveitados": 0,
+            "ttft_ms": 12.5,
+            "tokens_saida": len(saida),
+            "decode_tok_s": 88.0,
+            "mtp_tokens_por_passo": 2.5,
+        }
+        yield {
+            "tipo": "resumo",
+            "tokens_entrada": len(ids_in),
+            "tokens_reaproveitados": 0,
+            "tokens_saida": len(saida),
+            "ttft_ms": 12.5,
+            "decode_tok_s": 88.0,
+            "mtp_tokens_por_passo": 2.5,
+        }
+
+    motor._gerar_ids_iter = _stub_gen_fim_turno  # type: ignore[method-assign]
+    evs_ok = list(
+        motor.gerar_streaming_requisicao(
+            {
+                "sistema": "Prompt sistema teste",
+                "mensagens": [{"papel": "usuario", "conteudo": "Oi"}],
+                "max_tokens": 500,
+            }
+        )
+    )
+    assert "[SYSTEM_PROMPT]Prompt sistema teste[/SYSTEM_PROMPT]" in tok.decode(capturado["ids_in"], skip_special_tokens=False)
+    assert capturado["max_tokens"] == motor.contexto_maximo - len(capturado["ids_in"])
+    fim_ok = evs_ok[-1]
+    assert fim_ok["tipo"] == "fim" and fim_ok["motivo"] == "fim_turno" and fim_ok["motivo"] in MOTIVOS_FIM
+
+    # A10: término sem EOS -> motivo == "max_tokens" (nunca "comprimento")
+    def _stub_gen_max(ids_in: list[int], **_kwargs: Any):
+        saida = tok.encode("Cortado")
+        yield {"tipo": "tokens", "ids": saida, "tokens_reaproveitados": 0, "ttft_ms": 5.0, "tokens_saida": len(saida), "decode_tok_s": 50.0}
+        yield {"tipo": "resumo", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 0, "tokens_saida": len(saida), "ttft_ms": 5.0, "decode_tok_s": 50.0}
+
+    motor._gerar_ids_iter = _stub_gen_max  # type: ignore[method-assign]
+    evs_max = list(motor.gerar_streaming_requisicao({"ids_entrada": [1, 50], "max_tokens": 7}))
+    assert evs_max[-1]["motivo"] == "max_tokens" and evs_max[-1]["motivo"] in MOTIVOS_FIM
+
+    # A18: parada por stop sequence preserva métricas reais acumuladas (nunca zeradas!)
+    def _stub_gen_stop(ids_in: list[int], **_kwargs: Any):
+        saida = tok.encode("abcSTOPxyz")
+        yield {
+            "tipo": "tokens",
+            "ids": saida,
+            "tokens_reaproveitados": 64,
+            "ttft_ms": 18.4,
+            "tokens_saida": len(saida),
+            "decode_tok_s": 120.0,
+            "mtp_tokens_por_passo": 3.0,
+        }
+        yield {"tipo": "resumo", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 64, "tokens_saida": len(saida), "ttft_ms": 18.4, "decode_tok_s": 120.0}
+
+    motor._gerar_ids_iter = _stub_gen_stop  # type: ignore[method-assign]
+    evs_stop = list(motor.gerar_streaming_requisicao({"ids_entrada": [1, 50], "max_tokens": 32, "parar": ["STOP"]}))
+    texto_stop = "".join(e["delta"] for e in evs_stop if e["tipo"] == "texto")
+    assert texto_stop == "abc"
+    fim_stop = evs_stop[-1]
+    assert fim_stop["motivo"] == "parada"
+    assert fim_stop["tokens_saida"] > 0
+    assert fim_stop["tok_s"] > 0.0
+    assert fim_stop["ttft_ms"] > 0.0
+    assert fim_stop["tokens_reaproveitados"] == 64
+
+    # A14 + A10: saída [TOOL_CALLS] com e sem [CALL_ID] emite eventos `chamada` e motivo `chamada`
+    def _stub_gen_tools(ids_in: list[int], **_kwargs: Any):
+        seq = [
+            ID_CHAMADA_FERR_TEKKEN,
+            *tok.encode("clima"),
+            ID_CALL_ID_TEKKEN,
+            *tok.encode("id_42"),
+            ID_ARGS_TEKKEN,
+            *tok.encode('{"cidade":"SP"}'),
+            ID_CHAMADA_FERR_TEKKEN,
+            *tok.encode("hora"),
+            ID_ARGS_TEKKEN,
+            *tok.encode('{"tz":"UTC"}'),
+            ID_EOS_TEKKEN,
+        ]
+        yield {"tipo": "tokens", "ids": seq, "tokens_reaproveitados": 0, "ttft_ms": 10.0, "tokens_saida": len(seq), "decode_tok_s": 90.0}
+        yield {"tipo": "resumo", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 0, "tokens_saida": len(seq), "ttft_ms": 10.0, "decode_tok_s": 90.0}
+
+    motor._gerar_ids_iter = _stub_gen_tools  # type: ignore[method-assign]
+    evs_tc = list(motor.gerar_streaming_requisicao({"ids_entrada": [1, 50], "max_tokens": 64}))
+    chamadas = [e for e in evs_tc if e["tipo"] == "chamada"]
+    assert len(chamadas) == 2
+    assert chamadas[0]["id"] == "id_42" and chamadas[0]["nome"] == "clima" and chamadas[0]["argumentos"] == {"cidade": "SP"} and chamadas[0]["tokens"] >= 1
+    assert chamadas[1]["id"] == "call_1" and chamadas[1]["nome"] == "hora" and chamadas[1]["argumentos"] == {"tz": "UTC"} and chamadas[1]["tokens"] >= 1
+    assert evs_tc[-1]["motivo"] == "chamada"
+
+    # A14: prefixo_forcado `<tool_call>\n<function=clima>\n` semeia o parser de ferramenta
+    def _stub_gen_prefixo(ids_in: list[int], **_kwargs: Any):
+        seq = [*tok.encode('{"cidade":"RJ"}'), ID_EOS_TEKKEN]
+        yield {"tipo": "tokens", "ids": seq, "tokens_reaproveitados": 0, "ttft_ms": 9.0, "tokens_saida": len(seq), "decode_tok_s": 80.0}
+        yield {"tipo": "resumo", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 0, "tokens_saida": len(seq), "ttft_ms": 9.0, "decode_tok_s": 80.0}
+
+    motor._gerar_ids_iter = _stub_gen_prefixo  # type: ignore[method-assign]
+    evs_pf = list(
+        motor.gerar_streaming_requisicao(
+            {
+                "mensagens": [{"papel": "usuario", "conteudo": "Clima RJ"}],
+                "prefixo_forcado": "<tool_call>\n<function=clima>\n",
+                "max_tokens": 32,
+            }
+        )
+    )
+    ch_pf = [e for e in evs_pf if e["tipo"] == "chamada"]
+    assert len(ch_pf) == 1
+    assert ch_pf[0]["id"] == "call_0" and ch_pf[0]["nome"] == "clima" and ch_pf[0]["argumentos"] == {"cidade": "RJ"}
+    assert evs_pf[-1]["motivo"] == "chamada"
+
+
+def test_decodificar_seguro_utf8_invalido_e_flush_raciocinio(tmp_path: Path) -> None:
+    """Valida `_decodificar_seguro_utf8` (UTF-8 inválido sem travar) e flush de raciocínio em `[/THINK]` (A17).
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Garante que bytes inválidos viram U+FFFD imediatamente e bytes pendentes de raciocínio nunca vazam para `texto`.
+    """
+    # 1) Multi-byte válido partido entre chamadas
+    buf = bytearray(b"a\xc3")
+    assert _decodificar_seguro_utf8(buf) == "a"
+    assert bytes(buf) == b"\xc3"
+    buf.extend(b"\xa3")
+    assert _decodificar_seguro_utf8(buf) == "ã"
+    assert len(buf) == 0
+
+    # 2) Byte inválido no início/meio nunca trava o buffer
+    buf_inv = bytearray(b"\xffhello")
+    assert _decodificar_seguro_utf8(buf_inv) == "\ufffdhello"
+    assert len(buf_inv) == 0
+
+    buf_inv_e_lead = bytearray(b"\xff\xc3")
+    assert _decodificar_seguro_utf8(buf_inv_e_lead) == "\ufffd"
+    assert bytes(buf_inv_e_lead) == b"\xc3"
+    buf_inv_e_lead.extend(b"\xa3")
+    assert _decodificar_seguro_utf8(buf_inv_e_lead) == "ã"
+    assert len(buf_inv_e_lead) == 0
+
+    # 3) Transição [THINK] -> byte UTF-8 pendente -> [/THINK] -> "ok" -> </s>
+    motor = _criar_motor_stub_cpu(tmp_path, contexto_maximo=128)
+    tok = motor.tokenizador
+    id_byte_c3 = tok.num_especiais + 0xC3  # 1º byte incompleto de UTF-8 2-bytes
+
+    def _stub_think(ids_in: list[int], **_kwargs: Any):
+        seq = [ID_PENSAR_TEKKEN, *tok.encode("p"), id_byte_c3, ID_FIM_PENSAR_TEKKEN, *tok.encode("ok"), ID_EOS_TEKKEN]
+        yield {"tipo": "tokens", "ids": seq, "tokens_reaproveitados": 0, "ttft_ms": 4.0, "tokens_saida": len(seq), "decode_tok_s": 60.0}
+        yield {"tipo": "resumo", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 0, "tokens_saida": len(seq), "ttft_ms": 4.0, "decode_tok_s": 60.0}
+
+    motor._gerar_ids_iter = _stub_think  # type: ignore[method-assign]
+    evs = list(motor.gerar_streaming_requisicao({"ids_entrada": [1, 50], "max_tokens": 32}))
+    rac = "".join(e["delta"] for e in evs if e["tipo"] == "raciocinio")
+    txt = "".join(e["delta"] for e in evs if e["tipo"] == "texto")
+    assert rac == "p\ufffd"
+    assert txt == "ok"
+
+
+def test_radix_busca_linear_eviccao_bytes_mtp_e_guards_cpu(tmp_path: Path) -> None:
+    """Valida cache Radix O(n), evicção LRU por bytes, fronteira MTP (A28), `_checar_rc` (A25) e guards A9/A12.
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Exercita `_buscar_prefixo_radix` e `_salvar_prefixo_radix` em tensores CPU reais sem GPU.
+    """
+    import torch
+
+    motor = _criar_motor_stub_cpu(tmp_path, contexto_maximo=512)
+    motor.device = torch.device("cpu")
+    motor.num_gdp = 1
+    motor.num_dsa = 1
+    motor._mtp = object()  # type: ignore[assignment]
+    motor.gdp_S = [torch.ones((2, 2, 2, 2), dtype=torch.float32)]
+    motor.gdp_conv = [torch.ones((2, 4, 3), dtype=torch.bfloat16)]
+    motor.dsa_kv_cache = [torch.arange(4 * 64 * 8, dtype=torch.uint8).view(4, 64, 8)]
+    motor.dsa_idx_cache = [torch.arange(4 * 64 * 4, dtype=torch.uint8).view(4, 64, 4)]
+    motor.mtp_k_cache = torch.ones((4, 64, 4), dtype=torch.bfloat16)
+    motor.mtp_v_cache = torch.ones((4, 64, 4), dtype=torch.bfloat16)
+    motor.mtp_idx_cache = torch.ones((4, 64, 4), dtype=torch.uint8)
+
+    prefixo_a = [100 + i for i in range(64)]
+    prefixo_b = [200 + i for i in range(64)]
+    h_last = torch.full((1, 8), 3.0, dtype=torch.bfloat16)
+
+    # Salva prefixo A com MTP e valida A28 (slot 63 zerado no snapshot e h_last preservado)
+    motor._salvar_prefixo_radix(prefixo_a, 0, [0, 1], tem_mtp=True, h_last=h_last)
+    assert len(motor._radix_prefixos) == 1
+    ent_a = next(iter(motor._radix_prefixos.values()))
+    assert torch.count_nonzero(ent_a["mtp_k"][-1, -1]).item() == 0
+    assert torch.count_nonzero(ent_a["mtp_v"][-1, -1]).item() == 0
+    assert torch.count_nonzero(ent_a["mtp_idx"][-1, -1]).item() == 0
+    assert torch.equal(ent_a["h_last"], h_last)
+
+    # Hit O(n) retorna 64 tokens e h_last; miss em tokens diferentes retorna 0
+    hit_toks, h_rest = motor._buscar_prefixo_radix(prefixo_a + [999], 1, [2, 3], usar_mtp=True)
+    assert hit_toks == 64 and h_rest is not None and torch.equal(h_rest, h_last)
+    miss_toks, h_miss = motor._buscar_prefixo_radix(prefixo_b + [999], 1, [2, 3], usar_mtp=True)
+    assert miss_toks == 0 and h_miss is None
+
+    # A20: evicção por bytes (orçamento para exatamente 1 entrada)
+    tam_1 = ent_a["nbytes"]
+    motor._radix_max_bytes = tam_1 + 16
+    motor._salvar_prefixo_radix(prefixo_b, 0, [0, 1], tem_mtp=True, h_last=h_last)
+    assert len(motor._radix_prefixos) == 1
+    assert motor._radix_bytes_atuais <= motor._radix_max_bytes
+    assert motor._buscar_prefixo_radix(prefixo_a + [999], 1, [2, 3], usar_mtp=True)[0] == 0
+    assert motor._buscar_prefixo_radix(prefixo_b + [999], 1, [2, 3], usar_mtp=True)[0] == 64
+
+    # A20: entrada individual maior que o orçamento total é recusada sem evictar entradas existentes
+    motor._radix_max_bytes = tam_1 - 1
+    motor._salvar_prefixo_radix(prefixo_a, 0, [0, 1], tem_mtp=True, h_last=h_last)
+    assert len(motor._radix_prefixos) == 1
+
+    # A25: _checar_rc fail-loud
+    _checar_rc(0, "mk_m5_ok")
+    with pytest.raises(RuntimeError, match="mk_m5_falha"):
+        _checar_rc(42, "mk_m5_falha")
+
+    # A12: _probabilidades_de_logits nunca divide por 0.0
+    with pytest.raises(ValueError, match="temperatura"):
+        MotorMistral5MI350._probabilidades_de_logits(
+            torch.tensor([1.0, 2.0], dtype=torch.float32), temperatura=0.0, top_p=1.0, top_k=0
+        )
+
+    # A9: exports mortos removidos de mistral5_engine.py
+    src_m5 = Path(__file__).resolve().parents[1] / "redline" / "engine" / "mistral5_engine.py"
+    txt_m5 = src_m5.read_text(encoding="utf-8")
+    for morto in (
+        "mk_m5_gemv_bf16_splitk_nt",
+        "mk_m5_gemm_mxfp8_mxfp4_mfma_bf16",
+        "mk_m5_moe_grouped_mxfp8_mxfp4_mfma_bf16",
+    ):
+        assert morto not in txt_m5
+
+
+def _localizar_mistral5_so() -> Path | None:
+    """Localiza `mistral5.so` compilado para testes em GPU real `gfx950`.
+
+    @return Caminho para `mistral5.so` ou None se não disponível neste host.
+    @llmdoc Respeita `REDLINE_MISTRAL5_SO`, `REDLINE_BUILD_DIR`, `build/gfx950`, `/opt/redline/build/gfx950` e fallback.
+    """
+    build_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
+    candidatos = [
+        os.environ.get("REDLINE_MISTRAL5_SO", "").strip(),
+        str(Path(build_dir) / "mistral5.so") if build_dir else "",
+        str(Path(__file__).resolve().parents[1] / "build" / "gfx950" / "mistral5.so"),
+        "/opt/redline/build/gfx950/mistral5.so",
+        "/tmp/build-gfx950-mistral5/mistral5.so",
+    ]
+    for c in candidatos:
+        if c and Path(c).is_file():
+            return Path(c)
+    return None
+
+
+def _tem_gpu_gfx950() -> bool:
+    """Verifica se há GPU AMD CDNA4 (`gfx950`) acessível ao PyTorch HIP neste host.
+
+    @return True apenas quando CUDA/ROCm está ativo em `gfx950`.
+    @llmdoc Evita execução em CPU ou em GPUs `gfx942`/`gfx1151` sem instruções CDNA4 nativas.
+    """
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+        return "gfx950" in str(arch)
+    except Exception:
+        return False
+
+
+_SO_M5 = _localizar_mistral5_so()
+
+
+def _bf16_ord_tensor(t: Any) -> Any:
+    """Converte tensor BF16 para representação inteira monotonicamente ordenada para cálculo exato de ULP.
+
+    @param t Tensor PyTorch em `torch.bfloat16`.
+    @return Tensor `torch.int32` onde `|ord(a) - ord(b)|` mede a distância exata em ULPs BF16.
+    @llmdoc Compartilhado entre os testes GPU reais de paridade numérica na MI350X (`gfx950`).
+    """
+    import torch
+
+    u = t.view(torch.uint16).to(torch.int32)
+    return torch.where((u & 0x8000) != 0, 0x8000 - (u & 0x7FFF), u + 0x8000)
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_paridade_kernels_nucleares() -> None:
+    """Valida em GPU real `gfx950` os kernels críticos de `mistral5.so` (Wide, MFMA M<=16, GDP spec/commit, PODA2 D-R32-1).
+
+    @return None
+    @llmdoc Prova 0-ULP / <=1 ULP e fail-loud NaN (D-R32-1) diretamente contra PyTorch FP32 na MI350X.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    assert _SO_M5 is not None
+    torch.manual_seed(42)
+    dev = torch.device("cuda:0")
+    lib = ctypes.CDLL(str(_SO_M5))
+    vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    st = lambda: ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    # 1) MFMA 16x16x32_bf16 multi-token (M=4, N=512, K=5632 -> FP32)
+    lib.mk_m5_gemm_bf16_mfma_m16_nt.argtypes = [vp, vp, vp, ci, ci, ci, ci, ci, cf, vp]
+    lib.mk_m5_gemm_bf16_mfma_m16_nt.restype = ci
+    X = torch.randn((4, 5632), dtype=torch.bfloat16, device=dev) * 0.2
+    W = torch.randn((512, 5632), dtype=torch.bfloat16, device=dev) * 0.2
+    C_got = torch.empty((4, 512), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_gemm_bf16_mfma_m16_nt(X.data_ptr(), W.data_ptr(), C_got.data_ptr(), 4, 512, 5632, 0, 1, 16.0, st()) == 0
+    C_ref = F.linear(X.float(), W.float())
+    assert float((C_got - C_ref).abs().max().item()) < 1e-4
+
+    # 2) MTP combinar_eh (<=1 ULP BF16)
+    lib.mk_m5_mtp_combinar_eh_bf16.argtypes = [vp] * 6 + [cf, ci, vp]
+    lib.mk_m5_mtp_combinar_eh_bf16.restype = ci
+    emb_tbl = torch.randn((128, 5632), dtype=torch.bfloat16, device=dev)
+    tids = torch.tensor([1, 7, 15, 33], dtype=torch.long, device=dev)
+    ne = torch.randn((5632,), dtype=torch.bfloat16, device=dev) + 1.0
+    nh = torch.randn((5632,), dtype=torch.bfloat16, device=dev) + 1.0
+    eh_got = torch.empty((4, 11264), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_mtp_combinar_eh_bf16(tids.data_ptr(), emb_tbl.data_ptr(), X.data_ptr(), ne.data_ptr(), nh.data_ptr(), eh_got.data_ptr(), 1e-5, 4, st()) == 0
+    e_f = emb_tbl[tids].float()
+    er = (e_f * torch.rsqrt(e_f.pow(2).mean(-1, keepdim=True) + 1e-5) * ne.float()).to(torch.bfloat16)
+    hr = (X.float() * torch.rsqrt(X.float().pow(2).mean(-1, keepdim=True) + 1e-5) * nh.float()).to(torch.bfloat16)
+    eh_ref = torch.cat([er, hr], dim=-1)
+    def _bf16_ord(t: torch.Tensor) -> torch.Tensor:
+        u = t.view(torch.uint16).to(torch.int32)
+        return torch.where((u & 0x8000) != 0, 0x8000 - (u & 0x7FFF), u + 0x8000)
+    assert int((_bf16_ord(eh_got) - _bf16_ord(eh_ref)).abs().max().item()) <= 1
+
+    # 2b) Split-K determinístico MFMA (M=4, N=1536, K=5632, sk=4: FP32 < 1e-4 e BF16 <= 1 ULP fora de cancelamento ~0)
+    lib.mk_m5_gemm_bf16_mfma_m16_sk_nt.argtypes = [vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, cf, vp]
+    lib.mk_m5_gemm_bf16_mfma_m16_sk_nt.restype = ci
+    W_sk = torch.randn((1536, 5632), dtype=torch.bfloat16, device=dev) * 0.2
+    ws_sk = torch.empty((4 * 4 * 1536,), dtype=torch.float32, device=dev)
+    C_sk_f32 = torch.empty((4, 1536), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_gemm_bf16_mfma_m16_sk_nt(
+        X.data_ptr(), W_sk.data_ptr(), ws_sk.data_ptr(), C_sk_f32.data_ptr(),
+        4, 1536, 5632, 4, 0, 1, 16.0, st(),
+    ) == 0
+    C_sk_ref_f32 = F.linear(X.float(), W_sk.float())
+    assert float((C_sk_f32 - C_sk_ref_f32).abs().max().item()) < 1e-4
+    C_sk = torch.empty((4, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_gemm_bf16_mfma_m16_sk_nt(
+        X.data_ptr(), W_sk.data_ptr(), ws_sk.data_ptr(), C_sk.data_ptr(),
+        4, 1536, 5632, 4, 0, 0, 16.0, st(),
+    ) == 0
+    C_sk_ref = C_sk_ref_f32.to(torch.bfloat16)
+    mask_sig = C_sk_ref_f32.abs() >= 1e-2
+    assert int((_bf16_ord(C_sk) - _bf16_ord(C_sk_ref)).abs()[mask_sig].max().item()) <= 1
+    if (~mask_sig).any():
+        assert float((C_sk.float() - C_sk_ref.float()).abs()[~mask_sig].max().item()) < 5e-4
+
+    # 3) CABECA-PODA 0-ULP + D-R32-1 NaN fail-loud
+    V = 8192
+    W_lm = torch.randn((V, 5632), dtype=torch.bfloat16, device=dev) * 0.03
+    h1 = torch.randn((1, 5632), dtype=torch.bfloat16, device=dev) * 0.5
+    W_lm[1234] = h1[0] * 0.2
+    W_i8 = torch.empty((V, 5632), dtype=torch.int8, device=dev)
+    rsc = torch.empty((V,), dtype=torch.float32, device=dev)
+    rerr = torch.empty((V,), dtype=torch.float32, device=dev)
+    lib.mk_m5_poda2_construir_sombra_i8.argtypes = [vp, vp, vp, vp, ci, vp]
+    lib.mk_m5_poda2_construir_sombra_i8.restype = ci
+    assert lib.mk_m5_poda2_construir_sombra_i8(W_lm.data_ptr(), W_i8.data_ptr(), rsc.data_ptr(), rerr.data_ptr(), V, st()) == 0
+
+    lib.mk_m5_poda2_greedy_bf16.argtypes = [vp] * 13 + [ci, ci, ci, vp]
+    lib.mk_m5_poda2_greedy_bf16.restype = ci
+    xn1 = torch.empty((1,), dtype=torch.float32, device=dev)
+    mlo = torch.empty((1,), dtype=torch.uint32, device=dev)
+    hi = torch.empty((1, V), dtype=torch.float32, device=dev)
+    cids = torch.empty((1, 512), dtype=torch.int32, device=dev)
+    ccnt = torch.empty((1,), dtype=torch.int32, device=dev)
+    eout = torch.empty((1,), dtype=torch.int32, device=dev)
+    tout = torch.empty((1,), dtype=torch.int32, device=dev)
+    lout = torch.empty((1,), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_poda2_greedy_bf16(
+        h1.data_ptr(), W_lm.data_ptr(), W_i8.data_ptr(), rsc.data_ptr(), rerr.data_ptr(),
+        xn1.data_ptr(), mlo.data_ptr(), hi.data_ptr(), cids.data_ptr(), ccnt.data_ptr(),
+        eout.data_ptr(), tout.data_ptr(), lout.data_ptr(), 1, V, 512, st(),
+    ) == 0
+    assert int(eout[0].item()) == 0 and int(tout[0].item()) == 1234
+
+    h_nan = h1.clone()
+    h_nan[0, 10] = float("nan")
+    assert lib.mk_m5_poda2_greedy_bf16(
+        h_nan.data_ptr(), W_lm.data_ptr(), W_i8.data_ptr(), rsc.data_ptr(), rerr.data_ptr(),
+        xn1.data_ptr(), mlo.data_ptr(), hi.data_ptr(), cids.data_ptr(), ccnt.data_ptr(),
+        eout.data_ptr(), tout.data_ptr(), lout.data_ptr(), 1, V, 512, st(),
+    ) == 0
+    assert int(eout[0].item()) != 0 and int(tout[0].item()) == -1
+
+    # 4) CABECA-PODA MFMA M=8 (1 passagem NT sobre W_i8, 0-ULP exato) + Batch MTP GPU chain (B=4, T=4)
+    h8 = torch.randn((8, 5632), dtype=torch.bfloat16, device=dev) * 0.4
+    alvos8 = [500 + i * 733 for i in range(8)]
+    for i, aid in enumerate(alvos8):
+        W_lm[aid] = h8[i] * 0.25
+    assert lib.mk_m5_poda2_construir_sombra_i8(W_lm.data_ptr(), W_i8.data_ptr(), rsc.data_ptr(), rerr.data_ptr(), V, st()) == 0
+    xn8 = torch.empty((8,), dtype=torch.float32, device=dev)
+    mlo8 = torch.empty((8,), dtype=torch.uint32, device=dev)
+    hi8 = torch.empty((8, V), dtype=torch.float32, device=dev)
+    cids8 = torch.empty((8, 512), dtype=torch.int32, device=dev)
+    ccnt8 = torch.empty((8,), dtype=torch.int32, device=dev)
+    eout8 = torch.empty((8,), dtype=torch.int32, device=dev)
+    tout8 = torch.empty((8,), dtype=torch.int32, device=dev)
+    lout8 = torch.empty((8,), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_poda2_greedy_bf16(
+        h8.data_ptr(), W_lm.data_ptr(), W_i8.data_ptr(), rsc.data_ptr(), rerr.data_ptr(),
+        xn8.data_ptr(), mlo8.data_ptr(), hi8.data_ptr(), cids8.data_ptr(), ccnt8.data_ptr(),
+        eout8.data_ptr(), tout8.data_ptr(), lout8.data_ptr(), 8, V, 512, st(),
+    ) == 0
+    ref8 = F.linear(h8.float(), W_lm.float()).argmax(dim=-1).to(torch.int32)
+    assert (eout8 == 0).all() and torch.equal(tout8, ref8)
+
+    lib.mk_m5_mtp_batch_prep_pass0.argtypes = [vp] * 10 + [ci, ci, ci, ci, vp]
+    lib.mk_m5_mtp_batch_prep_pass0.restype = ci
+    bt_b = torch.arange(4 * 8, dtype=torch.int32, device=dev).view(4, 8) + 2
+    na_b = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=dev)
+    em_b = torch.arange(10, 26, dtype=torch.int32, device=dev)
+    pb_b = torch.tensor([62, 63, 64, 65], dtype=torch.int32, device=dev)
+    d_mt = torch.zeros((16,), dtype=torch.long, device=dev)
+    d_sm = torch.zeros((16,), dtype=torch.int32, device=dev)
+    d_sl = torch.zeros((16,), dtype=torch.int32, device=dev)
+    d_t2r = torch.zeros((16,), dtype=torch.int32, device=dev)
+    d_blk = torch.zeros((16,), dtype=torch.long, device=dev)
+    d_pc = torch.zeros((4,), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_mtp_batch_prep_pass0(
+        em_b.data_ptr(), na_b.data_ptr(), pb_b.data_ptr(), bt_b.data_ptr(),
+        d_mt.data_ptr(), d_sm.data_ptr(), d_sl.data_ptr(), d_t2r.data_ptr(),
+        d_blk.data_ptr(), d_pc.data_ptr(), 4, 4, 8, 64, st(),
+    ) == 0
+    torch.cuda.synchronize()
+    assert d_pc.tolist() == [63, 65, 67, 69]
+    assert [int(d_blk[b * 4].item()) for b in range(4)] == [10, 15, 20, 25]
+
+    # 5) wide_write_read_norm_bf16 (leitura de 3 fluxos idênticos + RMSNorm <= 1 ULP)
+    lib.mk_m5_wide_write_read_norm_bf16.argtypes = [vp, vp, vp, vp, vp, cf, vp, vp, vp, vp, vp, vp, cf, ci, vp]
+    lib.mk_m5_wide_write_read_norm_bf16.restype = ci
+    x_wr = torch.randn((2, 5632), dtype=torch.bfloat16, device=dev) * 0.5
+    streams_wr = x_wr.unsqueeze(1).repeat(1, 3, 1).contiguous()
+    r_logit_zero = torch.zeros((4,), dtype=torch.float32, device=dev)
+    nw_wr = torch.randn((5632,), dtype=torch.bfloat16, device=dev) + 1.0
+    out_wr = torch.empty((2, 5632), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_wide_write_read_norm_bf16(
+        streams_wr.data_ptr(), 0, 0, 0, 0, 0.5,
+        r_logit_zero.data_ptr(), nw_wr.data_ptr(), out_wr.data_ptr(),
+        0, 0, 0, 1e-5, 2, st(),
+    ) == 0
+    wr_ref = (x_wr.float() * torch.rsqrt(x_wr.float().pow(2).mean(-1, keepdim=True) + 1e-5) * nw_wr.float()).to(torch.bfloat16)
+    assert int((_bf16_ord(out_wr) - _bf16_ord(wr_ref)).abs().max().item()) <= 1
+
+    # 6) moe_rotear_sigmoid_topk10 (top-10 em espaço de logit + pesos sigmoide normalizados)
+    lib.mk_m5_moe_rotear_sigmoid_topk10.argtypes = [vp, vp, vp, vp, cf, ci, vp]
+    lib.mk_m5_moe_rotear_sigmoid_topk10.restype = ci
+    gate_f32 = torch.randn((2, 512), dtype=torch.float32, device=dev)
+    biases_f32 = torch.randn((512,), dtype=torch.float32, device=dev) * 0.1
+    tk_ids = torch.empty((2, 10), dtype=torch.int32, device=dev)
+    tk_w = torch.empty((2, 10), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_moe_rotear_sigmoid_topk10(
+        gate_f32.data_ptr(), biases_f32.data_ptr(), tk_ids.data_ptr(), tk_w.data_ptr(), 2.5, 2, st(),
+    ) == 0
+    top_ref = torch.topk(gate_f32 + biases_f32.unsqueeze(0), k=10, dim=-1).indices
+    for row in range(2):
+        assert set(int(x) for x in tk_ids[row].tolist()) == set(int(x) for x in top_ref[row].tolist())
+        sig_sel = torch.sigmoid(gate_f32[row, tk_ids[row].long()])
+        w_ref = sig_sel / sig_sel.sum().clamp_min(1e-20) * 2.5
+        assert torch.allclose(tk_w[row], w_ref, atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(tk_w).all() and (tk_w > 0).all()
+
+    # 7) gemv_bf16_nt (M=1, N=512, K=5632 -> <= 1 ULP)
+    lib.mk_m5_gemv_bf16_nt.argtypes = [vp, vp, vp, ci, ci, ci, ci, cf, vp]
+    lib.mk_m5_gemv_bf16_nt.restype = ci
+    x_gv = torch.randn((1, 5632), dtype=torch.bfloat16, device=dev) * 0.2
+    out_gv = torch.empty((1, 512), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_gemv_bf16_nt(x_gv.data_ptr(), W.data_ptr(), out_gv.data_ptr(), 1, 512, 5632, 0, 16.0, st()) == 0
+    ref_gv_f32 = F.linear(x_gv.float(), W.float())
+    ref_gv = ref_gv_f32.to(torch.bfloat16)
+    mask_gv = ref_gv_f32.abs() >= 1e-2
+    assert int((_bf16_ord(out_gv) - _bf16_ord(ref_gv)).abs()[mask_gv].max().item()) <= 1
+
+    # 8) dsa_indexer_fp8 (finito + D-R32-1 propagação de NaN)
+    lib.mk_m5_dsa_indexer_k_write_fp8.argtypes = [vp, vp, vp, vp, vp, cf, cf, ci, ci, vp]
+    lib.mk_m5_dsa_indexer_k_write_fp8.restype = ci
+    lib.mk_m5_dsa_indexer_scores_fp8.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_indexer_scores_fp8.restype = ci
+    idx_cache = torch.zeros((2, 64, 132), dtype=torch.uint8, device=dev)
+    ik_in = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)
+    k_ln_w = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    k_ln_b = torch.zeros((128,), dtype=torch.bfloat16, device=dev)
+    smap4 = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=dev)
+    assert lib.mk_m5_dsa_indexer_k_write_fp8(
+        ik_in.data_ptr(), k_ln_w.data_ptr(), k_ln_b.data_ptr(), idx_cache.data_ptr(), smap4.data_ptr(),
+        1e-6, 1e-10, 4, 64, st(),
+    ) == 0
+    qb_in = torch.randn((1, 1024), dtype=torch.bfloat16, device=dev) * 0.2
+    iw_in = torch.ones((1, 8), dtype=torch.bfloat16, device=dev)
+    bt1 = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    t2r1 = torch.zeros((1,), dtype=torch.int32, device=dev)
+    slen1 = torch.tensor([4], dtype=torch.int32, device=dev)
+    scores_out = torch.empty((1, 4), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_dsa_indexer_scores_fp8(
+        qb_in.data_ptr(), iw_in.data_ptr(), idx_cache.data_ptr(), bt1.data_ptr(),
+        t2r1.data_ptr(), slen1.data_ptr(), scores_out.data_ptr(), 1, 4, 2, 64, st(),
+    ) == 0
+    assert torch.isfinite(scores_out).all()
+    qb_nan = qb_in.clone()
+    qb_nan[0, 0] = float("nan")
+    assert lib.mk_m5_dsa_indexer_scores_fp8(
+        qb_nan.data_ptr(), iw_in.data_ptr(), idx_cache.data_ptr(), bt1.data_ptr(),
+        t2r1.data_ptr(), slen1.data_ptr(), scores_out.data_ptr(), 1, 4, 2, 64, st(),
+    ) == 0
+    assert torch.isnan(scores_out[0]).any()
+
+    # 9) dsa_splitkv_fp8 (finito + D-R32-1 propagação de NaN)
+    lib.mk_m5_dsa_kv_write_fp8.argtypes = [vp, vp, vp, vp, ci, ci, vp]
+    lib.mk_m5_dsa_kv_write_fp8.restype = ci
+    lib.mk_m5_dsa_attn_splitkv_fp8.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_attn_splitkv_fp8.restype = ci
+    kv_cache = torch.zeros((2, 64, 528), dtype=torch.uint8, device=dev)
+    k_in = torch.randn((4, 256), dtype=torch.bfloat16, device=dev) * 0.2
+    v_const = torch.full((4, 256), 0.5, dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_kv_write_fp8(k_in.data_ptr(), v_const.data_ptr(), kv_cache.data_ptr(), smap4.data_ptr(), 4, 64, st()) == 0
+    q_in = torch.randn((1, 8192), dtype=torch.bfloat16, device=dev) * 0.2
+    pout = torch.empty((1, 4, 32, 256), dtype=torch.float32, device=dev)
+    plse = torch.empty((1, 4, 32), dtype=torch.float32, device=dev)
+    aout = torch.empty((1, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_attn_splitkv_fp8(
+        q_in.data_ptr(), kv_cache.data_ptr(), bt1.data_ptr(), t2r1.data_ptr(), slen1.data_ptr(), 0,
+        pout.data_ptr(), plse.data_ptr(), aout.data_ptr(), 1, 2, 64, 2048, 4, st(),
+    ) == 0
+    assert torch.isfinite(aout).all()
+    assert float((aout.float() - 0.5).abs().max().item()) < 0.1
+    q_nan = q_in.clone()
+    q_nan[0, 0] = float("nan")
+    assert lib.mk_m5_dsa_attn_splitkv_fp8(
+        q_nan.data_ptr(), kv_cache.data_ptr(), bt1.data_ptr(), t2r1.data_ptr(), slen1.data_ptr(), 0,
+        pout.data_ptr(), plse.data_ptr(), aout.data_ptr(), 1, 2, 64, 2048, 4, st(),
+    ) == 0
+    assert torch.isnan(aout[0, 0]).any()
+
+    # 10) moe_decode_w1 + moe_decode_w2_norm vs moe_m16_mxfp4_bf16 vs referência FP32 dequantizada
+    #     (pesos E2M1 aleatórios, escalas E8M0 aleatórias por bloco, especialistas distintos e pesos top-k variados)
+    lib.mk_m5_moe_decode_w1_mxfp4_bf16.argtypes = [vp, vp, vp, vp, vp, cf, ci, vp]
+    lib.mk_m5_moe_decode_w1_mxfp4_bf16.restype = ci
+    lib.mk_m5_moe_decode_w2_norm_mxfp4_bf16.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, cf, ci, vp]
+    lib.mk_m5_moe_decode_w2_norm_mxfp4_bf16.restype = ci
+    lib.mk_m5_moe_m16_mxfp4_bf16.argtypes = [vp] * 15 + [cf, cf, ci, vp]
+    lib.mk_m5_moe_m16_mxfp4_bf16.restype = ci
+    m_moe = 2
+    n_exp_sub = 12
+    g_moe = torch.Generator(device=dev)
+    g_moe.manual_seed(42)
+    z_moe = torch.randn((m_moe, 1536), dtype=torch.bfloat16, device=dev, generator=g_moe) * 0.25
+    tk_ids_m = torch.tensor(
+        [[0, 2, 3, 5, 6, 7, 8, 9, 10, 11], [11, 1, 2, 4, 5, 6, 8, 9, 10, 0]],
+        dtype=torch.int32,
+        device=dev,
+    ).contiguous()
+    tk_w_m = torch.tensor(
+        [
+            [0.31, 0.24, 0.19, 0.16, 0.14, 0.11, 0.09, 0.07, 0.05, 0.03],
+            [0.04, 0.29, 0.22, 0.18, 0.15, 0.12, 0.08, 0.06, 0.05, 0.02],
+        ],
+        dtype=torch.float32,
+        device=dev,
+    ).contiguous()
+    w1_u8 = torch.randint(0, 256, (n_exp_sub, 7168, 768), dtype=torch.uint8, device=dev, generator=g_moe)
+    s1_u8 = torch.randint(122, 126, (n_exp_sub, 7168, 48), dtype=torch.uint8, device=dev, generator=g_moe)
+    w2_u8 = torch.randint(0, 256, (n_exp_sub, 1536, 3584), dtype=torch.uint8, device=dev, generator=g_moe)
+    s2_u8 = torch.randint(122, 126, (n_exp_sub, 1536, 224), dtype=torch.uint8, device=dev, generator=g_moe)
+    norm_moe = (torch.randn((1536,), dtype=torch.bfloat16, device=dev, generator=g_moe) * 0.25 + 1.0).contiguous()
+    h_inter_d = torch.empty((m_moe, 10, 7168), dtype=torch.bfloat16, device=dev)
+    parc_d = torch.empty((m_moe, 10, 1536), dtype=torch.float32, device=dev)
+    out_dec = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_moe_decode_w1_mxfp4_bf16(
+        z_moe.data_ptr(), tk_ids_m.data_ptr(), w1_u8.data_ptr(), s1_u8.data_ptr(),
+        h_inter_d.data_ptr(), 16.0, m_moe, st(),
+    ) == 0
+    assert lib.mk_m5_moe_decode_w2_norm_mxfp4_bf16(
+        h_inter_d.data_ptr(), tk_ids_m.data_ptr(), tk_w_m.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), parc_d.data_ptr(), norm_moe.data_ptr(),
+        out_dec.data_ptr(), 1e-5, m_moe, st(),
+    ) == 0
+    uniq_eid = torch.empty((m_moe * 10,), dtype=torch.int32, device=dev)
+    uniq_cnt = torch.empty((m_moe * 10,), dtype=torch.int32, device=dev)
+    uniq_tks = torch.empty((m_moe * 10, 16), dtype=torch.int32, device=dev)
+    d_n_unicos = torch.empty((1,), dtype=torch.int32, device=dev)
+    h_inter_m16 = torch.empty((m_moe, 10, 7168), dtype=torch.bfloat16, device=dev)
+    parc_m16 = torch.empty((m_moe, 10, 1536), dtype=torch.float32, device=dev)
+    out_m16 = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_moe_m16_mxfp4_bf16(
+        z_moe.data_ptr(), tk_ids_m.data_ptr(), tk_w_m.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), w2_u8.data_ptr(), s2_u8.data_ptr(),
+        norm_moe.data_ptr(), uniq_eid.data_ptr(), uniq_cnt.data_ptr(), uniq_tks.data_ptr(),
+        d_n_unicos.data_ptr(), h_inter_m16.data_ptr(), parc_m16.data_ptr(), out_m16.data_ptr(),
+        16.0, 1e-5, m_moe, st(),
+    ) == 0
+
+    # Referência FP32 exata desempacotando E2M1 + E8M0 (valida ordem de nibbles, escalas, índices, pesos e clamp)
+    lut_e2m1 = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=dev,
+    )
+
+    def _dequant_mxfp4(w_u8_2d: torch.Tensor, s_u8_2d: torch.Tensor) -> torch.Tensor:
+        lo = lut_e2m1[(w_u8_2d & 0x0F).long()]
+        hi = lut_e2m1[((w_u8_2d >> 4) & 0x0F).long()]
+        vals = torch.stack((lo, hi), dim=-1).reshape(w_u8_2d.shape[0], -1, 32)
+        sc = torch.ldexp(torch.ones_like(s_u8_2d, dtype=torch.float32), s_u8_2d.to(torch.int32) - 127)
+        return (vals * sc.unsqueeze(-1)).reshape(w_u8_2d.shape[0], -1)
+
+    z_f32 = z_moe.float()
+    out_ref_rows = []
+    for mi in range(m_moe):
+        soma_tok = torch.zeros((1536,), dtype=torch.float32, device=dev)
+        for ki in range(10):
+            eid = int(tk_ids_m[mi, ki].item())
+            w1_f = _dequant_mxfp4(w1_u8[eid], s1_u8[eid])
+            pre_act = torch.mv(w1_f, z_f32[mi])
+            clamped = (16.0 * torch.tanh(pre_act / 16.0)).to(torch.bfloat16).float()
+            h_ref = torch.relu(clamped).pow(2).to(torch.bfloat16)
+            # Como h = relu(clamped)^2, 1 ULP em clamped corresponde a até 2 ULP em clamped^2
+            ulp_h = (_bf16_ord(h_inter_d[mi, ki]) - _bf16_ord(h_ref)).abs()
+            assert int(ulp_h.max().item()) <= 2 and float((ulp_h == 0).float().mean().item()) > 0.99
+            w2_f = _dequant_mxfp4(w2_u8[eid], s2_u8[eid])
+            p_ref = torch.mv(w2_f, h_ref.float()) * float(tk_w_m[mi, ki].item())
+            assert float((parc_d[mi, ki] - p_ref).abs().max().item()) < 5e-3
+            soma_tok = soma_tok + p_ref
+            del w1_f, w2_f
+        inv_rms = torch.rsqrt(soma_tok.pow(2).mean() + 1e-5)
+        out_ref_rows.append((soma_tok * inv_rms * norm_moe.float()).to(torch.bfloat16))
+    out_ref = torch.stack(out_ref_rows, dim=0)
+
+    assert torch.isfinite(out_dec).all() and torch.isfinite(out_m16).all()
+    assert float((out_dec.float() - out_ref.float()).abs().max().item()) < 2e-2
+    assert float((out_m16.float() - out_ref.float()).abs().max().item()) < 2e-2
+    mask_moe = out_ref.float().abs() >= 1e-2
+    assert int((_bf16_ord(out_dec) - _bf16_ord(out_ref)).abs()[mask_moe].max().item()) <= 1
+    assert int((_bf16_ord(out_m16) - _bf16_ord(out_ref)).abs()[mask_moe].max().item()) <= 1
+    del w1_u8, s1_u8, w2_u8, s2_u8, h_inter_d, h_inter_m16, parc_d, parc_m16, out_ref
+
+    # 11) gdp_commit_spec (copia exatamente o snapshot do passo aceito k-1 e conv_ring[b, :, na:na+3] para a vaga)
+    lib.mk_m5_gdp_commit_spec.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, vp]
+    lib.mk_m5_gdp_commit_spec.restype = ci
+    conv_ring = torch.arange(2 * 28160 * (3 + 4), dtype=torch.float32, device=dev).fmod(7.0).to(torch.bfloat16).view(2, 28160, 7)
+    conv_state = torch.zeros((3, 28160, 3), dtype=torch.bfloat16, device=dev)
+    s_snap = torch.arange(2 * 4 * 40 * 64 * 128, dtype=torch.float32, device=dev).fmod(11.0).view(2, 4, 40, 64, 128)
+    s_pool = torch.zeros((3, 40, 64, 128), dtype=torch.float32, device=dev)
+    slot_ids_g = torch.tensor([2, 0], dtype=torch.int32, device=dev)
+    n_ac_g = torch.tensor([3, 1], dtype=torch.int32, device=dev)
+    assert lib.mk_m5_gdp_commit_spec(
+        conv_ring.data_ptr(), conv_state.data_ptr(), s_snap.data_ptr(), s_pool.data_ptr(),
+        slot_ids_g.data_ptr(), n_ac_g.data_ptr(), 2, 4, st(),
+    ) == 0
+    assert torch.equal(s_pool[2], s_snap[0, 2])
+    assert torch.equal(s_pool[0], s_snap[1, 0])
+    assert torch.equal(conv_state[2], conv_ring[0, :, 3:6])
+    assert torch.equal(conv_state[0], conv_ring[1, :, 1:4])
+    del conv_ring, conv_state, s_snap, s_pool
+
+    # 12) verificar_bloco_greedy (aceite exato de prefixo + bônus)
+    lib.mk_m5_verificar_bloco_greedy.argtypes = [vp, vp, vp, vp, ci, ci, vp]
+    lib.mk_m5_verificar_bloco_greedy.restype = ci
+    draft_t = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]], dtype=torch.int64, device=dev)
+    target_t = torch.tensor([[20, 30, 99, 100], [60, 70, 80, 81]], dtype=torch.int32, device=dev)
+    n_ac_v = torch.empty((2,), dtype=torch.int32, device=dev)
+    emit_v = torch.empty((2, 4), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_verificar_bloco_greedy(
+        draft_t.data_ptr(), target_t.data_ptr(), n_ac_v.data_ptr(), emit_v.data_ptr(), 2, 4, st(),
+    ) == 0
+    torch.cuda.synchronize()
+    assert n_ac_v.tolist() == [3, 4]
+    assert emit_v[0, :3].tolist() == [20, 30, 99]
+    assert emit_v[1, :4].tolist() == [60, 70, 80, 81]
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_prefill_gdp_wy_vs_hh3_onorm() -> None:
+    """Valida `mk_m5_gdp_prefill_wy_bf16` + `mk_m5_gdp_prefill_wy_workspace_bytes` vs `mk_m5_gdp_hh3_onorm_bf16`.
+
+    @return None
+    @llmdoc Exercita `L = 41` (`L % 16 != 0`) com `S_pool` não-zerado, validando paridade em `out_f32`/`S_pool`
+            (`< 1e-4`), `out_bf16` (`<= 1 ULP` para `|x| >= 1e-3`) e integridade total dos demais slots.
+    """
+    import torch
+
+    assert _SO_M5 is not None
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(101)
+    lib = ctypes.CDLL(str(_SO_M5))
+    vp, ci, cf, ci64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int64
+    st = lambda: ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    lib.mk_m5_gdp_prefill_wy_workspace_bytes.argtypes = [ci]
+    lib.mk_m5_gdp_prefill_wy_workspace_bytes.restype = ci64
+    lib.mk_m5_gdp_prefill_wy_bf16.argtypes = [vp] * 7 + [ci, vp, vp, vp, vp, ci, cf, cf, vp]
+    lib.mk_m5_gdp_prefill_wy_bf16.restype = ci
+    lib.mk_m5_gdp_hh3_onorm_bf16.argtypes = [vp] * 11 + [ci, ci, cf, cf, vp]
+    lib.mk_m5_gdp_hh3_onorm_bf16.restype = ci
+
+    L = 41
+    n_slots = 3
+    slot = 1
+    assert int(lib.mk_m5_gdp_prefill_wy_workspace_bytes(0)) == 0
+    ws_bytes = int(lib.mk_m5_gdp_prefill_wy_workspace_bytes(L))
+    assert ws_bytes > 0
+    ws_buf = torch.empty((ws_bytes + 3) // 4, dtype=torch.float32, device=dev)
+
+    qkv_silu = (torch.randn((L, 28160), dtype=torch.bfloat16, device=dev, generator=gen) * 0.2).contiguous()
+    gate = (torch.randn((L, 2560), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    dec = (torch.randn((L, 40), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    bet = (torch.randn((L, 120), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    a_log = (torch.randn((40,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.3 - 1.0).contiguous()
+    dt_bias = (torch.randn((40,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    o_norm_w = (torch.randn((2560,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.25 + 1.0).contiguous()
+
+    s_pool_init = (torch.randn((n_slots, 40, 64, 128), dtype=torch.float32, device=dev, generator=gen) * 0.25).contiguous()
+    s_pool_ref = s_pool_init.clone()
+    s_pool_wy = s_pool_init.clone()
+    slot_ids = torch.tensor([slot], dtype=torch.int32, device=dev)
+
+    out_f32_ref = torch.empty((L, 40, 64), dtype=torch.float32, device=dev)
+    out_bf16_ref = torch.empty((L, 2560), dtype=torch.bfloat16, device=dev)
+    out_f32_wy = torch.empty((L, 40, 64), dtype=torch.float32, device=dev)
+    out_bf16_wy = torch.empty((L, 2560), dtype=torch.bfloat16, device=dev)
+
+    assert lib.mk_m5_gdp_hh3_onorm_bf16(
+        qkv_silu.data_ptr(), gate.data_ptr(), dec.data_ptr(), bet.data_ptr(),
+        a_log.data_ptr(), dt_bias.data_ptr(), s_pool_ref.data_ptr(), slot_ids.data_ptr(),
+        out_f32_ref.data_ptr(), o_norm_w.data_ptr(), out_bf16_ref.data_ptr(),
+        1, L, -20.0, 1e-5, st(),
+    ) == 0
+    assert lib.mk_m5_gdp_prefill_wy_bf16(
+        qkv_silu.data_ptr(), gate.data_ptr(), dec.data_ptr(), bet.data_ptr(),
+        a_log.data_ptr(), dt_bias.data_ptr(), s_pool_wy.data_ptr(), slot,
+        out_f32_wy.data_ptr(), o_norm_w.data_ptr(), out_bf16_wy.data_ptr(),
+        ws_buf.data_ptr(), L, -20.0, 1e-5, st(),
+    ) == 0
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_f32_wy).all() and torch.isfinite(s_pool_wy).all() and torch.isfinite(out_bf16_wy).all()
+    assert float((out_f32_wy - out_f32_ref).abs().max().item()) < 1e-4
+    assert float((s_pool_wy[slot] - s_pool_ref[slot]).abs().max().item()) < 1e-4
+    mask_sig = out_bf16_ref.float().abs() >= 1e-3
+    assert bool(mask_sig.any().item())
+    assert int((_bf16_ord_tensor(out_bf16_wy) - _bf16_ord_tensor(out_bf16_ref)).abs()[mask_sig].max().item()) <= 1
+    assert torch.equal(s_pool_wy[0], s_pool_init[0])
+    assert torch.equal(s_pool_wy[2], s_pool_init[2])
+    assert not torch.equal(s_pool_wy[slot], s_pool_init[slot])
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_prefill_dsa_attn_mfma_vs_splitkv() -> None:
+    """Valida `mk_m5_dsa_attn_prefill_mfma_fp8` vs `mk_m5_dsa_attn_splitkv_fp8` (V=1 exato, aleatório e D-R32-1 NaN).
+
+    @return None
+    @llmdoc Prova ausência de viés em V constante `1.0` (fix A2: partição exata da unidade `sum(P_bf16) == l_new`),
+            paridade (`max_abs <= 1e-2`, `rmse < 2e-3`) em entrada aleatória multi-bloco/multi-página e propagação de NaN.
+    """
+    import torch
+
+    assert _SO_M5 is not None
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(202)
+    lib = ctypes.CDLL(str(_SO_M5))
+    vp, ci = ctypes.c_void_p, ctypes.c_int
+    st = lambda: ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    lib.mk_m5_dsa_kv_write_fp8.argtypes = [vp, vp, vp, vp, ci, ci, vp]
+    lib.mk_m5_dsa_kv_write_fp8.restype = ci
+    lib.mk_m5_dsa_attn_prefill_mfma_fp8.argtypes = [vp] * 7 + [ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_attn_prefill_mfma_fp8.restype = ci
+    lib.mk_m5_dsa_attn_splitkv_fp8.argtypes = [vp] * 9 + [ci, ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_attn_splitkv_fp8.restype = ci
+
+    L = 135
+    tam_pag = 64
+    pags = [2, 0, 1]
+    kv_cache = torch.zeros((len(pags), tam_pag, 528), dtype=torch.uint8, device=dev)
+    slot_map = torch.tensor(
+        [pags[i // tam_pag] * tam_pag + (i % tam_pag) for i in range(L)],
+        dtype=torch.int32,
+        device=dev,
+    )
+    bt = torch.tensor([pags], dtype=torch.int32, device=dev)
+    t2r = torch.zeros((L,), dtype=torch.int32, device=dev)
+    slen = torch.arange(1, L + 1, dtype=torch.int32, device=dev)
+
+    q_in = (torch.randn((L, 32, 256), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    k_in = (torch.randn((L, 256), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+
+    # (i) V constante 1.0 -> saída exatamente 1.0 (0 viés após fix A2)
+    v_one = torch.ones((L, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_kv_write_fp8(
+        k_in.data_ptr(), v_one.data_ptr(), kv_cache.data_ptr(), slot_map.data_ptr(), L, tam_pag, st(),
+    ) == 0
+    out_one = torch.empty((L, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_attn_prefill_mfma_fp8(
+        q_in.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(), slen.data_ptr(),
+        0, out_one.data_ptr(), L, len(pags), tam_pag, 2048, st(),
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_one).all()
+    assert torch.equal(out_one, torch.ones_like(out_one))
+
+    # (ii) Paridade em entrada aleatória vs mk_m5_dsa_attn_splitkv_fp8
+    v_rand = (torch.randn((L, 256), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    assert lib.mk_m5_dsa_kv_write_fp8(
+        k_in.data_ptr(), v_rand.data_ptr(), kv_cache.data_ptr(), slot_map.data_ptr(), L, tam_pag, st(),
+    ) == 0
+    out_mfma = torch.empty((L, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_attn_prefill_mfma_fp8(
+        q_in.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(), slen.data_ptr(),
+        0, out_mfma.data_ptr(), L, len(pags), tam_pag, 2048, st(),
+    ) == 0
+    pout = torch.empty((L, 1, 32, 256), dtype=torch.float32, device=dev)
+    plse = torch.empty((L, 1, 32), dtype=torch.float32, device=dev)
+    out_ref = torch.empty((L, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_attn_splitkv_fp8(
+        q_in.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(), slen.data_ptr(),
+        0, pout.data_ptr(), plse.data_ptr(), out_ref.data_ptr(), L, len(pags), tam_pag, 2048, 1, st(),
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_mfma).all() and torch.isfinite(out_ref).all()
+    diff_f = out_mfma.float() - out_ref.float()
+    assert float(diff_f.abs().max().item()) <= 1e-2
+    assert float((diff_f * diff_f).mean().sqrt().item()) < 2e-3
+
+    # (iii) D-R32-1: NaN em q propaga NaN na saída da cabeça/token afetado sem contaminar os demais
+    q_nan = q_in.clone()
+    q_nan[7, 5, 13] = float("nan")
+    out_nan = torch.empty((L, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_dsa_attn_prefill_mfma_fp8(
+        q_nan.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(), slen.data_ptr(),
+        0, out_nan.data_ptr(), L, len(pags), tam_pag, 2048, st(),
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.isnan(out_nan[7, 5]).all()
+    assert torch.isfinite(out_nan[7, 0]).all() and torch.isfinite(out_nan[0]).all()
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_prefill_dsa_indexer_scores_mfma_vs_fp8() -> None:
+    """Valida `mk_m5_dsa_indexer_scores_prefill_mfma_fp8` vs `mk_m5_dsa_indexer_scores_fp8`.
+
+    @return None
+    @llmdoc Exercita `L = 75` (`L % 16 != 0`) e `max_pos = 140` (`max_pos % 64 != 0`) com páginas embaralhadas,
+            validando máscara causal `-inf` exata (incluindo blocos early-exit) e `max_abs < 1e-4`.
+    """
+    import torch
+
+    assert _SO_M5 is not None
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(303)
+    lib = ctypes.CDLL(str(_SO_M5))
+    vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    st = lambda: ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    lib.mk_m5_dsa_indexer_k_write_fp8.argtypes = [vp, vp, vp, vp, vp, cf, cf, ci, ci, vp]
+    lib.mk_m5_dsa_indexer_k_write_fp8.restype = ci
+    lib.mk_m5_dsa_indexer_scores_prefill_mfma_fp8.argtypes = [vp] * 7 + [ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_indexer_scores_prefill_mfma_fp8.restype = ci
+    lib.mk_m5_dsa_indexer_scores_fp8.argtypes = [vp] * 7 + [ci, ci, ci, ci, vp]
+    lib.mk_m5_dsa_indexer_scores_fp8.restype = ci
+
+    L = 75
+    max_pos = 140
+    tam_pag = 64
+    pags = [2, 0, 1]
+    idx_cache = torch.zeros((len(pags), tam_pag, 132), dtype=torch.uint8, device=dev)
+    slot_map = torch.tensor(
+        [pags[i // tam_pag] * tam_pag + (i % tam_pag) for i in range(max_pos)],
+        dtype=torch.int32,
+        device=dev,
+    )
+    ik_in = torch.randn((max_pos, 128), dtype=torch.bfloat16, device=dev, generator=gen).contiguous()
+    k_ln_w = (torch.randn((128,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.2 + 1.0).contiguous()
+    k_ln_b = (torch.randn((128,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.1).contiguous()
+    assert lib.mk_m5_dsa_indexer_k_write_fp8(
+        ik_in.data_ptr(), k_ln_w.data_ptr(), k_ln_b.data_ptr(), idx_cache.data_ptr(), slot_map.data_ptr(),
+        1e-6, 1e-10, max_pos, tam_pag, st(),
+    ) == 0
+
+    qb_in = (torch.randn((L, 8, 128), dtype=torch.bfloat16, device=dev, generator=gen) * 0.25).contiguous()
+    iw_in = (torch.randn((L, 8), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5).contiguous()
+    bt = torch.tensor([pags], dtype=torch.int32, device=dev)
+    t2r = torch.zeros((L,), dtype=torch.int32, device=dev)
+    slen = torch.arange(1, L + 1, dtype=torch.int32, device=dev)
+
+    scores_mfma = torch.empty((L, max_pos), dtype=torch.float32, device=dev)
+    scores_ref = torch.empty((L, max_pos), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_dsa_indexer_scores_prefill_mfma_fp8(
+        qb_in.data_ptr(), iw_in.data_ptr(), idx_cache.data_ptr(), bt.data_ptr(),
+        t2r.data_ptr(), slen.data_ptr(), scores_mfma.data_ptr(), L, max_pos, len(pags), tam_pag, st(),
+    ) == 0
+    assert lib.mk_m5_dsa_indexer_scores_fp8(
+        qb_in.data_ptr(), iw_in.data_ptr(), idx_cache.data_ptr(), bt.data_ptr(),
+        t2r.data_ptr(), slen.data_ptr(), scores_ref.data_ptr(), L, max_pos, len(pags), tam_pag, st(),
+    ) == 0
+    torch.cuda.synchronize()
+
+    pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).unsqueeze(0)
+    mask_causal = pos_grid < slen.unsqueeze(1)
+    assert (scores_mfma[~mask_causal] == float("-inf")).all()
+    assert (scores_ref[~mask_causal] == float("-inf")).all()
+    assert torch.isfinite(scores_mfma[mask_causal]).all() and torch.isfinite(scores_ref[mask_causal]).all()
+    assert float((scores_mfma[mask_causal] - scores_ref[mask_causal]).abs().max().item()) < 1e-4
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_prefill_moe_bm64_vs_dinamico() -> None:
+    """Valida o pipeline MoE Prefill BM64 (`w1_quant_mxfp8` + `w2_scatter_f32` + `reduzir10_rmsnorm`) vs `dinamico` + `rmsnorm`.
+
+    @return None
+    @llmdoc Usa pesos MXFP4 E2M1+E8M0 aleatórios e `L = 64` (640 pares roteados em 12 especialistas ativos),
+            validando `p99_ulp <= 1` e `max_abs < 5e-2`.
+    """
+    import torch
+
+    assert _SO_M5 is not None
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(404)
+    lib = ctypes.CDLL(str(_SO_M5))
+    vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    st = lambda: ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    lib.mk_m5_quant_bf16_para_mxfp8.argtypes = [vp, vp, vp, ci, ci, vp]
+    lib.mk_m5_quant_bf16_para_mxfp8.restype = ci
+    lib.mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16.argtypes = [vp] * 9 + [cf, ci, ci, vp]
+    lib.mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16.restype = ci
+    lib.mk_m5_moe_grouped_bm64_w2_scatter_f32.argtypes = [vp] * 9 + [ci, ci, vp]
+    lib.mk_m5_moe_grouped_bm64_w2_scatter_f32.restype = ci
+    lib.mk_m5_moe_reduzir10_rmsnorm_bf16.argtypes = [vp, vp, vp, cf, ci, vp]
+    lib.mk_m5_moe_reduzir10_rmsnorm_bf16.restype = ci
+    lib.mk_m5_moe_build_tiles_prefill.argtypes = [vp, vp, vp, ci, vp]
+    lib.mk_m5_moe_build_tiles_prefill.restype = ci
+    lib.mk_m5_moe_grouped_dinamico_bf16.argtypes = [vp] * 7 + [ci, ci, ci, ci, cf, vp]
+    lib.mk_m5_moe_grouped_dinamico_bf16.restype = ci
+    lib.mk_m5_rmsnorm_bf16.argtypes = [vp, vp, vp, vp, cf, ci, ci, vp]
+    lib.mk_m5_rmsnorm_bf16.restype = ci
+
+    L = 64
+    topk = 10
+    M_tot = L * topk
+    n_exp_sub = 12
+    z = (torch.randn((L, 1536), dtype=torch.bfloat16, device=dev, generator=gen) * 0.25).contiguous()
+    w1_u8 = torch.randint(0, 256, (n_exp_sub, 7168, 768), dtype=torch.uint8, device=dev, generator=gen)
+    s1_u8 = torch.randint(122, 126, (n_exp_sub, 7168, 48), dtype=torch.uint8, device=dev, generator=gen)
+    w2_u8 = torch.randint(0, 256, (n_exp_sub, 1536, 3584), dtype=torch.uint8, device=dev, generator=gen)
+    s2_u8 = torch.randint(122, 126, (n_exp_sub, 1536, 224), dtype=torch.uint8, device=dev, generator=gen)
+    norm_w = (torch.randn((1536,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.25 + 1.0).contiguous()
+
+    # Logits com leve viés nos especialistas 0..1 para cobrir tiles cheios (m_cnt=64) e parciais (<64)
+    router_logits = torch.randn((L, n_exp_sub), dtype=torch.float32, device=dev, generator=gen)
+    router_logits[:, :2] += 3.0
+    top_vals, top_idx = torch.topk(router_logits, k=topk, dim=-1)
+    topk_ids = top_idx.to(torch.int32).contiguous()
+    sig_w = torch.sigmoid(top_vals)
+    topk_w = (sig_w / sig_w.sum(dim=-1, keepdim=True).clamp_min(1e-20) * 2.5).contiguous()
+
+    flat_e = topk_ids.view(-1)
+    ordem = torch.argsort(flat_e, stable=True)
+    e_ord = flat_e[ordem].contiguous()
+    tok_ord = torch.div(ordem, topk, rounding_mode="floor")
+    w_ord = topk_w.view(-1)[ordem].contiguous()
+
+    # Caminho BM64 fundido: quant_mxfp8(z) -> bm64_w1_quant_mxfp8 -> bm64_w2_scatter_f32 -> reduzir10_rmsnorm
+    z_fp8 = torch.empty((L, 1536), dtype=torch.uint8, device=dev)
+    z_sc = torch.empty((L, 1536 // 32), dtype=torch.uint8, device=dev)
+    assert lib.mk_m5_quant_bf16_para_mxfp8(z.data_ptr(), z_fp8.data_ptr(), z_sc.data_ptr(), L, 1536, st()) == 0
+    tok_ord_i32 = tok_ord.to(torch.int32).contiguous()
+    ordem_i32 = ordem.to(torch.int32).contiguous()
+    exp_ids_u, counts_u = torch.unique_consecutive(e_ord, return_counts=True)
+    exp_ids_i32 = exp_ids_u.to(torch.int32).contiguous()
+    n_exps_ativos = int(exp_ids_i32.numel())
+    exp_offs_i32 = torch.zeros((n_exps_ativos + 1,), dtype=torch.int32, device=dev)
+    exp_offs_i32[1:] = torch.cumsum(counts_u, dim=0, dtype=torch.int32)
+
+    h_fp8 = torch.empty((M_tot, 7168), dtype=torch.uint8, device=dev)
+    h_sc = torch.empty((M_tot, 7168 // 32), dtype=torch.uint8, device=dev)
+    assert lib.mk_m5_moe_grouped_bm64_w1_quant_mxfp8_bf16(
+        z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+        exp_ids_i32.data_ptr(), exp_offs_i32.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h_fp8.data_ptr(), h_sc.data_ptr(),
+        16.0, n_exps_ativos, M_tot, st(),
+    ) == 0
+    parcial_f32 = torch.empty((L, topk, 1536), dtype=torch.float32, device=dev)
+    assert lib.mk_m5_moe_grouped_bm64_w2_scatter_f32(
+        h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        exp_ids_i32.data_ptr(), exp_offs_i32.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), parcial_f32.data_ptr(),
+        n_exps_ativos, M_tot, st(),
+    ) == 0
+    out_bm64 = torch.empty((L, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_moe_reduzir10_rmsnorm_bf16(
+        parcial_f32.data_ptr(), norm_w.data_ptr(), out_bm64.data_ptr(), 1e-5, L, st(),
+    ) == 0
+
+    # Caminho de referência: moe_grouped_dinamico_bf16 (W1 + W2) + mk_m5_rmsnorm_bf16
+    z_ord = z.index_select(0, tok_ord).contiguous()
+    z_fp8_ref = torch.empty((M_tot, 1536), dtype=torch.uint8, device=dev)
+    z_sc_ref = torch.empty((M_tot, 1536 // 32), dtype=torch.uint8, device=dev)
+    assert lib.mk_m5_quant_bf16_para_mxfp8(
+        z_ord.data_ptr(), z_fp8_ref.data_ptr(), z_sc_ref.data_ptr(), M_tot, 1536, st(),
+    ) == 0
+    max_tiles = (M_tot + 15) // 16 + 512
+    tile_meta = torch.empty((max_tiles, 3), dtype=torch.int32, device=dev)
+    d_nt = torch.empty((1,), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_moe_build_tiles_prefill(
+        e_ord.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), M_tot, st(),
+    ) == 0
+    h_all_ref = torch.empty((M_tot, 7168), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_moe_grouped_dinamico_bf16(
+        z_fp8_ref.data_ptr(), z_sc_ref.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h_all_ref.data_ptr(),
+        max_tiles, 7168, 1536, 1, 16.0, st(),
+    ) == 0
+    h_fp8_ref = torch.empty((M_tot, 7168), dtype=torch.uint8, device=dev)
+    h_sc_ref = torch.empty((M_tot, 7168 // 32), dtype=torch.uint8, device=dev)
+    assert lib.mk_m5_quant_bf16_para_mxfp8(
+        h_all_ref.data_ptr(), h_fp8_ref.data_ptr(), h_sc_ref.data_ptr(), M_tot, 7168, st(),
+    ) == 0
+    o_all_ref = torch.empty((M_tot, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_moe_grouped_dinamico_bf16(
+        h_fp8_ref.data_ptr(), h_sc_ref.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), o_all_ref.data_ptr(),
+        max_tiles, 1536, 7168, 0, 16.0, st(),
+    ) == 0
+    routed_ord = o_all_ref.float() * w_ord.unsqueeze(-1)
+    routed_unord = torch.empty_like(routed_ord)
+    routed_unord[ordem] = routed_ord
+    routed_bf = routed_unord.view(L, topk, 1536).sum(dim=1).to(torch.bfloat16).contiguous()
+    out_ref = torch.empty((L, 1536), dtype=torch.bfloat16, device=dev)
+    assert lib.mk_m5_rmsnorm_bf16(
+        routed_bf.data_ptr(), 0, norm_w.data_ptr(), out_ref.data_ptr(), 1e-5, L, 1536, st(),
+    ) == 0
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_bm64).all() and torch.isfinite(out_ref).all()
+    assert float((out_bm64.float() - out_ref.float()).abs().max().item()) < 5e-2
+    ulp_diff = (_bf16_ord_tensor(out_bm64) - _bf16_ord_tensor(out_ref)).abs().to(torch.float32)
+    assert float(torch.quantile(ulp_diff, 0.99).item()) <= 1.0
+
+
+def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportada(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida A64/A65/A66 (`interpretar_eventos` com chamada nativa + truncada) e A67 (`build_parser` sem abortar).
+
+    @param monkeypatch Fixture pytest para simular GPU não suportada na CLI.
+    @return None
+    @llmdoc Prova em CPU que `interpretar_eventos` limpa o prefixo `<tool_call>` semeado ao receber chamada nativa,
+            impõe `chamada_unica` e validação de schema, rejeita chamada truncada em `max_tokens` e que
+            `build_parser()` não dispara `RuntimeError` em GPU fora de `gfx942`/`gfx950`.
+    """
+    from redline.__main__ import build_parser
+    from redline.engine import gpu_arch
+    from redline.server.backend.tools import PreparoFerramentas, interpretar_eventos
+
+    esquemas = {
+        "get_weather": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "additionalProperties": False,
+        }
+    }
+    preparo_forcado = PreparoFerramentas(
+        ferramentas=[{"type": "function", "function": {"name": "get_weather", "parameters": esquemas["get_weather"]}}],
+        esquemas=esquemas,
+        prefixo="<tool_call>\n<function=get_weather>\n",
+        chamada_unica=True,
+    )
+    evs = list(
+        interpretar_eventos(
+            iter([
+                {"tipo": "chamada", "id": "call_0", "nome": "get_weather", "argumentos": {"city": "SP"}},
+                {"tipo": "chamada", "id": "call_1", "nome": "get_weather", "argumentos": {"city": "RJ"}},
+                {"tipo": "fim", "motivo": "chamada"},
+            ]),
+            preparo_forcado,
+            raciocinio_aberto=False,
+        )
+    )
+    # A64: nenhum texto espúrio `<tool_call>` emitido; A65: 2ª chamada descartada por chamada_unica
+    assert [e for e in evs if e["tipo"] == "texto"] == []
+    chamadas = [e for e in evs if e["tipo"] == "chamada"]
+    assert len(chamadas) == 1 and chamadas[0]["argumentos"] == {"city": "SP"}
+    fim = [e for e in evs if e["tipo"] == "fim"][0]
+    assert fim["motivo"] == "chamada"
+    assert any("at most one call" in d for d in fim.get("diagnostico_ferramentas", []))
+
+    # A65: função desconhecida cai para texto + diagnóstico e motivo volta para fim_turno
+    evs_unk = list(
+        interpretar_eventos(
+            iter([
+                {"tipo": "chamada", "id": "call_0", "nome": "inexistente", "argumentos": {}},
+                {"tipo": "fim", "motivo": "chamada"},
+            ]),
+            PreparoFerramentas(ferramentas=[], esquemas=esquemas, prefixo="", chamada_unica=False),
+            raciocinio_aberto=False,
+        )
+    )
+    assert [e for e in evs_unk if e["tipo"] == "chamada"] == []
+    assert any("unknown function" in d for d in evs_unk[-1].get("diagnostico_ferramentas", []))
+    assert evs_unk[-1]["motivo"] == "fim_turno"
+
+    # A66 + A68: chamada truncada por max_tokens antes de [ARGS] cai para texto (sem argumentos={})
+    # e sem vazar prefixo ChatML `<tool_call>` quando `prefixo=""` no interpretador do Mistral
+    motor_stub = _criar_motor_stub_cpu(tmp_path, contexto_maximo=1024)
+    tok_stub = motor_stub.tokenizador
+    ids_trunc = tok_stub.encode("get_wea")
+
+    def _gen_trunc(*_a: Any, **_kw: Any):
+        yield {
+            "tipo": "tokens",
+            "ids": [ID_CHAMADA_FERR_TEKKEN, *ids_trunc],
+            "tokens_reaproveitados": 0,
+            "ttft_ms": 2.0,
+            "decode_tok_s": 100.0,
+            "mtp_tokens_por_passo": 1.0,
+        }
+        yield {"tipo": "resumo", "tokens_saida": 1 + len(ids_trunc), "tok_s": 100.0, "ttft_ms": 2.0, "tokens_reaproveitados": 0}
+
+    motor_stub._gerar_ids_iter = _gen_trunc  # type: ignore[method-assign]
+    evs_trunc = list(
+        motor_stub.gerar_streaming_requisicao(
+            {
+                "mensagens": [{"papel": "user", "conteudo": "tempo"}],
+                "max_tokens": 1 + len(ids_trunc),
+                "prefixo_forcado": "<tool_call>\n",
+            }
+        )
+    )
+    assert [e for e in evs_trunc if e["tipo"] == "chamada"] == []
+    txt_trunc = "".join(e["delta"] for e in evs_trunc if e["tipo"] == "texto")
+    assert "get_wea" in txt_trunc and "<tool_call>" not in txt_trunc
+    assert [e for e in evs_trunc if e["tipo"] == "fim"][0]["motivo"] == "max_tokens"
+
+    # A68 + A70: exercício direto de MotorMI300.gerar_streaming (self.modelo, nunca self.config)
+    # em Mistral com chamada forçada truncada (sem vazar `<tool_call>`) e em Qwen4 com tools
+    import threading as _th
+    import time as _time
+    from redline.server.backend.mi300_worker import MotorMI300
+
+    class _TokCountFake:
+        def contar_tokens(self, *_a: Any, **_kw: Any) -> int:
+            return 16
+
+    for nome_mod, eventos_worker, espera_prefixo_chatml in (
+        (
+            "Mistral5-Flash-422B",
+            [
+                {"tipo": "inicio", "tokens_entrada": 16, "tokens_reaproveitados": 0},
+                {"tipo": "texto", "delta": "get_wea"},
+                {"tipo": "fim", "motivo": "max_tokens", "tokens_saida": 2, "tok_s": 50.0, "ttft_ms": 5.0},
+            ],
+            False,
+        ),
+        (
+            "Qwen4-35B-A3B",
+            [
+                {"tipo": "inicio", "tokens_entrada": 16, "tokens_reaproveitados": 0},
+                {"tipo": "texto", "delta": '<parameter=city>\nSP\n</parameter>\n</function>\n</tool_call>'},
+                {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 8, "tok_s": 100.0, "ttft_ms": 5.0},
+            ],
+            True,
+        ),
+    ):
+        m_http = MotorMI300.__new__(MotorMI300)
+        m_http.modelo = nome_mod
+        m_http.alvo = "gfx950"
+        m_http.precisao = "MXFP4" if "Mistral" in nome_mod else "FP8 E4M3FN"
+        m_http.precisao_cabeca_embed = "BF16"
+        m_http._config = {"modelo": nome_mod}
+        m_http.contexto_max = 8192
+        m_http.saida_maxima = 4096
+        m_http.raciocinio_padrao = False
+        m_http._vagas = 8
+        m_http._trava = _th.Lock()
+        m_http._trava_estado = _th.Lock()
+        m_http._cache_radix = None
+        m_http._requisicoes_ativas = {}
+        m_http._ultimo_erro = None
+        m_http._cache_radix_ultimo = {}
+        m_http._relogio = _time.perf_counter
+        m_http._tokenizador = _TokCountFake()
+        m_http._validar_pedido = lambda _p, **_kw: (preparo_forcado, [], 0)  # type: ignore[method-assign]
+        m_http._contar_tokens_texto = lambda *_a, **_kw: 16  # type: ignore[method-assign]
+        m_http._obter_telemetria_cache_radix = lambda: {}  # type: ignore[method-assign]
+        m_http._registrar_inicio_requisicao = lambda *_a, **_kw: "req_t"  # type: ignore[method-assign]
+        m_http._atualizar_requisicao = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        m_http._finalizar_requisicao = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        m_http._invocar_transporte = lambda _req, evs=eventos_worker: iter(evs)  # type: ignore[method-assign]
+
+        pedido_t = {
+            "id": "req_a68_a70",
+            "mensagens": [{"papel": "user", "conteudo": "tempo"}],
+            "max_tokens": 16,
+            "ferramentas": [
+                {
+                    "nome": "get_weather",
+                    "descricao": "weather",
+                    "parametros": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "additionalProperties": False,
+                    },
+                }
+            ],
+            "escolha_ferramenta": {"tipo": "especifica", "nome": "get_weather"},
+        }
+        evs_m = list(m_http.gerar_streaming(pedido_t))
+        if not espera_prefixo_chatml:
+            txt_m = "".join(e["delta"] for e in evs_m if e["tipo"] == "texto")
+            assert txt_m == "get_wea" and "<tool_call>" not in txt_m
+        else:
+            chs_m = [e for e in evs_m if e["tipo"] == "chamada"]
+            assert len(chs_m) == 1 and chs_m[0]["nome"] == "get_weather" and chs_m[0]["argumentos"] == {"city": "SP"}
+
+    # A65: schema malformado (anyOf não lista) cai para texto + diagnóstico sem derrubar o stream
+    evs_bad_schema = list(
+        interpretar_eventos(
+            iter([
+                {"tipo": "chamada", "id": "call_0", "nome": "bad_tool", "argumentos": {"x": "1"}},
+                {"tipo": "fim", "motivo": "chamada"},
+            ]),
+            PreparoFerramentas(
+                ferramentas=[],
+                esquemas={"bad_tool": {"type": "object", "properties": {"x": {"anyOf": "invalido"}}}},
+                prefixo="",
+                chamada_unica=False,
+            ),
+            raciocinio_aberto=False,
+        )
+    )
+    assert [e for e in evs_bad_schema if e["tipo"] == "chamada"] == []
+    assert evs_bad_schema[-1]["motivo"] == "fim_turno"
+    assert evs_bad_schema[-1].get("diagnostico_ferramentas")
+
+    # A67 + A69: build_parser() não aborta com GPU desconhecida e `audit --arch gfx950` respeita REDLINE_BUILD_DIR
+    def _gpu_desconhecida(*_a: Any, **_kw: Any) -> str:
+        raise RuntimeError("Unsupported GPU")
+
+    monkeypatch.setattr(gpu_arch, "detectar_alvo_gpu", _gpu_desconhecida)
+    args = build_parser().parse_args(["build", "--arch", "gfx950"])
+    assert args.command == "build" and args.arch == "gfx950"
+
+    import redline.__main__ as cli_main
+
+    capturado_cmd: list[str] = []
+    monkeypatch.setenv("REDLINE_BUILD_DIR", str(tmp_path / "custom-gfx950"))
+    monkeypatch.setattr(cli_main.subprocess, "call", lambda cmd, **_kw: (capturado_cmd.extend(cmd), 0)[1])
+    rc_audit = cli_main.main(["audit", "--arch", "gfx950"])
+    assert rc_audit == 0
+    assert str((tmp_path / "custom-gfx950").resolve()) in capturado_cmd

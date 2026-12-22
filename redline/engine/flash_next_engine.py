@@ -79,6 +79,12 @@ from redline.engine.prefill import (
 
 _EXECUTAR_PREFILL_MATRICIAL_ORIGINAL = executar_prefill_matricial
 _PREPARAR_PREFILL_MATRICIAL_ORIGINAL = preparar_prefill_matricial
+from redline.engine.gpu_arch import (
+    ALVOS_GPU_SUPORTADOS,
+    detectar_alvo_gpu,
+    fp8_hardware_eh_fnuz,
+    pasta_core_padrao_gpu,
+)
 from redline.engine.vision_tower import mesclar_embeddings_multimodais
 from redline.engine.host_resources import (
     BLOCO_PAGINAS_KV_TIER2_PADRAO,
@@ -92,7 +98,7 @@ from redline.engine.host_resources import (
 
 
 PASTA_MODELO_PADRAO = Path("./models/qwen3.8-flash-next-fp8")
-PASTA_CORE_PADRAO = Path("./build/gfx942")
+PASTA_CORE_PADRAO = pasta_core_padrao_gpu(falhar_desconhecida=False)
 BIBLIOTECA_HIP_PADRAO = Path("/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7")
 
 CODIGO_DTYPE_ABI = {"f32": 1, "bf16": 2, "fp8": 3, "i32": 4, "i64": 5}
@@ -117,7 +123,8 @@ BUCKETS_LOTE_HIPGRAPH_MI300 = (1, 2, 3, 4, 5, 6, 7, 8)
 BUCKETS_T8_MI300 = (1, 2)
 PLE_COLUNAS = 160
 PLE_SHARDS = 128
-CONTEXTO_MAXIMO_ABI = 262144
+CONTEXTO_MAXIMO_ABI = 524288
+CONTEXTO_PADRAO_FLASH = 262144
 VOCAB_QWEN38 = 248320
 T_PASSO_MTP = 4
 PASSOS_DRAFT_MTP = 3
@@ -208,9 +215,9 @@ def _ler_dflash2_max_b_flash(bruto_env: str | None = None) -> int:
     try:
         val = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_DFLASH2_MAX_B inválido: {bruto!r} (esperado inteiro em 1..8).") from exc
+        raise ValueError(f"FLASH_DFLASH2_MAX_B invalid: {bruto!r} (expected integer in 1..8).") from exc
     if not (1 <= val <= 8):
-        raise ValueError(f"FLASH_DFLASH2_MAX_B fora do intervalo [1, 8]: {val}.")
+        raise ValueError(f"FLASH_DFLASH2_MAX_B outside range [1, 8]: {val}.")
     return val
 
 
@@ -231,9 +238,9 @@ def _ler_dflash2_al_min_flash(bruto_env: str | None = None) -> float:
     try:
         val = float(bruto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_DFLASH2_AL_MIN inválido: {bruto!r} (esperado float em [0.0, 8.0]).") from exc
+        raise ValueError(f"FLASH_DFLASH2_AL_MIN invalid: {bruto!r} (expected float in [0.0, 8.0]).") from exc
     if not math.isfinite(val) or not (0.0 <= val <= 8.0):
-        raise ValueError(f"FLASH_DFLASH2_AL_MIN fora do intervalo [0.0, 8.0]: {val}.")
+        raise ValueError(f"FLASH_DFLASH2_AL_MIN outside range [0.0, 8.0]: {val}.")
     return val
 
 
@@ -253,9 +260,9 @@ def _ler_dflash2_histerese_passos_min(bruto_env: str | None = None) -> int:
     try:
         val = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN inválido: {bruto!r} (esperado inteiro >= 1).") from exc
+        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN invalid: {bruto!r} (expected integer >= 1).") from exc
     if val < 1:
-        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN fora do intervalo [1, +inf): {val}.")
+        raise ValueError(f"DFLASH2_HISTERESE_PASSOS_MIN outside range [1, +inf): {val}.")
     return val
 
 
@@ -291,10 +298,10 @@ def _ler_dflash2_rehabilitar_cooldown_base(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_REHABILITAR_COOLDOWN_BASE inválido: {bruto!r} (esperado inteiro >= 0)."
+            f"DFLASH2_REHABILITAR_COOLDOWN_BASE invalid: {bruto!r} (expected integer >= 0)."
         ) from exc
     if val < 0:
-        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_BASE fora do intervalo [0, +inf): {val}.")
+        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_BASE outside range [0, +inf): {val}.")
     return val
 
 
@@ -315,10 +322,10 @@ def _ler_dflash2_rehabilitar_cooldown_max(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_REHABILITAR_COOLDOWN_MAX inválido: {bruto!r} (esperado inteiro >= 0)."
+            f"DFLASH2_REHABILITAR_COOLDOWN_MAX invalid: {bruto!r} (expected integer >= 0)."
         ) from exc
     if val < 0:
-        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_MAX fora do intervalo [0, +inf): {val}.")
+        raise ValueError(f"DFLASH2_REHABILITAR_COOLDOWN_MAX outside range [0, +inf): {val}.")
     return val
 
 
@@ -339,10 +346,10 @@ def _ler_dflash2_rehabilitar_sonda_passos(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_REHABILITAR_SONDA_PASSOS inválido: {bruto!r} (esperado inteiro >= 1)."
+            f"DFLASH2_REHABILITAR_SONDA_PASSOS invalid: {bruto!r} (expected integer >= 1)."
         ) from exc
     if val < 1:
-        raise ValueError(f"DFLASH2_REHABILITAR_SONDA_PASSOS fora do intervalo [1, +inf): {val}.")
+        raise ValueError(f"DFLASH2_REHABILITAR_SONDA_PASSOS outside range [1, +inf): {val}.")
     return val
 
 
@@ -363,9 +370,9 @@ def _ler_dflash2_razao_mtp3(bruto_env: str | None = None) -> float:
     try:
         val = float(bruto)
     except ValueError as exc:
-        raise ValueError(f"DFLASH2_RAZAO_MTP3 inválido: {bruto!r} (esperado float em [0.0, 4.0]).") from exc
+        raise ValueError(f"DFLASH2_RAZAO_MTP3 invalid: {bruto!r} (expected float in [0.0, 4.0]).") from exc
     if not math.isfinite(val) or not (0.0 <= val <= 4.0):
-        raise ValueError(f"DFLASH2_RAZAO_MTP3 fora do intervalo [0.0, 4.0]: {val}.")
+        raise ValueError(f"DFLASH2_RAZAO_MTP3 outside range [0.0, 4.0]: {val}.")
     return val
 
 
@@ -386,10 +393,10 @@ def _ler_dflash2_al_piso_relativo(bruto_env: str | None = None) -> float:
         val = float(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_AL_PISO_RELATIVO inválido: {bruto!r} (esperado float em [0.0, 8.0])."
+            f"DFLASH2_AL_PISO_RELATIVO invalid: {bruto!r} (expected float in [0.0, 8.0])."
         ) from exc
     if not math.isfinite(val) or not (0.0 <= val <= 8.0):
-        raise ValueError(f"DFLASH2_AL_PISO_RELATIVO fora do intervalo [0.0, 8.0]: {val}.")
+        raise ValueError(f"DFLASH2_AL_PISO_RELATIVO outside range [0.0, 8.0]: {val}.")
     return val
 
 
@@ -411,10 +418,10 @@ def _ler_dflash2_min_novos_reativar(bruto_env: str | None = None) -> int:
         val = int(bruto)
     except ValueError as exc:
         raise ValueError(
-            f"DFLASH2_MIN_NOVOS_REATIVAR inválido: {bruto!r} (esperado inteiro >= 0)."
+            f"DFLASH2_MIN_NOVOS_REATIVAR invalid: {bruto!r} (expected integer >= 0)."
         ) from exc
     if val < 0:
-        raise ValueError(f"DFLASH2_MIN_NOVOS_REATIVAR fora do intervalo [0, +inf): {val}.")
+        raise ValueError(f"DFLASH2_MIN_NOVOS_REATIVAR outside range [0, +inf): {val}.")
     return val
 
 
@@ -433,9 +440,9 @@ def _resolver_teto_paginas_qsa_flash(teto_padrao: int = PAGINAS_POOL_QSA_TETO) -
     try:
         valor = int(bruto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_PAGINAS_POOL_QSA_TETO inválido: {bruto!r}") from exc
+        raise ValueError(f"FLASH_PAGINAS_POOL_QSA_TETO invalid: {bruto!r}") from exc
     if valor < 16:
-        raise ValueError(f"FLASH_PAGINAS_POOL_QSA_TETO deve ser >= 16, recebido {valor}")
+        raise ValueError(f"FLASH_PAGINAS_POOL_QSA_TETO must be >= 16, got {valor}")
     return valor
 
 
@@ -450,7 +457,7 @@ def _interpretar_flash_ple_config() -> tuple[str, float, float | None]:
     """
     modo = os.environ.get("FLASH_PLE_MODO", "auto").strip().lower() or "auto"
     if modo not in ("auto", "ram", "hbm3"):
-        raise ValueError(f"FLASH_PLE_MODO inválido: {modo!r} (esperado 'auto', 'ram' ou 'hbm3').")
+        raise ValueError(f"FLASH_PLE_MODO invalid: {modo!r} (expected 'auto', 'ram' or 'hbm3').")
 
     bruto_res = os.environ.get("FLASH_PLE_RESERVA_HBM3_GIB", "").strip()
     if not bruto_res:
@@ -459,9 +466,9 @@ def _interpretar_flash_ple_config() -> tuple[str, float, float | None]:
         try:
             reserva_gib = float(bruto_res)
         except ValueError as exc:
-            raise ValueError(f"FLASH_PLE_RESERVA_HBM3_GIB inválido: {bruto_res!r}") from exc
+            raise ValueError(f"FLASH_PLE_RESERVA_HBM3_GIB invalid: {bruto_res!r}") from exc
         if not math.isfinite(reserva_gib) or reserva_gib < 0.5:
-            raise ValueError(f"FLASH_PLE_RESERVA_HBM3_GIB deve ser >= 0.5 GiB, recebido {reserva_gib}")
+            raise ValueError(f"FLASH_PLE_RESERVA_HBM3_GIB must be >= 0.5 GiB, got {reserva_gib}")
 
     bruto_max = os.environ.get("FLASH_PLE_HBM3_MAX_GIB", "").strip()
     if not bruto_max:
@@ -470,9 +477,9 @@ def _interpretar_flash_ple_config() -> tuple[str, float, float | None]:
         try:
             max_gib = float(bruto_max)
         except ValueError as exc:
-            raise ValueError(f"FLASH_PLE_HBM3_MAX_GIB inválido: {bruto_max!r}") from exc
+            raise ValueError(f"FLASH_PLE_HBM3_MAX_GIB invalid: {bruto_max!r}") from exc
         if not math.isfinite(max_gib) or max_gib < 0.0:
-            raise ValueError(f"FLASH_PLE_HBM3_MAX_GIB deve ser >= 0.0 GiB, recebido {max_gib}")
+            raise ValueError(f"FLASH_PLE_HBM3_MAX_GIB must be >= 0.0 GiB, got {max_gib}")
     return modo, reserva_gib, max_gib
 
 
@@ -500,13 +507,13 @@ def _resolver_flags_dflash2_flash_env(
             ckpt_auto = resolver_caminho_checkpoint_dflash2("flash")
             usar_dflash2 = True
             if log_fn is not None:
-                log_fn(f"[motor] FLASH_DFLASH2=auto: checkpoint detectado em {ckpt_auto}.")
+                log_fn(f"[engine] FLASH_DFLASH2=auto: checkpoint detected at {ckpt_auto}.")
         except FileNotFoundError:
             usar_dflash2 = False
             if log_fn is not None:
-                log_fn("[motor] FLASH_DFLASH2=auto: nenhum checkpoint DFlash2 encontrado; mantendo MTP3.")
+                log_fn("[engine] FLASH_DFLASH2=auto: no DFlash2 checkpoint found; keeping MTP3.")
     else:
-        raise ValueError(f"FLASH_DFLASH2 inválido: {modo_df_fn!r} (esperado 0, 1 ou auto).")
+        raise ValueError(f"FLASH_DFLASH2 invalid: {modo_df_fn!r} (expected 0, 1 or auto).")
 
     bruto_sonda = os.environ.get("FLASH_DFLASH2_SONDA_1PASSO", "").strip().lower()
     if bruto_sonda in ("", "0", "false", "nao", "não", "no", "off"):
@@ -514,7 +521,7 @@ def _resolver_flags_dflash2_flash_env(
     elif bruto_sonda in ("1", "true", "sim", "yes", "on"):
         sonda_1passo = True
     else:
-        raise ValueError(f"FLASH_DFLASH2_SONDA_1PASSO inválido: {bruto_sonda!r} (esperado 0 ou 1).")
+        raise ValueError(f"FLASH_DFLASH2_SONDA_1PASSO invalid: {bruto_sonda!r} (expected 0 or 1).")
     return usar_dflash2, sonda_1passo
 
 
@@ -868,7 +875,7 @@ def _decompor_runs_copia_paginas(
     n = len(pags_src)
     if n != len(pags_dst):
         raise ValueError(
-            f"Comprimento incompatível na decomposição de runs H2H: src={n}, dst={len(pags_dst)}"
+            f"Incompatible length in H2H run decomposition: src={n}, dst={len(pags_dst)}"
         )
     runs: list[tuple[int, int, int]] = []
     avulsos_src: list[int] = []
@@ -927,10 +934,10 @@ class AlocadorPaginasQSA:
                 alocação normal inicia `refcount=1`, e somente páginas com `refcount == 0` voltam a `_livres`.
         """
         if total_paginas_usuario < 16:
-            raise ValueError(f"Pool paginado QSA exige >= 16 páginas, recebido {total_paginas_usuario}")
+            raise ValueError(f"QSA paged pool requires >= 16 pages, got {total_paginas_usuario}")
         if int(folga_crescimento_paginas) < 0:
             raise ValueError(
-                f"folga_crescimento_paginas deve ser >= 0, recebido {folga_crescimento_paginas}"
+                f"folga_crescimento_paginas must be >= 0, got {folga_crescimento_paginas}"
             )
         self.total_paginas = int(total_paginas_usuario)
         self.pagina_fallback = int(pagina_fallback)
@@ -1005,12 +1012,12 @@ class AlocadorPaginasQSA:
             p = int(p_raw)
             if p < 0 or p >= self.total_paginas:
                 raise RuntimeError(
-                    f"Invariante QSA violado: página física {p} fora do intervalo [0, {self.total_paginas})"
+                    f"QSA invariant violated: physical page {p} outside range [0, {self.total_paginas})"
                 )
             rc_ant = self._refcount.get(p, 0)
             if rc_ant != 0:
                 raise RuntimeError(
-                    f"Invariante QSA violado: página física {p} retirada de _livres já possuía refcount={rc_ant}"
+                    f"QSA invariant violated: physical page {p} taken from _livres already had refcount={rc_ant}"
                 )
             self._refcount[p] = 1
 
@@ -1026,7 +1033,7 @@ class AlocadorPaginasQSA:
         if rc == 0:
             if 0 <= p < self.total_paginas:
                 raise RuntimeError(
-                    f"Invariante QSA violado: liberação dupla / underflow de refcount da página física {p}"
+                    f"QSA invariant violated: double free / refcount underflow of physical page {p}"
                 )
             return False
         if rc == 1:
@@ -1057,8 +1064,8 @@ class AlocadorPaginasQSA:
             rc_atual = self._refcount.get(p, 0)
             if rc_atual < qtd:
                 raise RuntimeError(
-                    f"Invariante QSA violado: liberação dupla / underflow de refcount da página física {p} "
-                    f"(refcount={rc_atual}, decremento={qtd})"
+                    f"QSA invariant violated: double free / refcount underflow of physical page {p} "
+                    f"(refcount={rc_atual}, decrement={qtd})"
                 )
         return demanda
 
@@ -1100,17 +1107,17 @@ class AlocadorPaginasQSA:
         pags_copia = [int(p) for p in paginas_src]
         if estado_dst.bt_cpu is not None and len(pags_copia) > int(estado_dst.bt_cpu.shape[0]):
             raise ValueError(
-                f"compartilhar_paginas_cow excede bt_cpu de estado_dst: "
+                f"compartilhar_paginas_cow exceeds bt_cpu of estado_dst: "
                 f"paginas={len(pags_copia)} > cap_bt={int(estado_dst.bt_cpu.shape[0])}"
             )
         for p in pags_copia:
             if p < 0 or p >= self.total_paginas:
                 raise ValueError(
-                    f"Página física {p} fora do intervalo válido [0, {self.total_paginas}) em compartilhar_paginas_cow"
+                    f"Physical page {p} outside valid range [0, {self.total_paginas}) in compartilhar_paginas_cow"
                 )
             if self._refcount.get(p, 0) <= 0:
                 raise ValueError(
-                    f"Página física {p} não alocada (refcount=0); impossível compartilhar via CoW"
+                    f"Physical page {p} not allocated (refcount=0); cannot share via CoW"
                 )
         # Valida atomicamente as páginas antigas de `estado_dst` ANTES de mutar qualquer `_refcount`:
         # além de proibir underflow, exige que toda página em `pags_copia` permaneça viva (`rc_apos >= 1`)
@@ -1122,9 +1129,9 @@ class AlocadorPaginasQSA:
                 dec_dst = demanda_dst.get(p, 0)
                 if dec_dst > 0 and self._refcount.get(p, 0) - dec_dst < 1:
                     raise RuntimeError(
-                        f"Invariante QSA violado em compartilhar_paginas_cow: página física {p} "
-                        f"consta em origem e destino com refcount insuficiente "
-                        f"(refcount={self._refcount.get(p, 0)}, decremento_dst={dec_dst})"
+                        f"QSA invariant violated in compartilhar_paginas_cow: physical page {p} "
+                        f"is present in both source and destination with insufficient refcount "
+                        f"(refcount={self._refcount.get(p, 0)}, decrement_dst={dec_dst})"
                     )
         # Incrementa refcounts antes de liberar as páginas antigas já validadas (evita trânsito por rc==0).
         for p in pags_copia:
@@ -1359,9 +1366,9 @@ class AlocadorPaginasQSA:
             self.drenar_quarentena(forcar_sync=True, paginas_min=meta)
         if len(self._livres) < meta:
             raise RuntimeError(
-                f"Pool paginado QSA HBM3 esgotado: faltam {meta} páginas ({meta * PAGINA_QSA} tokens), "
-                f"livres={len(self._livres)}/{self.total_paginas} (quarentena={self._total_paginas_quarentena}, "
-                f"compartilhadas={self._paginas_compartilhadas})"
+                f"QSA HBM3 paged pool exhausted: missing {meta} pages ({meta * PAGINA_QSA} tokens), "
+                f"free={len(self._livres)}/{self.total_paginas} (quarantine={self._total_paginas_quarentena}, "
+                f"shared={self._paginas_compartilhadas})"
             )
         return houve_devolucao_folga
 
@@ -1393,7 +1400,7 @@ class AlocadorPaginasQSA:
         idx = int(idx_pag_logico)
         if idx < 0 or idx >= len(estado.paginas):
             raise IndexError(
-                f"idx_pag_logico={idx} fora do intervalo [0, {len(estado.paginas)}) no slot {estado.slot_id}"
+                f"idx_pag_logico={idx} outside range [0, {len(estado.paginas)}) in slot {estado.slot_id}"
             )
         p_ant = int(estado.paginas[idx])
         if self._refcount.get(p_ant, 0) <= 1:
@@ -1610,7 +1617,7 @@ class _DecodificadorIncremental:
                 invariante de janela deslizante O(1) e compatibilidade total ao misturar `adicionar_token` e lote.
         """
         if self._parar:
-            raise ValueError("adicionar_lote_sem_parada não pode ser usado com sequencias_parada ativa")
+            raise ValueError("adicionar_lote_sem_parada cannot be used with sequencias_parada active")
         if not tids:
             self._ultimos_tokens_emitidos = 0
             return "", 0
@@ -1864,22 +1871,22 @@ def _validar_parametros_amostragem(
     @llmdoc Rejeita entradas inválidas apenas para a requisição corrente sem jamais envenenar o lote ou HIP (A14).
     """
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, (int, np.integer)):
-        raise ValueError(f"max_tokens deve ser inteiro >= 0, recebido {max_tokens!r}")
+        raise ValueError(f"max_tokens must be an integer >= 0, got {max_tokens!r}")
     max_tok_i = int(max_tokens)
     if max_tok_i < 0:
-        raise ValueError(f"max_tokens deve ser >= 0, recebido {max_tok_i}")
+        raise ValueError(f"max_tokens must be >= 0, got {max_tok_i}")
 
     if isinstance(temperatura, bool) or not isinstance(temperatura, (int, float, np.number)):
-        raise ValueError(f"temperatura deve ser número finito >= 0.0, recebido {temperatura!r}")
+        raise ValueError(f"temperatura must be a finite number >= 0.0, got {temperatura!r}")
     temp_f = float(temperatura)
     if not math.isfinite(temp_f) or temp_f < 0.0:
-        raise ValueError(f"temperatura deve ser finita e >= 0.0, recebido {temperatura!r}")
+        raise ValueError(f"temperatura must be finite and >= 0.0, got {temperatura!r}")
 
     if isinstance(top_p, bool) or not isinstance(top_p, (int, float, np.number)):
-        raise ValueError(f"top_p deve ser número finito em [0.0, 1.0], recebido {top_p!r}")
+        raise ValueError(f"top_p must be a finite number in [0.0, 1.0], got {top_p!r}")
     top_p_f = float(top_p)
     if not math.isfinite(top_p_f) or top_p_f < 0.0 or top_p_f > 1.0:
-        raise ValueError(f"top_p deve ser finito em [0.0, 1.0], recebido {top_p!r}")
+        raise ValueError(f"top_p must be finite in [0.0, 1.0], got {top_p!r}")
 
     return max_tok_i, temp_f, top_p_f
 
@@ -1901,17 +1908,17 @@ def _validar_filtros_extras_amostragem(
             normaliza `top_k >= vocab` para `0` igualando Mega-Grafo GPU (`u32`) e fallback PyTorch (A12).
     """
     if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)):
-        raise ValueError(f"top_k deve ser inteiro >= 0, recebido {top_k!r}")
+        raise ValueError(f"top_k must be an integer >= 0, got {top_k!r}")
     top_k_i = int(top_k)
     if top_k_i < 0:
-        raise ValueError(f"top_k deve ser >= 0, recebido {top_k_i}")
+        raise ValueError(f"top_k must be >= 0, got {top_k_i}")
     top_k_ef = 0 if (top_k_i <= 0 or (vocab > 0 and top_k_i >= vocab)) else min(top_k_i, 0x7FFFFFFF)
 
     if isinstance(min_p, bool) or not isinstance(min_p, (int, float, np.number)):
-        raise ValueError(f"min_p deve ser número finito em [0.0, 1.0), recebido {min_p!r}")
+        raise ValueError(f"min_p must be a finite number in [0.0, 1.0), got {min_p!r}")
     min_p_f = float(min_p)
     if not math.isfinite(min_p_f) or min_p_f < 0.0 or min_p_f >= 1.0:
-        raise ValueError(f"min_p deve ser finito em [0.0, 1.0), recebido {min_p!r}")
+        raise ValueError(f"min_p must be finite in [0.0, 1.0), got {min_p!r}")
 
     return top_k_ef, min_p_f
 
@@ -1925,13 +1932,13 @@ def _validar_presence_penalty_flash(presence_penalty: Any = 0.0) -> float:
     @llmdoc Paridade exata com `qwen4_engine._validar_presence_penalty` e contrato HTTP OpenAI/Anthropic.
     """
     if isinstance(presence_penalty, bool) or not isinstance(presence_penalty, (int, float, np.number)):
-        raise ValueError(f"presence_penalty deve ser número finito em [-2.0, 2.0], recebido {presence_penalty!r}")
+        raise ValueError(f"presence_penalty must be a finite number in [-2.0, 2.0], got {presence_penalty!r}")
     try:
         pp_f = float(presence_penalty)
     except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(f"presence_penalty inválido: {presence_penalty!r}") from exc
+        raise ValueError(f"presence_penalty invalid: {presence_penalty!r}") from exc
     if not math.isfinite(pp_f) or pp_f < -2.0 or pp_f > 2.0:
-        raise ValueError(f"presence_penalty deve estar em [-2.0, 2.0], recebido {presence_penalty!r}")
+        raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {presence_penalty!r}")
     return 0.0 if pp_f == 0.0 else pp_f
 
 
@@ -1952,7 +1959,7 @@ def _resolver_presence_penalty_padrao_env_flash(*, raciocinio_ativo: bool = True
             try:
                 num = float(bruto.strip())
             except ValueError as exc:
-                raise ValueError(f"{nome_env} inválido: {bruto!r} (esperado número em [-2.0, 2.0])") from exc
+                raise ValueError(f"{nome_env} invalid: {bruto!r} (expected number in [-2.0, 2.0])") from exc
             return _validar_presence_penalty_flash(num)
     return 0.0
 
@@ -2651,7 +2658,7 @@ def _localizar_libamdhip64() -> Path:
     for caminho in candidatos:
         if caminho.is_file():
             return caminho
-    raise FileNotFoundError("libamdhip64.so não encontrada nos caminhos ROCm conhecidos")
+    raise FileNotFoundError("libamdhip64.so not found in known ROCm paths")
 
 
 def _shuffle_fp8_16x16(peso_u8: Any) -> Any:
@@ -2664,10 +2671,10 @@ def _shuffle_fp8_16x16(peso_u8: Any) -> Any:
             `native/gfx942/mi300/gemm_fp8.h:23-24`.
     """
     if peso_u8.ndim != 2:
-        raise ValueError(f"shuffle16x16 exige tensor 2D, recebido {tuple(peso_u8.shape)}")
+        raise ValueError(f"shuffle16x16 requires a 2D tensor, got {tuple(peso_u8.shape)}")
     linhas, colunas = int(peso_u8.shape[0]), int(peso_u8.shape[1])
     if linhas % 16 != 0 or colunas % 32 != 0:
-        raise ValueError(f"shuffle16x16 exige N%16==0 e K%32==0, recebido ({linhas}, {colunas})")
+        raise ValueError(f"shuffle16x16 requires N%16==0 and K%32==0, got ({linhas}, {colunas})")
     return (
         peso_u8.contiguous()
         .view(linhas // 16, 16, colunas // 32, 2, 16)
@@ -2686,10 +2693,10 @@ def _shuffle_fp8_16x16_lote(peso_u8_3d: Any) -> Any:
     @llmdoc Elimina ~150.000 lançamentos individuais de kernel durante a carga de pesos MoE na HBM3.
     """
     if peso_u8_3d.ndim != 3:
-        raise ValueError(f"shuffle16x16_lote exige tensor 3D, recebido {tuple(peso_u8_3d.shape)}")
+        raise ValueError(f"shuffle16x16_lote requires a 3D tensor, got {tuple(peso_u8_3d.shape)}")
     qtd, linhas, colunas = int(peso_u8_3d.shape[0]), int(peso_u8_3d.shape[1]), int(peso_u8_3d.shape[2])
     if linhas % 16 != 0 or colunas % 32 != 0:
-        raise ValueError(f"shuffle16x16_lote exige N%16==0 e C%32==0, recebido ({qtd}, {linhas}, {colunas})")
+        raise ValueError(f"shuffle16x16_lote requires N%16==0 and C%32==0, got ({qtd}, {linhas}, {colunas})")
     return (
         peso_u8_3d.contiguous()
         .view(qtd, linhas // 16, 16, colunas // 32, 2, 16)
@@ -2724,7 +2731,7 @@ def _deintercalar_q_gate_bf16(q_proj: Any, num_cabecas: int = 24, dim_cabeca: in
     """
     esperado = num_cabecas * 2 * dim_cabeca
     if q_proj.ndim != 2 or int(q_proj.shape[0]) != esperado:
-        raise ValueError(f"q_proj esperado com {esperado} linhas, recebido {tuple(q_proj.shape)}")
+        raise ValueError(f"q_proj expected with {esperado} rows, got {tuple(q_proj.shape)}")
     oculto = int(q_proj.shape[1])
     blocos = q_proj.view(num_cabecas, 2, dim_cabeca, oculto)
     q = blocos[:, 0, :, :].reshape(num_cabecas * dim_cabeca, oculto).contiguous()
@@ -2792,8 +2799,8 @@ def _interpretar_flag_bool_flash(nome_env: str, valor: Any = None, *, padrao: bo
     if texto in _VALORES_BOOL_FALSOS_FLASH:
         return False
     raise ValueError(
-        f"{nome_env} inválido: {bruto!r} "
-        f"(esperado um de {sorted(_VALORES_BOOL_VERDADEIROS_FLASH)} ou {sorted(_VALORES_BOOL_FALSOS_FLASH)})"
+        f"{nome_env} invalid: {bruto!r} "
+        f"(expected one of {sorted(_VALORES_BOOL_VERDADEIROS_FLASH)} or {sorted(_VALORES_BOOL_FALSOS_FLASH)})"
     )
 
 
@@ -2813,52 +2820,52 @@ def _interpretar_flash_buckets_lote(
             preservando a regra A13 (`menor_teto >= vagas`) para overrides explícitos via `FLASH_BUCKETS_LOTE`.
     """
     if vagas < 1 or vagas > 8:
-        raise ValueError(f"vagas deve estar em [1, 8], recebido {vagas}")
+        raise ValueError(f"vagas must be in [1, 8], got {vagas}")
 
     bruto = os.environ.get("FLASH_BUCKETS_LOTE") if valor is None else valor
     if bruto is None or (isinstance(bruto, str) and bruto.strip() == ""):
         candidatos = BUCKETS_LOTE_HIPGRAPH_MI300
     else:
         if isinstance(bruto, bool):
-            raise ValueError(f"FLASH_BUCKETS_LOTE inválido: {bruto!r} (esperado lista de inteiros em 1..8)")
+            raise ValueError(f"FLASH_BUCKETS_LOTE invalid: {bruto!r} (expected list of integers in 1..8)")
         itens_raw: list[Any]
         if isinstance(bruto, str):
             partes = [p.strip() for p in bruto.split(",")]
             if not partes or any(p == "" for p in partes):
-                raise ValueError(f"FLASH_BUCKETS_LOTE inválido: {bruto!r} (lista vazia ou vírgula sobrando)")
+                raise ValueError(f"FLASH_BUCKETS_LOTE invalid: {bruto!r} (empty list or trailing comma)")
             itens_raw = partes
         elif isinstance(bruto, (tuple, list)):
             itens_raw = list(bruto)
             if not itens_raw:
-                raise ValueError("FLASH_BUCKETS_LOTE inválido: lista vazia")
+                raise ValueError("FLASH_BUCKETS_LOTE invalid: empty list")
         else:
-            raise ValueError(f"FLASH_BUCKETS_LOTE inválido: {bruto!r} (esperado string CSV ou sequência de ints)")
+            raise ValueError(f"FLASH_BUCKETS_LOTE invalid: {bruto!r} (expected CSV string or sequence of ints)")
 
         vistos: set[int] = set()
         lista_parsed: list[int] = []
         for item in itens_raw:
             if isinstance(item, bool):
-                raise ValueError(f"FLASH_BUCKETS_LOTE inválido: elemento booleano {item!r}")
+                raise ValueError(f"FLASH_BUCKETS_LOTE invalid: boolean element {item!r}")
             try:
                 num = int(item)
             except (TypeError, ValueError) as exc:
                 raise ValueError(
-                    f"FLASH_BUCKETS_LOTE inválido: elemento {item!r} em {bruto!r} (esperado inteiro em 1..8)"
+                    f"FLASH_BUCKETS_LOTE invalid: element {item!r} in {bruto!r} (expected integer in 1..8)"
                 ) from exc
             if num < 1 or num > 8:
-                raise ValueError(f"FLASH_BUCKETS_LOTE inválido: bucket {num} fora de [1, 8]")
+                raise ValueError(f"FLASH_BUCKETS_LOTE invalid: bucket {num} outside [1, 8]")
             if num in vistos:
-                raise ValueError(f"FLASH_BUCKETS_LOTE inválido: bucket duplicado {num} em {bruto!r}")
+                raise ValueError(f"FLASH_BUCKETS_LOTE invalid: duplicate bucket {num} in {bruto!r}")
             vistos.add(num)
             lista_parsed.append(num)
         lista_parsed.sort()
         if lista_parsed[0] != 1:
-            raise ValueError(f"FLASH_BUCKETS_LOTE inválido: deve conter o bucket 1 (recebido {tuple(lista_parsed)})")
+            raise ValueError(f"FLASH_BUCKETS_LOTE invalid: must contain bucket 1 (got {tuple(lista_parsed)})")
         for idx in range(len(lista_parsed) - 1):
             if (lista_parsed[idx + 1] - lista_parsed[idx] - 1) > SLOTS_DUMMY_MAX:
                 raise ValueError(
-                    f"FLASH_BUCKETS_LOTE inválido: lacuna entre {lista_parsed[idx]} e {lista_parsed[idx + 1]} "
-                    f"excede SLOTS_DUMMY_MAX={SLOTS_DUMMY_MAX}"
+                    f"FLASH_BUCKETS_LOTE invalid: gap between {lista_parsed[idx]} and {lista_parsed[idx + 1]} "
+                    f"exceeds SLOTS_DUMMY_MAX={SLOTS_DUMMY_MAX}"
                 )
         candidatos = tuple(lista_parsed)
 
@@ -2869,7 +2876,7 @@ def _interpretar_flash_buckets_lote(
         buckets_lista.append(menor_teto)
     if buckets_lista[-1] < vagas:
         raise ValueError(
-            f"FLASH_BUCKETS_LOTE={candidatos} não cobre vagas={vagas} (maior bucket={buckets_lista[-1]})"
+            f"FLASH_BUCKETS_LOTE={candidatos} does not cover vagas={vagas} (largest bucket={buckets_lista[-1]})"
         )
     return tuple(buckets_lista)
 
@@ -2887,16 +2894,16 @@ def _interpretar_flash_chunk_prefill(valor: Any = None) -> int:
     if bruto is None:
         return CHUNK_PREFILL_FLASH_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"FLASH_CHUNK_PREFILL inválido: {bruto!r} (esperado inteiro >= 64)")
+        raise ValueError(f"FLASH_CHUNK_PREFILL invalid: {bruto!r} (expected integer >= 64)")
     texto = str(bruto).strip()
     if texto == "":
         return CHUNK_PREFILL_FLASH_PADRAO
     try:
         num = int(texto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_CHUNK_PREFILL inválido: {bruto!r} (esperado inteiro >= 64)") from exc
+        raise ValueError(f"FLASH_CHUNK_PREFILL invalid: {bruto!r} (expected integer >= 64)") from exc
     if num < 64:
-        raise ValueError(f"FLASH_CHUNK_PREFILL inválido: {num} (esperado inteiro >= 64)")
+        raise ValueError(f"FLASH_CHUNK_PREFILL invalid: {num} (expected integer >= 64)")
     return num
 
 
@@ -2918,8 +2925,8 @@ def _interpretar_flash_chunk_prefill_preemptivo(valor: Any = None) -> int:
         return CHUNK_PREFILL_PREEMPTIVO_FLASH_PADRAO
     if isinstance(bruto, bool):
         raise ValueError(
-            f"FLASH_CHUNK_PREFILL_PREEMPTIVO inválido: {bruto!r} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"FLASH_CHUNK_PREFILL_PREEMPTIVO invalid: {bruto!r} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         )
     texto = str(bruto).strip()
     if texto == "":
@@ -2928,13 +2935,13 @@ def _interpretar_flash_chunk_prefill_preemptivo(valor: Any = None) -> int:
         num = int(texto)
     except ValueError as exc:
         raise ValueError(
-            f"FLASH_CHUNK_PREFILL_PREEMPTIVO inválido: {bruto!r} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"FLASH_CHUNK_PREFILL_PREEMPTIVO invalid: {bruto!r} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         ) from exc
     if num < CHUNK_GDN_WY or num % CHUNK_GDN_WY != 0:
         raise ValueError(
-            f"FLASH_CHUNK_PREFILL_PREEMPTIVO inválido: {num} "
-            f"(esperado inteiro >= {CHUNK_GDN_WY} múltiplo de {CHUNK_GDN_WY})"
+            f"FLASH_CHUNK_PREFILL_PREEMPTIVO invalid: {num} "
+            f"(expected integer >= {CHUNK_GDN_WY} multiple of {CHUNK_GDN_WY})"
         )
     return num
 
@@ -2955,7 +2962,7 @@ def _interpretar_flash_decode_passos_por_chunk_preemptivo(valor: Any = None) -> 
         return DECODE_PASSOS_POR_CHUNK_PREEMPTIVO_FLASH_PADRAO
     if isinstance(bruto, bool):
         raise ValueError(
-            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {bruto!r} (esperado inteiro >= 1)"
+            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {bruto!r} (expected integer >= 1)"
         )
     texto = str(bruto).strip()
     if texto == "":
@@ -2964,11 +2971,11 @@ def _interpretar_flash_decode_passos_por_chunk_preemptivo(valor: Any = None) -> 
         num = int(texto)
     except ValueError as exc:
         raise ValueError(
-            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {bruto!r} (esperado inteiro >= 1)"
+            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {bruto!r} (expected integer >= 1)"
         ) from exc
     if num < 1:
         raise ValueError(
-            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO inválido: {num} (esperado inteiro >= 1)"
+            f"FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO invalid: {num} (expected integer >= 1)"
         )
     return num
 
@@ -2989,7 +2996,7 @@ def _interpretar_flash_a6_orcamento_decode_fracao(valor: Any = None) -> float:
         return A6_ORCAMENTO_DECODE_FRACAO_FLASH_PADRAO
     if isinstance(bruto, bool):
         raise ValueError(
-            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO inválido: {bruto!r} (esperado número em [0.0, 4.0])"
+            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO invalid: {bruto!r} (expected number in [0.0, 4.0])"
         )
     texto = str(bruto).strip()
     if texto == "":
@@ -2998,11 +3005,11 @@ def _interpretar_flash_a6_orcamento_decode_fracao(valor: Any = None) -> float:
         val = float(texto)
     except ValueError as exc:
         raise ValueError(
-            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO inválido: {bruto!r} (esperado número em [0.0, 4.0])"
+            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO invalid: {bruto!r} (expected number in [0.0, 4.0])"
         ) from exc
     if not math.isfinite(val) or val < 0.0 or val > 4.0:
         raise ValueError(
-            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO fora do intervalo [0.0, 4.0]: {val}"
+            f"FLASH_A6_ORCAMENTO_DECODE_FRACAO outside range [0.0, 4.0]: {val}"
         )
     return val
 
@@ -3019,16 +3026,16 @@ def _interpretar_flash_max_ckpts_prefixo(valor: Any = None) -> int:
     if bruto is None:
         return MAX_CKPTS_MULTI_FLASH_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO inválido: {bruto!r} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO invalid: {bruto!r} (expected integer >= 0)")
     texto = str(bruto).strip()
     if texto == "":
         return MAX_CKPTS_MULTI_FLASH_PADRAO
     try:
         num = int(texto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO inválido: {bruto!r} (esperado inteiro >= 0)") from exc
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO invalid: {bruto!r} (expected integer >= 0)") from exc
     if num < 0:
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO inválido: {num} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO invalid: {num} (expected integer >= 0)")
     return num
 
 
@@ -3045,16 +3052,16 @@ def _interpretar_flash_max_ckpts_prefixo_mb(valor: Any = None) -> int:
     if bruto is None:
         return MAX_BYTES_CKPTS_MULTI_FLASH_MB_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB inválido: {bruto!r} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB invalid: {bruto!r} (expected integer >= 0)")
     texto = str(bruto).strip()
     if texto == "":
         return MAX_BYTES_CKPTS_MULTI_FLASH_MB_PADRAO
     try:
         num = int(texto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB inválido: {bruto!r} (esperado inteiro >= 0)") from exc
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB invalid: {bruto!r} (expected integer >= 0)") from exc
     if num < 0:
-        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB inválido: {num} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_MAX_CKPTS_PREFIXO_MB invalid: {num} (expected integer >= 0)")
     return num
 
 
@@ -3101,16 +3108,16 @@ def _interpretar_flash_qsa_folga_paginas(valor: Any = None) -> int:
     if bruto is None:
         return FOLGA_PAGINAS_QSA_CRESCIMENTO_PADRAO
     if isinstance(bruto, bool):
-        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS inválido: {bruto!r} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS invalid: {bruto!r} (expected integer >= 0)")
     texto = str(bruto).strip()
     if texto == "":
         return FOLGA_PAGINAS_QSA_CRESCIMENTO_PADRAO
     try:
         num = int(texto)
     except ValueError as exc:
-        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS inválido: {bruto!r} (esperado inteiro >= 0)") from exc
+        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS invalid: {bruto!r} (expected integer >= 0)") from exc
     if num < 0:
-        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS inválido: {num} (esperado inteiro >= 0)")
+        raise ValueError(f"FLASH_QSA_FOLGA_PAGINAS invalid: {num} (expected integer >= 0)")
     return num
 
 
@@ -3130,7 +3137,7 @@ def _interpretar_flash_moe_f32_lote_max_l(valor: Any = None) -> int:
         return FLASH_MOE_F32_LOTE_MAX_L_PADRAO
     if isinstance(bruto, bool):
         raise ValueError(
-            f"FLASH_MOE_F32_LOTE_MAX_L inválido: {bruto!r} (esperado inteiro em [0, {MAX_L_DEC_FLASH}])"
+            f"FLASH_MOE_F32_LOTE_MAX_L invalid: {bruto!r} (expected integer in [0, {MAX_L_DEC_FLASH}])"
         )
     texto = str(bruto).strip()
     if texto == "":
@@ -3139,11 +3146,11 @@ def _interpretar_flash_moe_f32_lote_max_l(valor: Any = None) -> int:
         num = int(texto)
     except ValueError as exc:
         raise ValueError(
-            f"FLASH_MOE_F32_LOTE_MAX_L inválido: {bruto!r} (esperado inteiro em [0, {MAX_L_DEC_FLASH}])"
+            f"FLASH_MOE_F32_LOTE_MAX_L invalid: {bruto!r} (expected integer in [0, {MAX_L_DEC_FLASH}])"
         ) from exc
     if num < 0 or num > MAX_L_DEC_FLASH:
         raise ValueError(
-            f"FLASH_MOE_F32_LOTE_MAX_L={num} fora do intervalo permitido [0, {MAX_L_DEC_FLASH}]"
+            f"FLASH_MOE_F32_LOTE_MAX_L={num} outside allowed range [0, {MAX_L_DEC_FLASH}]"
         )
     return num
 
@@ -3165,7 +3172,7 @@ def _configurar_assinaturas_flash_decode(lib: Any) -> int:
     ausentes = [nome for nome in SIMBOLOS_FLASH_DECODE_ABI_V8 if not hasattr(lib, nome)]
     if ausentes:
         raise RuntimeError(
-            f"flash_decode_aux.so incompatível: símbolos ausentes para ABI v{FLASH_DECODE_ABI_VERSAO}: {ausentes}"
+            f"flash_decode_aux.so incompatible: missing symbols for ABI v{FLASH_DECODE_ABI_VERSAO}: {ausentes}"
         )
 
     lib.mk_fn_decode_abi_versao.argtypes = []
@@ -3173,7 +3180,7 @@ def _configurar_assinaturas_flash_decode(lib: Any) -> int:
     abi = int(lib.mk_fn_decode_abi_versao())
     if abi != FLASH_DECODE_ABI_VERSAO:
         raise RuntimeError(
-            f"flash_decode_aux.so com ABI v{abi}, esperado v{FLASH_DECODE_ABI_VERSAO}; recompile flash_decode_aux.hip"
+            f"flash_decode_aux.so has ABI v{abi}, expected v{FLASH_DECODE_ABI_VERSAO}; recompile flash_decode_aux.hip"
         )
 
     p = ctypes.c_void_p
@@ -3241,16 +3248,49 @@ def _configurar_assinaturas_flash_decode(lib: Any) -> int:
     return abi
 
 
+def _pasta_core_aponta_outra_arq(pasta: Path, alvo_gpu: str) -> bool:
+    """Indica se um caminho de build referencia explicitamente outra arquitetura AMDGPU diferente de `alvo_gpu`.
+
+    @param pasta Diretório candidato de binários compilados.
+    @param alvo_gpu Arquitetura GPU detectada (`'gfx942'` ou `'gfx950'`).
+    @return `True` quando o caminho contém outra arquitetura suportada sem mencionar `alvo_gpu`.
+    @llmdoc Impede fallback silencioso para `./build/gfx942` quando o host executa em MI350X (`gfx950`).
+    """
+    outras = tuple(a for a in ALVOS_GPU_SUPORTADOS if a != alvo_gpu)
+    partes = tuple(p.lower() for p in pasta.parts)
+    nome = pasta.name.lower()
+    if alvo_gpu in nome or alvo_gpu in partes:
+        return False
+    return any(a in nome or a in partes for a in outras)
+
+
+def _resolver_pasta_core_padrao_flash() -> Path:
+    """Resolve dinamicamente a pasta padrão de binários compilados para a GPU ativa sem cair em `gfx942` na MI350X.
+
+    @return Caminho da pasta de `.so` compatível com `detectar_alvo_gpu()`.
+    @llmdoc Respeita `pasta_core_padrao_gpu()`, mas corrige `REDLINE_BUILD_DIR` legado apontando para outra
+            arquitetura (ex.: `.../build/gfx942` em host `gfx950`), redirecionando para o alvo detectado.
+    """
+    alvo_gpu = detectar_alvo_gpu()
+    padrao = pasta_core_padrao_gpu()
+    if _pasta_core_aponta_outra_arq(padrao, alvo_gpu):
+        irmao = padrao.parent / alvo_gpu
+        if irmao.is_dir():
+            return irmao
+        return Path(".") / "build" / alvo_gpu
+    return padrao
+
+
 def _carregar_lib_flash_decode(
-    pasta_core: Path,
+    pasta_core: Path | None,
     *,
     caminho_explicito: Path | None = None,
     exigir: bool = False,
     log: Any = None,
 ) -> tuple[Any | None, Path | None, int]:
-    """Localiza, carrega e valida `flash_decode_aux.so` (ABI v8 unificada: `FLASH_DECODE_ABI_VERSAO=8`, 39 símbolos) para o caminho HIP Graph Occ=4.
+    """Localiza, carrega e valida `flash_decode.so` (ABI v8 unificada: `FLASH_DECODE_ABI_VERSAO=8`, 39 símbolos) para o caminho HIP Graph Occ=4.
 
-    @param pasta_core Diretório `pasta_core` do motor (`gfx942-core`).
+    @param pasta_core Diretório `pasta_core` do motor (`build/<alvo_gpu>`), ou `None` para resolver dinamicamente.
     @param caminho_explicito Caminho opcional prioritário sobre os padrões.
     @param exigir Se `True`, falha explicitamente (`FileNotFoundError`) se nenhum `.so` for encontrado.
     @param log Callback opcional de log.
@@ -3258,27 +3298,28 @@ def _carregar_lib_flash_decode(
     @throws FileNotFoundError Se `exigir=True` (ou `FLASH_DECODE_SO` apontar para caminho inexistente) e não houver `.so`.
     @throws RuntimeError Se o `.so` encontrado possuir ABI incompatível ou símbolos ausentes (sempre fail-loud).
     @llmdoc Valida estritamente a ABI v8 unificada (`FLASH_DECODE_ABI_VERSAO=8`, 39 símbolos `SIMBOLOS_FLASH_DECODE_ABI_V8`).
-            Ordem de busca segura (sem diretórios compartilhados em `/tmp`): `FLASH_DECODE_SO` explícito ->
-            `caminho_explicito` -> `pasta_core/flash_decode_aux.so` -> `CAMINHO_FLASH_DECODE_SO_PADRAO`.
+            Ordem de busca segura (sem diretórios compartilhados em `/tmp` e sem fallback silencioso para `gfx942`
+            em host `gfx950`): `FLASH_DECODE_SO` explícito -> `caminho_explicito` -> `pasta_core/flash_decode.so`
+            -> `pasta_core_padrao_gpu()/flash_decode.so` da arquitetura detectada.
     """
     env_so = os.environ.get("FLASH_DECODE_SO", "").strip()
     if env_so:
         p_env = Path(env_so)
         if not p_env.is_file():
-            raise FileNotFoundError(f"FLASH_DECODE_SO não encontrado: {p_env}")
+            raise FileNotFoundError(f"FLASH_DECODE_SO not found: {p_env}")
         lib = ctypes.CDLL(str(p_env))
         abi = _configurar_assinaturas_flash_decode(lib)
         return lib, p_env, abi
 
+    alvo_gpu = detectar_alvo_gpu()
+    pasta_padrao = _resolver_pasta_core_padrao_flash()
     candidatos: list[Path] = []
     if caminho_explicito is not None:
         candidatos.append(Path(caminho_explicito))
-    candidatos.extend(
-        [
-            Path(pasta_core) / "flash_decode.so",
-            CAMINHO_FLASH_DECODE_SO_PADRAO,
-        ]
-    )
+    if pasta_core is not None:
+        candidatos.append(Path(pasta_core) / "flash_decode.so")
+    if not _pasta_core_aponta_outra_arq(pasta_padrao, alvo_gpu):
+        candidatos.append(pasta_padrao / "flash_decode.so")
     vistos: set[str] = set()
     for cand in candidatos:
         chave = str(cand)
@@ -3290,17 +3331,17 @@ def _carregar_lib_flash_decode(
             abi = _configurar_assinaturas_flash_decode(lib)
             if log is not None:
                 log(
-                    f"[motor] flash_decode_aux.so carregado: {cand} "
-                    f"(ABI v{abi}, {len(SIMBOLOS_FLASH_DECODE_ABI_V8)} símbolos)"
+                    f"[engine] flash_decode.so loaded: {cand} "
+                    f"(ABI v{abi}, {len(SIMBOLOS_FLASH_DECODE_ABI_V8)} symbols)"
                 )
             return lib, cand, abi
 
     if exigir:
         raise FileNotFoundError(
-            f"flash_decode.so ausente (procurado em {[str(c) for c in candidatos]})"
+            f"flash_decode.so missing for {alvo_gpu} (searched in {[str(c) for c in candidatos]})"
         )
     if log is not None:
-        log("[motor] flash_decode.so ausente.")
+        log(f"[engine] flash_decode.so missing for {alvo_gpu}.")
     return None, None, 0
 
 
@@ -3314,7 +3355,7 @@ def _verificar_chamada_flash_hip(rc: int, nome: str) -> None:
     @llmdoc Fail-loud imediato em argumentos inválidos (`-1`) ou erros `hipError_t`.
     """
     if int(rc) != 0:
-        raise RuntimeError(f"{nome} falhou com código HIP {rc}")
+        raise RuntimeError(f"{nome} failed with HIP code {rc}")
 
 
 class TabelaPLEHostRegistrada:
@@ -3337,7 +3378,7 @@ class TabelaPLEHostRegistrada:
         @llmdoc O registro HIP ou promoção híbrida HBM3 ocorre após o preenchimento dos shards.
         """
         if total_linhas <= 0 or colunas <= 0:
-            raise ValueError(f"Dimensões PLE inválidas: ({total_linhas}, {colunas})")
+            raise ValueError(f"Invalid PLE dimensions: ({total_linhas}, {colunas})")
         self.total_linhas = int(total_linhas)
         self.colunas = int(colunas)
         self.total_bytes = self.total_linhas * self.colunas
@@ -3365,11 +3406,11 @@ class TabelaPLEHostRegistrada:
         @llmdoc Usado no carregamento dos 128 shards PLE e no modo 100% RAM; falha alto se acessado após `MADV_DONTNEED`.
         """
         if self._fechado:
-            raise RuntimeError("Tabela PLE já fechada")
+            raise RuntimeError("PLE table already closed")
         if self._ram_prefixo_liberada:
             raise RuntimeError(
-                "Prefixo de RAM da tabela PLE foi descartado via MADV_DONTNEED no modo híbrido; "
-                "array_u8 completo na CPU não está disponível"
+                "RAM prefix of the PLE table was discarded via MADV_DONTNEED in hybrid mode; "
+                "full array_u8 on the CPU is not available"
             )
         return self._array_u8
 
@@ -3384,11 +3425,11 @@ class TabelaPLEHostRegistrada:
     def ponteiro_device_cauda(self) -> int:
         """Retorna o ponteiro device U64 da cauda PLE em RAM zero-copy (`0` quando `100%` da PLE está em HBM3)."""
         if self._fechado:
-            raise RuntimeError("Tabela PLE já fechada")
+            raise RuntimeError("PLE table already closed")
         if self.linhas_hbm3 >= self.total_linhas:
             return 0
         if not self._registrado or not self._ptr_device:
-            raise RuntimeError("Cauda da tabela PLE do host não está registrada na GPU")
+            raise RuntimeError("Host PLE table tail is not registered on the GPU")
         return int(self._ptr_device)
 
     @property
@@ -3412,16 +3453,16 @@ class TabelaPLEHostRegistrada:
         @llmdoc Falha alto no modo híbrido parcial para impedir que chamadores legados leiam a cauda deslocada da linha 0.
         """
         if self._fechado:
-            raise RuntimeError("Tabela PLE já fechada")
+            raise RuntimeError("PLE table already closed")
         if 0 < self.linhas_hbm3 < self.total_linhas:
             raise RuntimeError(
-                "TabelaPLEHostRegistrada em modo híbrido parcial não possui ponteiro_device único; "
-                "use ponteiro_hbm3 e ponteiro_device_cauda"
+                "TabelaPLEHostRegistrada in partial hybrid mode has no single ponteiro_device; "
+                "use ponteiro_hbm3 and ponteiro_device_cauda"
             )
         if self.linhas_hbm3 >= self.total_linhas and self._tensor_hbm3 is not None:
             return int(self._tensor_hbm3.data_ptr())
         if not self._registrado or not self._ptr_device:
-            raise RuntimeError("Tabela PLE do host não está registrada na GPU")
+            raise RuntimeError("Host PLE table is not registered on the GPU")
         return self._ptr_device
 
     def _registrar_faixa_host_hip(self, ptr_host: int, nbytes: int) -> int:
@@ -3437,12 +3478,12 @@ class TabelaPLEHostRegistrada:
 
         rc = int(lib.hipHostRegister(ctypes.c_void_p(ptr_host), ctypes.c_size_t(nbytes), 2))
         if rc != 0:
-            raise RuntimeError(f"hipHostRegister falhou para tabela PLE ({nbytes} B): código HIP {rc}")
+            raise RuntimeError(f"hipHostRegister failed for PLE table ({nbytes} B): HIP code {rc}")
         alias = ctypes.c_void_p()
         rc_alias = int(lib.hipHostGetDevicePointer(ctypes.byref(alias), ctypes.c_void_p(ptr_host), 0))
         if rc_alias != 0 or not alias.value:
             lib.hipHostUnregister(ctypes.c_void_p(ptr_host))
-            raise RuntimeError(f"hipHostGetDevicePointer falhou para tabela PLE: código HIP {rc_alias}")
+            raise RuntimeError(f"hipHostGetDevicePointer failed for PLE table: HIP code {rc_alias}")
 
         self._lib_hip = lib
         self._ptr_host_registrado = int(ptr_host)
@@ -3459,7 +3500,7 @@ class TabelaPLEHostRegistrada:
         @llmdoc Usa `hipHostRegisterMapped = 2` sobre todo o buffer quando `linhas_hbm3 == 0`.
         """
         if self._fechado:
-            raise RuntimeError("Tabela PLE já fechada")
+            raise RuntimeError("PLE table already closed")
         if self._registrado and self._ptr_device:
             return self._ptr_device
         return self._registrar_faixa_host_hip(self._ptr_host, self.total_bytes)
@@ -3483,9 +3524,9 @@ class TabelaPLEHostRegistrada:
                 quanto para `MADV_DONTNEED` do prefixo. Copia em fatias pinned de `256 MiB` (zero pico extra de RAM/VRAM).
         """
         if self._fechado:
-            raise RuntimeError("Tabela PLE já fechada")
+            raise RuntimeError("PLE table already closed")
         if self._registrado:
-            raise RuntimeError("Tabela PLE já registrada no HIP antes de configurar_hibrido_hbm3")
+            raise RuntimeError("PLE table already registered in HIP before configurar_hibrido_hbm3")
 
         alvo = max(0, min(int(linhas_hbm3_alvo), self.total_linhas))
         if 0 < alvo < self.total_linhas:
@@ -3610,7 +3651,7 @@ class CarregadorPesosQwen38MI300:
         arq_cfg = self.pasta_modelo / "config.json"
         arq_idx = self.pasta_modelo / "model.safetensors.index.json"
         if not arq_cfg.is_file() or not arq_idx.is_file():
-            raise FileNotFoundError(f"Checkpoint incompleto em {self.pasta_modelo} (falta config.json ou index.json)")
+            raise FileNotFoundError(f"Incomplete checkpoint at {self.pasta_modelo} (missing config.json or index.json)")
 
         self.config = json.loads(arq_cfg.read_text(encoding="utf-8"))
         self.text_config = self.config.get("text_config") or self.config
@@ -3637,7 +3678,7 @@ class CarregadorPesosQwen38MI300:
         perfil_efetivo = self.perfil_host or PerfilRecursosHost.detectar(reserva_ram_gb=RESERVA_RAM_HOST_GB)
         carregador_par = CarregadorShardsParalelo(perfil=perfil_efetivo, torch_mod=t)
         self._log(
-            f"[carregador] Iniciando carga direta paralela de {self.pasta_modelo} "
+            f"[loader] Starting parallel direct load of {self.pasta_modelo} "
             f"(mtp={self.carregar_mtp}, threads={carregador_par.max_workers}, zero ATOM, zero aiter)..."
         )
 
@@ -3706,8 +3747,8 @@ class CarregadorPesosQwen38MI300:
         t.cuda.synchronize()
         livre_apos_pre, total_gpu = t.cuda.mem_get_info(0)
         self._log(
-            f"[carregador] Bancos MoE/GDN/QSA (target+MTP) pré-alocados na HBM3 "
-            f"(livre={(livre_apos_pre / 1024**3):.2f} / {(total_gpu / 1024**3):.2f} GiB)"
+            f"[loader] MoE/GDN/QSA banks (target+MTP) preallocated in HBM3 "
+            f"(free={(livre_apos_pre / 1024**3):.2f} / {(total_gpu / 1024**3):.2f} GiB)"
         )
 
         # 3. Mede tamanho total da tabela PLE pelos 128 shards abrindo cada arquivo safetensors apenas 1 vez.
@@ -3724,7 +3765,7 @@ class CarregadorPesosQwen38MI300:
                 for s_idx, chave in lista_ple:
                     forma = f.get_slice(chave).get_shape()
                     if len(forma) != 2 or int(forma[1]) != PLE_COLUNAS:
-                        raise ValueError(f"Shard PLE {s_idx} com forma inesperada: {forma}")
+                        raise ValueError(f"PLE shard {s_idx} with unexpected shape: {forma}")
                     linhas_por_shard_ple[s_idx] = (int(forma[0]), chave)
 
         formas_ple: list[tuple[int, int, str]] = []
@@ -3735,7 +3776,7 @@ class CarregadorPesosQwen38MI300:
             linhas_totais_ple += n_lin
 
         self._log(
-            f"[carregador] Alocando tabela PLE Engram na RAM do host: "
+            f"[loader] Allocating Engram PLE table in host RAM: "
             f"{linhas_totais_ple:,} x {PLE_COLUNAS} = {(linhas_totais_ple * PLE_COLUNAS) / 1024**3:.2f} GiB..."
         )
         self.tabela_ple = TabelaPLEHostRegistrada(linhas_totais_ple, PLE_COLUNAS)
@@ -3792,11 +3833,14 @@ class CarregadorPesosQwen38MI300:
             if not preparados_moe and not outros:
                 return
 
+            hw_fnuz = fp8_hardware_eh_fnuz(t)
+            fator_escala_moe = 2.0 if hw_fnuz else 1.0
             with carregador_par.secao_gpu():
                 for prefixo_moe, proj, campo, eids, emp_cpu in preparados_moe:
                     contiguo = len(eids) > 0 and (eids[-1] - eids[0] + 1 == len(eids))
                     if campo == "weight":
-                        u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(emp_cpu.to(device="cuda:0"))
+                        u8_raw = emp_cpu.to(device="cuda:0")
+                        u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(u8_raw) if hw_fnuz else u8_raw
                         shuf = _shuffle_fp8_16x16_lote(u8_gpu)
                         if proj == "gate_proj":
                             alvo = bancos_moe_w13[prefixo_moe][:, 0:INTERMEDIARIO_MOE, :]
@@ -3812,7 +3856,7 @@ class CarregadorPesosQwen38MI300:
                             idx_g = t.tensor(eids, dtype=t.long, device="cuda:0")
                             alvo.index_copy_(0, idx_g, shuf)
                     elif campo == "weight_scale_inv":
-                        esc = emp_cpu.to(device="cuda:0") * 2.0
+                        esc = emp_cpu.to(device="cuda:0") * fator_escala_moe
                         if proj == "gate_proj":
                             alvo_s = bancos_moe_s13[prefixo_moe][:, 0:5, :]
                         elif proj == "up_proj":
@@ -3875,7 +3919,7 @@ class CarregadorPesosQwen38MI300:
         def _ao_progresso(concluidos: int, total: int, _tempo_s: float) -> None:
             if concluidos % 24 == 0 or concluidos == total:
                 self._log(
-                    f"[carregador] Shards lidos: {concluidos}/{total} "
+                    f"[loader] Shards read: {concluidos}/{total} "
                     f"({time.monotonic() - t0:.1f}s)"
                 )
 
@@ -3888,17 +3932,17 @@ class CarregadorPesosQwen38MI300:
 
         t.cuda.synchronize()
         if self.registrar_ple_imediato:
-            self._log("[carregador] Registrando tabela PLE (47,68 GiB RAM) via hipHostRegister...")
+            self._log("[loader] Registering PLE table (47.68 GiB RAM) via hipHostRegister...")
             t_reg = time.monotonic()
             ptr_ple = self.tabela_ple.registrar_gpu()
             self._log(
-                f"[carregador] Tabela PLE registrada em {time.monotonic() - t_reg:.1f}s "
-                f"(ptr_device=0x{ptr_ple:x}); carga total={time.monotonic() - t0:.1f}s"
+                f"[loader] PLE table registered in {time.monotonic() - t_reg:.1f}s "
+                f"(ptr_device=0x{ptr_ple:x}); total load={time.monotonic() - t0:.1f}s"
             )
         else:
             self._log(
-                f"[carregador] Pesos HBM3 + mmap PLE concluídos em {time.monotonic() - t0:.1f}s "
-                f"(aguardando partição híbrida HBM3+RAM da PLE)."
+                f"[loader] HBM3 weights + PLE mmap finished in {time.monotonic() - t0:.1f}s "
+                f"(waiting for the hybrid HBM3+RAM PLE partition)."
             )
         return self.tensores_gpu, self.tabela_ple
 
@@ -3987,8 +4031,10 @@ class CarregadorPesosQwen38MI300:
             eid = int(p_exp[1])
             proj = p_exp[2]
             campo = p_exp[3]
+            hw_fnuz = fp8_hardware_eh_fnuz(t)
             if campo == "weight":
-                u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(tensor_cpu.view(t.uint8).to(device="cuda:0"))
+                u8_raw = tensor_cpu.view(t.uint8).to(device="cuda:0")
+                u8_gpu = _normalizar_e4m3fn_para_fnuz_u8(u8_raw) if hw_fnuz else u8_raw
                 shuf = _shuffle_fp8_16x16(u8_gpu)
                 if proj == "gate_proj":
                     bancos_moe_w13[prefixo_moe][eid, 0:INTERMEDIARIO_MOE, :].copy_(shuf)
@@ -3997,7 +4043,7 @@ class CarregadorPesosQwen38MI300:
                 elif proj == "down_proj":
                     bancos_moe_w2[prefixo_moe][eid].copy_(shuf)
             elif campo == "weight_scale_inv":
-                esc = tensor_cpu.to(device="cuda:0", dtype=t.float32) * 2.0
+                esc = tensor_cpu.to(device="cuda:0", dtype=t.float32) * (2.0 if hw_fnuz else 1.0)
                 if proj == "gate_proj":
                     bancos_moe_s13[prefixo_moe][eid, 0:5, :].copy_(esc)
                 elif proj == "up_proj":
@@ -4178,8 +4224,8 @@ class MotorStandaloneMI300:
         self,
         *,
         pasta_modelo: Path = PASTA_MODELO_PADRAO,
-        pasta_core: Path = PASTA_CORE_PADRAO,
-        contexto_max: int = CONTEXTO_MAXIMO_ABI,
+        pasta_core: Path | None = None,
+        contexto_max: int = CONTEXTO_PADRAO_FLASH,
         vagas: int = 8,
         habilitar_lookup_compartilhado: bool = True,
         log: Any = None,
@@ -4187,8 +4233,8 @@ class MotorStandaloneMI300:
         """Carrega pesos target+MTP, aloca pools compartilhados, pré-captura HIP Graphs Occ=4 e inicia o escalonador contínuo.
 
         @param pasta_modelo Caminho do checkpoint `Qwen3.8-Flash-Next-FP8`.
-        @param pasta_core Diretório contendo os binários HIP compilados (`flash_decode.so`, `prefill.so`, `dflash2_draft.so`, `speculative_tree.so`).
-        @param contexto_max Contexto máximo por vaga em tokens (múltiplo de 16 até 262144, padrão 262144).
+        @param pasta_core Diretório contendo os binários HIP compilados (`flash_decode.so`, `prefill.so`, `dflash2_draft.so`, `speculative_tree.so`), ou `None` para `pasta_core_padrao_gpu()`.
+        @param contexto_max Contexto máximo por vaga em tokens (múltiplo de 16 até 524288, padrão 262144).
         @param vagas Número de slots simultâneos servidos pelo escalonador (1..8, padrão 8 -> pool paginado 8×262k).
         @param habilitar_lookup_compartilhado Habilita índice compartilhado de Lookup entre sessões em implantação single-tenant.
         @param log Callback de log opcional.
@@ -4201,10 +4247,10 @@ class MotorStandaloneMI300:
         """
         if contexto_max < 256 or contexto_max > CONTEXTO_MAXIMO_ABI or contexto_max % PAGINA_QSA != 0:
             raise ValueError(
-                f"contexto_max deve ser múltiplo de {PAGINA_QSA} em [256, {CONTEXTO_MAXIMO_ABI}], recebido {contexto_max}"
+                f"contexto_max must be a multiple of {PAGINA_QSA} in [256, {CONTEXTO_MAXIMO_ABI}], got {contexto_max}"
             )
         if vagas < 1 or vagas > 8:
-            raise ValueError(f"vagas deve estar em [1, 8], recebido {vagas}")
+            raise ValueError(f"vagas must be in [1, 8], got {vagas}")
         self._flash_hipgraph_t8: bool = _interpretar_flag_bool_flash("FLASH_HIPGRAPH_T8", padrao=True)
         self._flash_hipgraph_exigir: bool = _interpretar_flag_bool_flash("FLASH_HIPGRAPH_EXIGIR", padrao=False)
         self._flash_hipgraph_preaquecer: bool = _interpretar_flag_bool_flash("FLASH_HIPGRAPH_PREAQUECER", padrao=True)
@@ -4274,7 +4320,7 @@ class MotorStandaloneMI300:
         self._passos_overlap_host_lote: int = 0
         self._hg_stream: Any = None
         self.pasta_modelo = Path(pasta_modelo)
-        self.pasta_core = Path(pasta_core)
+        self.pasta_core = Path(pasta_core) if pasta_core is not None else _resolver_pasta_core_padrao_flash()
         self.contexto_max = int(contexto_max)
         self.vagas = int(vagas)
         self.colunas_qsa = self.contexto_max // PAGINA_QSA
@@ -4296,20 +4342,22 @@ class MotorStandaloneMI300:
         self._buckets_t8: tuple[int, ...] = tuple(b for b in BUCKETS_T8_MI300 if b <= self.vagas)
         self._num_dummies = SLOTS_DUMMY_MAX if self.vagas > 1 else 0
         self._slots_estado = self.vagas + self._num_dummies
-        self._teto_paginas_qsa = _resolver_teto_paginas_qsa_flash(PAGINAS_POOL_QSA_TETO)
         self._ple_modo_cfg, self._ple_reserva_hbm3_gib, self._ple_hbm3_max_gib = _interpretar_flash_ple_config()
-        self._paginas_usuario = min(self.vagas * self.colunas_qsa, self._teto_paginas_qsa - self._num_dummies)
-        self._pagina_dummy_base = self._paginas_usuario
-        self.paginas_qsa = self._paginas_usuario + self._num_dummies
 
         import torch
         from transformers import AutoTokenizer
 
         self.torch = torch
         if not torch.cuda.is_available():
-            raise RuntimeError("GPU ROCm indisponível neste host")
+            raise RuntimeError("ROCm GPU unavailable on this host")
 
-        self._log("[motor] Carregando tokenizador oficial do checkpoint...")
+        teto_padrao_gpu = 262144 if not fp8_hardware_eh_fnuz(torch) else PAGINAS_POOL_QSA_TETO
+        self._teto_paginas_qsa = _resolver_teto_paginas_qsa_flash(teto_padrao_gpu)
+        self._paginas_usuario = min(self.vagas * self.colunas_qsa, self._teto_paginas_qsa - self._num_dummies)
+        self._pagina_dummy_base = self._paginas_usuario
+        self.paginas_qsa = self._paginas_usuario + self._num_dummies
+
+        self._log("[engine] Loading the official tokenizer from the checkpoint...")
         self.tokenizador = AutoTokenizer.from_pretrained(str(self.pasta_modelo), local_files_only=True)
         self.eos_ids = self._extrair_eos_ids()
 
@@ -4318,7 +4366,7 @@ class MotorStandaloneMI300:
         carregador = CarregadorPesosQwen38MI300(
             self.pasta_modelo,
             torch,
-            rope_posicoes=CONTEXTO_MAXIMO_ABI,
+            rope_posicoes=max(self.contexto_max + 16, 262144),
             carregar_mtp=True,
             perfil_host=perfil_carga,
             registrar_ple_imediato=False,
@@ -4343,7 +4391,7 @@ class MotorStandaloneMI300:
             self.pesos_gpu[k_poda] = v_poda.contiguous()
         torch.cuda.synchronize()
         self._log(
-            f"[motor] CABECA-PODA (poda2 INT8 exata) gerada na GPU em {time.monotonic() - t_poda:.2f}s "
+            f"[engine] CABECA-PODA (exact poda2 INT8) generated on the GPU in {time.monotonic() - t_poda:.2f}s "
             f"(q8={pesos_poda['lm_head.poda.q8'].numel() / 1024**2:.1f} MiB)"
         )
 
@@ -4368,7 +4416,7 @@ class MotorStandaloneMI300:
             off_h = int(self._ple_offs_i64[h_idx])
             if sz_h <= 0 or off_h < 0 or (off_h + sz_h) > n_linhas_ple:
                 raise ValueError(
-                    f"Cabeça PLE {h_idx} fora dos limites da tabela Engram: "
+                    f"PLE head {h_idx} outside the Engram table bounds: "
                     f"off={off_h}, sz={sz_h}, n_linhas={n_linhas_ple}"
                 )
 
@@ -4532,16 +4580,16 @@ class MotorStandaloneMI300:
         self._thread_escalonador.start()
 
         livre_fim, total_fim = torch.cuda.mem_get_info(0)
-        hg_resumo = f"ativo(ABI=v{self._flash_decode_abi})"
+        hg_resumo = f"active(ABI=v{self._flash_decode_abi})"
         self._log(
-            f"[motor] Motor standalone MI300X continuous batching pronto! "
-            f"vagas={self.vagas}x{self.contexto_max} (pool paginado={self._paginas_usuario} pags = "
+            f"[engine] Standalone MI300X continuous batching engine ready! "
+            f"vagas={self.vagas}x{self.contexto_max} (paged pool={self._paginas_usuario} pages = "
             f"{self._paginas_usuario * PAGINA_QSA:,} tok), buckets={self._buckets}, buckets_t8={self._buckets_t8}, "
             f"hipgraph_occ4={hg_resumo}, MTP3=3 drafts + Lookup K=7 T=8, "
             f"PLE=HBM3({self.tabela_ple.bytes_hbm3 / 1024**3:.2f} GiB)+RAM({self.tabela_ple.bytes_ram_ativos / 1024**3:.2f} GiB), "
             f"tier2_ram={self._perfil_host.orcamento_cache_ram_bytes / 1024**3:.2f} GiB, "
-            f"lookup_comp={self._lookup_compartilhado.backend if self._lookup_compartilhado is not None else 'desabilitado'}, "
-            f"HBM3 usada={((total_fim - livre_fim) / 1024**3):.2f} / {(total_fim / 1024**3):.2f} GiB"
+            f"lookup_comp={self._lookup_compartilhado.backend if self._lookup_compartilhado is not None else 'disabled'}, "
+            f"HBM3 used={((total_fim - livre_fim) / 1024**3):.2f} / {(total_fim / 1024**3):.2f} GiB"
         )
 
     def _configurar_ple_hibrida_startup(self, *, lib_prefill: Any = None) -> None:
@@ -4570,12 +4618,12 @@ class MotorStandaloneMI300:
         if modo == "ram" or not tem_kernels_hibridos:
             if modo == "hbm3" and not tem_kernels_hibridos:
                 raise RuntimeError(
-                    "FLASH_PLE_MODO=hbm3 exige mk_fn_ple_hash_gather_hibrido_batched_bf16 e "
-                    "mk_ple_hash_gather_hibrido_dequant_bf16 compilados em flash_decode.so/prefill.so."
+                    "FLASH_PLE_MODO=hbm3 requires mk_fn_ple_hash_gather_hibrido_batched_bf16 and "
+                    "mk_ple_hash_gather_hibrido_dequant_bf16 compiled into flash_decode.so/prefill.so."
                 )
             ptr_ple = self.tabela_ple.registrar_gpu()
             self._log(
-                f"[motor] PLE 100% RAM registrada em {time.monotonic() - t_ini:.2f}s "
+                f"[engine] PLE 100% RAM registered in {time.monotonic() - t_ini:.2f}s "
                 f"({self.tabela_ple.total_bytes / 1024**3:.2f} GiB, ptr_device=0x{ptr_ple:x})."
             )
             return
@@ -4589,10 +4637,10 @@ class MotorStandaloneMI300:
         if modo == "hbm3":
             if disponivel_b < self.tabela_ple.total_bytes:
                 raise RuntimeError(
-                    f"FLASH_PLE_MODO=hbm3: HBM3 livre após reserva ({disponivel_b / 1024**3:.2f} GiB; "
-                    f"livre={livre_b / 1024**3:.2f} GiB, reserva={reserva_gib:.2f} GiB) insuficiente para "
-                    f"100% da PLE ({self.tabela_ple.total_bytes / 1024**3:.2f} GiB). "
-                    f"Reduza FLASH_PAGINAS_POOL_QSA_TETO ou use FLASH_PLE_MODO=auto."
+                    f"FLASH_PLE_MODO=hbm3: free HBM3 after reserve ({disponivel_b / 1024**3:.2f} GiB; "
+                    f"free={livre_b / 1024**3:.2f} GiB, reserve={reserva_gib:.2f} GiB) insufficient for "
+                    f"100% of the PLE ({self.tabela_ple.total_bytes / 1024**3:.2f} GiB). "
+                    f"Reduce FLASH_PAGINAS_POOL_QSA_TETO or use FLASH_PLE_MODO=auto."
                 )
             linhas_alvo = self.tabela_ple.total_linhas
         elif disponivel_b >= self.tabela_ple.total_bytes:
@@ -4607,14 +4655,14 @@ class MotorStandaloneMI300:
         )
         if lin_hbm3 > 0 and not self.tabela_ple._ram_prefixo_liberada:
             self._log(
-                f"[motor] Aviso: madvise(MADV_DONTNEED) não liberou o prefixo PLE em RAM "
-                f"({self.tabela_ple.ultimo_erro_madvise}); mantendo contabilidade RSS completa."
+                f"[engine] Warning: madvise(MADV_DONTNEED) did not release the PLE prefix in RAM "
+                f"({self.tabela_ple.ultimo_erro_madvise}); keeping full RSS accounting."
             )
         pct_hbm3 = 100.0 * float(lin_hbm3) / float(max(1, self.tabela_ple.total_linhas))
         self._log(
-            f"[motor] PLE híbrida HBM3+RAM configurada em {time.monotonic() - t_ini:.2f}s "
-            f"(modo={modo}, HBM3={self.tabela_ple.bytes_hbm3 / 1024**3:.2f} GiB [{pct_hbm3:.1f}% = {lin_hbm3:,} linhas], "
-            f"RAM={self.tabela_ple.bytes_ram_ativos / 1024**3:.2f} GiB [{lin_ram:,} linhas], "
+            f"[engine] Hybrid HBM3+RAM PLE configured in {time.monotonic() - t_ini:.2f}s "
+            f"(modo={modo}, HBM3={self.tabela_ple.bytes_hbm3 / 1024**3:.2f} GiB [{pct_hbm3:.1f}% = {lin_hbm3:,} rows], "
+            f"RAM={self.tabela_ple.bytes_ram_ativos / 1024**3:.2f} GiB [{lin_ram:,} rows], "
             f"reserva_hbm3={reserva_gib:.2f} GiB / total_hbm3={total_b / 1024**3:.2f} GiB)."
         )
 
@@ -4911,8 +4959,8 @@ class MotorStandaloneMI300:
             slabs_aloc = self._cache_ram.pre_aquecer_slabs_u8_startup(alvo_bytes=mb_alvo * 1024 * 1024)
             if slabs_aloc > 0:
                 self._log(
-                    f"[motor] Tier-2 RAM pré-aquecido no startup: {slabs_aloc} slabs pinned "
-                    f"({slabs_aloc * 32} MiB) em {(time.monotonic() - t0) * 1000.0:.1f} ms (0 thread background)."
+                    f"[engine] Tier-2 RAM prewarmed at startup: {slabs_aloc} pinned slabs "
+                    f"({slabs_aloc * 32} MiB) in {(time.monotonic() - t0) * 1000.0:.1f} ms (0 background threads)."
                 )
         # Pré-aloca 1 buffer de staging GPU para estados recorrentes quando há tensores CUDA.
         estados_gpu_map = getattr(self, "_estados_slot_gpu", None)
@@ -4932,9 +4980,9 @@ class MotorStandaloneMI300:
                     anel.append({"estados": est_stg, "h_alvo": None, "evento_d2h": None})
                     bytes_stg = sum(int(v.numel()) * int(v.element_size()) for v in est_stg.values())
                     self._log(
-                        f"[motor] Tier-2 staging HBM3 pré-alocado: 1/{TIER2_STAGING_SLOTS_GPU_PADRAO} buffer "
-                        f"({bytes_stg / (1024.0 * 1024.0):.1f} MiB; teto {TIER2_STAGING_SLOTS_GPU_PADRAO} buffers = "
-                        f"{(bytes_stg * TIER2_STAGING_SLOTS_GPU_PADRAO) / (1024.0 * 1024.0):.1f} MiB fora do pool KV)."
+                        f"[engine] Tier-2 HBM3 staging preallocated: 1/{TIER2_STAGING_SLOTS_GPU_PADRAO} buffer "
+                        f"({bytes_stg / (1024.0 * 1024.0):.1f} MiB; cap {TIER2_STAGING_SLOTS_GPU_PADRAO} buffers = "
+                        f"{(bytes_stg * TIER2_STAGING_SLOTS_GPU_PADRAO) / (1024.0 * 1024.0):.1f} MiB outside the KV pool)."
                     )
                 except Exception:
                     pass
@@ -5020,8 +5068,8 @@ class MotorStandaloneMI300:
                     break
         if alocados > 0:
             self._log(
-                f"[motor] Buffers pinned ckpt_prompt pré-alocados no startup: {alocados}/{len(self._slots)} slots "
-                f"({bytes_tot / (1024.0 * 1024.0):.1f} MiB) em {(time.monotonic() - t0) * 1000.0:.1f} ms."
+                f"[engine] Pinned ckpt_prompt buffers preallocated at startup: {alocados}/{len(self._slots)} slots "
+                f"({bytes_tot / (1024.0 * 1024.0):.1f} MiB) in {(time.monotonic() - t0) * 1000.0:.1f} ms."
             )
 
     def _sincronizar_d2h_tier2_seguro(self) -> None:
@@ -5433,7 +5481,7 @@ class MotorStandaloneMI300:
                         self._sincronizar_d2h_tier2_seguro()
                         if stg_usado is not None:
                             stg_usado["evento_d2h"] = None
-                        self._log(f"[motor] Aviso: falha ao salvar slot {s} no cache Tier 2 RAM: {exc}")
+                        self._log(f"[engine] Warning: failed to save slot {s} to the Tier 2 RAM cache: {exc}")
 
             # Persiste também fronteiras precoces (`4k/8k/12k`) e periódicas `16k` em texto puro quando usando
             # `CachePrefixoTier2RAM` em ordem decrescente de tamanho: a entrada maior popula os blocos e todas
@@ -5528,7 +5576,7 @@ class MotorStandaloneMI300:
                     except Exception as exc_c:
                         self._sincronizar_d2h_tier2_seguro()
                         self._log(
-                            f"[motor] Aviso: falha ao salvar multi-ckpt {pos_c} do slot {s} no Tier 2 RAM: {exc_c}"
+                            f"[engine] Warning: failed to save multi-ckpt {pos_c} of slot {s} to Tier 2 RAM: {exc_c}"
                         )
 
         estado.geracao = int(getattr(estado, "geracao", 0)) + 1
@@ -5689,7 +5737,7 @@ class MotorStandaloneMI300:
         lk_comp_bkp = getattr(self, "_lookup_compartilhado", None)
         chunk_pre = int(getattr(self, "_flash_chunk_prefill", CHUNK_PREFILL_FLASH_PADRAO))
         self._log(
-            f"[motor] Pré-aquecendo prefill (rocBLAS + prefill_aux.so L=64 + rocprim/GEMM L={chunk_pre} no slot 0)..."
+            f"[engine] Prewarming prefill (rocBLAS + prefill_aux.so L=64 + rocprim/GEMM L={chunk_pre} on slot 0)..."
         )
         try:
             self._lookup_compartilhado = None
@@ -5731,7 +5779,7 @@ class MotorStandaloneMI300:
             )
             self._preaquecer_roteamento_moe_prefill()
         except Exception as exc:
-            self._log(f"[motor] Aviso: pré-aquecimento de prefill falhou ({type(exc).__name__}: {exc}); seguindo.")
+            self._log(f"[engine] Warning: prefill prewarm failed ({type(exc).__name__}: {exc}); continuing.")
         finally:
             self._lookup_compartilhado = lk_comp_bkp
             try:
@@ -5746,7 +5794,7 @@ class MotorStandaloneMI300:
             self._resetar_estado_slot(slot_0, salvar_em_ram=False)
             t.cuda.synchronize()
         self._log(
-            f"[motor] Pré-aquecimento de prefill concluído em {time.monotonic() - t0:.2f}s "
+            f"[engine] Prefill prewarm finished in {time.monotonic() - t0:.2f}s "
             f"(paginas_usadas={self._alocador_qsa.paginas_usadas})."
         )
 
@@ -5778,7 +5826,7 @@ class MotorStandaloneMI300:
         t = self.torch
         dev = "cuda:0"
         max_b = 8
-        g_stride_max = CONTEXTO_MAXIMO_ABI // RATIO_QSA
+        g_stride_max = self.contexto_max // RATIO_QSA
 
         ple_conv_base = np.empty((self._slots_estado,), dtype=np.uint64)
         pool_ple_conv = self.estados_gpu["model.layers.1.ple.ple_conv_state"]
@@ -6122,7 +6170,7 @@ class MotorStandaloneMI300:
         if bruto in ("0", "false", "nao", "não", "no", "off"):
             return False
         if bruto not in ("", "1", "true", "sim", "yes", "on"):
-            raise ValueError(f"FLASH_LM_HEAD_PODA2_TOPK inválido: {bruto!r} (esperado 0 ou 1).")
+            raise ValueError(f"FLASH_LM_HEAD_PODA2_TOPK invalid: {bruto!r} (expected 0 or 1).")
         bruto_max_l = os.environ.get(
             "FLASH_LM_HEAD_PODA2_TOPK_MAX_L", str(LM_HEAD_PODA2_TOPK_MAX_L_FLASH_PADRAO)
         ).strip()
@@ -6130,11 +6178,11 @@ class MotorStandaloneMI300:
             max_l = int(bruto_max_l) if bruto_max_l else LM_HEAD_PODA2_TOPK_MAX_L_FLASH_PADRAO
         except ValueError as exc:
             raise ValueError(
-                f"FLASH_LM_HEAD_PODA2_TOPK_MAX_L inválido: {bruto_max_l!r} (esperado inteiro >= 1)."
+                f"FLASH_LM_HEAD_PODA2_TOPK_MAX_L invalid: {bruto_max_l!r} (expected integer >= 1)."
             ) from exc
         if max_l < 1:
             raise ValueError(
-                f"FLASH_LM_HEAD_PODA2_TOPK_MAX_L inválido: {max_l} (esperado inteiro >= 1)."
+                f"FLASH_LM_HEAD_PODA2_TOPK_MAX_L invalid: {max_l} (expected integer >= 1)."
             )
         if int(L) > max_l:
             return False
@@ -6219,7 +6267,7 @@ class MotorStandaloneMI300:
         if not tokens or not self._tem_presence_penalty_hip_flash():
             return
         if not (0 <= int(slot_id) < int(self.vagas)):
-            raise ValueError(f"slot_id={slot_id} fora de [0, {self.vagas}) em _marcar_presenca_tokens_host_flash")
+            raise ValueError(f"slot_id={slot_id} outside [0, {self.vagas}) in _marcar_presenca_tokens_host_flash")
         validos = [int(tk) for tk in tokens if 0 <= int(tk) < VOCAB_QWEN38]
         if not validos:
             return
@@ -6229,7 +6277,7 @@ class MotorStandaloneMI300:
         buf_cnt = bufs.get("presenca_tmp_cnt_gpu")
         buf_slot = bufs.get("presenca_tmp_slot_gpu")
         if buf_toks is None or buf_cnt is None or buf_slot is None:
-            raise RuntimeError("Buffers temporários de presence_penalty ausentes em _marcar_presenca_tokens_host_flash")
+            raise RuntimeError("Temporary presence_penalty buffers missing in _marcar_presenca_tokens_host_flash")
         t = self.torch
         cap = int(buf_toks.shape[0])
         with t.inference_mode():
@@ -6540,7 +6588,7 @@ class MotorStandaloneMI300:
         if lin_ple_hbm3 > 0:
             if not hasattr(lib, "mk_fn_ple_hash_gather_hibrido_batched_bf16"):
                 raise RuntimeError(
-                    "PLE híbrida ativa (linhas_hbm3 > 0) exige flash_decode.so com "
+                    "Active hybrid PLE (linhas_hbm3 > 0) requires flash_decode.so with "
                     "mk_fn_ple_hash_gather_hibrido_batched_bf16"
                 )
             _verificar_chamada_flash_hip(
@@ -7219,6 +7267,41 @@ class MotorStandaloneMI300:
             mixed_dest=mixed_out,
         )
 
+    def _argmax_lm_head_poda2_tensor(self, mixed_1: Any) -> Any:
+        """Executa `lm_head + argmax` para 1 token (`L = 1`) via CABECA-PODA INT8 devolvendo tensor GPU `[1]` sem sync D2H.
+
+        @param mixed_1 Tensor BF16 `[1, 2560]` na GPU.
+        @return Tensor GPU `int64` `[1]` contendo o ID vencedor (sem `synchronize()` nem `.item()`).
+        @llmdoc Usado como `fn_argmax_draft` em `finalizar_prefill_matricial` para eliminar as 3 sincronizações
+                seriais GPU->host entre `d1`, `d2` e `d3` (A38), mantendo apenas 1 cópia D2H `[4]` ao fim.
+        """
+        bufs = self._hg_bufs
+        assert bufs is not None
+        t = self.torch
+        mixed_c = mixed_1.contiguous()
+        stream = int(t.cuda.current_stream().cuda_stream)
+        self._lm_head_argmax_hipgraph_flash(mixed_c, bufs["alvos_target"][:1], 1, bufs, stream, "prefill_draft")
+        return bufs["alvos_target"][:1].to(dtype=t.long)
+
+    def _argmax_lm_head_poda2_unico(self, mixed_1: Any) -> int:
+        """Executa `lm_head + argmax` para 1 token (`L = 1`) via CABECA-PODA INT8 exata sem materializar 248k logits.
+
+        @param mixed_1 Tensor BF16 `[1, 2560]` na GPU.
+        @return ID inteiro vencedor (`0 <= id < VOCAB_QWEN38`).
+        @llmdoc Reutiliza `_lm_head_argmax_hipgraph_flash(..., L=1)` (PODA2 INT8, `2×` menos HBM3E que `F.linear`) e
+                buffer pinned `h_alvos_target[:1]` com `_sincronizar_stream_corrente()`, reduzindo o TTFT dos 3 drafts
+                pós-prefill em `finalizar_prefill_matricial`.
+        """
+        bufs = self._hg_bufs
+        assert bufs is not None
+        t = self.torch
+        mixed_c = mixed_1.contiguous()
+        stream = int(t.cuda.current_stream().cuda_stream)
+        self._lm_head_argmax_hipgraph_flash(mixed_c, bufs["alvos_target"][:1], 1, bufs, stream, "prefill_draft")
+        bufs["h_alvos_target"][:1].copy_(bufs["alvos_target"][:1], non_blocking=True)
+        self._sincronizar_stream_corrente()
+        return int(bufs["np_alvos_target"][0])
+
     def _lm_head_argmax_hipgraph_flash(
         self,
         mixed_t: Any,
@@ -7731,11 +7814,11 @@ class MotorStandaloneMI300:
                 log_fn = getattr(self, "_log", None)
                 if log_fn is not None:
                     log_fn(
-                        f"[motor] AVISO: falha na captura target HIP Graph ({B}, {T}, {eh_longo}) "
-                        f"(mantendo HIP Graph ativo para recuperação): {type(exc).__name__}: {exc}"
+                        f"[engine] WARNING: target HIP Graph capture failed ({B}, {T}, {eh_longo}) "
+                        f"(keeping HIP Graph active for recovery): {type(exc).__name__}: {exc}"
                     )
                 raise _ErroCapturaHipGraph(
-                    f"Captura target HIP Graph ({B}, {T}, {eh_longo}) falhou: {type(exc).__name__}: {exc}"
+                    f"Target HIP Graph capture ({B}, {T}, {eh_longo}) failed: {type(exc).__name__}: {exc}"
                 ) from exc
             finally:
                 try:
@@ -7786,11 +7869,11 @@ class MotorStandaloneMI300:
                 log_fn = getattr(self, "_log", None)
                 if log_fn is not None:
                     log_fn(
-                        f"[motor] AVISO: falha na captura draft HIP Graph ({B}, {T}, {eh_longo}) "
-                        f"(mantendo HIP Graph ativo para recuperação): {type(exc).__name__}: {exc}"
+                        f"[engine] WARNING: draft HIP Graph capture failed ({B}, {T}, {eh_longo}) "
+                        f"(keeping HIP Graph active for recovery): {type(exc).__name__}: {exc}"
                     )
                 raise _ErroCapturaHipGraph(
-                    f"Captura draft HIP Graph ({B}, {T}, {eh_longo}) falhou: {type(exc).__name__}: {exc}"
+                    f"Draft HIP Graph capture ({B}, {T}, {eh_longo}) failed: {type(exc).__name__}: {exc}"
                 ) from exc
             finally:
                 try:
@@ -7828,7 +7911,7 @@ class MotorStandaloneMI300:
         row_c = int(row_ult)
         if not (0 <= row_c < MAX_L_DEC_FLASH):
             raise RuntimeError(
-                f"Mega-Grafo lote pendente com row_ult inválido={row_c} (esperado 0..{MAX_L_DEC_FLASH - 1})"
+                f"Pending Mega-Graph batch with invalid row_ult={row_c} (expected 0..{MAX_L_DEC_FLASH - 1})"
             )
         bufs = getattr(self, "_hg_bufs", None)
         if bufs is None or "x_hc" not in bufs:
@@ -7882,7 +7965,7 @@ class MotorStandaloneMI300:
                     aceitos_c = int(aceitos_pend)
                     if not (1 <= aceitos_c <= T_PASSO_MTP):
                         raise RuntimeError(
-                            f"Mega-Grafo B=1 pendente com aceitos inválido={aceitos_c} (esperado 1..{T_PASSO_MTP})"
+                            f"Pending B=1 Mega-Graph with invalid aceitos={aceitos_c} (expected 1..{T_PASSO_MTP})"
                         )
                     self._materializar_linha_x_hc_para_slot(st_pend, aceitos_c - 1)
 
@@ -8025,8 +8108,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: captura Mega-Grafo B=1 regime={chave} falhou "
-                    f"({type(exc).__name__}: {exc}); desabilitando apenas regime={chave} e recuando para 2 grafos."
+                    f"[engine] WARNING: Mega-Graph B=1 capture regime={chave} failed "
+                    f"({type(exc).__name__}: {exc}); disabling only regime={chave} and falling back to 2 graphs."
                 )
             return False
         finally:
@@ -8040,7 +8123,7 @@ class MotorStandaloneMI300:
         log_fn = getattr(self, "_log", None)
         if log_fn is not None:
             log_fn(
-                f"[motor] Mega-Grafo único B=1 Greedy T=4 MTP3 capturado "
+                f"[engine] Single Mega-Graph B=1 Greedy T=4 MTP3 captured "
                 f"(regime={chave}; total={len(grafos)})."
             )
         grafo.replay()
@@ -8253,8 +8336,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: captura Mega-Grafo B=1 temp>0 regime={chave} falhou "
-                    f"({type(exc).__name__}: {exc}); desabilitando apenas regime={chave} e recuando para 2 grafos."
+                    f"[engine] WARNING: Mega-Graph B=1 temp>0 capture regime={chave} failed "
+                    f"({type(exc).__name__}: {exc}); disabling only regime={chave} and falling back to 2 graphs."
                 )
             return False
         finally:
@@ -8268,7 +8351,7 @@ class MotorStandaloneMI300:
         log_fn = getattr(self, "_log", None)
         if log_fn is not None:
             log_fn(
-                f"[motor] Mega-Grafo único B=1 temp>0 Leviathan δ=0 T=4 MTP3 capturado "
+                f"[engine] Single Mega-Graph B=1 temp>0 Leviathan δ=0 T=4 MTP3 captured "
                 f"(regime={chave}; total={len(grafos)})."
             )
         grafo.replay()
@@ -8402,8 +8485,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: captura Mega-Grafo lote regime={chave} falhou "
-                    f"({type(exc).__name__}: {exc}); desabilitando apenas regime={chave} e recuando para 2 grafos."
+                    f"[engine] WARNING: Mega-Graph batch capture regime={chave} failed "
+                    f"({type(exc).__name__}: {exc}); disabling only regime={chave} and falling back to 2 graphs."
                 )
             return False
         finally:
@@ -8417,7 +8500,7 @@ class MotorStandaloneMI300:
         log_fn = getattr(self, "_log", None)
         if log_fn is not None:
             log_fn(
-                f"[motor] Mega-Grafo único Batched B={B} Greedy T=4 MTP3 capturado "
+                f"[engine] Single Mega-Graph Batched B={B} Greedy T=4 MTP3 captured "
                 f"(regime={chave}; total={len(grafos)})."
             )
         grafo.replay()
@@ -8644,8 +8727,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: captura Mega-Grafo lote temp>0 regime={chave} falhou "
-                    f"({type(exc).__name__}: {exc}); desabilitando apenas regime={chave} e recuando para 2 grafos."
+                    f"[engine] WARNING: Mega-Graph batch temp>0 capture regime={chave} failed "
+                    f"({type(exc).__name__}: {exc}); disabling only regime={chave} and falling back to 2 graphs."
                 )
             return False
         finally:
@@ -8659,7 +8742,7 @@ class MotorStandaloneMI300:
         log_fn = getattr(self, "_log", None)
         if log_fn is not None:
             log_fn(
-                f"[motor] Mega-Grafo único Batched B={B} temp>0/Misto Leviathan δ=0 T=4 MTP3 capturado "
+                f"[engine] Single Mega-Graph Batched B={B} temp>0/Mixed Leviathan δ=0 T=4 MTP3 captured "
                 f"(regime={chave}; total={len(grafos)})."
             )
         grafo.replay()
@@ -8690,7 +8773,7 @@ class MotorStandaloneMI300:
                 pares_captura.append((b_t8, T_PASSO_LOOKUP_T8))
         if not pares_captura:
             return
-        self._log(f"[motor] Pré-capturando HIP Graphs Occ=4 (pares={pares_captura})...")
+        self._log(f"[engine] Pre-capturing HIP Graphs Occ=4 (pairs={pares_captura})...")
         slots_tocados: list[int] = []
         try:
             pag_segura = self._pagina_dummy_base if self._num_dummies > 0 else 0
@@ -8857,8 +8940,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: pré-captura startup HIP Graph Occ=4 falhou ({type(exc).__name__}: {exc}); "
-                    "limpando grafos parciais e mantendo HIP Graph ativo para captura sob demanda (FLASH_HIPGRAPH_EXIGIR=0)."
+                    f"[engine] WARNING: startup HIP Graph Occ=4 pre-capture failed ({type(exc).__name__}: {exc}); "
+                    "clearing partial graphs and keeping HIP Graph active for on-demand capture (FLASH_HIPGRAPH_EXIGIR=0)."
                 )
         finally:
             t.cuda.synchronize()
@@ -8885,8 +8968,8 @@ class MotorStandaloneMI300:
                     st_df.ultima_assinatura_bloco = None
             t.cuda.synchronize()
         self._log(
-            f"[motor] Pré-captura HIP Graph Occ=4 concluída em {time.monotonic() - t0:.2f}s "
-            f"(ativo={getattr(self, '_usar_hipgraph_flash', True)}, "
+            f"[engine] HIP Graph Occ=4 pre-capture finished in {time.monotonic() - t0:.2f}s "
+            f"(active={getattr(self, '_usar_hipgraph_flash', True)}, "
             f"target={len(self._hg_grafos_target)}, draft={len(self._hg_grafos_draft)}, "
             f"megagrafo_b1={len(getattr(self, '_hg_grafos_megagrafo_b1', {}))}, "
             f"megagrafo_b1_temp={len(getattr(self, '_hg_grafos_megagrafo_b1_temp', {}))}, "
@@ -8952,7 +9035,7 @@ class MotorStandaloneMI300:
                 or getattr(self, "_hg_bufs", None) is None
             ):
                 raise _ErroValidacaoColetaVoo(
-                    "Passo Mega-Grafo em voo inválido para coleta (trabalhos/b_exec/modo/_hg_bufs ausentes ou incoerentes)"
+                    "In-flight Mega-Graph step invalid for collection (trabalhos/b_exec/modo/_hg_bufs missing or inconsistent)"
                 )
             if modo_voo == "dflash2":
                 self._executar_passo_lote_dflash2_flash(
@@ -8982,7 +9065,7 @@ class MotorStandaloneMI300:
                     pends = getattr(self, "_estados_megagrafo_lote_pendentes", None)
                     if isinstance(pends, list):
                         pends.clear()
-            msg = f"Falha ao coletar passo Mega-Grafo em voo ({type(exc).__name__}: {exc})"
+            msg = f"Failed to collect in-flight Mega-Graph step ({type(exc).__name__}: {exc})"
             todos_falhados_limpos = True
             for trab_v in trabalhos_voo:
                 try:
@@ -9036,7 +9119,7 @@ class MotorStandaloneMI300:
             msg_low = str(exc).lower()
             if re.search(r"\b(hip|cuda|device)\b", msg_low):
                 return False
-            if any(chave in msg_low for chave in ("pool", "página", "pagina", "esgotad")):
+            if any(chave in msg_low for chave in ("pool", "página", "pagina", "esgotad", "page", "exhaust")):
                 return True
         return False
 
@@ -9053,8 +9136,8 @@ class MotorStandaloneMI300:
         setattr(self, attr, cont)
         if cont <= 5 or (cont % 100 == 0):
             print(
-                f"[Flash-Next] Aviso: falha recuperável na preparação pré-replay overlap ({modo}, "
-                f"ocorrência #{cont}): {type(exc).__name__}: {exc}; desarmando launch-ahead neste passo.",
+                f"[Flash-Next] Warning: recoverable failure in pre-replay overlap preparation ({modo}, "
+                f"occurrence #{cont}): {type(exc).__name__}: {exc}; disarming launch-ahead for this step.",
                 file=sys.stderr,
             )
         return cont
@@ -9307,32 +9390,32 @@ class MotorStandaloneMI300:
             tok_a = int(tok_prox_por_req[r]) if tok_prox_por_req is not None else int(trab.tok_atual)
             if tok_a < 0 or tok_a >= VOCAB_QWEN38:
                 raise ValueError(
-                    f"tok_atual={tok_a} fora do intervalo [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
-                    "antes do lançamento overlap HIP Graph"
+                    f"tok_atual={tok_a} outside range [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
+                    "before the overlap HIP Graph launch"
                 )
             props = drafts_prox_por_req[r]
             if len(props) != PASSOS_DRAFT_MTP:
                 raise ValueError(
-                    f"drafts_prox[{r}] com tamanho inválido={len(props)} (esperado {PASSOS_DRAFT_MTP}) "
-                    "antes do lançamento overlap HIP Graph"
+                    f"drafts_prox[{r}] with invalid size={len(props)} (expected {PASSOS_DRAFT_MTP}) "
+                    "before the overlap HIP Graph launch"
                 )
             d0 = int(props[0])
             d1 = int(props[1])
             d2 = int(props[2])
             if d0 < 0 or d0 >= VOCAB_QWEN38:
                 raise ValueError(
-                    f"draft_prox[0]={d0} fora do intervalo [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
-                    "antes do lançamento overlap HIP Graph"
+                    f"draft_prox[0]={d0} outside range [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
+                    "before the overlap HIP Graph launch"
                 )
             if d1 < 0 or d1 >= VOCAB_QWEN38:
                 raise ValueError(
-                    f"draft_prox[1]={d1} fora do intervalo [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
-                    "antes do lançamento overlap HIP Graph"
+                    f"draft_prox[1]={d1} outside range [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
+                    "before the overlap HIP Graph launch"
                 )
             if d2 < 0 or d2 >= VOCAB_QWEN38:
                 raise ValueError(
-                    f"draft_prox[2]={d2} fora do intervalo [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
-                    "antes do lançamento overlap HIP Graph"
+                    f"draft_prox[2]={d2} outside range [0, {VOCAB_QWEN38}) (slot={st.slot_id}) "
+                    "before the overlap HIP Graph launch"
                 )
             if caudas_ple_por_req is not None:
                 tok_m2, tok_m1 = caudas_ple_por_req[r]
@@ -9539,6 +9622,30 @@ class MotorStandaloneMI300:
             ),
         }
 
+    def _sincronizar_stream_corrente(self) -> None:
+        """Sincroniza apenas a stream corrente do motor sem drenar streams paralelas (Tier-2 / `ckpt_prompt`).
+
+        @return None
+        @llmdoc Substitui `torch.cuda.synchronize()` (dispositivo inteiro) na coleta de cada passo do Mega-Grafo,
+                2-grafos e fim do prefill, preservando 100% da visibilidade D2H pinned sem bloquear transferências
+                assíncronas em `_stream_tier2` ou `_stream_ckpt_prompt`. Recua para `cuda.synchronize()` apenas
+                em mocks de teste que não expõem `current_stream().synchronize()`.
+        """
+        t = self.torch
+        cuda_mod = getattr(t, "cuda", None)
+        if cuda_mod is None:
+            return
+        cur_fn = getattr(cuda_mod, "current_stream", None)
+        if callable(cur_fn):
+            st = cur_fn()
+            sync_st = getattr(st, "synchronize", None)
+            if callable(sync_st):
+                sync_st()
+                return
+        sync_dev = getattr(cuda_mod, "synchronize", None)
+        if callable(sync_dev):
+            sync_dev()
+
     def _consumir_pacote_mg_b1_e_overlap(
         self,
         trabalhos: list[_TrabalhoDecodificacao],
@@ -9570,17 +9677,17 @@ class MotorStandaloneMI300:
         t = self.torch
         bufs = self._hg_bufs
         assert bufs is not None
-        t.cuda.synchronize()
+        self._sincronizar_stream_corrente()
         pacote = bufs["np_saida_megagrafo_b1"].tolist()
         ac_raw = int(pacote[4])
         if eh_temp and (ac_raw == 0 or any(int(pacote[k]) < 0 for k in range(T_PASSO_MTP))):
             raise _ErroValidacaoColetaVoo(
-                "logit não-finito (NaN/+Inf) ou distribuição degenerada detectada no Mega-Grafo temp>0 "
+                "non-finite logit (NaN/+Inf) or degenerate distribution detected in the Mega-Graph temp>0 "
                 f"(aceitos={ac_raw}, alvos={[int(pacote[k]) for k in range(T_PASSO_MTP)]})"
             )
         if not (1 <= ac_raw <= T_PASSO_MTP):
             raise _ErroValidacaoColetaVoo(
-                f"Mega-Grafo B=1 retornou aceitos inválido={ac_raw} (esperado 1..{T_PASSO_MTP})"
+                f"Mega-Graph B=1 returned invalid aceitos={ac_raw} (expected 1..{T_PASSO_MTP})"
             )
         aceitos = ac_raw
         nb = aceitos - 1
@@ -9588,8 +9695,8 @@ class MotorStandaloneMI300:
         for k_nt, tok_nt in enumerate(novos_toks):
             if tok_nt < 0 or tok_nt >= VOCAB_QWEN38:
                 raise _ErroValidacaoColetaVoo(
-                    f"Mega-Grafo B=1 retornou token alvo[{k_nt}]={tok_nt} "
-                    f"fora do intervalo [0, {VOCAB_QWEN38})"
+                    f"Mega-Graph B=1 returned target token alvo[{k_nt}]={tok_nt} "
+                    f"outside range [0, {VOCAB_QWEN38})"
                 )
         prox_drafts_mtp = [int(pacote[5]), int(pacote[6]), int(pacote[7])]
 
@@ -9865,7 +9972,7 @@ class MotorStandaloneMI300:
         bufs = self._hg_bufs
         assert bufs is not None
         n_ativos = len(trabalhos)
-        t.cuda.synchronize()
+        self._sincronizar_stream_corrente()
         refs_saida = bufs.get("refs_saida_mg_lote")
         if (
             refs_saida is not None
@@ -9882,8 +9989,8 @@ class MotorStandaloneMI300:
             ac_raw = int(pac_r[4])
             if not (1 <= ac_raw <= T_PASSO_MTP):
                 raise _ErroValidacaoColetaVoo(
-                    f"Mega-Grafo lote B={b_exec} faixa={r} retornou aceitos inválido={ac_raw} "
-                    f"(esperado 1..{T_PASSO_MTP})"
+                    f"Mega-Graph batch B={b_exec} faixa={r} returned invalid aceitos={ac_raw} "
+                    f"(expected 1..{T_PASSO_MTP})"
                 )
             nb_r = ac_raw - 1
             props_r = drafts_por_req[r]
@@ -9891,13 +9998,13 @@ class MotorStandaloneMI300:
             for k_nt, tok_nt in enumerate(novos_toks_r):
                 if tok_nt < 0 or tok_nt >= VOCAB_QWEN38:
                     raise _ErroValidacaoColetaVoo(
-                        f"Mega-Grafo lote B={b_exec} faixa={r} retornou token alvo[{k_nt}]={tok_nt} "
-                        f"fora do intervalo [0, {VOCAB_QWEN38})"
+                        f"Mega-Graph batch B={b_exec} faixa={r} returned target token alvo[{k_nt}]={tok_nt} "
+                        f"outside range [0, {VOCAB_QWEN38})"
                     )
                 if k_nt < nb_r and tok_nt != int(props_r[k_nt]):
                     raise _ErroValidacaoColetaVoo(
-                        f"Mega-Grafo lote B={b_exec} faixa={r} retornou alvo[{k_nt}]={tok_nt} "
-                        f"divergente do draft proposto={int(props_r[k_nt])} (aceitos={ac_raw})"
+                        f"Mega-Graph batch B={b_exec} faixa={r} returned alvo[{k_nt}]={tok_nt} "
+                        f"diverging from proposed draft={int(props_r[k_nt])} (aceitos={ac_raw})"
                     )
             vaga_eh_temp = (
                 eh_temp
@@ -9906,15 +10013,15 @@ class MotorStandaloneMI300:
             )
             if not vaga_eh_temp and nb_r < (T_PASSO_MTP - 1) and novos_toks_r[nb_r] == int(props_r[nb_r]):
                 raise _ErroValidacaoColetaVoo(
-                    f"Mega-Grafo lote B={b_exec} faixa={r} retornou aceitos={ac_raw} mas "
-                    f"alvo[{nb_r}]={novos_toks_r[nb_r]} igual ao draft proposto={int(props_r[nb_r])}"
+                    f"Mega-Graph batch B={b_exec} faixa={r} returned aceitos={ac_raw} but "
+                    f"alvo[{nb_r}]={novos_toks_r[nb_r]} equal to proposed draft={int(props_r[nb_r])}"
                 )
             prox_drafts_r = [int(pac_r[5]), int(pac_r[6]), int(pac_r[7])]
             for k_d, d_tok in enumerate(prox_drafts_r):
                 if d_tok < 0 or d_tok >= VOCAB_QWEN38:
                     raise _ErroValidacaoColetaVoo(
-                        f"Mega-Grafo lote B={b_exec} faixa={r} retornou draft[{k_d}]={d_tok} "
-                        f"fora do intervalo [0, {VOCAB_QWEN38})"
+                        f"Mega-Graph batch B={b_exec} faixa={r} returned draft[{k_d}]={d_tok} "
+                        f"outside range [0, {VOCAB_QWEN38})"
                     )
             validados_lote.append((ac_raw, nb_r, novos_toks_r, prox_drafts_r))
 
@@ -10428,13 +10535,13 @@ class MotorStandaloneMI300:
                 pos_atual = int(trab.pos_atual)
                 if pos_atual < 0 or pos_atual + t_passo > self.contexto_max:
                     raise ValueError(
-                        f"pos_atual={pos_atual} + t_passo={t_passo} excede contexto_max={self.contexto_max} "
-                        f"(slot={s}) antes do lançamento HIP Graph"
+                        f"pos_atual={pos_atual} + t_passo={t_passo} exceeds contexto_max={self.contexto_max} "
+                        f"(slot={s}) before the HIP Graph launch"
                     )
                 if pos_atual + t_passo > cap_pag_qsa:
                     raise ValueError(
-                        f"pos_atual={pos_atual} + t_passo={t_passo} excede capacidade da block_table QSA "
-                        f"({colunas_qsa_ef} * {PAGINA_QSA} = {cap_pag_qsa}, slot={s}) antes do lançamento HIP Graph"
+                        f"pos_atual={pos_atual} + t_passo={t_passo} exceeds the QSA block_table capacity "
+                        f"({colunas_qsa_ef} * {PAGINA_QSA} = {cap_pag_qsa}, slot={s}) before the HIP Graph launch"
                     )
                 self._consolidar_slot_para_hipgraph(st)
                 bufs["slots_ativos"][r] = s
@@ -10492,7 +10599,7 @@ class MotorStandaloneMI300:
                 tok_a = int(trab.tok_atual)
                 if tok_a < 0 or tok_a >= VOCAB_QWEN38:
                     raise ValueError(
-                        f"tok_atual={tok_a} fora do intervalo [0, {VOCAB_QWEN38}) (slot={s}) antes do lançamento HIP Graph"
+                        f"tok_atual={tok_a} outside range [0, {VOCAB_QWEN38}) (slot={s}) before the HIP Graph launch"
                     )
                 base_m = r * t_passo
                 np_ids[base_m] = tok_a
@@ -10500,7 +10607,7 @@ class MotorStandaloneMI300:
                     dk_i = int(dk)
                     if dk_i < 0 or dk_i >= VOCAB_QWEN38:
                         raise ValueError(
-                            f"draft[{k_d}]={dk_i} fora do intervalo [0, {VOCAB_QWEN38}) (slot={s}) antes do lançamento HIP Graph"
+                            f"draft[{k_d}]={dk_i} outside range [0, {VOCAB_QWEN38}) (slot={s}) before the HIP Graph launch"
                         )
                     np_ids[base_m + 1 + k_d] = dk_i
 
@@ -10922,7 +11029,7 @@ class MotorStandaloneMI300:
         )
         if algum_greedy_2g:
             bufs["h_alvos_target"][:L].copy_(bufs["alvos_target"][:L], non_blocking=True)
-            t.cuda.synchronize()
+            self._sincronizar_stream_corrente()
         np_alvos = bufs["np_alvos_target"]
 
         np_aceitos = bufs["np_aceitos"]
@@ -10980,8 +11087,8 @@ class MotorStandaloneMI300:
                     tok_nt_i = int(tok_nt)
                     if tok_nt_i < 0 or tok_nt_i >= VOCAB_QWEN38:
                         raise ValueError(
-                            f"token alvo[{k_nt}]={tok_nt_i} fora do intervalo [0, {VOCAB_QWEN38}) "
-                            f"antes do H2D de ids_draft_sync"
+                            f"target token alvo[{k_nt}]={tok_nt_i} outside range [0, {VOCAB_QWEN38}) "
+                            f"before the H2D of ids_draft_sync"
                         )
                 for k in range(T_PASSO_MTP):
                     np_ids_dsync[row0 + k] = novos_toks[k] if k < aceitos else novos_toks[-1]
@@ -11004,7 +11111,7 @@ class MotorStandaloneMI300:
             aceitos_r = int(np_aceitos[r_val])
             if not (1 <= aceitos_r <= t_passo):
                 raise ValueError(
-                    f"aceitos_por_req[{r_val}]={aceitos_r} fora da faixa válida [1, {t_passo}] antes do H2D"
+                    f"aceitos_por_req[{r_val}]={aceitos_r} outside valid range [1, {t_passo}] before the H2D"
                 )
         if "h2d_dft_i32" in bufs:
             if t_passo == T_PASSO_MTP:
@@ -11026,7 +11133,7 @@ class MotorStandaloneMI300:
 
         if t_passo == T_PASSO_MTP:
             bufs["h_out_drafts_3"].copy_(bufs["out_drafts_3"], non_blocking=True)
-        t.cuda.synchronize()
+        self._sincronizar_stream_corrente()
         self._registrar_taps_mtp3_para_dflash2(
             trabalhos,
             b_exec,
@@ -11110,9 +11217,13 @@ class MotorStandaloneMI300:
         @return String única no formato `fn_<seq>`.
         @llmdoc Elimina colisões quando pedidos omitem `id` (evitando `"req_mi300"` repetido) ou reutilizam slots.
         """
-        with self._cond_escalonador:
-            self._seq_conversa_lookup += 1
-            return f"fn_{self._seq_conversa_lookup}"
+        cond = getattr(self, "_cond_escalonador", None)
+        if cond is not None:
+            with cond:
+                self._seq_conversa_lookup = int(getattr(self, "_seq_conversa_lookup", 0)) + 1
+                return f"fn_{self._seq_conversa_lookup}"
+        self._seq_conversa_lookup = int(getattr(self, "_seq_conversa_lookup", 0)) + 1
+        return f"fn_{self._seq_conversa_lookup}"
 
     def _acumular_lookup_compartilhado_trabalho(
         self,
@@ -11715,7 +11826,7 @@ class MotorStandaloneMI300:
         for b in self._buckets:
             if b >= n_ativos:
                 return b
-        raise ValueError(f"n_ativos={n_ativos} fora dos buckets capturados {self._buckets}")
+        raise ValueError(f"n_ativos={n_ativos} outside the captured buckets {self._buckets}")
 
     def _escolher_bucket_maior_capturado(
         self,
@@ -11779,9 +11890,9 @@ class MotorStandaloneMI300:
         if callable(log_fn):
             tb_txt = traceback.format_exc() if sys.exc_info()[0] is not None else ""
             if tb_txt and tb_txt.strip() != "NoneType: None":
-                log_fn(f"[motor] Falha no trabalho req={trab.id_req}: {mensagem}\n{tb_txt.rstrip()}")
+                log_fn(f"[engine] Job failure req={trab.id_req}: {mensagem}\n{tb_txt.rstrip()}")
             else:
-                log_fn(f"[motor] Falha no trabalho req={trab.id_req}: {mensagem}")
+                log_fn(f"[engine] Job failure req={trab.id_req}: {mensagem}")
         try:
             try:
                 self._acumular_lookup_compartilhado_trabalho(trab, [], forcar_flush=True)
@@ -11795,8 +11906,8 @@ class MotorStandaloneMI300:
                     log_fn = getattr(self, "_log", None)
                     if callable(log_fn):
                         log_fn(
-                            f"[motor] Aviso: falha ao descartar estado pendente B=1 do slot {st.slot_id} "
-                            f"em _falhar_trabalho ({type(exc).__name__}: {exc})"
+                            f"[engine] Warning: failed to discard pending B=1 state of slot {st.slot_id} "
+                            f"in _falhar_trabalho ({type(exc).__name__}: {exc})"
                         )
                 if resetar_slot:
                     try:
@@ -11969,14 +12080,14 @@ class MotorStandaloneMI300:
                 else (int(s_snaps_ref.shape[1]) if (s_snaps_ref is not None and getattr(s_snaps_ref, "ndim", 0) >= 2) else 24)
             )
             log_fn(
-                f"[motor] DFlash2 Mega-Grafo HIP ativado (opt-in): camadas hc_mean={self._dflash2_camadas}, "
+                f"[engine] DFlash2 HIP Mega-Graph enabled (opt-in): hc_mean layers={self._dflash2_camadas}, "
                 f"verificador={self._dflash2_verificador}, max_b={self._dflash2_max_b} (s_snaps={n_snaps_log}), "
                 f"histerese=(al_min={self._dflash2_al_min:.2f}, razao_mtp3={self._dflash2_razao_mtp3:.2f}, "
                 f"piso_rel={self._dflash2_al_piso_relativo:.2f}, passos_min={self._dflash2_histerese_passos_min}, "
                 f"rehab_cd={self._dflash2_rehabilitar_cooldown_base}->{self._dflash2_cooldown_max_efetivo()}, "
                 f"sonda={self._dflash2_rehabilitar_sonda_passos}), "
                 f"overlap_host={self._dflash2_overlap_host}, "
-                f"cache_kv={motor_df.bytes_cache_kv() / 1024**2:.1f} MiB (embed/lm_head 100% compartilhados)."
+                f"cache_kv={motor_df.bytes_cache_kv() / 1024**2:.1f} MiB (embed/lm_head 100% shared)."
             )
 
     def _dflash2_rehabilitar_ativo(self) -> bool:
@@ -12808,7 +12919,7 @@ class MotorStandaloneMI300:
                 pos_rel_r = int(tr.pos_atual) - pos_base_r
                 if pos_rel_r < 0:
                     raise ValueError(
-                        f"pos_relativa DFlash2 negativa ({pos_rel_r}) em _dflash2_propor_inicial_lote "
+                        f"negative DFlash2 pos_relativa ({pos_rel_r}) in _dflash2_propor_inicial_lote "
                         f"(pos_atual={tr.pos_atual}, pos_base={pos_base_r})."
                     )
                 st_df.np_ancora_ini[r] = int(tr.tok_atual)
@@ -12841,7 +12952,7 @@ class MotorStandaloneMI300:
 
         if int(st_df.np_erro_topk[0]) != 0:
             raise RuntimeError(
-                "Falha numérica (NaN/+Inf) detectada em mk_dflash2_lm_head_topk16_bf16 no passo inicial DFlash2 (D-R32-1)."
+                "Numerical failure (NaN/+Inf) detected in mk_dflash2_lm_head_topk16_bf16 in the initial DFlash2 step (D-R32-1)."
             )
         blocos = [[int(v) for v in st_df.np_ids_bloco_out[r].tolist()] for r in range(n_at)]
         for r in range(n_at):
@@ -13180,7 +13291,7 @@ class MotorStandaloneMI300:
         log_fn = getattr(self, "_log", None)
         if callable(log_fn):
             log_fn(
-                f"[motor] Mega-Grafo único DFlash2 Flash-Next capturado (B={B}, T={T}, longo={eh_longo}, "
+                f"[engine] Single DFlash2 Flash-Next Mega-Graph captured (B={B}, T={T}, longo={eh_longo}, "
                 f"modo_verif={modo_verif}, greedy={eh_greedy}; total={len(grafos)})."
             )
         grafo.replay()
@@ -13453,12 +13564,12 @@ class MotorStandaloneMI300:
         if int(st_df.mv_erro_verif[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                f"Falha numérica (NaN/+Inf) detectada em mk_dflash2_verificar_bloco_dev (Flash-Next B={b_exec}, D-R32-1 fail-loud)."
+                f"Numerical failure (NaN/+Inf) detected in mk_dflash2_verificar_bloco_dev (Flash-Next B={b_exec}, D-R32-1 fail-loud)."
             )
         if int(st_df.mv_erro_topk[0]) != 0:
             st_df.ultima_assinatura_bloco = None
             raise RuntimeError(
-                f"Falha numérica (NaN/+Inf) detectada em mk_dflash2_lm_head_topk16_bf16 (Flash-Next B={b_exec}, D-R32-1 fail-loud)."
+                f"Numerical failure (NaN/+Inf) detected in mk_dflash2_lm_head_topk16_bf16 (Flash-Next B={b_exec}, D-R32-1 fail-loud)."
             )
 
         # Estágio 1: extrai resultados validados dos buffers pinned para locais Python (antes de eventual replay N+1).
@@ -13480,7 +13591,7 @@ class MotorStandaloneMI300:
             aceitos = int(mv_acc[r])
             if not (1 <= aceitos <= t_passo):
                 st_df.ultima_assinatura_bloco = None
-                raise ValueError(f"aceitos={aceitos} fora de [1, {t_passo}] em _executar_passo_lote_dflash2_flash")
+                raise ValueError(f"aceitos={aceitos} outside [1, {t_passo}] in _executar_passo_lote_dflash2_flash")
             novos_toks: list[int] = np_toks[r, :aceitos].tolist()
             ent_r = entradas_por_req[r]
             pos_ant = pos_antes_por_req[r]
@@ -13859,7 +13970,7 @@ class MotorStandaloneMI300:
             pos_atual = int(trab.pos_atual)
             if pos_atual < 0 or pos_atual + t_passo > self.contexto_max or pos_atual + t_passo > cap_pag_qsa:
                 raise ValueError(
-                    f"pos_atual={pos_atual} + t_passo={t_passo} excede limite QSA/contexto (slot={s})"
+                    f"pos_atual={pos_atual} + t_passo={t_passo} exceeds QSA/context limit (slot={s})"
                 )
             self._consolidar_slot_para_hipgraph(st)
             bufs["slots_ativos"][r] = s
@@ -13902,7 +14013,7 @@ class MotorStandaloneMI300:
             ent_r = list(trab.dflash2_bloco_ids)
             for tk_chk in ent_r:
                 if tk_chk < 0 or tk_chk >= VOCAB_QWEN38:
-                    raise ValueError(f"Token DFlash2 fora do vocabulário Flash-Next [0, {VOCAB_QWEN38}): {tk_chk}")
+                    raise ValueError(f"DFlash2 token outside the Flash-Next vocabulary [0, {VOCAB_QWEN38}): {tk_chk}")
             entradas_por_req.append(ent_r)
             pos_antes_por_req.append(pos_atual)
 
@@ -14080,7 +14191,7 @@ class MotorStandaloneMI300:
                 continue
             st = trab.estado
             if st is None:
-                self._falhar_trabalho(trab, "RuntimeError: trabalho sem slot associado", resetar_slot=False)
+                self._falhar_trabalho(trab, "RuntimeError: job without an associated slot", resetar_slot=False)
                 continue
             alvo_pags = (
                 min(self.contexto_max, trab.pos_atual + T_PASSO_MTP + 2)
@@ -14192,8 +14303,8 @@ class MotorStandaloneMI300:
         b_exec = self._escolher_bucket_lote(n_ativos)
         if not self._usar_hipgraph_para_bucket(b_exec, t_passo=T_PASSO_MTP):
             raise RuntimeError(
-                f"Caminho HIP Graph Occ=4 indisponível para o bucket B={b_exec} "
-                f"(ativo={getattr(self, '_usar_hipgraph_flash', False)}, "
+                f"HIP Graph Occ=4 path unavailable for bucket B={b_exec} "
+                f"(active={getattr(self, '_usar_hipgraph_flash', False)}, "
                 f"lib={getattr(self, '_lib_flash_decode', None) is not None}, "
                 f"bufs={getattr(self, '_hg_bufs', None) is not None})."
             )
@@ -14207,8 +14318,8 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] AVISO: falha na captura HIP Graph B={b_exec}; "
-                    f"reaproveitando bucket maior já capturado B={b_alt} com {b_alt - n_ativos} faixa(s) dummy."
+                    f"[engine] WARNING: HIP Graph capture failed for B={b_exec}; "
+                    f"reusing already captured larger bucket B={b_alt} with {b_alt - n_ativos} dummy lane(s)."
                 )
             self._executar_passo_lote_hipgraph_flash(trabalhos, b_alt, t_passo=T_PASSO_MTP)
 
@@ -15226,7 +15337,7 @@ class MotorStandaloneMI300:
             trab.fila_saida.put(
                 {
                     "tipo": "erro",
-                    "mensagem": "RuntimeError: nenhum slot livre disponível no escalonador MI300X",
+                    "mensagem": "RuntimeError: no free slot available in the MI300X scheduler",
                 }
             )
             trab.fila_saida.put(None)
@@ -15878,6 +15989,12 @@ class MotorStandaloneMI300:
                 sucesso_handoff = entrou_decode
                 return None, entrou_decode
 
+            if (
+                getattr(self, "_lib_flash_decode", None) is not None
+                and getattr(self, "_hg_bufs", None) is not None
+                and "lm_head.poda.q8" in self.pesos_gpu
+            ):
+                kw_prefill["fn_argmax_draft"] = self._argmax_lm_head_poda2_tensor
             ctx_prefill = preparar_prefill_matricial(self.torch, **kw_prefill)
             prefill_obj = _PrefillEmCursoMI300(
                 trab=trab,
@@ -15903,7 +16020,7 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if callable(log_fn):
                 log_fn(
-                    f"[motor] Erro ao iniciar prefill req={trab.id_req}: {type(exc).__name__}: {exc}\n"
+                    f"[engine] Error starting prefill req={trab.id_req}: {type(exc).__name__}: {exc}\n"
                     f"{traceback.format_exc().rstrip()}"
                 )
             # A17: falha durante prefill pode ter mutado parcialmente o slot; zera sem salvar em RAM antes de liberar.
@@ -16046,7 +16163,7 @@ class MotorStandaloneMI300:
                 imediatamente caso `max_tokens <= 0` ou o 1º token já encerre o trabalho.
         """
         n_entrada = len(trab.prompt_ids)
-        self.torch.cuda.synchronize()
+        self._sincronizar_stream_corrente()
         estado.tokens_em_cache = (
             list(trab.prompt_ids)
             if isinstance(trab.prompt_ids, list)
@@ -16265,7 +16382,7 @@ class MotorStandaloneMI300:
             log_fn = getattr(self, "_log", None)
             if log_fn is not None:
                 log_fn(
-                    f"[motor] Aviso ao abortar prefill em curso req={trab.id_req}: "
+                    f"[engine] Warning while aborting in-progress prefill req={trab.id_req}: "
                     f"{type(exc_ab).__name__}: {exc_ab}"
                 )
             if st is not None and not getattr(self, "_fechado", False):
@@ -16739,7 +16856,7 @@ class MotorStandaloneMI300:
                 if self._fechado and not ativos and prefill_em_curso is None:
                     while self._fila_pendentes:
                         p = self._fila_pendentes.popleft()
-                        p.fila_saida.put({"tipo": "erro", "mensagem": "worker MI300X em encerramento"})
+                        p.fila_saida.put({"tipo": "erro", "mensagem": "MI300X worker shutting down"})
                         p.fila_saida.put(None)
                     self._em_curso_gpu = 0
                     return
@@ -16766,15 +16883,15 @@ class MotorStandaloneMI300:
                             trab_pre = prefill_em_curso.trab
                             self._limpar_contexto_prefill(prefill_em_curso)
                             prefill_em_curso = None
-                            self._falhar_trabalho(trab_pre, "worker MI300X em encerramento", resetar_slot=True)
+                            self._falhar_trabalho(trab_pre, "MI300X worker shutting down", resetar_slot=True)
                         for p in novos_admitir:
-                            p.fila_saida.put({"tipo": "erro", "mensagem": "worker MI300X em encerramento"})
+                            p.fila_saida.put({"tipo": "erro", "mensagem": "MI300X worker shutting down"})
                             p.fila_saida.put(None)
                         for trab in ativos:
                             if trab.estado is not None:
                                 trab.estado.ocupado = False
                                 trab.estado = None
-                            trab.fila_saida.put({"tipo": "erro", "mensagem": "worker MI300X em encerramento"})
+                            trab.fila_saida.put({"tipo": "erro", "mensagem": "MI300X worker shutting down"})
                             trab.fila_saida.put(None)
                         ativos.clear()
                         self._em_curso_gpu = 0
@@ -17125,7 +17242,7 @@ class MotorStandaloneMI300:
         )
         with self._cond_escalonador:
             if self._fechado:
-                raise RuntimeError("MotorStandaloneMI300 já está encerrado")
+                raise RuntimeError("MotorStandaloneMI300 is already shut down")
             self._fila_pendentes.append(trab)
             self._cond_escalonador.notify()
 
@@ -17161,7 +17278,7 @@ class MotorStandaloneMI300:
         logits_f = logits_1d.float()
         if pp_ef != 0.0:
             if bool(t.isnan(logits_f).any().item()) or bool(t.isposinf(logits_f).any().item()):
-                raise RuntimeError("Logits contêm NaN ou +Inf em _amostrar_logits (D-R32-1 fail-loud)")
+                raise RuntimeError("Logits contain NaN or +Inf in _amostrar_logits (D-R32-1 fail-loud)")
             logits_f = _aplicar_presence_penalty_logits_flash(
                 t,
                 logits_f,
@@ -17257,7 +17374,7 @@ class MotorStandaloneMI300:
             logits_4_f = logits_4.float()
             if bool(t.isnan(logits_4_f).any().item()) or bool(t.isposinf(logits_4_f).any().item()):
                 raise RuntimeError(
-                    "logit não-finito (NaN/+Inf) ou distribuição degenerada detectada na amostragem especulativa"
+                    "non-finite logit (NaN/+Inf) or degenerate distribution detected in speculative sampling"
                 )
             logits_4 = _aplicar_presence_penalty_logits_flash(
                 t,
@@ -17280,7 +17397,7 @@ class MotorStandaloneMI300:
         probs_4 = t.softmax(logits_4.float() / temp, dim=-1)
         if not bool(t.isfinite(probs_4).all().item()):
             raise RuntimeError(
-                "logit não-finito (NaN/+Inf) ou distribuição degenerada detectada na amostragem especulativa"
+                "non-finite logit (NaN/+Inf) or degenerate distribution detected in speculative sampling"
             )
         vocab = int(probs_4.shape[-1])
         if min_p > 0.0:
@@ -17503,7 +17620,7 @@ class MotorStandaloneMI300:
         @llmdoc Submete ao escalonador contínuo com `resetar_sempre=True` para medição reprodutível em 1..8 threads.
         """
         if not prompt_ids:
-            raise ValueError("prompt_ids não pode ser vazio")
+            raise ValueError("prompt_ids cannot be empty")
         max_tokens_v, temperatura_v, top_p_v = _validar_parametros_amostragem(max_tokens, temperatura, top_p)
         top_k_v, min_p_v = _validar_filtros_extras_amostragem(top_k, min_p)
         presence_penalty_v = _validar_presence_penalty_flash(presence_penalty)
@@ -17512,12 +17629,12 @@ class MotorStandaloneMI300:
         prep_mm: EntradaMultimodalPreparada | None = None
         if midias:
             if getattr(self, "_torre_visual", None) is None or getattr(self, "_prep_visao", None) is None:
-                raise RuntimeError("Checkpoint carregado não possui torre visual habilitada para processar 'midias'")
+                raise RuntimeError("Loaded checkpoint has no vision tower enabled to process 'midias'")
             prep_mm = preparar_entrada_multimodal(ids_finais, midias, self._prep_visao)
             ids_finais = prep_mm.prompt_ids
 
         if len(ids_finais) + T_PASSO_MTP > self.contexto_max:
-            raise ValueError(f"prompt ({len(ids_finais)}) excede contexto_max ({self.contexto_max})")
+            raise ValueError(f"prompt ({len(ids_finais)}) exceeds contexto_max ({self.contexto_max})")
 
         trab = _TrabalhoDecodificacao(
             id_req="prova_ids",
@@ -17548,13 +17665,13 @@ class MotorStandaloneMI300:
             if ev is None:
                 break
             if ev.get("tipo") == "erro":
-                raise RuntimeError(str(ev.get("mensagem") or "erro desconhecido na GPU"))
+                raise RuntimeError(str(ev.get("mensagem") or "unknown GPU error"))
             if ev.get("tipo") == "texto":
                 partes_texto.append(str(ev.get("delta") or ""))
             elif ev.get("tipo") == "fim":
                 evento_fim = ev
         if evento_fim is None:
-            raise RuntimeError("Geração encerrou sem evento fim")
+            raise RuntimeError("Generation ended without a fim event")
         m = evento_fim["metricas"]
         return {
             "tokens_entrada": evento_fim["tokens_entrada"],
@@ -17655,7 +17772,7 @@ class MotorStandaloneMI300:
                 if getattr(self, "_torre_visual", None) is None or getattr(self, "_prep_visao", None) is None:
                     yield {
                         "tipo": "erro",
-                        "mensagem": "Checkpoint carregado não possui torre visual habilitada para entradas multimodais",
+                        "mensagem": "Loaded checkpoint has no vision tower enabled for multimodal inputs",
                         "pedido_invalido": True,
                     }
                     return
@@ -17679,12 +17796,12 @@ class MotorStandaloneMI300:
 
             n_entrada = len(prompt_ids)
             if n_entrada <= 0:
-                yield {"tipo": "erro", "mensagem": "prompt vazio após tokenização", "pedido_invalido": True}
+                yield {"tipo": "erro", "mensagem": "prompt empty after tokenization", "pedido_invalido": True}
                 return
             if n_entrada + T_PASSO_MTP > self.contexto_max:
                 yield {
                     "tipo": "erro",
-                    "mensagem": f"prompt ({n_entrada} tokens) excede contexto máximo ({self.contexto_max})",
+                    "mensagem": f"prompt ({n_entrada} tokens) exceeds maximum context ({self.contexto_max})",
                     "pedido_invalido": True,
                 }
                 return
@@ -17845,15 +17962,16 @@ class MotorStandaloneMI300:
             "ple_hbm3_gib": round(int(getattr(self.tabela_ple, "bytes_hbm3", 0)) / 1024**3, 2),
             "ple_ram_gib": round(int(getattr(self.tabela_ple, "bytes_ram_ativos", self.tabela_ple.total_bytes)) / 1024**3, 2),
             "ple_hbm3_fracao": round(
-                float(getattr(self.tabela_ple, "linhas_hbm3", 0)) / float(max(1, int(self.tabela_ple.total_linhas))),
+                float(getattr(self.tabela_ple, "linhas_hbm3", 0))
+                / float(max(1, int(getattr(self.tabela_ple, "total_linhas", 0)))),
                 4,
             ),
             "raw_key_cauda_por_slot": bool(getattr(self, "_raw_key_cauda_por_slot", False)),
             "multimodal": {
-                "ativo": getattr(self, "_torre_visual", None) is not None,
-                "imagens": True,
-                "videos": True,
-                "pdf_visual": True,
+                "ativo": (getattr(self, "_torre_visual", None) is not None),
+                "imagens": (getattr(self, "_torre_visual", None) is not None),
+                "videos": (getattr(self, "_torre_visual", None) is not None),
+                "pdf_visual": (getattr(self, "_torre_visual", None) is not None),
                 "audio": False,
             },
             "hipgraph_occ4": {

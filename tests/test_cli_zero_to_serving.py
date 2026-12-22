@@ -226,8 +226,8 @@ def test_http_server_boot_and_endpoints_smoke(tmp_path: Path) -> None:
                 assert len(body) > 0
         with urllib.request.urlopen(f"http://127.0.0.1:{porta}/api/estado", timeout=5) as resp:
             estado = json.loads(resp.read().decode("utf-8"))
-            assert "perfil_ativo" in estado
-            assert "troca_modelo" in estado
+            assert "active_profile" in estado
+            assert "model_switch" in estado
     finally:
         servidor.shutdown()
         servidor.server_close()
@@ -242,7 +242,7 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
     from redline.tools import model_switcher
 
     monkeypatch.setenv("REDLINE_MODELS_DIR", "/srv/models")
-    monkeypatch.setenv("REDLINE_BUILD_DIR", "/srv/build/redline-gfx942")
+    monkeypatch.setenv("REDLINE_BUILD_DIR", "/srv/build/redline-custom")
     monkeypatch.setenv("REDLINE_SOCKET_PATH", "/run/megakernel/worker-mi300.sock")
     monkeypatch.setenv("REDLINE_CONFIG_PATH", "/etc/megakernel/mi300-config.json")
     monkeypatch.setenv("REDLINE_WORKER_ENV_PATH", "/etc/megakernel/mi300-worker.env")
@@ -265,14 +265,14 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
         assert parsed.contexto == exp_ctx
         assert parsed.rotulo == rotulo
         assert parsed.pasta_modelo == f"/srv/models/{exp_slug}"
-        assert parsed.pasta_core == "/srv/build/redline-gfx942"
+        assert parsed.pasta_core == "/srv/build/redline-custom"
         assert parsed.socket == "/run/megakernel/worker-mi300.sock"
         assert parsed.estado_arquivo == str(estado_arq)
         assert parsed.config_arquivo == "/etc/megakernel/mi300-config.json"
         assert parsed.env_arquivo == "/etc/megakernel/mi300-worker.env"
         assert parsed.unidade_worker == "megakernel-worker-mi300.service"
         assert parsed.unidade_http == "megakernel-http8080.service"
-        assert info["em_andamento"] is True
+        assert info["in_progress"] is True
 
     # Also test shorthand --perfil + automatic --rotulo directly in model_switcher.py
     parsed_short = model_switcher.ler_argumentos(["--modelo", "Qwen4-35B-A3B", "--perfil", "8x262144"])

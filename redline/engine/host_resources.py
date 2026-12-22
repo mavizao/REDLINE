@@ -252,15 +252,15 @@ class PerfilRecursosHost:
                 - `orcamento_cache_ram_bytes = int(max(0, ram_disponivel_bytes - reserva_ram_bytes) * fracao_ram_cache)`.
         """
         if reserva_ram_gb < 0.0:
-            raise ValueError(f"reserva_ram_gb não pode ser negativa: {reserva_ram_gb!r}")
+            raise ValueError(f"reserva_ram_gb cannot be negative: {reserva_ram_gb!r}")
         if not (0.0 <= fracao_ram_cache <= 1.0):
-            raise ValueError(f"fracao_ram_cache deve estar em [0.0, 1.0]: {fracao_ram_cache!r}")
+            raise ValueError(f"fracao_ram_cache must be in [0.0, 1.0]: {fracao_ram_cache!r}")
 
         cpus_host = max(1, int(os.cpu_count() or 1))
         cgroup_limitado = False
         if override_cpus is not None:
             if int(override_cpus) < 1:
-                raise ValueError(f"override_cpus deve ser >= 1: {override_cpus!r}")
+                raise ValueError(f"override_cpus must be >= 1: {override_cpus!r}")
             cpus = int(override_cpus)
             cpus_host = max(cpus_host, cpus)
         else:
@@ -292,7 +292,7 @@ class PerfilRecursosHost:
         if override_ram_disp_bytes is not None:
             if int(override_ram_disp_bytes) < 0:
                 raise ValueError(
-                    f"override_ram_disp_bytes não pode ser negativo: {override_ram_disp_bytes!r}"
+                    f"override_ram_disp_bytes cannot be negative: {override_ram_disp_bytes!r}"
                 )
             ram_disp = int(override_ram_disp_bytes)
         else:
@@ -307,7 +307,7 @@ class PerfilRecursosHost:
         if override_ram_total_bytes is not None:
             if int(override_ram_total_bytes) < 0:
                 raise ValueError(
-                    f"override_ram_total_bytes não pode ser negativo: {override_ram_total_bytes!r}"
+                    f"override_ram_total_bytes cannot be negative: {override_ram_total_bytes!r}"
                 )
             ram_total = int(override_ram_total_bytes)
         else:
@@ -345,13 +345,13 @@ class PerfilRecursosHost:
         @llmdoc Exibe CPUs efetivos (sinalizando cgroup se houver), RAM disponível/total em GiB, orçamento Tier 2
                 e paralelismo calculado para carga, tokenização e lookup.
         """
-        suf_cg = f" (cgroup de {self.cpus_host})" if self.cgroup_limitado else ""
+        suf_cg = f" (cgroup of {self.cpus_host})" if self.cgroup_limitado else ""
         return (
-            f"[recursos-host] CPUs={self.cpus}{suf_cg} | "
-            f"RAM livre={self.ram_disponivel_bytes / GIB:.2f}/{self.ram_total_bytes / GIB:.2f} GiB | "
+            f"[host-resources] CPUs={self.cpus}{suf_cg} | "
+            f"RAM free={self.ram_disponivel_bytes / GIB:.2f}/{self.ram_total_bytes / GIB:.2f} GiB | "
             f"Cache Tier2={self.orcamento_cache_ram_bytes / GIB:.2f} GiB "
-            f"(reserva={self.reserva_ram_bytes / GIB:.1f} GiB, fracao={self.fracao_ram_cache:.2f}) | "
-            f"threads: carga={self.threads_carga_pesos}, tok={self.threads_tokenizacao}, "
+            f"(reserve={self.reserva_ram_bytes / GIB:.1f} GiB, fraction={self.fracao_ram_cache:.2f}) | "
+            f"threads: load={self.threads_carga_pesos}, tok={self.threads_tokenizacao}, "
             f"lookup={self.threads_lookup_cpu}"
         )
 
@@ -413,7 +413,7 @@ def _nbytes_tensor(tensor: Any) -> int:
         return int(tensor.element_size()) * int(tensor.nelement())
     if hasattr(tensor, "nbytes"):
         return int(tensor.nbytes)
-    raise TypeError(f"Objeto não possui tamanho em bytes compatível com tensor: {type(tensor)!r}")
+    raise TypeError(f"Object has no tensor-compatible byte size: {type(tensor)!r}")
 
 
 def _eh_tensor_cuda(tensor: Any) -> bool:
@@ -1888,7 +1888,7 @@ class CachePrefixoTier2RAM:
         total_disp = int(tensor_kv.shape[0])
         for p in pags:
             if p < 0 or p >= total_disp:
-                raise ValueError(f"Índice de página fora da faixa [0, {total_disp}): {p}")
+                raise ValueError(f"Page index out of range [0, {total_disp}): {p}")
         if n_pags == 0:
             return tensor_kv[:0], 0
 
@@ -2190,7 +2190,7 @@ class CachePrefixoTier2RAM:
                 total_disp = forma_raw[0] if len(forma_raw) >= 1 else 0
                 if n_p_norm > 0 and (min_pag < 0 or max_pag >= total_disp):
                     p_err = min_pag if min_pag < 0 else max_pag
-                    raise ValueError(f"Índice de página fora da faixa [0, {total_disp}): {p_err}")
+                    raise ValueError(f"Page index out of range [0, {total_disp}): {p_err}")
                 n_p = n_p_norm
                 forma_src = (n_p,) + forma_raw[1:]
             elem_sz = int(tensor_kv.element_size()) if hasattr(tensor_kv, "element_size") else 4
@@ -3020,7 +3020,7 @@ class CachePrefixoTier2RAM:
         blocos_comp_fixados: list[_BlocoKVCompartilhado] = []
         with self._trava:
             if entrada.expulsa:
-                raise LookupError("Entrada Tier 2 expulsa antes da restauração; trate como miss")
+                raise LookupError("Tier 2 entry evicted before restore; treat as a miss")
             entrada.leitores_ativos += 1
             if entrada.blocos_kv_compartilhados:
                 blocos_comp_fixados = list(entrada.blocos_kv_compartilhados)
@@ -3037,25 +3037,25 @@ class CachePrefixoTier2RAM:
                 pags_dst = [int(p) for p in paginas_destino]
                 if len(pags_dst) < entrada.num_paginas:
                     raise ValueError(
-                        f"paginas_destino insuficientes: recebidas {len(pags_dst)}, "
-                        f"necessárias {entrada.num_paginas}"
+                        f"insufficient paginas_destino: got {len(pags_dst)}, "
+                        f"required {entrada.num_paginas}"
                     )
                 pags_dst = pags_dst[: entrada.num_paginas]
                 if pags_dst and min(pags_dst) < 0:
-                    raise ValueError(f"paginas_destino contém índice negativo: {min(pags_dst)}")
+                    raise ValueError(f"paginas_destino contains a negative index: {min(pags_dst)}")
 
             max_pag_dst = max(pags_dst) if pags_dst else -1
             for nome in entrada.kv_paginas:
                 if nome not in kv_destino:
-                    raise KeyError(f"Tensor KV de destino ausente na restauração Tier 2: {nome!r}")
+                    raise KeyError(f"Destination KV tensor missing in Tier 2 restore: {nome!r}")
                 if pags_dst is not None and max_pag_dst >= int(kv_destino[nome].shape[0]):
                     raise ValueError(
-                        f"paginas_destino fora dos limites para {nome!r}: "
+                        f"paginas_destino out of bounds for {nome!r}: "
                         f"max={max_pag_dst} >= shape[0]={kv_destino[nome].shape[0]}"
                     )
             for nome in entrada.estados_gdn_ple:
                 if nome not in estados_gdn_ple_destino:
-                    raise KeyError(f"Tensor GDN/PLE de destino ausente na restauração Tier 2: {nome!r}")
+                    raise KeyError(f"Destination GDN/PLE tensor missing in Tier 2 restore: {nome!r}")
 
             destinos_checar: list[Any] = [kv_destino[n] for n in entrada.kv_paginas] + [
                 estados_gdn_ple_destino[n] for n in entrada.estados_gdn_ple
@@ -3162,20 +3162,20 @@ class CachePrefixoTier2RAM:
                     if slot_id is not None:
                         if getattr(dst_raw, "ndim", 0) != getattr(src_est, "ndim", 0) + 1:
                             raise ValueError(
-                                f"Dimensão incompatível ao restaurar estado {nome!r} no slot {slot_id}: "
-                                f"destino={tuple(dst_raw.shape)}, origem={tuple(src_est.shape)}"
+                                f"Incompatible dimension when restoring state {nome!r} in slot {slot_id}: "
+                                f"destination={tuple(dst_raw.shape)}, source={tuple(src_est.shape)}"
                             )
                         slot_i = int(slot_id)
                         if slot_i < 0 or slot_i >= int(dst_raw.shape[0]):
                             raise ValueError(
-                                f"slot_id={slot_i} fora da faixa [0, {int(dst_raw.shape[0])}) para {nome!r}"
+                                f"slot_id={slot_i} out of range [0, {int(dst_raw.shape[0])}) for {nome!r}"
                             )
                         dst_est = dst_raw[slot_i]
                     else:
                         if tuple(dst_raw.shape) != tuple(src_est.shape):
                             raise ValueError(
-                                f"Forma incompatível ao restaurar estado {nome!r}: "
-                                f"destino={tuple(dst_raw.shape)}, origem={tuple(src_est.shape)}"
+                                f"Incompatible shape when restoring state {nome!r}: "
+                                f"destination={tuple(dst_raw.shape)}, source={tuple(src_est.shape)}"
                             )
                         dst_est = dst_raw
                     dst_est.copy_(src_est, non_blocking=non_blocking)
@@ -3358,7 +3358,7 @@ class CarregadorShardsParalelo:
         """
         if max_workers is not None:
             if int(max_workers) < 1:
-                raise ValueError(f"max_workers deve ser >= 1: {max_workers!r}")
+                raise ValueError(f"max_workers must be >= 1: {max_workers!r}")
             workers = int(max_workers)
         elif perfil is not None:
             workers = int(perfil.threads_carga_pesos)
@@ -3556,7 +3556,7 @@ def dividir_texto_em_blocos_seguros(
             de caracteres e preservando fronteiras léxicas naturais.
     """
     if tamanho_bloco_bytes < 64:
-        raise ValueError(f"tamanho_bloco_bytes deve ser >= 64: {tamanho_bloco_bytes!r}")
+        raise ValueError(f"tamanho_bloco_bytes must be >= 64: {tamanho_bloco_bytes!r}")
     if not texto:
         return []
     if len(texto.encode("utf-8")) <= tamanho_bloco_bytes:
@@ -3640,7 +3640,7 @@ def _codificar_trecho_tokenizador(
         except TypeError:
             saida = tokenizador(texto)
     else:
-        raise TypeError(f"Tokenizador incompatível (sem método .encode nem callable): {type(tokenizador)!r}")
+        raise TypeError(f"Incompatible tokenizer (no .encode method and not callable): {type(tokenizador)!r}")
 
     if isinstance(saida, Mapping) and "input_ids" in saida:
         saida = saida["input_ids"]
@@ -3674,7 +3674,7 @@ class PoolPreprocessamentoCPU:
         """
         if max_workers is not None:
             if int(max_workers) < 1:
-                raise ValueError(f"max_workers deve ser >= 1: {max_workers!r}")
+                raise ValueError(f"max_workers must be >= 1: {max_workers!r}")
             workers = int(max_workers)
         elif perfil is not None:
             workers = int(perfil.threads_tokenizacao)
@@ -3683,7 +3683,7 @@ class PoolPreprocessamentoCPU:
 
         if limiar_texto_longo_bytes < 64:
             raise ValueError(
-                f"limiar_texto_longo_bytes deve ser >= 64: {limiar_texto_longo_bytes!r}"
+                f"limiar_texto_longo_bytes must be >= 64: {limiar_texto_longo_bytes!r}"
             )
 
         self.max_workers = max(1, workers)
@@ -3734,7 +3734,7 @@ class PoolPreprocessamentoCPU:
         """
         with self._trava:
             if self._fechado:
-                raise RuntimeError("PoolPreprocessamentoCPU já foi fechado.")
+                raise RuntimeError("PoolPreprocessamentoCPU has already been closed.")
             self._tarefas_submetidas += 1
 
         def _envolver() -> Any:
@@ -3855,7 +3855,7 @@ class PoolPreprocessamentoCPU:
 
         with self._trava:
             if self._fechado:
-                raise RuntimeError("PoolPreprocessamentoCPU já foi fechado.")
+                raise RuntimeError("PoolPreprocessamentoCPU has already been closed.")
             self._textos_longos_divididos += 1
 
         sub_futuros = [
@@ -4097,10 +4097,10 @@ class IndiceLookupCompartilhadoCPU:
                 conversas diferentes ao mesmo tempo em que permite reuso cross-conversa com latência `< 1 ms`.
         """
         if int(max_tokens_anel) < 16:
-            raise ValueError(f"max_tokens_anel deve ser >= 16: {max_tokens_anel!r}")
+            raise ValueError(f"max_tokens_anel must be >= 16: {max_tokens_anel!r}")
         if max_workers is not None:
             if int(max_workers) < 1:
-                raise ValueError(f"max_workers deve ser >= 1: {max_workers!r}")
+                raise ValueError(f"max_workers must be >= 1: {max_workers!r}")
             workers = int(max_workers)
         elif perfil is not None:
             workers = int(perfil.threads_lookup_cpu)
@@ -4403,7 +4403,7 @@ class IndiceLookupCompartilhadoCPU:
         """
         with self._trava:
             if self._fechado:
-                raise RuntimeError("IndiceLookupCompartilhadoCPU já foi fechado.")
+                raise RuntimeError("IndiceLookupCompartilhadoCPU has already been closed.")
         seq_norm = self._normalizar_tokens_lookup(tokens, isolar_mutavel=False)
         return self._ingerir_tupla(seq_norm, id_origem=id_origem)
 
@@ -4421,11 +4421,11 @@ class IndiceLookupCompartilhadoCPU:
                 a sequência original logo após o retorno.
         """
         if self._fechado:
-            raise RuntimeError("IndiceLookupCompartilhadoCPU já foi fechado.")
+            raise RuntimeError("IndiceLookupCompartilhadoCPU has already been closed.")
         snapshot = self._normalizar_tokens_lookup(tokens, isolar_mutavel=True)
         with self._trava:
             if self._fechado:
-                raise RuntimeError("IndiceLookupCompartilhadoCPU já foi fechado.")
+                raise RuntimeError("IndiceLookupCompartilhadoCPU has already been closed.")
             fut = self._pool.submit(self._ingerir_tupla, snapshot, id_origem)
             # Limpa futuros já concluídos da fila de rastreamento para não acumular referências.
             while self._futuros_pendentes and self._futuros_pendentes[0].done():
@@ -4847,8 +4847,8 @@ class IndiceLookupCompartilhadoCPU:
             if self._handle_nativo is not None and self._lib_nativa is not None:
                 if not hasattr(self._lib_nativa, "mk_lookup_compartilhado_limpar"):
                     raise RuntimeError(
-                        "Backend nativo não exporta mk_lookup_compartilhado_limpar; "
-                        "limpeza abortada para manter coerência entre anel nativo e métricas."
+                        "Native backend does not export mk_lookup_compartilhado_limpar; "
+                        "clear aborted to keep the native ring and metrics consistent."
                     )
                 self._lib_nativa.mk_lookup_compartilhado_limpar(self._handle_nativo)
             self._anel = [LOOKUP_SENTINELA] * self.max_tokens_anel
@@ -4906,7 +4906,7 @@ class IndiceLookupCompartilhadoCPU:
                 )
                 if rc != 0:
                     raise RuntimeError(
-                        f"mk_lookup_compartilhado_estatisticas_anel falhou com rc={rc}"
+                        f"mk_lookup_compartilhado_estatisticas_anel failed with rc={rc}"
                     )
                 tokens_ativos = int(c_tokens.value)
                 trigramas = int(c_trigramas.value)

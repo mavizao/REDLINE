@@ -99,7 +99,7 @@ def _ler_fonte_hip() -> str:
     @return Conteúdo textual UTF-8 do arquivo `.hip`.
     @llmdoc Falha explicitamente caso o arquivo de kernels não exista no worktree.
     """
-    assert CAMINHO_HIP_FLASH.is_file(), f"Arquivo HIP ausente: {CAMINHO_HIP_FLASH}"
+    assert CAMINHO_HIP_FLASH.is_file(), f"HIP file missing: {CAMINHO_HIP_FLASH}"
     return CAMINHO_HIP_FLASH.read_text(encoding="utf-8")
 
 
@@ -130,7 +130,7 @@ def _extrair_assinaturas_extern_c(fonte: str) -> dict[str, list[Any]]:
             elif re.search(r"\bint\b", limpo):
                 argtypes.append(ctypes.c_int)
             else:
-                raise AssertionError(f"Tipo C não mapeado em {nome}: {limpo!r}")
+                raise AssertionError(f"Unmapped C type in {nome}: {limpo!r}")
         resultado[nome] = argtypes
     return resultado
 
@@ -216,7 +216,7 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         if "atomicAdd(" in linha:
             assert (
                 "hist[" in linha or "&st.cand_cnt" in linha or "&s_cnt" in linha
-            ), f"atomicAdd inesperado fora do histograma/cand_cnt uint32: {linha}"
+            ), f"Unexpected atomicAdd outside the histogram/cand_cnt uint32: {linha}"
 
     # Salto v3..v6: zero kernels `_vet`/`_vet4` lentos e zero kernels regredidos do v5 em código executável
     for morto in (
@@ -230,10 +230,10 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "kernel_fn_gemm_skinny_mfma_k512_n8_bf16",
         "kernel_fn_gemm_skinny_duplo_mfma_k512_n8_bf16",
     ):
-        assert morto not in codigo_puro, f"Dead code residual encontrado: {morto}"
+        assert morto not in codigo_puro, f"Residual dead code found: {morto}"
 
     # Salto v6: 100% DPP nativo CDNA3 (ZERO `__shfl*` em código executável!) + PODA-2 INT8 exata + correções v6
-    assert "__shfl" not in codigo_puro, "Uso residual de __shfl encontrado em flash_decode_aux.hip"
+    assert "__shfl" not in codigo_puro, "Residual use of __shfl found in flash_decode_aux.hip"
     assert "__builtin_amdgcn_mov_dpp(" in codigo_puro
     assert "__builtin_amdgcn_update_dpp(" in codigo_puro
     assert "__builtin_amdgcn_readlane(" in codigo_puro
@@ -248,16 +248,16 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "kernel_fn_gemm_skinny_mfma_sk8_k512_bf16",
         "kernel_fn_gemm_skinny_duplo_mfma_sk8_k512_bf16",
     ):
-        assert obrigatorio_v6 in codigo_puro, f"Símbolo v6 ausente em flash_decode_aux.hip: {obrigatorio_v6}"
+        assert obrigatorio_v6 in codigo_puro, f"v6 symbol missing in flash_decode_aux.hip: {obrigatorio_v6}"
 
     # Salto v9 (Best-of-Both): HC K1 splitk5_l4 (`L<=4`) + splitk4 (`L>4`, zero `splitk5_bf16` lento!) com K2 `<M, 5/4>`,
     # GDN Split-DV 6/3/2 (`B<=3`, 4 barreiras/token + epílogo L2 0 B LDS) + batched `float4` (`B>=4`),
     # MoE FP8 v7 (`ra_ok ? load : 0`, 128-bit NT + ds_swizzle) + epílogo `splitl K_TILE=320`,
     # `out_proj` v7 `sk16_k1024_l8` (`B=1`) + v8 `sk16_l32` (`B=8`), GEMM `sk8_k512<4/8/16>` & `k256_n32` NT,
     # QSA branchless `2× exp2f` + D-R32-1 A1/A2, rollback `grid.x=64` e PODA-2 Fase 2 `float4` (zero `carregar_ll_nt`!).
-    assert "carregar_ll_nt" not in codigo_puro, "Uso residual de carregar_ll_nt (64-bit) encontrado em v9"
+    assert "carregar_ll_nt" not in codigo_puro, "Residual use of carregar_ll_nt (64-bit) found in v9"
     assert "kernel_fn_hc_norm_down_mfma_splitk5_bf16" not in codigo_puro, (
-        "Dead code lento kernel_fn_hc_norm_down_mfma_splitk5_bf16 encontrado em v9"
+        "Slow dead code kernel_fn_hc_norm_down_mfma_splitk5_bf16 found in v9"
     )
     for obrigatorio_v9 in (
         "kernel_fn_hc_norm_down_mfma_splitk5_l4_bf16",
@@ -285,7 +285,7 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "(dot == -INFINITY && m_new == -INFINITY)",
         "(l_tot == 0.0f)",
     ):
-        assert obrigatorio_v9 in codigo_puro, f"Símbolo/contrato v9 ausente em flash_decode_aux.hip: {obrigatorio_v9}"
+        assert obrigatorio_v9 in codigo_puro, f"v9 symbol/contract missing in flash_decode_aux.hip: {obrigatorio_v9}"
 
     # Wave 10 (v17) HC K1:
     # - `splitk5_l4` (`2 <= L <= 4`): `w_down` via `carregar_u4_nt` após `x`/`w_norm` (`asm volatile`) + `swizzle_xcd8_linear`.
@@ -296,12 +296,12 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
     idx_hc1_fim = codigo_puro.index("void kernel_fn_hc_up_mix_inject_l1_bf16(", idx_hc1_sk4_ini)
     trecho_hc1_l4 = codigo_puro[idx_hc1_l4_ini:idx_hc1_sk4_ini]
     trecho_hc1_sk4 = codigo_puro[idx_hc1_sk4_ini:idx_hc1_fim]
-    assert "carregar_u4_nt" in trecho_hc1_l4, "Wave 9B/10: esperado carregar_u4_nt em hc_norm_down_mfma_splitk5_l4!"
-    assert "swizzle_xcd8_linear" in trecho_hc1_l4, "Wave 9B/10: esperado swizzle_xcd8_linear em splitk5_l4!"
-    assert "carregar_u4_nt" in trecho_hc1_sk4, "Wave 10 (v17): esperado carregar_u4_nt ordenado após asm memory em splitk4!"
+    assert "carregar_u4_nt" in trecho_hc1_l4, "Wave 9B/10: expected carregar_u4_nt in hc_norm_down_mfma_splitk5_l4!"
+    assert "swizzle_xcd8_linear" in trecho_hc1_l4, "Wave 9B/10: expected swizzle_xcd8_linear in splitk5_l4!"
+    assert "carregar_u4_nt" in trecho_hc1_sk4, "Wave 10 (v17): expected carregar_u4_nt ordered after asm memory in splitk4!"
     assert 'asm volatile("" ::: "memory");' in trecho_hc1_sk4
     assert "constexpr uint32_t K_TILE = 128u;" in trecho_hc1_sk4
-    assert "lds_inv_rms" in trecho_hc1_sk4, "Wave 10 (v17): splitk4 deve preservar Fase A+B com lds_inv_rms!"
+    assert "lds_inv_rms" in trecho_hc1_sk4, "Wave 10 (v17): splitk4 must preserve Phase A+B with lds_inv_rms!"
     assert "__launch_bounds__(256, 4) void kernel_fn_hc_norm_down_mfma_splitk4_bf16" in codigo_puro
 
     # Guardas de integridade/bounds/NaN (rodada 1 + A1..A4 rodada 2)
@@ -330,7 +330,7 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "mk_fn_verificar_greedy_preparar_draft_b1",
         "mk_fn_empacotar_saida_megagrafo_b1",
     ):
-        assert obrigatorio_v10 in codigo_puro, f"Símbolo/contrato v10 ausente em flash_decode_aux.hip: {obrigatorio_v10}"
+        assert obrigatorio_v10 in codigo_puro, f"v10 symbol/contract missing in flash_decode_aux.hip: {obrigatorio_v10}"
 
     # `sk16_l32` deve usar `U64_STRIDE = 128u` + `union u4/u64` + swizzle XOR (sem `U64_STRIDE = 129u`).
     idx_sk16_ini = fonte.index("void kernel_fn_out_proj_hc_injetar_mfma_sk16_l32_bf16(")
@@ -370,7 +370,7 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "(2ull * uint64_t(stride_drafts) + uint64_t(B)) * sizeof(int32_t)",
         "sobrepoe_ab(",
     ):
-        assert obrigatorio_v11 in codigo_puro, f"Símbolo/contrato v11 ausente em flash_decode_aux.hip: {obrigatorio_v11}"
+        assert obrigatorio_v11 in codigo_puro, f"v11 symbol/contract missing in flash_decode_aux.hip: {obrigatorio_v11}"
     for revertido_v11 in (
         "kernel_fn_out_proj_hc_injetar_mfma_n8_k512_l8_bf16",
         "kernel_fn_gemm_skinny_mfma_n32_l4_bf16",
@@ -380,7 +380,7 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         "ler_flag_env_flash",
         "gravar_f4_nt",
     ):
-        assert revertido_v11 not in codigo_puro, f"Código morto revertido ainda presente em flash_decode_aux.hip: {revertido_v11}"
+        assert revertido_v11 not in codigo_puro, f"Reverted dead code still present in flash_decode_aux.hip: {revertido_v11}"
 
 
 def test_assinaturas_ctypes_1_para_1_com_hip() -> None:
@@ -412,7 +412,7 @@ def test_assinaturas_ctypes_1_para_1_com_hip() -> None:
             assert getattr(lib, nome).restype is ctypes.c_uint32
             continue
         fn = getattr(lib, nome)
-        assert fn.argtypes == argtypes_hip, f"Divergência de argtypes em {nome}: {fn.argtypes} != {argtypes_hip}"
+        assert fn.argtypes == argtypes_hip, f"argtypes mismatch in {nome}: {fn.argtypes} != {argtypes_hip}"
         assert fn.restype is ctypes.c_int
 
     # `rope_desl` em `mk_fn_qsa_batched_bf16` deve ser `ctypes.c_int32` assinado (índice 22).
@@ -433,7 +433,7 @@ def test_carregador_flash_decode_fail_loud_e_fallback(tmp_path: Path, monkeypatc
 
     # `_verificar_chamada_flash_hip`
     _verificar_chamada_flash_hip(0, "ok")
-    with pytest.raises(RuntimeError, match="codigo_teste falhou com código HIP -1"):
+    with pytest.raises(RuntimeError, match="codigo_teste failed with HIP code -1"):
         _verificar_chamada_flash_hip(-1, "codigo_teste")
 
     # `FLASH_DECODE_SO` apontando para arquivo inexistente -> FileNotFoundError
@@ -694,7 +694,7 @@ def test_preaquecer_grafos_hipgraph_nao_vaza_paginas(monkeypatch: pytest.MonkeyP
 
     assert set(capturas_t) == {(1, 4, 0), (1, 4, 1), (2, 4, 0), (2, 4, 1), (1, 8, 0), (1, 8, 1)}
     assert set(capturas_d) == set(capturas_t)
-    assert pico[0] > 0, "O teste deve exercitar alocação real de páginas antes da limpeza"
+    assert pico[0] > 0, "The test must exercise real page allocation before cleanup"
     assert m._alocador_qsa.paginas_usadas == 0
     for s_idx in (0, 1):
         assert torch.all(m.estados_zeraveis[0][s_idx] == 0.0)
@@ -712,7 +712,7 @@ def test_preaquecer_grafos_hipgraph_nao_vaza_paginas(monkeypatch: pytest.MonkeyP
         m_err.estados_zeraveis[0][0].fill_(3.0)
         m_err._hg_grafos_target[(b, tp, el)] = object()
         pico_err[0] = max(pico_err[0], m_err._alocador_qsa.paginas_usadas)
-        raise RuntimeError("falha simulada na captura")
+        raise RuntimeError("simulated capture failure")
 
     m_err._executar_target_hipgraph_flash = _simular_target_com_erro  # type: ignore[method-assign]
     m_err._preaquecer_grafos_hipgraph_startup()
@@ -732,10 +732,10 @@ def test_preaquecer_grafos_hipgraph_nao_vaza_paginas(monkeypatch: pytest.MonkeyP
         m_ex._alocador_qsa.garantir_paginas(m_ex._slots[0], 32, m_ex._slots, m_ex._resetar_estado_slot)
         m_ex._hg_grafos_target[(b, tp, el)] = object()
         pico_ex[0] = max(pico_ex[0], m_ex._alocador_qsa.paginas_usadas)
-        raise RuntimeError("falha simulada na captura exigir")
+        raise RuntimeError("simulated capture failure exigir")
 
     m_ex._executar_target_hipgraph_flash = _simular_target_com_erro_ex  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="falha simulada na captura exigir"):
+    with pytest.raises(RuntimeError, match="simulated capture failure exigir"):
         m_ex._preaquecer_grafos_hipgraph_startup()
     assert pico_ex[0] > 0
     assert m_ex._alocador_qsa.paginas_usadas == 0
@@ -857,7 +857,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
             # Simula mutação do estado recorrente antes da falha na captura.
             estados["model.layers.1.ple.ple_conv_state"][0].fill_(99.0)
             estados[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0].fill_(-77.0)
-            raise RuntimeError("erro HIP simulado na captura")
+            raise RuntimeError("simulated HIP error during capture")
 
         m._corpo_target_hipgraph_flash = _corpo_que_suja_e_falha  # type: ignore[method-assign]
         m._corpo_draft_hipgraph_flash = lambda *_a, **_kw: None  # type: ignore[method-assign]
@@ -866,7 +866,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
     # 1. `exigir=False` em runtime (`_executar_passo_lote_mtp3`): falha no target restaura estados, mantém HIP Graph ativo (A5) e falha alto.
     m_fb, est_fb = _criar_motor_captura(exigir=False)
     trab = SimpleNamespace(estado=m_fb._slots[0], pos_atual=4, tok_atual=7, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="Captura target HIP Graph"):
+    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
         m_fb._executar_passo_lote_mtp3([trab])
 
     assert m_fb._usar_hipgraph_flash is True
@@ -888,12 +888,12 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
     def _draft_que_suja_e_falha(_b: int, _t: int, _el: int, _bufs: Any, _st: int) -> None:
         est_dfb["model.layers.1.ple.ple_conv_state"][0].fill_(55.0)
         est_dfb[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0].fill_(-44.0)
-        raise RuntimeError("erro HIP simulado na captura draft")
+        raise RuntimeError("simulated HIP error during capture draft")
 
     m_dfb._corpo_target_hipgraph_flash = _target_nao_deve_rodar  # type: ignore[method-assign]
     m_dfb._corpo_draft_hipgraph_flash = _draft_que_suja_e_falha  # type: ignore[method-assign]
     trab_d = SimpleNamespace(estado=m_dfb._slots[0], pos_atual=4, tok_atual=7, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="Captura draft HIP Graph"):
+    with pytest.raises(RuntimeError, match="Draft HIP Graph capture"):
         m_dfb._executar_passo_lote_mtp3([trab_d])
 
     assert target_chamado[0] is False
@@ -906,16 +906,16 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
 
     # 2. `exigir=True` na captura (target e draft): restaura estados em `finally` e propaga o erro fail-loud!
     m_ex, est_ex = _criar_motor_captura(exigir=True)
-    with pytest.raises(RuntimeError, match="erro HIP simulado na captura"):
+    with pytest.raises(RuntimeError, match="simulated HIP error during capture"):
         m_ex._executar_target_hipgraph_flash(1, 4, 0)
     assert torch.all(est_ex["model.layers.1.ple.ple_conv_state"][0] == 1.25)
     assert torch.all(est_ex[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0] == 3.75)
 
     m_dex, est_dex = _criar_motor_captura(exigir=True)
     m_dex._corpo_draft_hipgraph_flash = lambda _b, _t, _el, _bufs, _st: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        RuntimeError("erro draft exigir")
+        RuntimeError("draft error exigir")
     )
-    with pytest.raises(RuntimeError, match="erro draft exigir"):
+    with pytest.raises(RuntimeError, match="draft error exigir"):
         m_dex._executar_draft_hipgraph_flash(1, 4, 0)
     assert torch.all(est_dex["model.layers.1.ple.ple_conv_state"][0] == 1.25)
     assert torch.all(est_dex[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0] == 3.75)
@@ -924,7 +924,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
     m_boot, _ = _criar_motor_captura(exigir=True)
     m_boot._pagina_dummy_base = 32
     m_boot.estados_zeraveis = [torch.ones((7, 4), dtype=torch.float32)]
-    with pytest.raises(RuntimeError, match="erro HIP simulado na captura"):
+    with pytest.raises(RuntimeError, match="simulated HIP error during capture"):
         m_boot._preaquecer_grafos_hipgraph_startup()
 
 
@@ -1343,7 +1343,7 @@ def test_paridade_cpu_passo_hipgraph_greedy_e_temperatura_leviathan() -> None:
         soma_lote_exec=0,
         motivo_fim="",
     )
-    with pytest.raises(ValueError, match="excede contexto_max"):
+    with pytest.raises(ValueError, match="exceeds contexto_max"):
         m._executar_passo_lote_hipgraph_flash([trab_estouro], b_exec=1, t_passo=T_PASSO_MTP)
 
     # Valida A3 host fail-loud: `pos_atual + t_passo > colunas_qsa * PAGINA_QSA` levanta `ValueError` antes do H2D.
@@ -1364,7 +1364,7 @@ def test_paridade_cpu_passo_hipgraph_greedy_e_temperatura_leviathan() -> None:
         soma_lote_exec=0,
         motivo_fim="",
     )
-    with pytest.raises(ValueError, match="block_table QSA"):
+    with pytest.raises(ValueError, match="QSA block_table"):
         m._executar_passo_lote_hipgraph_flash([trab_estouro_bt], b_exec=1, t_passo=T_PASSO_MTP)
     m.colunas_qsa = 256
 
@@ -1386,7 +1386,7 @@ def test_paridade_cpu_passo_hipgraph_greedy_e_temperatura_leviathan() -> None:
             soma_lote_exec=0,
             motivo_fim="",
         )
-        with pytest.raises(ValueError, match="fora do intervalo"):
+        with pytest.raises(ValueError, match="outside range"):
             m._executar_passo_lote_hipgraph_flash([trab_id_oob], b_exec=1, t_passo=T_PASSO_MTP)
 
     # Valida A1 host fail-loud: `aceitos` fora de `[1, T]` levanta `ValueError` antes do H2D.
@@ -1465,7 +1465,7 @@ def test_despacho_mtp3_hipgraph_e_fail_loud_indisponivel() -> None:
     def _simular_falha_b5_e_sucesso_b8(trs: Any, b_ex: int, **_kw: Any) -> None:
         tentativas_rec.append(int(b_ex))
         if int(b_ex) == 5:
-            raise motor_mod._ErroCapturaHipGraph("OOM simulado ao capturar B=5")
+            raise motor_mod._ErroCapturaHipGraph("simulated OOM while capturing B=5")
 
     m_rec._executar_passo_lote_hipgraph_flash = _simular_falha_b5_e_sucesso_b8  # type: ignore[method-assign]
     trabs_5 = [
@@ -1478,7 +1478,7 @@ def test_despacho_mtp3_hipgraph_e_fail_loud_indisponivel() -> None:
     # Se HIP Graph estiver indisponível, falha explicitamente (sem fallback legado).
     m._usar_hipgraph_flash = False
     trab_1 = [SimpleNamespace(estado=m._slots[0], pos_atual=10, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)]
-    with pytest.raises(RuntimeError, match="Caminho HIP Graph Occ=4 indisponível"):
+    with pytest.raises(RuntimeError, match="HIP Graph Occ=4 path unavailable"):
         m._executar_passo_lote_mtp3(trab_1)
 
 
@@ -1609,7 +1609,7 @@ def test_alocacao_234_estados_metricas_t8_e_fail_loud_hipgraph() -> None:
     # Fail-loud se HIP Graph estiver desabilitado
     m._usar_hipgraph_flash = False
     trab_fb = SimpleNamespace(estado=m._slots[0], pos_atual=16, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="Caminho HIP Graph Occ=4 indisponível"):
+    with pytest.raises(RuntimeError, match="HIP Graph Occ=4 path unavailable"):
         m._executar_passo_lote_mtp3([trab_fb])
 
     # Fail-loud na captura HIP Graph quando `exigir=False`
@@ -1620,7 +1620,7 @@ def test_alocacao_234_estados_metricas_t8_e_fail_loud_hipgraph() -> None:
     for c in CAMADAS_GDN_QWEN38:
         m.estados_gpu[f"model.layers.{c}.linear_attn.conv_state"] = torch.zeros((2, 4, 10), dtype=torch.bfloat16)
         m.estados_gpu[f"model.layers.{c}.linear_attn.replayssm.ckpt"] = torch.zeros((2, 2, 2, 2), dtype=torch.float32)
-    m._corpo_target_hipgraph_flash = lambda *_a: (_ for _ in ()).throw(RuntimeError("erro captura nativa"))  # type: ignore[method-assign]
+    m._corpo_target_hipgraph_flash = lambda *_a: (_ for _ in ()).throw(RuntimeError("native capture error"))  # type: ignore[method-assign]
 
     class _StreamNoop:
         def __enter__(self) -> "_StreamNoop":
@@ -1630,7 +1630,7 @@ def test_alocacao_234_estados_metricas_t8_e_fail_loud_hipgraph() -> None:
             return None
 
     m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, stream=lambda _s: _StreamNoop()))
-    with pytest.raises(RuntimeError, match="Captura target HIP Graph"):
+    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
         m._executar_target_hipgraph_flash(1, 4, 0)
 
     # `fechar()` encerra limpo sem exceção
@@ -1968,7 +1968,7 @@ def test_amostrar_especulativo_t4_1sync_top_p1_e_nucleus_t4_t8() -> None:
         toks, nb = m._amostrar_especulativo_t4(logits, drafts, temperatura=1.0, top_p=1.0)
         assert nb == n_drafts
         assert toks == drafts + [19]
-        assert chamadas_amostrar_logits == [], "Em top_p=1.0 o token bônus deve reutilizar probs_4[n_drafts] sem chamar _amostrar_logits"
+        assert chamadas_amostrar_logits == [], "At top_p=1.0 the bonus token must reuse probs_4[n_drafts] without calling _amostrar_logits"
 
         # Com `top_p=0.85` também aceita todos os drafts e emite o token bônus 19
         toks_nuc, nb_nuc = m._amostrar_especulativo_t4(logits, drafts, temperatura=1.0, top_p=0.85)
@@ -2013,7 +2013,7 @@ def test_amostrar_especulativo_t4_1sync_top_p1_e_nucleus_t4_t8() -> None:
                 contagem[toks_s[0]] += 1
             freq_emp = contagem / float(n_amostras)
             erro_max = float(np.max(np.abs(freq_emp - probs_esp.numpy())))
-            assert erro_max < 0.035, f"Divergência estatística em top_p={top_p}, n_drafts={n_drafts}: erro_max={erro_max:.4f}"
+            assert erro_max < 0.035, f"Statistical mismatch at top_p={top_p}, n_drafts={n_drafts}: erro_max={erro_max:.4f}"
 
 
 def test_a5_falha_captura_mantem_hipgraph_ativo_e_recupera() -> None:
@@ -2066,10 +2066,10 @@ def test_a5_falha_captura_mantem_hipgraph_ativo_e_recupera() -> None:
         tentativa_t["n"] += 1
         m.estados_gpu["model.layers.1.ple.ple_conv_state"][0].fill_(99.0)
         if tentativa_t["n"] == 1:
-            raise RuntimeError("OOM transitório target")
+            raise RuntimeError("transient target OOM")
 
     m._corpo_target_hipgraph_flash = _corpo_target_transitorio  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="Captura target HIP Graph"):
+    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
         m._executar_target_hipgraph_flash(1, 4, 0)
 
     # Worker segue vivo com HIP Graph ativo, grafo existente preservado e estado restaurado!
@@ -2091,10 +2091,10 @@ def test_a5_falha_captura_mantem_hipgraph_ativo_e_recupera() -> None:
         tentativa_d["n"] += 1
         m.estados_gpu["model.layers.1.ple.ple_conv_state"][0].fill_(77.0)
         if tentativa_d["n"] == 1:
-            raise RuntimeError("OOM transitório draft")
+            raise RuntimeError("transient draft OOM")
 
     m._corpo_draft_hipgraph_flash = _corpo_draft_transitorio  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="Captura draft HIP Graph"):
+    with pytest.raises(RuntimeError, match="Draft HIP Graph capture"):
         m._garantir_grafo_draft_hipgraph_flash(1, 4, 0)
 
     assert m._usar_hipgraph_flash is True
@@ -2105,7 +2105,7 @@ def test_a5_falha_captura_mantem_hipgraph_ativo_e_recupera() -> None:
     g_draft = m._garantir_grafo_draft_hipgraph_flash(1, 4, 0)
     assert m._hg_grafos_draft[(1, 4, 0)] is g_draft
     assert float(m.estados_gpu["model.layers.1.ple.ple_conv_state"][0, 0, 0]) == 3.0
-    assert any("mantendo HIP Graph ativo" in ln for ln in logs)
+    assert any("keeping HIP Graph active" in ln for ln in logs)
 
 
 def test_a6_escalonador_ocioso_multiplas_reqs_intercala_decode_entre_chunks() -> None:
@@ -2214,7 +2214,7 @@ def test_a6_escalonador_ocioso_multiplas_reqs_intercala_decode_entre_chunks() ->
                 if ev is None:
                     break
                 evts.append(ev)
-            assert any(e.get("tipo") == "fim" for e in evts), f"{r.id_req} não finalizou: {evts}"
+            assert any(e.get("tipo") == "fim" for e in evts), f"{r.id_req} did not finish: {evts}"
 
         # Contrato A6:
         # 1) `req1` (com `ativos` vazio) executa seus 3 chunks direto e faz o 1º decode imediatamente;
@@ -2232,10 +2232,10 @@ def test_a6_escalonador_ocioso_multiplas_reqs_intercala_decode_entre_chunks() ->
             "decode:req1",
             "req2:chunk3",
             "decode:req1,req2",
-        ], f"Timeline inesperada: {timeline}"
+        ], f"Unexpected timeline: {timeline}"
         idx_r3_c1 = timeline.index("req3:chunk1")
         idx_r3_c2 = timeline.index("req3:chunk2")
-        assert idx_r3_c2 == idx_r3_c1 + 2 and timeline[idx_r3_c1 + 1].startswith("decode:"), f"req3 não intercalou decode: {timeline}"
+        assert idx_r3_c2 == idx_r3_c1 + 2 and timeline[idx_r3_c1 + 1].startswith("decode:"), f"req3 did not interleave decode: {timeline}"
     finally:
         with m._cond_escalonador:
             m._fechado = True
@@ -2353,7 +2353,7 @@ def test_poda2_int8_desigualdade_exata_e_layout_empacotado_cpu() -> None:
 
         if math.isfinite(n_l):
             # Prova explícita da desigualdade `|L_v - Â_v| <= B_v` em 100% das linhas finitas!
-            assert bool(((logits_fp32 - a_est).abs() <= b_err).all()), f"Cota violada na linha {row_i}"
+            assert bool(((logits_fp32 - a_est).abs() <= b_err).all()), f"Quota violated on row {row_i}"
 
         inf_v = a_est - b_err
         sup_v = a_est + b_err
@@ -2377,7 +2377,7 @@ def test_poda2_int8_desigualdade_exata_e_layout_empacotado_cpu() -> None:
             if math.isnan(sup_t) or math.isnan(lmax) or (sup_bf >= lmax_bf):
                 cands.append(t_id)
 
-        assert (best_ref_i // 16) in cands, f"Tile vencedor {best_ref_i // 16} podado indevidamente em row={row_i}!"
+        assert (best_ref_i // 16) in cands, f"Winning tile {best_ref_i // 16} wrongly pruned at row={row_i}!"
         if row_i < 4:
             taxas_poda_normais.append(1.0 - len(cands) / float(n_tiles))
 
@@ -2389,11 +2389,11 @@ def test_poda2_int8_desigualdade_exata_e_layout_empacotado_cpu() -> None:
                 val = float(logits_bf[v].item())
                 if _eh_melhor(val, v, best_poda_v, best_poda_i):
                     best_poda_v, best_poda_i = val, v
-        assert best_poda_i == best_ref_i, f"Divergência PODA-2 vs BF16 em row={row_i}: {best_poda_i} != {best_ref_i}"
+        assert best_poda_i == best_ref_i, f"PODA-2 vs BF16 mismatch at row={row_i}: {best_poda_i} != {best_ref_i}"
         if row_i == 6:
-            assert best_poda_i == 37, f"Desempate por menor ID falhou: {best_poda_i}"
+            assert best_poda_i == 37, f"Lowest-ID tie-break failed: {best_poda_i}"
 
-    assert min(taxas_poda_normais) >= 0.85, f"Taxa de poda baixa demais nos vetores realistas: {taxas_poda_normais}"
+    assert min(taxas_poda_normais) >= 0.85, f"Pruning rate too low on realistic vectors: {taxas_poda_normais}"
 
 
 def test_lm_head_argmax_hipgraph_despacho_poda2_e_fallback() -> None:
@@ -2459,7 +2459,7 @@ def test_v7_paridade_cpu_gdn_splitdv_swizzle_fp8_e_poda2_f4() -> None:
             cnt_f4 = base_f4 + (1 if sdv < rem_f4 else 0)
             off_f4 = sdv * base_f4 + (sdv if sdv < rem_f4 else rem_f4)
             cobertos.extend(range(off_f4 * 4, (off_f4 + cnt_f4) * 4))
-        assert cobertos == list(range(128)), f"Partição Split-DV={split_dv} inválida: {cobertos}"
+        assert cobertos == list(range(128)), f"Invalid Split-DV={split_dv} partition: {cobertos}"
 
     # 2. Paridade bit-a-bit do carregamento 128-bit `uint4` + `ds_swizzle(lane ^ 16)` sobre `shuffle16x16`
     rng = np.random.default_rng(202607)
@@ -2924,7 +2924,7 @@ def test_a3_abortar_prefill_preserva_prefixo_e_ckpt_limpos_e_reseta_se_sujo() ->
         )
         m3._abortar_prefill_em_curso(prefill_sujo)
 
-        assert resets3 == [(0, False)], f"Caso {nome_caso} deveria resetar sem salvar em RAM"
+        assert resets3 == [(0, False)], f"Case {nome_caso} should reset without saving to RAM"
         assert st_sujo.tokens_em_cache == []
         assert st_sujo.h_alvo_ultimo is None
         assert m3._alocador_qsa.paginas_usadas == 0
@@ -3193,7 +3193,7 @@ def test_v8_host_block_table_fatiada_e_garantir_paginas_unificado() -> None:
     )
     trab_gp = SimpleNamespace(estado=st0, pos_atual=40, permitir_t8=False)
     m_gp._executar_passo_lote_mtp3([trab_gp])
-    assert chamadas_gp == [(0, 46)], f"Esperava 1 única chamada garantir_paginas(pos+6=46), obtido {chamadas_gp}"
+    assert chamadas_gp == [(0, 46)], f"Expected a single garantir_paginas(pos+6=46) call, got {chamadas_gp}"
     assert hg_chamado == [(1, T_PASSO_MTP)]
 
 
@@ -3498,10 +3498,10 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
 
     # 4) Fail-loud se `aceitos` sair de `1..4` (tanto no pacote GPU quanto em `_materializar_estado_b1_se_pendente`).
     m._estado_megagrafo_b1_pendente = (st0, 0)
-    with pytest.raises(RuntimeError, match="aceitos inválido=0"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
         m._materializar_estado_b1_se_pendente()
     m._estado_megagrafo_b1_pendente = (st0, 5)
-    with pytest.raises(RuntimeError, match="aceitos inválido=5"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=5"):
         m._materializar_estado_b1_se_pendente()
 
     m_bad, _ = _montar_motor_mg([11, 12, 13, 14, 0, 201, 202, 203])
@@ -3524,7 +3524,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
         soma_lote_exec=0,
         motivo_fim="",
     )
-    with pytest.raises(RuntimeError, match="aceitos inválido=0"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
         m_bad._executar_passo_lote_hipgraph_flash([trab_bad], b_exec=1, t_passo=T_PASSO_MTP)
 
     # 5) Falha de captura rastreada por regime em `_megagrafo_b1_regimes_falhos` sem derrubar outros regimes nem o motor!
@@ -3545,7 +3545,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
         cuda=SimpleNamespace(
             synchronize=lambda: None,
             stream=lambda _s: _StreamCtx(),
-            CUDAGraph=lambda: (_ for _ in ()).throw(RuntimeError("OOM simulada na captura")),
+            CUDAGraph=lambda: (_ for _ in ()).throw(RuntimeError("simulated OOM during capture")),
         )
     )
     m_fb._corpo_megagrafo_b1_hipgraph_flash = lambda *_a, **_kw: None  # type: ignore[method-assign]
@@ -3565,7 +3565,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
 
     # Com `EXIGIR=1`, falha de captura no regime `(0, 1)` propaga exceção fail-loud!
     m_fb._flash_hipgraph_exigir = True
-    with pytest.raises(RuntimeError, match="OOM simulada na captura"):
+    with pytest.raises(RuntimeError, match="simulated OOM during capture"):
         m_fb._executar_megagrafo_b1_hipgraph_flash(0, 1)
 
 
@@ -3824,9 +3824,9 @@ def test_v10_megagrafo_b1_cancelamento_descarta_pendencia_sem_h_alvo() -> None:
 def test_v10_megagrafo_b1_fail_loud_vocab_e_contadores() -> None:
     """Valida PY Média 2 + Baixa 5: token fora de `[0, VOCAB)` ou `aceitos` inválido falham sem incrementar contadores."""
     for desc, pacote_invalido, padrao_erro in (
-        ("token negativo", [-1, 12, 13, 14, 1, 201, 202, 203], r"token alvo\[0\]=-1 fora do intervalo"),
-        ("token >= VOCAB", [11, VOCAB_QWEN38, 13, 14, 2, 201, 202, 203], rf"token alvo\[1\]={VOCAB_QWEN38} fora do intervalo"),
-        ("aceitos = 0", [11, 12, 13, 14, 0, 201, 202, 203], r"aceitos inválido=0"),
+        ("token negativo", [-1, 12, 13, 14, 1, 201, 202, 203], r"token alvo\[0\]=-1 outside range"),
+        ("token >= VOCAB", [11, VOCAB_QWEN38, 13, 14, 2, 201, 202, 203], rf"token alvo\[1\]={VOCAB_QWEN38} outside range"),
+        ("aceitos = 0", [11, 12, 13, 14, 0, 201, 202, 203], r"invalid aceitos=0"),
     ):
         m, _bufs, _cuda = _criar_motor_megagrafo_b1_teste(pacote_invalido)
         m._hg_grafos_megagrafo_b1[(0, 0)] = SimpleNamespace(replay=lambda: None)
@@ -3842,10 +3842,10 @@ def test_v10_megagrafo_b1_fail_loud_vocab_e_contadores() -> None:
         )
         with pytest.raises(RuntimeError, match=padrao_erro):
             m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
-        assert m._passos_por_bucket[1] == 0, f"Contador bucket incrementou em erro ({desc})"
-        assert m._passos_hipgraph_por_bucket[1] == 0, f"Contador hipgraph incrementou em erro ({desc})"
-        assert m._passos_megagrafo_b1 == 0, f"Contador megagrafo incrementou em erro ({desc})"
-        assert consumidos == [], f"Tokens entregues ao cliente apesar do erro ({desc})"
+        assert m._passos_por_bucket[1] == 0, f"Bucket counter incremented on error ({desc})"
+        assert m._passos_hipgraph_por_bucket[1] == 0, f"hipgraph counter incremented on error ({desc})"
+        assert m._passos_megagrafo_b1 == 0, f"Megagraph counter incremented on error ({desc})"
+        assert consumidos == [], f"Tokens delivered to the client despite the error ({desc})"
         assert m._estado_megagrafo_b1_pendente is None
 
 
@@ -3901,11 +3901,11 @@ def test_v10_megagrafo_b1_fronteira_2048_recuo_2_grafos() -> None:
         m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
 
         if espera_mg:
-            assert chamadas_mg == [regime_esp], f"pos={pos_teste}: esperado Mega-Grafo {regime_esp}, obtido {chamadas_mg}"
+            assert chamadas_mg == [regime_esp], f"pos={pos_teste}: expected Mega-Graph {regime_esp}, got {chamadas_mg}"
             assert chamadas_tgt == [] and chamadas_dft == []
             assert m._passos_megagrafo_b1 == 1
         else:
-            assert chamadas_mg == [], f"pos={pos_teste}: fronteira 2048 não deve entrar no Mega-Grafo"
+            assert chamadas_mg == [], f"pos={pos_teste}: the 2048 boundary must not enter the Mega-Graph"
             assert len(chamadas_tgt) == 1 and len(chamadas_dft) == 1
             assert m._passos_megagrafo_b1 == 0
             assert m._estado_megagrafo_b1_pendente is None
@@ -4124,7 +4124,7 @@ def test_v10_fechar_limpa_megagrafo_b1_e_log_abi_v3(tmp_path: Path, monkeypatch:
     m._hg_bufs = {"x_hc": object()}
     m._hg_stream = object()
     # Mesmo se a drenagem de passo em voo lançar exceção, todos os mapas (incluindo DFlash2) e `_hg_bufs` são limpos!
-    m._drenar_passo_megagrafo_em_voo_se_ativo = lambda **_kw: (_ for _ in ()).throw(RuntimeError("erro dreno simulado"))  # type: ignore[method-assign]
+    m._drenar_passo_megagrafo_em_voo_se_ativo = lambda **_kw: (_ for _ in ()).throw(RuntimeError("simulated drain error"))  # type: ignore[method-assign]
 
     m.fechar()
 
@@ -4152,7 +4152,7 @@ def test_v10_fechar_limpa_megagrafo_b1_e_log_abi_v3(tmp_path: Path, monkeypatch:
     logs: list[str] = []
     lib_car, cam_car, abi_car = _carregar_lib_flash_decode(tmp_path, log=logs.append)
     assert lib_car is not None and cam_car == so_fake and abi_car == FLASH_DECODE_ABI_VERSAO
-    assert any("ABI v8, 39 símbolos" in msg for msg in logs), f"Logs inesperados: {logs}"
+    assert any("ABI v8, 39 symbols" in msg for msg in logs), f"Unexpected logs: {logs}"
 
 
 # =================================================================================================
@@ -4411,7 +4411,7 @@ def test_v11_megagrafo_lote_execucao_b2_b4_b8_e_slab_h2d_unico() -> None:
 
     assert replays == [(4, 0, 0)]
     assert cuda["sync"] == 1
-    assert copias_tudo[0] == 1, "Esperava exatamente 1 cópia H2D unificada em h2d_tgt_tudo!"
+    assert copias_tudo[0] == 1, "Expected exactly 1 unified H2D copy in h2d_tgt_tudo!"
     assert m._passos_megagrafo_lote == 1
     assert m._passos_por_bucket[4] == 1
     assert m._passos_hipgraph_por_bucket[4] == 1
@@ -4481,12 +4481,12 @@ def test_v11_megagrafo_lote_cancelamento_fail_loud_fronteira_e_materializacao() 
             )
             for r in range(2)
         ]
-        with pytest.raises(RuntimeError, match="Mega-Grafo lote"):
+        with pytest.raises(RuntimeError, match="Mega-Graph batch"):
             m_b._executar_passo_lote_hipgraph_flash(tr_b, b_exec=2, t_passo=T_PASSO_MTP)
-        assert m_b._passos_megagrafo_lote == 0, f"Contador incrementou em erro ({desc})"
+        assert m_b._passos_megagrafo_lote == 0, f"Counter incremented on error ({desc})"
         assert m_b._passos_por_bucket[2] == 0
         assert tr_b[0].gerados == [] and tr_b[1].gerados == []
-        assert len(m_b._estados_megagrafo_lote_pendentes) == 0, f"Pendência stale sobreviveu ao replay ({desc})"
+        assert len(m_b._estados_megagrafo_lote_pendentes) == 0, f"Stale pending entry survived the replay ({desc})"
 
     # 3. Fronteira 2048 em QUALQUER slot do lote recua limpo para os 2 grafos (`pos=2043`: d2_min=2045<=2048, d2_max=2048 -> +1=2049>2048!).
     m_f, _, _ = _criar_motor_megagrafo_lote_teste(pacotes, contexto_max=4096)
@@ -4544,7 +4544,7 @@ def test_v11_megagrafo_lote_cancelamento_fail_loud_fronteira_e_materializacao() 
         ),
     )
     assert m_fb._executar_megagrafo_lote_hipgraph_flash(4, 0, 0) is False
-    assert chamou_corpo[0] == 1, "O corpo do Mega-Grafo deveria ter sido invocado dentro do gerenciador de contexto real!"
+    assert chamou_corpo[0] == 1, "The Mega-Graph body should have been invoked inside the real context manager!"
     assert (4, 0, 0) in m_fb._megagrafo_lote_regimes_falhos
     assert (4, 1, 1) not in m_fb._megagrafo_lote_regimes_falhos
     assert m_fb._usar_hipgraph_flash is True
@@ -4940,7 +4940,7 @@ def _criar_cenario_overlap_megagrafo_v12(
         estado_replay["idx"] += 1
         linha_tempo.append(f"replay:{idx}")
         if erro_no_replay_idx is not None and idx == erro_no_replay_idx:
-            raise RuntimeError(f"falha replay simulada #{idx}")
+            raise RuntimeError(f"simulated replay failure #{idx}")
         pacs = seq_pacotes_por_passo[min(idx, len(seq_pacotes_por_passo) - 1)]
         if b_exec == 1:
             bufs["saida_megagrafo_b1"].copy_(torch.tensor(pacs[0], dtype=torch.int32))
@@ -5109,7 +5109,7 @@ def test_v12_overlap_erro_replay_nao_perde_nem_duplica_tokens() -> None:
 
     m._overlap_autorizado_passo = True
     try:
-        with pytest.raises(RuntimeError, match="falha replay simulada #1"):
+        with pytest.raises(RuntimeError, match="simulated replay failure #1"):
             m._executar_passo_lote_mtp3(trabs)
     finally:
         m._overlap_autorizado_passo = False
@@ -5248,7 +5248,7 @@ def test_v12_overlap_escalonador_real_chegada_e_cancelamento_em_voo() -> None:
         if not ev_em_voo.is_set() and m._passo_megagrafo_em_voo is not None:
             voo_observado_na_chegada["ativo"] = True
             ev_em_voo.set()
-            assert ev_liberou.wait(timeout=5.0), "timeout aguardando enfileiramento de trab1 durante o voo"
+            assert ev_liberou.wait(timeout=5.0), "timeout waiting for trab1 to be enqueued during the flight"
         emit_orig(pendentes_emissao, acumular_lookup=acumular_lookup)
 
     m._emitir_emissao_adiada_megagrafo = _emit_hook  # type: ignore[method-assign]
@@ -5257,7 +5257,7 @@ def test_v12_overlap_escalonador_real_chegada_e_cancelamento_em_voo() -> None:
     th = threading.Thread(target=m._laco_escalonador_gpu, daemon=True)
     th.start()
     try:
-        assert ev_em_voo.wait(timeout=5.0), "passo em voo não foi observado"
+        assert ev_em_voo.wait(timeout=5.0), "in-flight step was not observed"
         assert voo_observado_na_chegada["ativo"] is True
         assert m._passo_megagrafo_em_voo is not None
         # Enfileira `trab1` ENQUANTO `_passo_megagrafo_em_voo` está ativo!
@@ -5438,7 +5438,7 @@ def test_v12_drenagem_divergencia_consome_voo_ou_falha_com_reset() -> None:
     # Corrompe `aceitos` no pacote D2H para forçar falha fail-loud na coleta
     m_f._hg_bufs["np_saida_megagrafo_b1"][4] = 99
     sync_antes = cont_f["sync"]
-    with pytest.raises(RuntimeError, match="aceitos inválido=99"):
+    with pytest.raises(RuntimeError, match="invalid aceitos=99"):
         m_f._drenar_passo_megagrafo_em_voo_se_ativo()
     assert m_f._passo_megagrafo_em_voo is None
     assert cont_f["sync"] > sync_antes
@@ -5481,14 +5481,14 @@ def test_v12_excecao_pos_replay_chama_synchronize_antes_de_zerar_voo() -> None:
     def _mat_falha_pos_replay(*args: Any, **kwargs: Any) -> None:
         if "replay:1" in linha:
             linha.append("erro_pos_replay")
-            raise RuntimeError("falha pós-replay simulada")
+            raise RuntimeError("simulated post-replay failure")
         mat_orig(*args, **kwargs)
 
     m._materializar_estado_b1_se_pendente = _mat_falha_pos_replay  # type: ignore[method-assign]
 
     m._overlap_autorizado_passo = True
     try:
-        with pytest.raises(RuntimeError, match="falha pós-replay simulada"):
+        with pytest.raises(RuntimeError, match="simulated post-replay failure"):
             m._executar_passo_lote_mtp3(trabs)
     finally:
         m._overlap_autorizado_passo = False
@@ -5731,7 +5731,7 @@ def test_v13_auditoria_estatica_moe_f32_lote_abi_v5() -> None:
         "WaveLdsDownN128F32",
         "sa_tok_pack",
     ):
-        assert obrigatorio in codigo_puro, f"Contrato v13 ausente em flash_decode_aux.hip: {obrigatorio}"
+        assert obrigatorio in codigo_puro, f"v13 contract missing in flash_decode_aux.hip: {obrigatorio}"
 
     # Verifica despacho `<= 80` (`sn40_sk5`/`n64_f32`) vs `> 80` (`sn20_sk5`/`n128_f32`) e guarda anti-aliasing!
     idx_gu = fonte.index('extern "C" int mk_fn_moe_decode_gate_up_f32_lote_fp8(')
@@ -5985,7 +5985,7 @@ def test_v13_paridade_numerica_cpu_sn20_sk5_e_down_n128_f32() -> None:
     inter_sn20 = _rodar_gate_up_splitk5(32)
     assert np.array_equal(
         inter_sn20, inter_sn40
-    ), "Referência algorítmica CPU sn20_sk5 deve coincidir com a referência sn40_sk5!"
+    ), "CPU algorithmic reference sn20_sk5 must match the sn40_sk5 reference!"
 
     # Agora testa `down_scatter_n128_f32` (`N_BLK=128`, 1 bloco por `g_h`) vs `down_scatter_n64_f32` (`N_BLK=64`, 2 blocos por `g_h`)
     inter_full = rng.normal(0.0, 1.0, size=(R, I_moe)).astype(np.float32)
@@ -6024,10 +6024,10 @@ def test_v13_paridade_numerica_cpu_sn20_sk5_e_down_n128_f32() -> None:
     dn_n128 = _rodar_down_f32(128)
     mask_nan = np.isnan(dn_n64)
     assert np.array_equal(mask_nan, np.isnan(dn_n128))
-    assert mask_nan[2].all(), "NaN na rota 2 deve propagar para todas as 128 colunas de saída!"
+    assert mask_nan[2].all(), "NaN on route 2 must propagate to all 128 output columns!"
     assert np.array_equal(
         dn_n128[~mask_nan], dn_n64[~mask_nan]
-    ), "Referência algorítmica CPU down_n128_f32 deve coincidir com a referência down_n64_f32!"
+    ), "CPU algorithmic reference down_n128_f32 must match the down_n64_f32 reference!"
 
 
 def test_v13_copia_estreita_h2d_paginas_por_req_preserva_pag_segura_e_linhas_limpas() -> None:
@@ -6127,7 +6127,7 @@ def test_v13_polimento_2_valida_drafts_prox_antes_replay_overlap() -> None:
 
         # Prova que o 2º `replay()` NUNCA foi disparado e os tokens do passo 0 foram emitidos sem perda!
         replays = [ev for ev in linha if ev.startswith("replay:")]
-        assert replays == ["replay:0"], f"replay(N+1) não podia ter disparado com draft_prox inválido: {linha}"
+        assert replays == ["replay:0"], f"replay(N+1) must not have fired with an invalid draft_prox: {linha}"
         assert m._passo_megagrafo_em_voo is None
         for r, tr in enumerate(trabs):
             ev = tr.fila_saida.get_nowait()
@@ -6217,10 +6217,10 @@ def test_v13_polimento_4_replay_dentro_try_com_cuda_sync() -> None:
 
     class _GrafoQuebraReplay:
         def replay(self) -> None:
-            raise RuntimeError("falha simulada no grafo.replay()")
+            raise RuntimeError("simulated failure in grafo.replay()")
 
     m._passo_megagrafo_em_voo = {"sentinela": True}
-    with pytest.raises(RuntimeError, match="falha simulada no grafo.replay"):
+    with pytest.raises(RuntimeError, match="simulated failure in grafo.replay"):
         m._lancar_proximo_passo_megagrafo_overlap(
             trabs, 1, 0, 0, _GrafoQuebraReplay(), [[11, 12, 13]]
         )
@@ -6383,7 +6383,7 @@ def test_v13_achado1_falhar_trabalho_e_fallback_dreno_garantem_erro_e_none_unico
         trab3.fila_saida.get_nowait()
 
     m3._passo_megagrafo_em_voo["b_exec"] = 99  # força erro lógico de coleta
-    m3._falhar_trabalho = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("falhar_trabalho indisponivel"))  # type: ignore[method-assign]
+    m3._falhar_trabalho = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("falhar_trabalho unavailable"))  # type: ignore[method-assign]
     with pytest.raises(_ErroColetaVooDrenado):
         m3._drenar_passo_megagrafo_em_voo_se_ativo()
     evs3: list[Any] = []
@@ -6475,7 +6475,7 @@ def test_v13_achado2_erro_coleta_voo_drenado_vs_erro_hip_fail_loud() -> None:
     with pytest.raises(RuntimeError, match="HIP error: memory access fault") as exc_info2:
         m2._executar_passo_lote_mtp3([trab_v2, tr_in2])
     assert not isinstance(exc_info2.value, _ErroColetaVooDrenado)
-    assert execs2 == [], "Não pode tentar executar lote seguinte após erro HIP no dreno!"
+    assert execs2 == [], "Must not try to run the next batch after a HIP error in the drain!"
     assert trab_v2._encerrado is True and trab_v2._sentinel_emitido is True
 
     # 3) Erro HIP no dreno dentro de `_executar_passo_lote_hipgraph_flash` (divergência de bucket/lote):
@@ -6523,7 +6523,7 @@ def test_v14_swizzle_xcd8_linear_bijecao_e_afinidade_l2() -> None:
     for total in tamanhos:
         mapeados = [_swizzle_xcd8_linear_py(wg, total) for wg in range(total)]
         assert len(mapeados) == total
-        assert set(mapeados) == set(range(total)), f"swizzle_xcd8_linear não-bijetivo para total={total}"
+        assert set(mapeados) == set(range(total)), f"swizzle_xcd8_linear not bijective for total={total}"
 
     # 2. HC K1 `Grid=(20, 4, 4)` (total=320): cada um dos 8 XCDs recebe exatamente 2 pares `(r, sk)` completos
     #    com todos os 20 `n_blk = 0..19` no mesmo XCD (20× reuso L2 local).
@@ -6555,7 +6555,7 @@ def test_v14_swizzle_xcd8_linear_bijecao_e_afinidade_l2() -> None:
             tid_bloco = swz // grid_x
             xcds_por_tarefa.setdefault(tid_bloco, set()).add(xcd)
         assert all(len(xs) == 1 for xs in xcds_por_tarefa.values()), (
-            f"Com total={total} múltiplo de 8*{grid_x}, cada tarefa deve cair em 1 único XCD"
+            f"With total={total} a multiple of 8*{grid_x}, each task must land on a single XCD"
         )
 
     # 5. Regime dinâmico `n_tarefas < max_blocos` (Achado #2 / silício `task-19731`):
@@ -6596,11 +6596,11 @@ def test_v14_swizzle_xcd8_linear_bijecao_e_afinidade_l2() -> None:
             piso = total_ativos // 8
             teto = (total_ativos + 7) // 8
             assert all(piso <= c <= teto for c in blocos_por_xcd), (
-                f"Desbalanceamento XCD para grid_x={grid_x}, n_tarefas={n_tarefas}: {blocos_por_xcd}"
+                f"XCD imbalance for grid_x={grid_x}, n_tarefas={n_tarefas}: {blocos_por_xcd}"
             )
             if total_ativos >= 8:
                 assert all(c > 0 for c in blocos_por_xcd), (
-                    f"XCD ocioso detectado para grid_x={grid_x}, n_tarefas={n_tarefas}: {blocos_por_xcd}"
+                    f"Idle XCD detected for grid_x={grid_x}, n_tarefas={n_tarefas}: {blocos_por_xcd}"
                 )
             # No caso típico de silício `n_tarefas=120` (total_ativos=600 ou 2400, múltiplo de 8*grid_x):
             # 100% dos 8 XCDs exatamente iguais (75 ou 300 blocos) e 100% dos experts confinados a 1 único XCD!
@@ -6619,7 +6619,7 @@ def test_v14_lds_zero_bank_conflict_e_auditoria_estatica_hip() -> None:
             lane = grupo16 * 16 + off
             bancos.append((2 * lane) % 32)
             bancos.append((2 * lane + 1) % 32)
-        assert len(set(bancos)) == 32, f"Conflito de banco detectado no grupo16={grupo16}"
+        assert len(set(bancos)) == 32, f"Bank conflict detected in grupo16={grupo16}"
 
     # 2. GDN `lds_red.f[16][132]`: `ds_read2_b32` lendo linhas consecutivas `(r, c)` e `(r+1, c)` acessa bancos
     #    `(b0, (b0 + 4) % 32)` -> 0 conflito de banco (vs conflito 2-way com stride 128)!
@@ -6658,9 +6658,9 @@ def test_v14_alvo3_bt_cache_atualizado_somente_pos_copia_h2d() -> None:
     bufs["bt_cache_faixas_hg"] = [None]
     trab.tok_atual = VOCAB_QWEN38 + 5  # força ValueError após preparar h_paginas_por_req[0]
 
-    with pytest.raises(ValueError, match="fora do intervalo"):
+    with pytest.raises(ValueError, match="outside range"):
         motor._executar_passo_lote_hipgraph_flash([trab], 1, t_passo=T_PASSO_MTP)
-    assert bufs["bt_cache_faixas_hg"][0] is None, "bt_cache[0] não pode ser atualizado antes da cópia H2D!"
+    assert bufs["bt_cache_faixas_hg"][0] is None, "bt_cache[0] must not be updated before the H2D copy!"
 
     # Cenário B: falha durante a própria cópia H2D de `paginas_por_req` -> `bt_cache[0]` permanece None!
     trab.tok_atual = 5
@@ -6668,7 +6668,7 @@ def test_v14_alvo3_bt_cache_atualizado_somente_pos_copia_h2d() -> None:
 
     class _SliceFalho:
         def copy_(self, *_a: Any, **_kw: Any) -> None:
-            raise RuntimeError("falha simulada H2D paginas_por_req")
+            raise RuntimeError("simulated H2D failure paginas_por_req")
 
     class _TensorFalho:
         shape = orig_pag.shape
@@ -6677,9 +6677,9 @@ def test_v14_alvo3_bt_cache_atualizado_somente_pos_copia_h2d() -> None:
             return _SliceFalho()
 
     bufs["paginas_por_req"] = _TensorFalho()
-    with pytest.raises(RuntimeError, match="falha simulada H2D"):
+    with pytest.raises(RuntimeError, match="simulated H2D failure"):
         motor._executar_passo_lote_hipgraph_flash([trab], 1, t_passo=T_PASSO_MTP)
-    assert bufs["bt_cache_faixas_hg"][0] is None, "bt_cache[0] não pode ser marcado limpo se copy_ falhar!"
+    assert bufs["bt_cache_faixas_hg"][0] is None, "bt_cache[0] must not be marked clean if copy_ fails!"
 
     # Cenário C: restaurando o tensor real, o passo completa e `bt_cache[0]` é atualizado pós-cópia!
     bufs["paginas_por_req"] = orig_pag
@@ -6737,10 +6737,10 @@ def test_v14_alvo3_ptrs_cache_atualizado_somente_pos_copia_h2d() -> None:
     # nunca `3` nem `1`!
     trabs[0].estado = motor._slots[3]
     trabs[1].drafts = [21, VOCAB_QWEN38, 23]
-    with pytest.raises(ValueError, match="draft\\[1\\].*fora do intervalo"):
+    with pytest.raises(ValueError, match="draft\\[1\\].*outside range"):
         motor._executar_passo_lote_hipgraph_flash(trabs, 2, t_passo=T_PASSO_MTP)
 
-    assert bufs["ptrs_slots_cache_hg"][0] == -1, "ptrs_cache[0] deve ser invalidado (-1) ao sujar staging host antes de falha!"
+    assert bufs["ptrs_slots_cache_hg"][0] == -1, "ptrs_cache[0] must be invalidated (-1) when dirtying host staging before a failure!"
     assert bufs["ptrs_slots_cache_hg"][1] == 2
     # Confirma que a GPU ainda mantém os ponteiros do slot 1 (passo 3 não executou).
     assert int(bufs["ple_conv_ptrs"][0]) == int(bufs["ple_conv_base_ptrs"][1])
@@ -6767,12 +6767,12 @@ def test_v14_alvo3_ptrs_cache_atualizado_somente_pos_copia_h2d() -> None:
 
     class _H2DFalho:
         def copy_(self, *_a: Any, **_kw: Any) -> None:
-            raise RuntimeError("falha simulada H2D h2d_tgt_tudo")
+            raise RuntimeError("simulated H2D failure h2d_tgt_tudo")
 
     bufs["h2d_tgt_tudo"] = _H2DFalho()
-    with pytest.raises(RuntimeError, match="falha simulada H2D h2d_tgt_tudo"):
+    with pytest.raises(RuntimeError, match="simulated H2D failure h2d_tgt_tudo"):
         motor._executar_passo_lote_hipgraph_flash(trabs, 2, t_passo=T_PASSO_MTP)
-    assert bufs["ptrs_slots_cache_hg"][0] == -1, "ptrs_cache[0] deve permanecer -1 se copy_ H2D falhar!"
+    assert bufs["ptrs_slots_cache_hg"][0] == -1, "ptrs_cache[0] must stay -1 if the H2D copy_ fails!"
 
     # Cenário C: restaurando `h2d_tgt_tudo`, o passo seguinte detecta `ptrs_cache[0] == -1 != 2`,
     # reenvia os ponteiros do slot 2 à GPU e só então atualiza `ptrs_cache[0] = 2`!
@@ -6792,7 +6792,7 @@ def test_v14_alvo3_falhar_trabalho_loga_aviso_se_descarte_b1_falhar() -> None:
     motor._log = logs.append
     motor._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
     motor._materializar_estado_b1_se_pendente = (  # type: ignore[method-assign]
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("erro simulado descarte B=1"))
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated discard error B=1"))
     )
     motor._resetar_estado_slot = lambda *_a, **_kw: None  # type: ignore[method-assign]
 
@@ -6819,8 +6819,8 @@ def test_v14_alvo3_falhar_trabalho_loga_aviso_se_descarte_b1_falhar() -> None:
     assert trab._sentinel_emitido is True
     assert trab.estado is None
     assert st.ocupado is False
-    assert any("Aviso" in msg and "slot 3" in msg and "erro simulado descarte B=1" in msg for msg in logs), (
-        f"Esperado aviso registrado em self._log, obtido: {logs!r}"
+    assert any("Warning" in msg and "slot 3" in msg and "simulated discard error B=1" in msg for msg in logs), (
+        f"Expected a warning logged in self._log, got: {logs!r}"
     )
 
 
@@ -6863,7 +6863,7 @@ def test_v15_alocador_qsa_folga_oportunista_sem_expulsao_e_sem_estourar_bt() -> 
         [st_ocioso, st_ativo],
         lambda vit: (expulsos.append(vit.slot_id), aloc2.liberar_paginas_slot(vit)),
     )
-    assert expulsos == [], "Folga oportunista NUNCA deve expulsar slot ocioso!"
+    assert expulsos == [], "Opportunistic slack must NEVER evict an idle slot!"
     assert len(st_ativo.paginas) == 5  # 2 obrigatórias + 3 livres restantes (sem expulsar)
     assert aloc2.paginas_livres == 0
 
@@ -6874,7 +6874,7 @@ def test_v15_alocador_qsa_folga_oportunista_sem_expulsao_e_sem_estourar_bt() -> 
     assert motor_mod._interpretar_flash_qsa_folga_paginas("32") == 32
     assert motor_mod._interpretar_flash_qsa_folga_paginas("") == motor_mod.FOLGA_PAGINAS_QSA_CRESCIMENTO_PADRAO
     for invalido in ("off", "false", "nao", "-1", True):
-        with pytest.raises(ValueError, match="FLASH_QSA_FOLGA_PAGINAS inválido"):
+        with pytest.raises(ValueError, match="FLASH_QSA_FOLGA_PAGINAS invalid"):
             motor_mod._interpretar_flash_qsa_folga_paginas(invalido)
 
     # 5. Recuperação de folga de slots ativos/ociosos ANTES de expulsar LRU ou falhar OOM (`40800986` achado #1):
@@ -6897,7 +6897,7 @@ def test_v15_alocador_qsa_folga_oportunista_sem_expulsao_e_sem_estourar_bt() -> 
         [st_a, st_b, st_c],
         lambda vit: (expulsos3.append(vit.slot_id), aloc3.liberar_paginas_slot(vit)),
     )
-    assert expulsos3 == [], "Deve recuperar folga não usada de slots ativos ANTES de expulsar prefixo LRU!"
+    assert expulsos3 == [], "Must reclaim unused slack from active slots BEFORE evicting an LRU prefix!"
     assert len(st_a.paginas) == 2 and st_a.bt_cpu[2:18].tolist() == [20] * 16
     assert len(st_c.paginas) == 2
     assert len(st_b.paginas) >= 10
@@ -6934,7 +6934,7 @@ def test_v15_overlap_continuo_com_folga_qsa_elimina_quedas_cruzamento_pagina() -
 
     # Passos 0->1, 1->2, 2->3, 3->4 TODOS em overlap contínuo (4/4), mesmo atravessando pos=16 e pos=22!
     assert m._passos_overlap_host_lote == 4, (
-        f"Esperava 4 passos consecutivos em overlap com folga QSA=16, obtido {m._passos_overlap_host_lote}"
+        f"Expected 4 consecutive overlap steps with QSA slack=16, got {m._passos_overlap_host_lote}"
     )
     assert all(len(tr.estado.paginas) == 17 for tr in trabs if tr.estado is not None)
 
@@ -7047,15 +7047,15 @@ def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
         "reduzir_soma_wave64(c_bf0 * c_bf0)",
         "reduzir_soma_wave64(c_bf1 * c_bf1)",
     ):
-        assert s in trecho_gdn_b, f"Contrato v16-BoB ausente em gdn_passo_fundido_batched_bf16: {s}"
+        assert s in trecho_gdn_b, f"v16-BoB contract missing in gdn_passo_fundido_batched_bf16: {s}"
     for proibido_gdn in ("fmaf(q0, q0", "fmaf(k0, k0", "fmaf(c_bf0, c_bf0"):
-        assert proibido_gdn not in trecho_gdn_b, f"Ordem FP32 alterada em gdn_passo_fundido_batched_bf16: {proibido_gdn}"
+        assert proibido_gdn not in trecho_gdn_b, f"FP32 order changed in gdn_passo_fundido_batched_bf16: {proibido_gdn}"
 
     # 2. GDN splitdv: `PtrGlobal` (`0 flat_*`), `S` temporal (`carregar_f4_global`/`armazenar_f4_global`) e `s_snaps_opt` NT.
     fim_gdn_s = codigo_puro.index("void kernel_fn_gdn_rmsnorm_gate_inplace_bf16(", fim_gdn_b)
     trecho_gdn_s = codigo_puro[fim_gdn_b:fim_gdn_s]
     for s in ("PtrGlobal<F32x4>", "carregar_f4_global(", "armazenar_f4_global(", "armazenar_f4_nt(", "wave_s"):
-        assert s in trecho_gdn_s, f"Contrato v16-BoB ausente em gdn_passo_fundido_splitdv_bf16: {s}"
+        assert s in trecho_gdn_s, f"v16-BoB contract missing in gdn_passo_fundido_splitdv_bf16: {s}"
 
     # 3. HC K1: `splitk5_l4` vencedor v16-BoB (`swizzle_xcd8_linear` + `carregar_u4_nt` + `asm volatile`) e
     #    `splitk4` preserva `Occ=4`, `K_TILE=128`, `lds_inv_rms` e `swizzle_xcd8_linear` (v17 adiciona `carregar_u4_nt`
@@ -7066,9 +7066,9 @@ def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
     trecho_hc5 = codigo_puro[ini_hc5:ini_hc4]
     trecho_hc4 = codigo_puro[ini_hc4:fim_hc4]
     for s in ("swizzle_xcd8_linear(wg_id, 400u)", "carregar_u4_nt(", "wave_s", 'asm volatile("" ::: "memory");'):
-        assert s in trecho_hc5, f"Contrato v16-BoB ausente em hc_norm_down_mfma_splitk5_l4_bf16: {s}"
+        assert s in trecho_hc5, f"v16-BoB contract missing in hc_norm_down_mfma_splitk5_l4_bf16: {s}"
     for s in ("constexpr uint32_t K_TILE = 128u;", "lds_inv_rms", "swizzle_xcd8_linear(wg_id, total_wg)"):
-        assert s in trecho_hc4, f"Invariante Occ=4 ausente em hc_norm_down_mfma_splitk4_bf16: {s}"
+        assert s in trecho_hc4, f"Occ=4 invariant missing in hc_norm_down_mfma_splitk4_bf16: {s}"
     assert "U64_TILE = 80u" not in trecho_hc4
 
     # 4. GEMM skinny & duplo: barreira `asm volatile("" ::: "memory")` em `codigo_puro` (sem match em comentários!).
@@ -7083,7 +7083,7 @@ def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
         i0 = codigo_puro.index(nome_k)
         i1 = codigo_puro.index("\n__global__", i0 + 10)
         bloco_g = codigo_puro[i0:i1]
-        assert 'asm volatile("" ::: "memory");' in bloco_g, f"Faltou asm memory v16-BoB em {nome_k}"
+        assert 'asm volatile("" ::: "memory");' in bloco_g, f"Missing v16-BoB asm memory in {nome_k}"
         if "sk8_k512" in nome_k:
             assert "swizzle_xcd8_linear(" in bloco_g
             assert "wave_s" in bloco_g
@@ -7096,7 +7096,7 @@ def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
     fim_rb = codigo_puro.index("\n__global__", ini_rb + 10)
     trecho_rb = codigo_puro[ini_rb:fim_rb]
     for s in ("PtrGlobal<F32x4>", "carregar_f4_nt(", "armazenar_f4_nt("):
-        assert s in trecho_rb, f"Contrato v16-BoB ausente em rollback_gdn_s_batched: {s}"
+        assert s in trecho_rb, f"v16-BoB contract missing in rollback_gdn_s_batched: {s}"
 
     # 6. MoE FP8 `gate_up_sk4` e `down_scatter`: restaurados integralmente para v14/v15 (`if (ra_ok)` + `swizzle_xcd8_linear`).
     for nome_moe in (
@@ -7106,8 +7106,8 @@ def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
         i0 = codigo_puro.index(nome_moe)
         i1 = codigo_puro.index("\n__global__", i0 + 10)
         bloco_moe = codigo_puro[i0:i1]
-        assert "if (ra_ok)" in bloco_moe, f"Restauração v14/v15 ausente (if (ra_ok)) em {nome_moe}"
-        assert "if (cnt_blk == 0u) return;" not in bloco_moe, f"Código v16 revertido residual em {nome_moe}"
+        assert "if (ra_ok)" in bloco_moe, f"v14/v15 restore missing (if (ra_ok)) in {nome_moe}"
+        assert "if (cnt_blk == 0u) return;" not in bloco_moe, f"Residual reverted v16 code in {nome_moe}"
         assert "swizzle_xcd8_linear(wg_id, total_ativos)" in bloco_moe
 
     # 7. PODA-2 L8 Fase 1: `wave_s` SGPR + hoist de `w_escala`/`w_cota` com `asm volatile` em `codigo_puro`.
@@ -7232,7 +7232,7 @@ def test_v17_alvo1_m1_lookup_k3_launch_ahead_zero_mutacao_e_sem_dupla_contagem()
         tr.tok_atual = 50 + r
         tr.drafts = [seq_b2[0][r][0], seq_b2[0][r][1] + 500, seq_b2[0][r][2]]
     m_dc._lancar_proximo_passo_megagrafo_overlap = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        MemoryError("staging temporariamente indisponivel")
+        MemoryError("staging temporarily unavailable")
     )
     m_dc._overlap_autorizado_passo = True
     try:
@@ -7297,7 +7297,7 @@ def test_v17_alvo1_m2_atomicidade_estagio3_excecao_emissao_faixa0() -> None:
 
         # Injeta exceção na emissão da faixa 0 dentro de `decod.adicionar_lote_sem_parada`
         def _falhar_decod(_toks: list[int]) -> tuple[str, int]:
-            raise RuntimeError("falha decodificador faixa 0")
+            raise RuntimeError("decoder failure on range 0")
 
         assert trabs[0].decod is not None
         trabs[0].decod.adicionar_lote_sem_parada = _falhar_decod  # type: ignore[method-assign]
@@ -7305,7 +7305,7 @@ def test_v17_alvo1_m2_atomicidade_estagio3_excecao_emissao_faixa0() -> None:
         syncs_antes = cont_cuda["sync"]
         m._overlap_autorizado_passo = True
         try:
-            with pytest.raises(RuntimeError, match="falha decodificador faixa 0"):
+            with pytest.raises(RuntimeError, match="decoder failure on range 0"):
                 m._executar_passo_lote_mtp3(trabs)
         finally:
             m._overlap_autorizado_passo = False
@@ -7344,8 +7344,8 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
         NameError("name bug"),
         TypeError("type bug"),
         KeyError("key bug"),
-        ValueError("draft_prox fora do vocab"),
-        IndexError("idx fora do limite"),
+        ValueError("draft_prox outside the vocab"),
+        IndexError("idx out of bounds"),
         RuntimeError("HIP error: invalid device function"),
         RuntimeError("CUDA error: device-side assert"),
         RuntimeError("device lost"),
@@ -7353,10 +7353,10 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
         assert m_cls._eh_erro_prep_overlap_recuperavel(exc_fatal) is False
 
     for exc_rec in (
-        MemoryError("staging indisponivel"),
-        TimeoutError("timeout temporario"),
-        BufferError("buffer ocupado"),
-        RuntimeError("pool de paginas do chip esgotado"),
+        MemoryError("staging unavailable"),
+        TimeoutError("temporary timeout"),
+        BufferError("buffer busy"),
+        RuntimeError("chip page pool exhausted"),
     ):
         assert m_cls._eh_erro_prep_overlap_recuperavel(exc_rec) is True
 
@@ -7393,7 +7393,7 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
         for r, tr in enumerate(tr_r):
             tr.drafts = [seq[0][r][0], seq[0][r][1] + 500, seq[0][r][2]]
         m_r._lancar_proximo_passo_megagrafo_overlap = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
-            MemoryError("pool temporariamente esgotado")
+            MemoryError("pool temporarily exhausted")
         )
         m_r._overlap_autorizado_passo = True
         try:
@@ -7403,7 +7403,7 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
         assert m_r._passo_megagrafo_em_voo is None
         assert getattr(m_r, f"_falhas_prep_overlap_{modo}", 0) == 1
         err_out = capsys.readouterr().err
-        assert f"({modo}, ocorrência #1)" in err_out
+        assert f"({modo}, occurrence #1)" in err_out
         for r, tr in enumerate(tr_r):
             assert tr.gerados == [seq[0][r][0], seq[0][r][1]]
             ev = tr.fila_saida.get_nowait()
@@ -7414,7 +7414,7 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
     m_rl.torch = torch
     capsys.readouterr()
     for _ in range(205):
-        m_rl._registrar_falha_prep_overlap("lote", MemoryError("pool sem pagina"))
+        m_rl._registrar_falha_prep_overlap("lote", MemoryError("pool without a page"))
     linhas_err = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
     assert len(linhas_err) == 7
     assert "#1)" in linhas_err[0] and "#5)" in linhas_err[4]
@@ -7492,7 +7492,7 @@ def test_v17_hip_auditoria_fonte_wave10_alvos2_e_3_codigo_puro() -> None:
     trecho_mfma = codigo_puro[ini_mfma:fim_mfma]
 
     for s in ("wave_s", "ler_lane_f32(", 'asm volatile("" ::: "memory");', "sqrtf("):
-        assert s in trecho_l8, f"Invariante v17 Alvo 2a ausente em l8_fase1_i8: {s}"
+        assert s in trecho_l8, f"v17 invariant Target 2a missing in l8_fase1_i8: {s}"
     assert trecho_l8.count("sqrtf(") == 1
 
     # Alvo 2b: `kernel_fn_lm_head_poda2_mfma_fase1_i8` com `wave_s` SGPR, `lds_x[2][L_MAX][32]` + swizzle XOR 1-way,
@@ -7508,7 +7508,7 @@ def test_v17_hip_auditoria_fonte_wave10_alvos2_e_3_codigo_puro() -> None:
         "float esc_g[GRP_NT];",
         'asm volatile("" ::: "memory");',
     ):
-        assert s in trecho_mfma, f"Invariante v17 Alvo 2b ausente em mfma_fase1_i8: {s}"
+        assert s in trecho_mfma, f"v17 invariant Target 2b missing in mfma_fase1_i8: {s}"
     assert trecho_mfma.count("sqrtf(") == 1
 
     # Alvo 3: `kernel_fn_hc_norm_down_mfma_splitk4_bf16` mantém `Occ=4`, `K_TILE=128`, `lds_inv_rms`, `swizzle_xcd8_linear`,
@@ -7525,10 +7525,10 @@ def test_v17_hip_auditoria_fonte_wave10_alvos2_e_3_codigo_puro() -> None:
         'asm volatile("" ::: "memory");',
         "carregar_u4_nt(",
     ):
-        assert s in trecho_hc4, f"Invariante v17 Alvo 3 ausente em hc_norm_down_mfma_splitk4_bf16: {s}"
+        assert s in trecho_hc4, f"v17 invariant Target 3 missing in hc_norm_down_mfma_splitk4_bf16: {s}"
     idx_asm = trecho_hc4.index('asm volatile("" ::: "memory");')
     idx_nt = trecho_hc4.index("carregar_u4_nt(")
-    assert idx_asm < idx_nt, "Em hc_norm_down_mfma_splitk4_bf16, `asm volatile` deve preceder `carregar_u4_nt`!"
+    assert idx_asm < idx_nt, "In hc_norm_down_mfma_splitk4_bf16, `asm volatile` must precede `carregar_u4_nt`!"
     assert "U64_TILE = 80u" not in trecho_hc4
 
 
@@ -7596,11 +7596,11 @@ def test_v17_lookup_nativo_exatamente_uma_vez_por_passo_b1_e_lote() -> None:
     m_f, tr_f, _, _ = _criar_cenario_overlap_megagrafo_v12(1, 1, [[seq_b2[0][0]]], overlap_ativo=True)
     tr_f[0].drafts = [seq_b2[0][0][0], seq_b2[0][0][1] + 500, seq_b2[0][0][2]]
     m_f._lancar_proximo_passo_megagrafo_overlap = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        ValueError("draft fora do vocabulario antes do replay")
+        ValueError("draft outside the vocabulary before the replay")
     )
     m_f._overlap_autorizado_passo = True
     try:
-        with pytest.raises(ValueError, match="draft fora do vocabulario"):
+        with pytest.raises(ValueError, match="draft outside the vocabulary"):
             m_f._executar_passo_lote_mtp3(tr_f)
     finally:
         m_f._overlap_autorizado_passo = False
@@ -7865,7 +7865,7 @@ def test_onda2_flash_chunk_prefill_16384_env_warmup_e_down_out_hc(monkeypatch: p
     monkeypatch.setenv("FLASH_CHUNK_PREFILL", "16384")
     assert _interpretar_flash_chunk_prefill() == 16384
     for invalido in (True, False, 0, 32, -16, "abc", "off"):
-        with pytest.raises(ValueError, match="FLASH_CHUNK_PREFILL inválido"):
+        with pytest.raises(ValueError, match="FLASH_CHUNK_PREFILL invalid"):
             _interpretar_flash_chunk_prefill(invalido)
 
     # 2. `_preaquecer_roteamento_moe_prefill()` padrão aquece `(4096, 8192, 16384)` (interceptando `t.zeros`).
@@ -7955,7 +7955,7 @@ def test_onda2_flash_chunk_prefill_16384_env_warmup_e_down_out_hc(monkeypatch: p
         m_hc._hc_misturar_hipgraph_flash(x_hc, pref, L_t, bufs_hc, 0, com_inject=False)
     assert len(ptrs_hc) == 12
     for nome_k, down_p, parc_p, _L_t in ptrs_hc:
-        assert down_p == bufs_hc["hc_down"].data_ptr() and down_p != 0, f"{nome_k} passou down_out=0!"
+        assert down_p == bufs_hc["hc_down"].data_ptr() and down_p != 0, f"{nome_k} let down_out=0 through!"
         assert parc_p == bufs_hc["hc_parcial_down"].data_ptr() and parc_p != 0
 
 
@@ -8401,10 +8401,10 @@ def test_v18_presence_penalty_hip_nativo_megagrafo_overlap_e_erro_fatal_pre_repl
             tr_e.drafts = [11, 12, 13]
         # Força falha não recuperável pré-replay dentro de `_lancar_proximo_passo_megagrafo_overlap`.
         m_e._lancar_proximo_passo_megagrafo_overlap = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
-            ValueError("falha fatal pré-replay simulada A8")
+            ValueError("simulated fatal pre-replay failure A8")
         )
         m_e._overlap_autorizado_passo = True
-        with pytest.raises(ValueError, match="falha fatal pré-replay simulada A8"):
+        with pytest.raises(ValueError, match="simulated fatal pre-replay failure A8"):
             m_e._executar_passo_lote_hipgraph_flash(trabs_e, b_err, t_passo=T_PASSO_MTP)
         for tr_e in trabs_e:
             assert tr_e.gerados == [11, 99]

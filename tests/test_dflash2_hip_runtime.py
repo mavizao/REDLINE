@@ -84,7 +84,7 @@ def _view_de_ptr(ptr: Any, shape: tuple[int, ...], dtype: torch.dtype) -> Tensor
     """Reconstrói um tensor PyTorch CPU diretamente sobre a memória de `ptr` (`ctypes.c_void_p`)."""
     addr = ptr.value if isinstance(ptr, ctypes.c_void_p) else int(ptr)
     if not addr:
-        raise AssertionError("Ponteiro nulo recebido pelo mock HIP!")
+        raise AssertionError("Null pointer received by the HIP mock!")
     numel = math.prod(shape)
     elem_bytes = torch.empty((), dtype=dtype).element_size()
     buf = (ctypes.c_ubyte * (numel * elem_bytes)).from_address(addr)
@@ -190,7 +190,7 @@ class _MockBibliotecaDFlash2HIP:
     def mk_dflash2_conv_pre_bf16(
         self, oculto: Any, proj_din: Any, base_pre: Any, saida: Any, B: int, T: int, H: int, stream: Any
     ) -> int:
-        assert int(oculto.value) != int(saida.value), "Aliasing proibido em conv_pre!"
+        assert int(oculto.value) != int(saida.value), "Forbidden aliasing in conv_pre!"
         assert B > 0 and 2 <= T <= 8 and (H % 16) == 0
 
         def _op() -> None:
@@ -217,9 +217,9 @@ class _MockBibliotecaDFlash2HIP:
         eps: float,
         stream: Any,
     ) -> int:
-        assert int(oculto_sub.value) != int(residual.value), "Aliasing proibido oculto_sub == residual!"
+        assert int(oculto_sub.value) != int(residual.value), "Forbidden aliasing oculto_sub == residual!"
         if norm_peso.value:
-            assert int(oculto_sub.value) != int(normed_out.value), "Aliasing proibido oculto_sub == normed_out!"
+            assert int(oculto_sub.value) != int(normed_out.value), "Forbidden aliasing oculto_sub == normed_out!"
             assert eps > 0.0
         assert B > 0 and 2 <= T <= 8 and (H % 16) == 0
 
@@ -473,7 +473,7 @@ class _MockBibliotecaDFlash2HIP:
         n_splits_c = min(n_splits_c, n_tiles_max, MAX_SPLITS_ATTN_DFLASH2_HIP)
         assert max_splits >= n_splits_c, (
             f"max_splits ({max_splits}) < n_splits C ({n_splits_c}) "
-            f"para (B={B}, T={T}, W={W}, n_q={n_q}, n_kv={n_kv})."
+            f"for (B={B}, T={T}, W={W}, n_q={n_q}, n_kv={n_kv})."
         )
         n_splits = min(n_splits_c, max_splits)
 
@@ -844,7 +844,7 @@ class _MockBibliotecaDFlash2HIP:
     ) -> int:
         assert 1 <= B <= 64 and 2 <= T <= 8 and V > 0 and 1 <= K <= 16 and modo_verif in (0, 1)
         addr_hist = hist_bf16_scratch.value if isinstance(hist_bf16_scratch, ctypes.c_void_p) else int(hist_bf16_scratch)
-        assert (addr_hist & 15) == 0, "hist_bf16_scratch deve ser alinhado a 16 B!"
+        assert (addr_hist & 15) == 0, "hist_bf16_scratch must be 16 B aligned!"
 
         def _op() -> None:
             gamma = T - 1
@@ -1255,7 +1255,7 @@ def _parsear_assinaturas_hip(fonte: str) -> dict[str, tuple[str, list[str]]]:
             elif tok.startswith("int "):
                 tipos.append("int")
             else:
-                raise AssertionError(f"Tipo C não mapeado em {nome}: {tok!r}")
+                raise AssertionError(f"Unmapped C type in {nome}: {tok!r}")
         mapa[nome] = (ret, tipos)
     return mapa
 
@@ -1291,9 +1291,9 @@ def test_assinaturas_ctypes_batem_exatamente_com_fonte_hip() -> None:
     mapa_ctype = {ctypes.c_void_p: "ptr", ctypes.c_int: "int", ctypes.c_float: "float"}
     for simb, (ret_c, args_c) in assinaturas_hip.items():
         fn = getattr(stub, simb)
-        assert fn.argtypes is not None, f"argtypes não configurado para {simb}"
+        assert fn.argtypes is not None, f"argtypes not configured for {simb}"
         args_py = [mapa_ctype[t] for t in fn.argtypes]
-        assert args_py == args_c, f"Divergência de argtypes em {simb}: python={args_py} vs hip={args_c}"
+        assert args_py == args_c, f"argtypes mismatch in {simb}: python={args_py} vs hip={args_c}"
         if ret_c == "uint32_t":
             assert fn.restype is ctypes.c_uint32
         else:
@@ -1304,7 +1304,7 @@ def test_carregar_so_real_ctypes_abi_v4_cpu() -> None:
     """Valida carregamento `ctypes` real de todos os 21 símbolos ABI v6 em `MK_DFLASH2_SO`."""
     env_so = os.environ.get("MK_DFLASH2_SO", "").strip()
     if not env_so:
-        pytest.skip("MK_DFLASH2_SO não definido; pulando carga real de dflash2_mi300.so.")
+        pytest.skip("MK_DFLASH2_SO not set; skipping real load of dflash2_mi300.so.")
     lib, caminho = carregar_biblioteca_dflash2_hip()
     assert caminho == Path(env_so)
     assert int(lib.mk_dflash2_abi_versao()) == ABI_VERSAO_DFLASH2_HIP == 6
@@ -1339,7 +1339,7 @@ def test_precedencia_resolucao_so_e_fail_loud(tmp_path: Path, monkeypatch: pytes
         def mk_dflash2_abi_versao(self) -> int:
             return 99
 
-    with pytest.raises(RuntimeError, match="Versão ABI incompatível"):
+    with pytest.raises(RuntimeError, match="Incompatible ABI version"):
         carregar_biblioteca_dflash2_hip(lib_hip=_LibAbiErrada())
 
 
@@ -1364,7 +1364,7 @@ def test_camadas_captura_efetivas_qwen4_mixed_a_vs_flash_next_hc_mean() -> None:
     assert cfg_fn.camadas_captura_efetivas() == (5, 15, 25, 35, 45)
     assert [cfg_fn.tamanho_bloco_adaptativo(b) for b in range(1, 9)] == [8, 8, 8, 8, 8, 8, 8, 8]
 
-    with pytest.raises(ValueError, match="modo_tap inválido"):
+    with pytest.raises(ValueError, match="Invalid modo_tap"):
         cfg_q4.camadas_captura_efetivas(True, modo_tap="invalido")
 
 
@@ -1495,15 +1495,15 @@ def test_paridade_e_captura_replay_hip_graph_cpu(
     assert met.erro_topk_eager == 0
     assert met.erro_topk_grafo == 0
     # Paridade estrutural bit-exata entre MotorRascunhoDFlash2HIP (eager + HIP Graph) e ModeloRascunhoDFlash2!
-    assert met.oculto_max_abs_diff == 0.0, f"oculto divergiu: {met.oculto_max_abs_diff}"
-    assert met.oculto_max_ulp_bf16 == 0, f"ULP BF16 inesperado: {met.oculto_max_ulp_bf16}"
-    assert met.q_probs_max_abs_diff_eager < 1e-6, f"q_probs eager divergiu: {met.q_probs_max_abs_diff_eager}"
-    assert met.q_probs_max_abs_diff_grafo < 1e-6, f"q_probs grafo divergiu: {met.q_probs_max_abs_diff_grafo}"
-    assert met.tokens_identicos_eager_vs_ref, "Tokens HIP eager divergiram da referência!"
-    assert met.tokens_identicos_grafo_vs_ref, "Tokens HIP Graph divergiram da referência!"
-    assert met.tokens_identicos_grafo_vs_eager, "HIP Graph divergiu do modo eager!"
-    assert met.q_probs_identicos_grafo_vs_eager, "q_probs HIP Graph divergiu do modo eager!"
-    assert met.cand_ids_identicos_eager_vs_ref, "cand_ids top-16 divergiram da referência!"
+    assert met.oculto_max_abs_diff == 0.0, f"hidden state diverged: {met.oculto_max_abs_diff}"
+    assert met.oculto_max_ulp_bf16 == 0, f"Unexpected BF16 ULP: {met.oculto_max_ulp_bf16}"
+    assert met.q_probs_max_abs_diff_eager < 1e-6, f"eager q_probs diverged: {met.q_probs_max_abs_diff_eager}"
+    assert met.q_probs_max_abs_diff_grafo < 1e-6, f"graph q_probs diverged: {met.q_probs_max_abs_diff_grafo}"
+    assert met.tokens_identicos_eager_vs_ref, "Eager HIP tokens diverged from the reference!"
+    assert met.tokens_identicos_grafo_vs_ref, "HIP Graph tokens diverged from the reference!"
+    assert met.tokens_identicos_grafo_vs_eager, "HIP Graph diverged from eager mode!"
+    assert met.q_probs_identicos_grafo_vs_eager, "HIP Graph q_probs diverged from eager mode!"
+    assert met.cand_ids_identicos_eager_vs_ref, "top-16 cand_ids diverged from the reference!"
 
     # Confirma também envelope FP32 estilo kernel HIP (`silu(g.float())*u.float()` e residual FP32):
     # `oculto_max_ulp_bf16 <= 4` e identidade bit-a-bit entre HIP Graph replay e HIP eager.
@@ -1531,7 +1531,7 @@ def test_paridade_e_captura_replay_hip_graph_cpu(
         n_incremental=3,
         semente=777 + B * 10 + T,
     )
-    assert met_fp32.oculto_max_abs_diff < 0.12, f"oculto FP32-accum acima do envelope: {met_fp32.oculto_max_abs_diff}"
+    assert met_fp32.oculto_max_abs_diff < 0.12, f"FP32-accum hidden state above the envelope: {met_fp32.oculto_max_abs_diff}"
     assert met_fp32.tokens_identicos_grafo_vs_eager
     assert met_fp32.q_probs_identicos_grafo_vs_eager
 
@@ -1569,7 +1569,7 @@ def test_preaquecer_grafos_adaptativo_taps_e_tabelas_alvo_fail_loud() -> None:
 
     # Trocar tabela alvo sem re-vincular deve falhar explicitamente ao tentar replay do grafo capturado.
     emb_outro = emb.clone()
-    with pytest.raises(RuntimeError, match="Tabelas alvo divergentes"):
+    with pytest.raises(RuntimeError, match="Target tables diverge"):
         motor.executar_passo_rascunho_hip(3, 4, peso_embed_tokens=emb_outro, peso_lm_head=lm, usar_grafo=True)
 
     # Helpers de extração de taps (`extrair_tap_hc_mean` e `copiar_tap_mixed_a`).
@@ -1610,12 +1610,12 @@ def test_bench_dflash2_hip_somente_plano_cpu(tmp_path: Path) -> None:
     rc = bench_dflash2_hip_mi300.main(["--somente-plano-cpu", "--saida-json", str(saida)])
     assert rc == 0
     dados = json.loads(saida.read_text(encoding="utf-8"))
-    assert dados["modo"] == "somente_plano_cpu"
-    assert dados["matriz_latencia"]["buckets"] == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert dados["matriz_latencia"]["blocos"] == [4, 8]
+    assert dados["mode"] == "cpu_plan_only"
+    assert dados["latency_matrix"]["buckets"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert dados["latency_matrix"]["blocks"] == [4, 8]
     if os.environ.get("MK_DFLASH2_SO", "").strip():
-        assert dados["biblioteca_hip"]["carregada"] is True
-        assert dados["biblioteca_hip"]["abi_versao"] == ABI_VERSAO_DFLASH2_HIP == 6
+        assert dados["hip_library"]["loaded"] is True
+        assert dados["hip_library"]["abi_version"] == ABI_VERSAO_DFLASH2_HIP == 6
 
 
 def test_contagem_lancamentos_abi_v3_threshold_m32_vs_m64() -> None:
@@ -1996,8 +1996,8 @@ def test_configurar_assinaturas_so_v5_antigo_levanta_runtime_error_descritivo() 
     with pytest.raises(RuntimeError) as exc_info:
         configurar_assinaturas_dflash2_hip(mock_v5)
     msg = str(exc_info.value)
-    assert "Versão ABI incompatível" in msg
-    assert "obtida 5" in msg and f"esperada {ABI_VERSAO_DFLASH2_HIP}" in msg
+    assert "Incompatible ABI version" in msg
+    assert "got 5" in msg and f"expected {ABI_VERSAO_DFLASH2_HIP}" in msg
     assert "mk_dflash2_lm_head_poda2_topk16_bf16" in msg
     # Não deve ter configurado argtypes nos demais símbolos antes de validar a ABI/símbolos v6.
     assert getattr(mock_v5, "mk_dflash2_rmsnorm_bf16").argtypes is None
@@ -2027,7 +2027,7 @@ def test_copiar_entradas_n_acc_sem_pos_ctx_fail_loud() -> None:
     buf = motor.obter_buffers_grafo(2, 4)
     buf.pos_ctx_dev.fill_(123)
 
-    with pytest.raises(ValueError, match="pos_ctx_dev é obrigatório quando n_acc_dev é informado"):
+    with pytest.raises(ValueError, match="pos_ctx_dev is required when n_acc_dev is provided"):
         motor.executar_passo_rascunho_hip(
             2,
             4,

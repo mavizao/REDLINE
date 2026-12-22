@@ -141,7 +141,7 @@ def test_perfil_recursos_host_cgroup_v2_e_meminfo_reais(
     assert perfil_sem_cota.cgroup_limitado is False
 
     # Fallback seguro quando `/proc/meminfo` não existe (ex.: fora de Linux).
-    monkeypatch.setattr(mod_host.os, "sysconf", lambda _nome: (_ for _ in ()).throw(OSError("indisponível")))
+    monkeypatch.setattr(mod_host.os, "sysconf", lambda _nome: (_ for _ in ()).throw(OSError("unavailable")))
     perfil_fallback = PerfilRecursosHost.detectar(
         caminho_cgroup_cpu_max=tmp_path / "nao_existe_cpu",
         caminho_meminfo=tmp_path / "nao_existe_mem",
@@ -639,11 +639,11 @@ def test_carregador_shards_fail_loud_propaga_excecao_e_cancela_pendentes() -> No
         with trava:
             executados.append(idx)
         if idx == 1:
-            raise _ErroShardCorrompido("checksum inválido no shard 1")
+            raise _ErroShardCorrompido("invalid checksum in shard 1")
         time.sleep(0.03)
         return idx
 
-    with pytest.raises(_ErroShardCorrompido, match="checksum inválido no shard 1"):
+    with pytest.raises(_ErroShardCorrompido, match="invalid checksum in shard 1"):
         carregador.carregar_shards(shards, processar)
 
     assert len(executados) < len(shards)
@@ -764,7 +764,7 @@ def test_lookup_compartilhado_multi_conversa_k7_abaixo_1ms() -> None:
         assert propostas == [1011, 1012, 1013, 1014, 1015, 1016, 1017]
         assert len(propostas) == 7
         assert ngram_match == 6
-        assert dt_ms < 1.0, f"Consulta excedeu 1 ms: {dt_ms:.3f} ms"
+        assert dt_ms < 1.0, f"Query exceeded 1 ms: {dt_ms:.3f} ms"
 
         # Verifica isolamento de fronteira: final da Conversa A NÃO vaza para o início da Conversa C.
         propostas_fronteira, _ = indice.consultar_k(
@@ -898,7 +898,7 @@ def test_revisao_a9_a11_a15_contiguidade_reentrancia_e_bounds() -> None:
         paginas_usadas=[0, 1],
     )
     assert ent is not None
-    with pytest.raises(ValueError, match="Dimensão incompatível"):
+    with pytest.raises(ValueError, match="Incompatible dimension"):
         cache.restaurar_slot_gpu(
             ent,
             kv_destino={"k": torch.zeros((4, 4), dtype=torch.float32)},
@@ -914,7 +914,7 @@ def test_lookup_compartilhado_backend_nativo_se_presente() -> None:
 
     cand_so = CAMINHO_SPEC_ARVORE_SO_PADRAO
     if not cand_so.is_file():
-        pytest.skip("spec_arvore_mi300.so ausente neste host")
+        pytest.skip("spec_arvore_mi300.so missing on this host")
     with IndiceLookupCompartilhadoCPU(max_tokens_anel=4096, caminho_so=cand_so, usar_nativo=True) as idx:
         assert idx.backend == "nativo"
         seq_a = [601, 602, 603, 604, 605, 606, 607, 608, 609, 610]
@@ -1106,7 +1106,7 @@ def test_revisao_a8_dividir_seguro_recua_em_merge_bpe_e_a13_curto_circuito() -> 
 
         def __getitem__(self, item: Any) -> Any:
             self.iteracoes += 1
-            raise AssertionError("não deveria fatiar/converter quando cache está vazio ou sem prefixo menor")
+            raise AssertionError("should not slice/convert when the cache is empty or has no shorter prefix")
 
     cache = CachePrefixoTier2RAM(orcamento_bytes=1024 * 1024, usar_pinned=False)
     seq_vazio = _SeqQueProibeIteracao(128000)
@@ -1171,7 +1171,7 @@ def test_lookup_compartilhado_estatisticas_nativas_anel_e_trigramas() -> None:
     from redline.engine.host_resources import CAMINHO_SPEC_ARVORE_SO_PADRAO
 
     if not CAMINHO_SPEC_ARVORE_SO_PADRAO.is_file():
-        pytest.skip("spec_arvore_mi300.so ausente neste host (validação nativa na MI300X)")
+        pytest.skip("spec_arvore_mi300.so missing on this host (native validation on the MI300X)")
 
     with IndiceLookupCompartilhadoCPU(max_tokens_anel=4096, usar_nativo=True) as indice:
         assert indice.backend == "nativo"
@@ -1371,7 +1371,7 @@ def test_a9_salvar_slot_fase2_excecao_sincroniza_stream_antes_de_reciclar_pinned
         def __getitem__(self, sl: Any) -> Any:
             self._chamadas += 1
             if self._chamadas == self._falhar_em:
-                raise RuntimeError("falha simulada no 2o bloco D2H")
+                raise RuntimeError("simulated failure on the 2nd D2H block")
             return self._base[sl]
 
     torch_fake = _TorchFake()
@@ -1393,7 +1393,7 @@ def test_a9_salvar_slot_fase2_excecao_sincroniza_stream_antes_de_reciclar_pinned
     kv_fake = {"k": _FakeCudaKV(torch.zeros((8, 16, 2, 4), dtype=torch.bfloat16), falhar_em_fatia=2)}
     est_fake = {"s": _FakeCudaKV(torch.zeros((2, 2), dtype=torch.float32), falhar_em_fatia=99)}
 
-    with pytest.raises(RuntimeError, match="falha simulada no 2o bloco D2H"):
+    with pytest.raises(RuntimeError, match="simulated failure on the 2nd D2H block"):
         cache.salvar_slot_assincrono(
             tokens=list(range(128)),
             kv_paginas=kv_fake,
@@ -1721,7 +1721,7 @@ def test_frente_d_tier2_slab_pinned_fusao_d2h_e_hoisting_as_tensor() -> None:
     for c in range(12):
         for i_l, (p_src, p_d) in enumerate(zip(pags_nao_contiguas, pags_dst)):
             assert torch.equal(kv_dst[f"layer{c}.k"][p_d], kv_ref[f"layer{c}.k"][p_src]), (
-                f"Divergência na camada {c}, página lógica {i_l}"
+                f"Mismatch at layer {c}, logical page {i_l}"
             )
 
 
@@ -1756,7 +1756,7 @@ def test_onda2_lookup_compartilhado_nao_bloqueante_sem_contencao() -> None:
             res_ocup = idx.consultar_k([10, 11, 12, 13, 14], max_k=3, min_ngram=5, nao_bloqueante=True)
             dt = time.monotonic() - t0
             assert res_ocup == ([], 0)
-            assert dt < 0.05, f"consultar_k(nao_bloqueante=True) bloqueou por {dt:.3f}s"
+            assert dt < 0.05, f"consultar_k(nao_bloqueante=True) blocked for {dt:.3f}s"
         finally:
             liberar_trava.set()
             th.join(timeout=1.0)
@@ -2555,7 +2555,7 @@ def test_c2_concorrencia_preaquecimento_save_restore_limpar_sem_corrida() -> Non
         for th in threads:
             th.join(timeout=10.0)
             assert not th.is_alive()
-        assert not erros, f"Erros concorrentes: {erros!r}"
+        assert not erros, f"Concurrent errors: {erros!r}"
         cache.limpar()
     finally:
         cache.fechar(wait=True)
@@ -2974,7 +2974,7 @@ def test_h2h_restaurar_slot_gpu_runs_contiguos_e_fragmentado_index_copy() -> Non
         assert torch.equal(draft_dst_m[pags_intercaladas[i_l]], torch.full((8,), -13.0, dtype=torch.float32))
 
     # 5. Validação fail-loud: índice negativo em `paginas_destino` levanta `ValueError`.
-    with pytest.raises(ValueError, match="negativo"):
+    with pytest.raises(ValueError, match="negative"):
         cache_unico.restaurar_slot_gpu(
             ent_unico,
             kv_destino={"k": k_dst_f, "draft::k": draft_dst_f},
@@ -3096,7 +3096,7 @@ def test_review_r2_restaurar_slot_gpu_fail_loud_limite_superior_paginas_destino(
     assert ent is not None
     kv_dst = {"k0": torch.zeros((4, 8), dtype=torch.float32)}
     est_dst = {"s0": torch.zeros((4,), dtype=torch.float32)}
-    with pytest.raises(ValueError, match="fora dos limites"):
+    with pytest.raises(ValueError, match="out of bounds"):
         cache.restaurar_slot_gpu(
             ent,
             kv_destino=kv_dst,

@@ -142,7 +142,7 @@
    */
   function criar(conteiner, config = {}) {
     if (!conteiner || !(conteiner instanceof HTMLElement)) {
-      throw new Error('Conteiner inválido para SeletorREDLINE.criar');
+      throw new Error('Invalid container for SeletorREDLINE.criar');
     }
     contadorMenu += 1;
     const idMenu = `seletor-redline-menu-${contadorMenu}`;

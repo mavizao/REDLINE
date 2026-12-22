@@ -32,16 +32,43 @@ from typing import Any
 
 from redline.engine.flash_next_engine import (
     CONTEXTO_MAXIMO_ABI,
+    CONTEXTO_PADRAO_FLASH,
     PASTA_CORE_PADRAO,
     PASTA_MODELO_PADRAO,
     MotorStandaloneMI300,
+)
+from redline.engine.gpu_arch import (
+    detectar_alvo_gpu,
+    pasta_core_padrao_gpu,
 )
 from redline.engine.qwen4_engine import (
     CONTEXTO_MAXIMO_QWEN4,
     MotorQwen4MI300,
 )
+from redline.engine.mistral5_engine import (
+    CONTEXTO_MAXIMO_MISTRAL5,
+    MotorMistral5MI350,
+)
 
 SOCKET_PADRAO = Path(os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock"))
+CONTEXTO_PADRAO_DAEMON = CONTEXTO_PADRAO_FLASH
+
+
+def _detectar_modelo_mistral5(pasta_modelo: Path) -> bool:
+    """Detecta em `<pasta_modelo>/params.json` se o checkpoint pertence à arquitetura Mistral 5 Flash MXFP4.
+
+    @param pasta_modelo Diretório do checkpoint.
+    @return True se `params.json` contém `hybrid_layer_pattern` e `dim == 5632` (NemoChonk-Flash-422B).
+    @llmdoc Diferencia Mistral 5 Flash MXFP4 dos checkpoints Qwen (`config.json`) sem exigir flag extra.
+    """
+    arq_params = Path(pasta_modelo) / "params.json"
+    if not arq_params.is_file():
+        return False
+    try:
+        params = json.loads(arq_params.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool(params.get("hybrid_layer_pattern")) and int(params.get("dim") or 0) == 5632
 
 
 def _detectar_modelo_qwen4(pasta_modelo: Path) -> bool:
@@ -81,17 +108,19 @@ def _invocar_geracao_motor(
 ) -> Any:
     """Despacha geração de streaming para o motor, repassando `midias` quando suportado pela assinatura.
 
-    @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300` ou adaptador compatível.
+    @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300`, `MotorMistral5MI350` ou adaptador compatível.
     @param requisicao Dicionário completo da requisição NDJSON.
     @param midias Lista de mídias extraída de `requisicao.get("midias") or None`.
-    @return Iterador de eventos de streaming emitido pelo motor.
+    @return Iterador de eventos de streaming emitido pelo motor (ou evento de erro fail-loud `pedido_invalido=True`
+            quando `midias` é não vazio e o motor não aceita o parâmetro `midias`).
     @throws AttributeError Se `motor` não expuser `gerar_streaming_requisicao` nem `gerar`.
-    @llmdoc Em texto puro (`midias is None`), invoca `fn(requisicao)` diretamente sem overhead.
+    @llmdoc Em texto puro (`not midias`), invoca `fn(requisicao)` diretamente sem overhead; nunca descarta
+            mídias silenciosamente quando o motor carregado não aceita entradas multimodais.
     """
     fn = getattr(motor, "gerar_streaming_requisicao", None) or getattr(motor, "gerar", None)
     if fn is None:
-        raise AttributeError(f"Motor {type(motor).__name__} não implementa 'gerar_streaming_requisicao' nem 'gerar'")
-    if midias is not None:
+        raise AttributeError(f"Engine {type(motor).__name__} implements neither 'gerar_streaming_requisicao' nor 'gerar'")
+    if midias:
         try:
             sig = inspect.signature(fn)
             aceita_midias = "midias" in sig.parameters or any(
@@ -101,6 +130,15 @@ def _invocar_geracao_motor(
             aceita_midias = False
         if aceita_midias:
             return fn(requisicao, midias=midias)
+        return iter(
+            [
+                {
+                    "tipo": "erro",
+                    "mensagem": "Loaded engine does not support multimodal media inputs",
+                    "pedido_invalido": True,
+                }
+            ]
+        )
     return fn(requisicao)
 
 
@@ -108,9 +146,10 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
     """Processa uma conexão NDJSON do servidor HTTP 8080 e envia eventos de streaming em tempo real.
 
     @param conn Socket Unix aceito pelo servidor.
-    @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
+    @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300` ou `MotorMistral5MI350`.
     @return None
-    @llmdoc Qualquer exceção interna é convertida em evento `{"tipo": "erro", "mensagem": ...}` antes de fechar.
+    @llmdoc Preserva integralmente o campo `pedido_invalido` (e `recusa`) em eventos `{"tipo": "erro", ...}`
+            emitidos pelo motor ou por validação de payload, evitando marcar o backend como `erro` em falhas 400.
     """
     try:
         with conn:
@@ -121,9 +160,26 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
                 linha_bruta = leitor.readline()
                 if not linha_bruta:
                     return
-                requisicao = json.loads(linha_bruta.decode("utf-8"))
+                try:
+                    requisicao = json.loads(linha_bruta.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    err = {
+                        "tipo": "erro",
+                        "mensagem": f"Invalid IPC JSON request: {exc}",
+                        "pedido_invalido": True,
+                    }
+                    escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                    return
                 if not isinstance(requisicao, dict):
-                    raise ValueError("requisição IPC deve ser um objeto JSON")
+                    err = {
+                        "tipo": "erro",
+                        "mensagem": "IPC request must be a JSON object",
+                        "pedido_invalido": True,
+                    }
+                    escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                    return
 
                 if requisicao.get("acao") == "estado":
                     resp = {"tipo": "estado", "ok": True, "cache_radix": motor._metricas_cache_radix()}
@@ -133,18 +189,48 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
 
                 midias = requisicao.get("midias") or None
                 if midias is not None and not isinstance(midias, list):
-                    raise ValueError("campo 'midias' deve ser uma lista de objetos de mídia")
+                    err = {
+                        "tipo": "erro",
+                        "mensagem": "field 'midias' must be a list of media objects",
+                        "pedido_invalido": True,
+                    }
+                    escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                    return
 
                 for evento in _invocar_geracao_motor(motor, requisicao, midias):
+                    if isinstance(evento, dict) and evento.get("tipo") == "erro":
+                        evento_out = dict(evento)
+                        if evento_out.get("pedido_invalido"):
+                            evento_out["pedido_invalido"] = True
+                        carga = (json.dumps(evento_out, ensure_ascii=False) + "\n").encode("utf-8")
+                        escritor.write(carga)
+                        escritor.flush()
+                        break
                     carga = (json.dumps(evento, ensure_ascii=False) + "\n").encode("utf-8")
                     escritor.write(carga)
                     escritor.flush()
             except BrokenPipeError:
-                _log("[worker] Cliente encerrou conexão durante streaming (BrokenPipe)")
+                _log("[worker] Client closed the connection during streaming (BrokenPipe)")
             except Exception as exc:
-                _log(f"[worker] Erro ao processar requisição: {exc}\n{traceback.format_exc()}")
-                try:
+                eh_pedido_invalido = bool(getattr(exc, "pedido_invalido", False))
+                evento_fn = getattr(exc, "evento", None)
+                if callable(evento_fn):
+                    try:
+                        err = dict(evento_fn())
+                        eh_pedido_invalido = bool(err.get("pedido_invalido", eh_pedido_invalido))
+                    except Exception:
+                        err = {"tipo": "erro", "mensagem": f"{type(exc).__name__}: {exc}"}
+                else:
                     err = {"tipo": "erro", "mensagem": f"{type(exc).__name__}: {exc}"}
+                if eh_pedido_invalido:
+                    err["pedido_invalido"] = True
+                    recusa = getattr(exc, "recusa", None)
+                    if recusa and "recusa" not in err:
+                        err["recusa"] = recusa
+                else:
+                    _log(f"[worker] Error while processing request: {exc}\n{traceback.format_exc()}")
+                try:
                     escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
                     escritor.flush()
                 except OSError:
@@ -177,10 +263,10 @@ def executar_prova_fumaca(motor: Any) -> int:
         ids = list(motor.tokenizador.encode(texto, add_special_tokens=False))
         res = motor.gerar_ids_brutos(ids, max_tokens=32, temperatura=0.0)
         _log(
-            f"[prova:{nome}] in={res['tokens_entrada']} out={res['tokens_saida']} "
+            f"[smoke:{nome}] in={res['tokens_entrada']} out={res['tokens_saida']} "
             f"ttft={res['ttft_ms']:.1f}ms prefill={res['prefill_tok_s']:.1f} tok/s "
-            f"decode={res['decode_tok_s']:.2f} tok/s mtp={res['mtp_tokens_por_passo']:.2f} tok/passo "
-            f"latch_armado={res['latch'].get('armado')} | saida={res['texto']!r}"
+            f"decode={res['decode_tok_s']:.2f} tok/s mtp={res['mtp_tokens_por_passo']:.2f} tok/step "
+            f"latch_armed={res['latch'].get('armado')} | output={res['texto']!r}"
         )
 
     ids_chat = motor.formatar_prompt_ids(
@@ -189,10 +275,10 @@ def executar_prova_fumaca(motor: Any) -> int:
     )
     res_chat = motor.gerar_ids_brutos(ids_chat, max_tokens=64, temperatura=0.0)
     _log(
-        f"[prova:chat] in={res_chat['tokens_entrada']} out={res_chat['tokens_saida']} "
+        f"[smoke:chat] in={res_chat['tokens_entrada']} out={res_chat['tokens_saida']} "
         f"ttft={res_chat['ttft_ms']:.1f}ms prefill={res_chat['prefill_tok_s']:.1f} tok/s "
-        f"decode={res_chat['decode_tok_s']:.2f} tok/s mtp={res_chat['mtp_tokens_por_passo']:.2f} tok/passo "
-        f"latch_armado={res_chat['latch'].get('armado')} | saida={res_chat['texto']!r}"
+        f"decode={res_chat['decode_tok_s']:.2f} tok/s mtp={res_chat['mtp_tokens_por_passo']:.2f} tok/step "
+        f"latch_armed={res_chat['latch'].get('armado')} | output={res_chat['texto']!r}"
     )
     return 0
 
@@ -218,13 +304,13 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
     parar = threading.Event()
 
     def _sinal(signum: int, _frame: Any) -> None:
-        _log(f"[worker] Sinal {signum} recebido; encerrando daemon...")
+        _log(f"[worker] Signal {signum} received; shutting down daemon...")
         parar.set()
 
     signal.signal(signal.SIGTERM, _sinal)
     signal.signal(signal.SIGINT, _sinal)
 
-    _log(f"[worker] REDLINE MI300X daemon escutando em unix://{caminho_socket}")
+    _log(f"[worker] REDLINE MI300X daemon listening on unix://{caminho_socket}")
     try:
         while not parar.is_set():
             try:
@@ -248,7 +334,7 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
         except OSError:
             pass
         motor.fechar()
-        _log("[worker] REDLINE MI300X daemon encerrado.")
+        _log("[worker] REDLINE MI300X daemon stopped.")
     return 0
 
 
@@ -259,16 +345,25 @@ def main(argv: list[str] | None = None) -> int:
     @return Código de saída do processo.
     @llmdoc Suporta `--modelo`, `--core`, `--contexto-max`, `--vagas`, `--socket` e `--prova-fumaca`/`--smoke-test`.
     """
-    parser = argparse.ArgumentParser(description="REDLINE standalone MI300X worker daemon (Flash-Next / Qwen4)")
-    parser.add_argument("--modelo", "--model", dest="modelo", type=Path, default=PASTA_MODELO_PADRAO, help="FP8 checkpoint directory")
-    parser.add_argument("--core", "--build-dir", dest="core", type=Path, default=PASTA_CORE_PADRAO, help="Compiled gfx942 .so library directory")
+    parser = argparse.ArgumentParser(
+        description="REDLINE standalone MI300X/MI350X worker daemon (Flash-Next / Qwen4 / Mistral5)"
+    )
+    parser.add_argument("--modelo", "--model", dest="modelo", type=Path, default=PASTA_MODELO_PADRAO, help="Model checkpoint directory")
+    parser.add_argument(
+        "--core",
+        "--build-dir",
+        dest="core",
+        type=Path,
+        default=None,
+        help="Compiled native GPU .so library directory (default: auto-detected build/<arch>)",
+    )
     parser.add_argument(
         "--contexto-max",
         "--max-context",
         dest="contexto_max",
         type=int,
         default=None,
-        help="Max context per slot in tokens (multiple of 16; default 262144 Flash-Next / up to 1048576 Qwen4)",
+        help="Max context per slot in tokens (multiple of 16; default 262144; up to 524288 Flash-Next / 1048576 Qwen4 & Mistral5)",
     )
     parser.add_argument(
         "--vagas",
@@ -276,21 +371,37 @@ def main(argv: list[str] | None = None) -> int:
         dest="vagas",
         type=int,
         default=8,
-        help="Concurrent slots in paged HBM3 pool (1..8 Flash-Next, 1..16 Qwen4; default 8)",
+        help="Concurrent slots in paged HBM3 pool (1..8 Flash-Next & Mistral5, 1..16 Qwen4; default 8)",
     )
     parser.add_argument("--socket", type=Path, default=SOCKET_PADRAO, help="UNIX IPC socket path")
     parser.add_argument("--prova-fumaca", "--smoke-test", dest="prova_fumaca", action="store_true", help="Run GPU smoke test and exit")
     args = parser.parse_args(argv)
+    if args.core is None:
+        args.core = pasta_core_padrao_gpu()
 
-    os.environ.setdefault("MK_ALVO_GPU", "gfx942")
-    eh_qwen4 = _detectar_modelo_qwen4(args.modelo)
+    os.environ.setdefault("MK_ALVO_GPU", detectar_alvo_gpu())
+    eh_mistral5 = _detectar_modelo_mistral5(args.modelo)
+    eh_qwen4 = (not eh_mistral5) and _detectar_modelo_qwen4(args.modelo)
     max_vagas = 16 if eh_qwen4 else 8
     if args.vagas < 1 or args.vagas > max_vagas:
-        parser.error(f"--vagas deve estar em [1, {max_vagas}] (recebido {args.vagas})")
-    if eh_qwen4:
-        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_MAXIMO_QWEN4
-        _log(f"[worker] REDLINE arquitetura: Qwen4-35B-A3B (contexto_max={ctx_max:,}, vagas={args.vagas})")
-        motor: Any = MotorQwen4MI300(
+        parser.error(f"--vagas must be in [1, {max_vagas}] (got {args.vagas})")
+    if eh_mistral5:
+        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_PADRAO_DAEMON
+        if ctx_max > CONTEXTO_MAXIMO_MISTRAL5:
+            parser.error(f"--max-context exceeds Mistral5 limit {CONTEXTO_MAXIMO_MISTRAL5} (got {ctx_max})")
+        _log(f"[worker] REDLINE architecture: Mistral5-Flash-422B (contexto_max={ctx_max:,}, vagas={args.vagas})")
+        motor: Any = MotorMistral5MI350(
+            pasta_modelo=args.modelo,
+            pasta_core=args.core,
+            contexto_maximo=ctx_max,
+            vagas=args.vagas,
+        )
+    elif eh_qwen4:
+        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_PADRAO_DAEMON
+        if ctx_max > CONTEXTO_MAXIMO_QWEN4:
+            parser.error(f"--max-context exceeds Qwen4 limit {CONTEXTO_MAXIMO_QWEN4} (got {ctx_max})")
+        _log(f"[worker] REDLINE architecture: Qwen4-35B-A3B (contexto_max={ctx_max:,}, vagas={args.vagas})")
+        motor = MotorQwen4MI300(
             pasta_modelo=args.modelo,
             pasta_core=args.core,
             contexto_max=ctx_max,
@@ -298,8 +409,10 @@ def main(argv: list[str] | None = None) -> int:
             log=_log,
         )
     else:
-        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_MAXIMO_ABI
-        _log(f"[worker] REDLINE arquitetura: Qwen3.8-Flash-Next (contexto_max={ctx_max:,}, vagas={args.vagas})")
+        ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_PADRAO_DAEMON
+        if ctx_max > CONTEXTO_MAXIMO_ABI:
+            parser.error(f"--max-context exceeds Flash-Next limit {CONTEXTO_MAXIMO_ABI} (got {ctx_max})")
+        _log(f"[worker] REDLINE architecture: Qwen3.8-Flash-Next (contexto_max={ctx_max:,}, vagas={args.vagas})")
         motor = MotorStandaloneMI300(
             pasta_modelo=args.modelo,
             pasta_core=args.core,
