@@ -214,8 +214,9 @@ def test_registro_mistral5_catalogo_switcher_cli(tmp_path: Path) -> None:
     assert cat is not None
     assert cat["camadas"] == 52 and cat["oculto"] == 5632 and cat["especialistas"] == 512
     assert "Mistral5-Flash-422B" in MODELOS_PERMITIDOS_MI300
-    perfis_cat = {p["id"] for p in cat["perfis"]}
+    perfis_cat = {p["id"]: p for p in cat["perfis"]}
     for pid, par in (
+        ("8x1048576", (8, 1048576)),
         ("8x524288", (8, 524288)),
         ("8x262144", (8, 262144)),
         ("8x131072", (8, 131072)),
@@ -226,6 +227,8 @@ def test_registro_mistral5_catalogo_switcher_cli(tmp_path: Path) -> None:
     ):
         assert pid in perfis_cat
         assert par in PERFIS_PERMITIDOS_MI300["Mistral5-Flash-422B"]
+    assert perfis_cat["8x1048576"]["padrao"] is True
+    assert perfis_cat["8x262144"]["padrao"] is False
 
     # Valida buckets HIP Graph de contexto até 1M (1,048,576)
     m_stub = object.__new__(MotorMistral5MI350)
