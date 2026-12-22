@@ -2369,15 +2369,39 @@ class MotorMI300(Motor):
 
                     if tipo == "fase":
                         fase = str(bruto.get("fase") or "lendo")
-                        if fase == "gerando":
-                            emitiu_fase_gerando = True
-                            self._atualizar_requisicao(
-                                chave_req,
-                                fase="gerando",
-                                contexto_usado=tokens_entrada,
-                                info={"consumed": tokens_entrada, "base": tokens_reaproveitados, "progress": 1.0},
+                        if "tokens_reaproveitados" in bruto and bruto["tokens_reaproveitados"] is not None:
+                            tokens_reaproveitados = max(
+                                tokens_reaproveitados,
+                                _inteiro_evento(bruto["tokens_reaproveitados"], "tokens_reaproveitados"),
                             )
-                            yield {"tipo": "fase", "fase": "gerando"}
+                        if fase == "gerando":
+                            ja_emitiu_gerando = emitiu_fase_gerando
+                            emitiu_fase_gerando = True
+                            if t_primeiro_token is None:
+                                t_primeiro_token = self._relogio()
+                            toks_saida_ev = bruto.get("tokens_saida")
+                            if toks_saida_ev is not None:
+                                out_ev = max(tokens_saida, _inteiro_evento(toks_saida_ev, "tokens_saida"))
+                                self._atualizar_requisicao(
+                                    chave_req,
+                                    fase="gerando",
+                                    contexto_usado=tokens_entrada + out_ev,
+                                    info={
+                                        "consumed": tokens_entrada,
+                                        "base": tokens_reaproveitados,
+                                        "progress": 1.0,
+                                        "output_tokens": out_ev,
+                                    },
+                                )
+                            else:
+                                self._atualizar_requisicao(
+                                    chave_req,
+                                    fase="gerando",
+                                    contexto_usado=tokens_entrada,
+                                    info={"consumed": tokens_entrada, "base": tokens_reaproveitados, "progress": 1.0},
+                                )
+                            if not ja_emitiu_gerando:
+                                yield {"tipo": "fase", "fase": "gerando"}
                         else:
                             progresso = _numero_evento(bruto.get("progresso", 0.0), "progresso")
                             base_ev = (
@@ -2445,11 +2469,24 @@ class MotorMI300(Motor):
                             raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo_final!r}")
                         if "tokens_entrada" in bruto:
                             tokens_entrada = _inteiro_evento(bruto["tokens_entrada"], "tokens_entrada")
+                        if "tokens_reaproveitados" in bruto and bruto["tokens_reaproveitados"] is not None:
+                            tokens_reaproveitados = max(
+                                tokens_reaproveitados,
+                                _inteiro_evento(bruto["tokens_reaproveitados"], "tokens_reaproveitados"),
+                            )
                         if "tokens_saida" in bruto:
                             tokens_saida = _inteiro_evento(bruto["tokens_saida"], "tokens_saida")
                         metricas_backend = _objeto_evento(bruto.get("metricas"), "metricas")
-                        for chave_m in ("ttft_ms", "tok_s", "decode_tok_s", "prefill_tok_s", "duracao_ms"):
-                            if chave_m in bruto and chave_m not in metricas_backend:
+                        for chave_m in (
+                            "ttft_ms",
+                            "tok_s",
+                            "decode_tok_s",
+                            "prefill_tok_s",
+                            "duracao_ms",
+                            "tempo_por_token_ms",
+                            "mtp_aceitacao",
+                        ):
+                            if chave_m in bruto and bruto[chave_m] is not None and chave_m not in metricas_backend:
                                 metricas_backend[chave_m] = bruto[chave_m]
                         break
 
@@ -2518,6 +2555,7 @@ class MotorMI300(Motor):
                     "tok_s": decode_tok_s,
                     "uso": uso,
                     "metricas": metricas_finais,
+                    "motor_real": {"tokens_reaproveitados": tokens_reaproveitados},
                 }
                 with self._trava_estado:
                     entrada_vaga = self._requisicoes_ativas.get(chave_req)

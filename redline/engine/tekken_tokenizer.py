@@ -18,8 +18,10 @@ Responsabilidades:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,8 @@ import tiktoken
 
 _RE_PREFIXO_TOOL_FUNC = re.compile(r"^<tool_call>\s*<function=([^>\n]+)>\s*$")
 _RE_MARCADORES_MISTRAL_TOOL = re.compile(r"(\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\])")
+_RE_CALL_ID_TEKKEN_VALIDO = re.compile(r"^[A-Za-z0-9]{9}$")
+_ALFABETO_CALL_ID_TEKKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _MAPA_ESFORCO_TEKKEN: dict[str, str] = {
     "": "none",
     "none": "none",
@@ -39,6 +43,39 @@ _MAPA_ESFORCO_TEKKEN: dict[str, str] = {
     "xhigh": "max",
     "max": "max",
 }
+
+
+def gerar_call_id_tekken() -> str:
+    """Gera um `call_id` canônico Tekken v15 único de 9 caracteres alfanuméricos (`[A-Za-z0-9]{9}`).
+
+    @return String aleatória criptograficamente segura de 9 caracteres base62.
+    @llmdoc Usado como fallback quando o modelo emite `[TOOL_CALLS]nome[ARGS]` sem `[CALL_ID]`, evitando
+            colisões entre turnos ou requisições (`A3`/`A6`).
+    """
+    return "".join(secrets.choice(_ALFABETO_CALL_ID_TEKKEN) for _ in range(9))
+
+
+def normalizar_call_id_tekken(cid: str) -> str:
+    """Normaliza um `call_id` externo (ex.: `toolu_01...` Anthropic) para o formato canônico Tekken v15 (`[A-Za-z0-9]{9}`).
+
+    @param cid Identificador bruto da chamada de ferramenta (assumido único por chamada no histórico).
+    @return String vazia se `cid` vazio; `cid` preservado se já for 9 chars alfanuméricos; senão 9 chars base62 determinísticos.
+    @llmdoc Mantém correspondência determinística entre `[TOOL_CALLS]...[CALL_ID]` e `[TOOL_RESULTS][CALL_ID]`
+            para cada ID único de entrada e preserva estabilidade do prefixo Radix entre turnos sem expor `toolu_01...`.
+    """
+    limpo = str(cid or "").strip()
+    if not limpo:
+        return ""
+    if _RE_CALL_ID_TEKKEN_VALIDO.match(limpo):
+        return limpo
+    digest = hashlib.blake2b(limpo.encode("utf-8"), digest_size=8).digest()
+    val = int.from_bytes(digest, "big")
+    base = len(_ALFABETO_CALL_ID_TEKKEN)
+    chars: list[str] = []
+    for _ in range(9):
+        val, rem = divmod(val, base)
+        chars.append(_ALFABETO_CALL_ID_TEKKEN[rem])
+    return "".join(chars)
 
 
 def normalizar_esforco_raciocinio(
@@ -390,7 +427,7 @@ class TokenizadorTekkenV15:
                         continue
                     fn = ch.get("function") if isinstance(ch.get("function"), dict) else None
                     nome = str((fn or {}).get("name") or ch.get("nome") or ch.get("name") or "")
-                    cid = str(ch.get("id") or ch.get("id_chamada") or "")
+                    cid = normalizar_call_id_tekken(str(ch.get("id") or ch.get("id_chamada") or ""))
                     if fn is not None and "arguments" in fn:
                         args_raw = fn.get("arguments")
                     elif "argumentos" in ch:
@@ -411,7 +448,7 @@ class TokenizadorTekkenV15:
                     ids.extend(self.encode(args_str, add_special_tokens=False))
                 ids.append(self.eos_token_id)
             elif papel in ("tool", "ferramenta"):
-                cid = str(bruta.get("id_chamada") or bruta.get("tool_call_id") or bruta.get("id") or "")
+                cid = normalizar_call_id_tekken(str(bruta.get("id_chamada") or bruta.get("tool_call_id") or bruta.get("id") or ""))
                 ids.append(id_tool_res)
                 if cid:
                     ids.append(id_call_id)

@@ -66,6 +66,8 @@ from redline.engine.tekken_tokenizer import (
     ID_RESULTADO_FERR_TEKKEN,
     ID_SISTEMA_TEKKEN,
     TokenizadorTekkenV15,
+    gerar_call_id_tekken,
+    normalizar_call_id_tekken,
     normalizar_esforco_raciocinio,
 )
 from redline.engine.worker_daemon import _detectar_modelo_mistral5
@@ -346,8 +348,10 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
     assert ID_CONTEUDO_FERR_TEKKEN in ids_ipc
     assert ID_FIM_RESULTADO_FERR_TEKKEN in ids_ipc
     dec_ipc = tok.decode(ids_ipc, skip_special_tokens=False)
-    assert '[TOOL_CALLS]clima[CALL_ID]call_sp_1[ARGS]{"cidade": "SP"}' in dec_ipc
-    assert '[TOOL_RESULTS][CALL_ID]call_sp_1[TOOL_CONTENT]{"temp":25}[/TOOL_RESULTS]' in dec_ipc
+    cid_sp_norm = normalizar_call_id_tekken("call_sp_1")
+    assert len(cid_sp_norm) == 9 and cid_sp_norm.isalnum()
+    assert f'[TOOL_CALLS]clima[CALL_ID]{cid_sp_norm}[ARGS]{{"cidade": "SP"}}' in dec_ipc
+    assert f'[TOOL_RESULTS][CALL_ID]{cid_sp_norm}[TOOL_CONTENT]{{"temp":25}}[/TOOL_RESULTS]' in dec_ipc
 
     # A14: prefixo_forcado vindo de `tools.py` força reasoning_effort="none" e mapeia para tokens Tekken
     ids_req = tok.formatar_chat_ids(
@@ -487,7 +491,7 @@ def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_pat
     chamadas = [e for e in evs_tc if e["tipo"] == "chamada"]
     assert len(chamadas) == 2
     assert chamadas[0]["id"] == "id_42" and chamadas[0]["nome"] == "clima" and chamadas[0]["argumentos"] == {"cidade": "SP"} and chamadas[0]["tokens"] >= 1
-    assert chamadas[1]["id"] == "call_1" and chamadas[1]["nome"] == "hora" and chamadas[1]["argumentos"] == {"tz": "UTC"} and chamadas[1]["tokens"] >= 1
+    assert len(chamadas[1]["id"]) == 9 and chamadas[1]["id"].isalnum() and chamadas[1]["nome"] == "hora" and chamadas[1]["argumentos"] == {"tz": "UTC"} and chamadas[1]["tokens"] >= 1
     assert evs_tc[-1]["motivo"] == "chamada"
 
     # A14: prefixo_forcado `<tool_call>\n<function=clima>\n` semeia o parser de ferramenta
@@ -508,7 +512,8 @@ def test_streaming_contrato_motivos_parada_ferramentas_midias_e_contexto(tmp_pat
     )
     ch_pf = [e for e in evs_pf if e["tipo"] == "chamada"]
     assert len(ch_pf) == 1
-    assert ch_pf[0]["id"] == "call_0" and ch_pf[0]["nome"] == "clima" and ch_pf[0]["argumentos"] == {"cidade": "RJ"}
+    assert len(ch_pf[0]["id"]) == 9 and ch_pf[0]["id"].isalnum() and ch_pf[0]["nome"] == "clima" and ch_pf[0]["argumentos"] == {"cidade": "RJ"}
+    assert ch_pf[0]["id"] != chamadas[1]["id"]
     assert evs_pf[-1]["motivo"] == "chamada"
 
 
@@ -1662,3 +1667,332 @@ def test_tools_interpretar_eventos_chamada_nativa_mistral_e_cli_sem_gpu_suportad
     rc_audit = cli_main.main(["audit", "--arch", "gfx950"])
     assert rc_audit == 0
     assert str((tmp_path / "custom-gfx950").resolve()) in capturado_cmd
+
+
+def test_mistral5_5fixes_dashboard_metricas_batch_mtp_e_call_id(tmp_path: Path) -> None:
+    """Valida os 5 fixes de produção + achados A1..A11 do Mistral 5 de ponta a ponta.
+
+    @param tmp_path Diretório temporário do pytest.
+    @return None
+    @llmdoc Cobre: (1) checkpoints intermediários Radix 4096 com ordem A28 e desativação sem Tier-2 (`A4`);
+            (2) `_executar_passo_decode_lote_m5` no ramo `pode_batch_mtp_estoc` exercitando `_buf_pos_cur_dev[:B]`
+                (`A1`), commit GDP, término de 1 vaga no meio do lote e residual Leviathan δ=0;
+            (3) `fase=lendo`/`fase=gerando` + heartbeat a cada 32 tokens em `tool_call` longa (`A8`) +
+                `_atualizar_requisicao` real no `MotorMI300` (`A9`);
+            (4) `inicio["tokens_reaproveitados"]` + `fim["motor_real"]["tokens_reaproveitados"]` passando por
+                `FilaMultiplexada` (`A5`/`A11`) e `mtp_aceitacao` na escala `[0.0, 1.0]` com denominador exato de
+                drafts propostos em Lookup (`A7`/`A10`);
+            (5) `gerar_call_id_tekken()` único entre turnos e `normalizar_call_id_tekken` para `toolu_01...` (`A3`/`A6`).
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import (
+        PASSO_CHECKPOINT_RADIX_M5,
+        _PrefillEmCursoM5,
+        _TrabalhoM5,
+    )
+    from redline.server.backend.mi300_worker import MotorMI300
+    from redline.server.backend.tools import PreparoFerramentas
+    from redline.server.core.queue import FilaMultiplexada
+
+    # Fix #5 + A3/A6: normalização determinística e geração única de call_id 9 chars [A-Za-z0-9]{9}
+    cid_anth = "toolu_01A2B3C4D5E6F7G8H9I0J1K2"
+    n1 = normalizar_call_id_tekken(cid_anth)
+    n2 = normalizar_call_id_tekken(cid_anth)
+    assert n1 == n2 and len(n1) == 9 and n1.isalnum() and "toolu_" not in n1
+    assert normalizar_call_id_tekken("AbC123xYz") == "AbC123xYz"
+    assert normalizar_call_id_tekken("") == ""
+    gerados_ids = {gerar_call_id_tekken() for _ in range(32)}
+    assert len(gerados_ids) == 32 and all(len(c) == 9 and c.isalnum() for c in gerados_ids)
+
+    motor = _criar_motor_stub_cpu(tmp_path, contexto_maximo=16384)
+    tok = motor.tokenizador
+    ids_hist = tok.formatar_chat_ids(
+        [
+            {"papel": "usuario", "conteudo": "rode agente"},
+            {"papel": "assistente", "conteudo": "", "chamadas": [{"id": cid_anth, "nome": "Agent", "argumentos": {"q": "oi"}}]},
+            {"papel": "tool", "id_chamada": cid_anth, "conteudo": "feito"},
+        ],
+        enable_thinking=False,
+    )
+    dec_hist = tok.decode(ids_hist, skip_special_tokens=False)
+    assert "toolu_01" not in dec_hist
+    assert f"[TOOL_CALLS]Agent[CALL_ID]{n1}[ARGS]" in dec_hist
+    assert f"[TOOL_RESULTS][CALL_ID]{n1}[TOOL_CONTENT]feito[/TOOL_RESULTS]" in dec_hist
+
+    # Fix #1 + A4: checkpoints intermediários a cada 4096 com ordem A28 quando Tier-2 ativo, e desligado sem Tier-2
+    assert PASSO_CHECKPOINT_RADIX_M5 == 4096
+    eventos_ordem: list[tuple[str, int]] = []
+    motor.device = torch.device("cpu")
+    motor.tam_pagina = 64
+    motor._prefill_chunk_max = 4096
+    motor._ultima_vaga_bt0 = -1
+    motor._lote_assinatura_ativa = ()
+    motor._lote_em_mtp = False
+    motor._sincronizar_bt0_vaga = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    motor._prefill_chunk_vaga = lambda _v, ids_c, _p, _pos: torch.zeros((len(ids_c), 8), dtype=torch.bfloat16)  # type: ignore[method-assign]
+    motor._prefill_mtp_chunk = lambda ids_n, _h, _p, pos_i: eventos_ordem.append(("mtp", pos_i + len(ids_n) - 1))  # type: ignore[method-assign]
+    motor._salvar_prefixo_radix = lambda ids_p, *_a, **_kw: eventos_ordem.append(("save", len(ids_p)))  # type: ignore[method-assign]
+    motor._amostrar_de_hidden = lambda *_a, **_kw: 7  # type: ignore[method-assign]
+    motor._publicar_passo_trabalho_m5 = lambda *_a, **_kw: False  # type: ignore[method-assign]
+    motor._cache_tier2 = object()  # ativa checkpoints intermediários 4096
+
+    trab_ck = _TrabalhoM5(
+        req_id=9, ids_entrada=[5] * 8256, max_tokens=16, temperatura=0.7, top_p=0.8, top_k=20,
+        presence_penalty=0.0, parar_em_eos=True, modo_spec="auto", mtp_profundidade=3,
+        usar_radix=True, usar_mtp=True, vaga=0, paginas=list(range(130)),
+        bt_gpu=torch.arange(130, dtype=torch.int32),
+    )
+    pf_ck = _PrefillEmCursoM5(trabalho=trab_ck, pos=0, pos_ck_alvo=8192, h_last=None)
+    assert motor._avancar_prefill_chunk_m5(pf_ck, []) is False
+    # A28 no checkpoint intermediário 4096: MTP até 4094 -> save(4096) -> MTP em 4095!
+    assert eventos_ordem == [("mtp", 4094), ("save", 4096), ("mtp", 4095)]
+    ev_fase_ck = trab_ck.fila_saida.get_nowait()
+    assert ev_fase_ck["tipo"] == "fase" and ev_fase_ck["fase"] == "lendo" and ev_fase_ck["consumidos"] == 4096
+
+    # A4: sem Tier-2 (`_cache_tier2 is None`), NÃO salva checkpoint intermediário em 4096 (apenas no final `pos_ck_alvo`)
+    eventos_ordem.clear()
+    motor._cache_tier2 = None
+    pf_sem_t2 = _PrefillEmCursoM5(trabalho=trab_ck, pos=0, pos_ck_alvo=8192, h_last=None)
+    assert motor._avancar_prefill_chunk_m5(pf_sem_t2, []) is False
+    assert all(op != "save" for op, _ in eventos_ordem)
+
+    # Fix #3 + #4 + A5 + A7 + A8 + A9: fluxo completo com tool_call longa (>32 tokens -> heartbeat) + MotorMI300 + estado real
+    payload_longo = '{"cidade":"' + ("SaoPaulo_" * 12) + '"}'
+    def _stub_gen_fases(ids_in: list[int], **_kwargs: Any):
+        yield {"tipo": "fase", "fase": "lendo", "progresso": 0.5, "consumidos": 4096, "base": 4096, "tokens_reaproveitados": 4096}
+        yield {"tipo": "fase", "fase": "lendo", "progresso": 0.75, "consumidos": 6144, "base": 4096, "tokens_reaproveitados": 4096}
+        seq = [
+            ID_CHAMADA_FERR_TEKKEN,
+            *tok.encode("clima"),
+            ID_ARGS_TEKKEN,
+            *tok.encode(payload_longo),
+            ID_EOS_TEKKEN,
+        ]
+        assert len(seq) >= 40
+        yield {"tipo": "tokens", "ids": seq, "tokens_reaproveitados": 4096, "ttft_ms": 590.0, "tokens_saida": len(seq), "decode_tok_s": 160.0, "mtp_tokens_por_passo": 2.85, "mtp_aceitacao": 0.6167}
+        yield {"tipo": "resumo", "tokens_entrada": 8192, "tokens_reaproveitados": 4096, "tokens_saida": len(seq), "ttft_ms": 590.0, "decode_tok_s": 160.0, "mtp_tokens_por_passo": 2.85, "mtp_aceitacao": 0.6167}
+
+    motor._gerar_ids_iter = _stub_gen_fases  # type: ignore[method-assign]
+    evs_m5 = list(motor.gerar_streaming_requisicao({"ids_entrada": [1] * 8192, "max_tokens": 256}))
+    assert evs_m5[0]["tipo"] == "inicio" and evs_m5[0]["tokens_reaproveitados"] == 4096  # A5
+    fases_lendo = [e for e in evs_m5 if e["tipo"] == "fase" and e["fase"] == "lendo"]
+    fases_ger = [e for e in evs_m5 if e["tipo"] == "fase" and e["fase"] == "gerando"]
+    assert len(fases_lendo) == 2 and fases_lendo[-1]["consumidos"] == 6144
+    assert len(fases_ger) >= 2 and any("tokens_saida" in e for e in fases_ger)  # A8 heartbeat tool_call
+    assert evs_m5[-1]["tokens_reaproveitados"] == 4096
+    assert evs_m5[-1]["mtp_aceitacao"] == pytest.approx(0.6167)  # A7 escala 0..1
+    assert evs_m5[-1]["metricas"]["mtp_aceitacao"] == pytest.approx(0.6167)
+    assert evs_m5[-1]["tempo_por_token_ms"] == pytest.approx(6.25)
+
+    # MotorMI300 com _atualizar_requisicao REAL gravando _requisicoes_ativas (A5 + A7 + A8 + A9)
+    m_http = MotorMI300.__new__(MotorMI300)
+    m_http.modelo = "Mistral5-Flash-422B"
+    m_http.alvo = "gfx950"
+    m_http.precisao = "MXFP4"
+    m_http.precisao_cabeca_embed = "BF16"
+    m_http._config = {"modelo": "Mistral5-Flash-422B"}
+    m_http.contexto_max = 1048576
+    m_http.contexto_maximo = 1048576
+    m_http.saida_maxima = 32000
+    m_http.raciocinio_padrao = False
+    m_http._vagas = 8
+    m_http._trava = threading.Lock()
+    m_http._trava_estado = threading.Lock()
+    m_http._cache_radix = None
+    m_http._seq_requisicao = 0
+    m_http._em_curso = 0
+    m_http._estado = {
+        "state": "ocioso",
+        "in_flight": 0,
+        "context_used": 0,
+        "current_request": None,
+        "last_error": None,
+    }
+    m_http._requisicoes_ativas = {}
+    m_http._ultimo_erro = None
+    m_http._cache_radix_ultimo = {}
+    m_http._relogio = __import__("time").perf_counter
+    m_http._tokenizador = None
+    m_http._validar_pedido = lambda _p, **_kw: (PreparoFerramentas(ferramentas=None, esquemas={}, prefixo="", chamada_unica=False), [], 0)  # type: ignore[method-assign]
+    m_http._contar_tokens_texto = lambda *_a, **_kw: 8192  # type: ignore[method-assign]
+    m_http._obter_telemetria_cache_radix = lambda: {}  # type: ignore[method-assign]
+    snapshots_estado: list[dict[str, Any]] = []
+    orig_atualizar = MotorMI300._atualizar_requisicao
+
+    def _spy_atualizar(chave: Any, **kw: Any) -> None:
+        orig_atualizar(m_http, chave, **kw)
+        ent = m_http._requisicoes_ativas.get(chave)
+        if ent is not None:
+            snapshots_estado.append({"fase": ent.get("fase"), "info": dict(ent.get("info") or {})})
+
+    m_http.capacidade = 8
+    m_http._atualizar_requisicao = _spy_atualizar  # type: ignore[method-assign]
+    m_http._invocar_transporte = lambda _req: iter(evs_m5)  # type: ignore[method-assign]
+
+    class _RegistroStub:
+        """Stub mínimo do Registro de métricas para validar `FilaMultiplexada` de ponta a ponta.
+
+        @llmdoc Captura métricas publicadas e linhas de requisição gravadas por `FilaMultiplexada._registrar_linha`.
+        """
+
+        def __init__(self) -> None:
+            self.metricas: list[tuple[str, float]] = []
+            self.linhas: list[dict[str, Any]] = []
+
+        def publicar(self, nome: str, valor: float, _agora: float) -> None:
+            self.metricas.append((nome, valor))
+
+        def registrar_requisicao(self, linha: dict[str, Any]) -> None:
+            self.linhas.append(dict(linha))
+
+    reg_stub = _RegistroStub()
+    fila = FilaMultiplexada(m_http, reg_stub)
+    evs_http = list(
+        fila.gerar({
+            "id": "req_5fixes",
+            "mensagens": [{"papel": "user", "conteudo": "clima"}],
+            "max_tokens": 256,
+        })
+    )
+    assert evs_http[0]["tipo"] == "inicio" and evs_http[0]["tokens_reaproveitados"] == 4096
+    assert any(s["fase"] == "lendo" and s["info"].get("consumed") == 6144 and s["info"].get("base") == 4096 for s in snapshots_estado)
+    assert any(s["fase"] == "gerando" and int(s["info"].get("output_tokens") or 0) >= 32 for s in snapshots_estado)
+    ev_fim_http = evs_http[-1]
+    assert ev_fim_http["tipo"] == "fim"
+    assert ev_fim_http["uso"]["tokens_reaproveitados"] == 4096
+    assert ev_fim_http["motor_real"]["tokens_reaproveitados"] == 4096  # A5 para core/queue.py
+    assert ev_fim_http["metricas"]["mtp_aceitacao"] == pytest.approx(0.6167)  # A7 escala 0..1
+    assert ev_fim_http["metricas"]["tempo_por_token_ms"] == pytest.approx(6.25)
+    assert len(reg_stub.linhas) == 1
+    assert reg_stub.linhas[0]["status"] == 200
+    assert reg_stub.linhas[0]["reaproveitado"] == 4096  # A5/A11 via FilaMultiplexada
+    assert reg_stub.linhas[0]["mtp_aceitacao"] == pytest.approx(0.6167)
+    assert reg_stub.linhas[0]["tempo_por_token_ms"] == pytest.approx(6.25)
+
+    # A10: Lookup com 3 drafts propostos e 3 aceitos (4 tokens emitidos) deve registrar 100% (1.0), não 3/7 (0.4286)
+    import time
+
+    motor_a10 = _criar_motor_stub_cpu(tmp_path, contexto_maximo=1024)
+    motor_a10.tam_pagina = 64
+    trab_lk = _TrabalhoM5(
+        req_id=99, ids_entrada=[1, 2, 3], max_tokens=64, temperatura=0.0, top_p=1.0, top_k=0,
+        presence_penalty=0.0, parar_em_eos=True, usar_radix=False, modo_spec="auto",
+        mtp_profundidade=3, greedy_poda=True, usar_mtp=False, usar_lookup=True, mtp_adaptativo=False,
+        prof_mtp_atual=3, prof_mtp_max=3, paginas=[1, 2], pos_cur=10, gerados=[3],
+        t_dec0=time.perf_counter() - 0.1,
+    )
+    motor_a10._publicar_passo_trabalho_m5(trab_lk, [10, 11, 12, 13], "lookup", drafts_propostos=3)
+    assert trab_lk.drafts_propostos_total == 3
+    ev_lk = trab_lk.fila_saida.get_nowait()
+    assert ev_lk["mtp_aceitacao"] == pytest.approx(1.0)
+
+    # Fix #2 + A1 + A9: exercita `_executar_passo_decode_lote_m5` REAL no ramo `pode_batch_mtp_estoc` (B=2, T=4)
+    # validando `_buf_pos_cur_dev[:B]`, commit GDP, término de 1 vaga por EOS e distribuição residual Leviathan!
+    m_lote = _criar_motor_stub_cpu(tmp_path, contexto_maximo=1024)
+    m_lote.device = torch.device("cpu")
+    m_lote.vagas = 4
+    m_lote.tam_pagina = 64
+    m_lote.usar_hip_graph = False
+    m_lote.usar_poda2 = True
+    m_lote.poda_w_i8 = torch.zeros((1,), dtype=torch.int8)
+    m_lote._mtp = object()
+    m_lote._m_max_scratch = 32
+    m_lote._batch_mtp3_max_b = 4
+    m_lote._pagina_scratch_captura = 0
+    m_lote._lote_assinatura_ativa = ()
+    m_lote._lote_em_mtp = False
+    m_lote._lote_t_spec_ativo = 1
+    m_lote._ultima_vaga_bt0 = -1
+    m_lote._ev_kv_tier2_por_vaga = {}
+    m_lote.num_gdp = 1
+    m_lote.gdp_S = [torch.zeros((4, 2, 2, 2), dtype=torch.float32)]
+    m_lote.gdp_conv = [torch.zeros((4, 2, 3), dtype=torch.bfloat16)]
+    m_lote._buf_gdp_S_snap = [torch.zeros((4, 2, 2, 2), dtype=torch.float32)]
+    m_lote._buf_gdp_conv_ring = [torch.zeros((4, 2, 3), dtype=torch.bfloat16)]
+    m_lote._buf_block_table = torch.zeros((4, 16), dtype=torch.int32)
+    m_lote._buf_slot_ids = torch.zeros((4,), dtype=torch.int32)
+    m_lote._buf_h_final = torch.zeros((32, 8), dtype=torch.bfloat16)
+    m_lote._buf_spec_emit = torch.zeros((32,), dtype=torch.int32)
+    m_lote._buf_spec_n_aceitos = torch.ones((4,), dtype=torch.int32)
+    m_lote._buf_pos_base = torch.zeros((4,), dtype=torch.int32)
+    m_lote._buf_pos_base_host = torch.zeros((4,), dtype=torch.int32)
+    m_lote._buf_pos_cur_dev = torch.tensor([10, 20, 0, 0], dtype=torch.int32)
+    m_lote._buf_mtp_chain_err = torch.zeros((4,), dtype=torch.int32)
+    m_lote._buf_tok_in = torch.tensor([9, 11, 12, 13, 8, 15, ID_EOS_TEKKEN, 17], dtype=torch.long)
+    # output_weight identidade nos 8 primeiros tokens para controlar logits em F.linear
+    w_out = torch.full((64, 8), -5.0, dtype=torch.bfloat16)
+    w_out[11, 0] = 20.0
+    w_out[12, 1] = 20.0
+    w_out[13, 2] = 20.0
+    w_out[14, 3] = 20.0
+    w_out[15, 4] = 20.0
+    w_out[ID_EOS_TEKKEN, 5] = 20.0
+    m_lote.output_weight = w_out
+    m_lote._stream_ptr = lambda: 0  # type: ignore[method-assign]
+    m_lote._mtp_batch_chain_em_buffers = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    def _fake_trunk_dec(B: int, *_a: Any, T: int = 1, **_kw: Any) -> None:
+        m_lote._buf_h_final[: B * T].zero_()
+        # Vaga 0: [11, 12, 13, 14] (aceita 4); Vaga 1: [15, EOS] (termina em 2!)
+        for i_r in range(6):
+            m_lote._buf_h_final[i_r, i_r] = 1.0
+
+    m_lote._passo_decode_em_buffers = _fake_trunk_dec  # type: ignore[method-assign]
+    commits_gdp: list[tuple[int, int]] = []
+
+    class _LibFake:
+        def mk_m5_gdp_commit_spec(self, *_a: Any) -> int:
+            commits_gdp.append((int(_a[-3]), int(_a[-2])))
+            return 0
+
+    m_lote.lib = _LibFake()
+    m_lote._paginas_livres = list(range(10, 30))
+    m_lote._vagas_livres = [2, 3]
+
+    t0_est = _TrabalhoM5(
+        req_id=101, ids_entrada=[1, 2], max_tokens=32, temperatura=0.7, top_p=0.8, top_k=20,
+        presence_penalty=1.5, parar_em_eos=True, modo_spec="auto", mtp_profundidade=3,
+        usar_radix=False, usar_mtp=True, greedy_poda=False, vaga=0, paginas=[1, 2],
+        bt_gpu=torch.tensor([1, 2], dtype=torch.int32), gerados=[9], vistos={9},
+        pos_cur=10, t_dec0=1.0, toks_acc_mtp=[9], h_acc_mtp=torch.zeros((1, 8), dtype=torch.bfloat16), pos_mtp_ini=9,
+    )
+    t1_est = _TrabalhoM5(
+        req_id=102, ids_entrada=[1, 2], max_tokens=32, temperatura=0.7, top_p=0.8, top_k=20,
+        presence_penalty=1.5, parar_em_eos=True, modo_spec="auto", mtp_profundidade=3,
+        usar_radix=False, usar_mtp=True, greedy_poda=False, vaga=1, paginas=[3, 4],
+        bt_gpu=torch.tensor([3, 4], dtype=torch.int32), gerados=[8], vistos={8},
+        pos_cur=20, t_dec0=1.0, toks_acc_mtp=[8], h_acc_mtp=torch.zeros((1, 8), dtype=torch.bfloat16), pos_mtp_ini=19,
+    )
+    ativos_lote = [t0_est, t1_est]
+    m_lote._executar_passo_decode_lote_m5(ativos_lote)
+    assert commits_gdp == [(2, 4)]
+    assert m_lote._buf_pos_base[:2].tolist() == [10, 20]  # copiado de _buf_pos_cur_dev (A1!)
+    assert m_lote._buf_spec_n_aceitos[:2].tolist() == [4, 2]
+    assert t0_est.gerados[-4:] == [11, 12, 13, 14]
+    assert t1_est.gerados[-2:] == [15, ID_EOS_TEKKEN]
+    assert ativos_lote == [t0_est]  # t1 finalizou por EOS e saiu do lote!
+    assert m_lote._lote_em_mtp is False  # invalidado ao finalizar t1!
+    assert t0_est.drafts_propostos_total == 3 and t0_est.toks_aceitos_total == 4
+
+    # Valida também distribuição residual Leviathan com probabilidades não-degeneradas (0 < p < 1)
+    torch.manual_seed(1234)
+    logits_res = torch.full((2, 64), -100.0, dtype=torch.float32)
+    logits_res[0, 11] = 0.0   # p(11) = 0.25 -> 75% de rejeição
+    logits_res[0, 25] = float(torch.log(torch.tensor(3.0)).item())  # p(25) = 0.75
+    logits_res[1, 30] = 20.0
+    cont_11 = 0
+    cont_25 = 0
+    t_prob = _TrabalhoM5(
+        req_id=103, ids_entrada=[1, 2], max_tokens=32, temperatura=1.0, top_p=1.0, top_k=0,
+        presence_penalty=0.0, parar_em_eos=True, modo_spec="auto", mtp_profundidade=1,
+        usar_radix=False, usar_mtp=True, greedy_poda=False,
+    )
+    for _ in range(200):
+        out_r = m_lote._verificar_bloco_estocastico_delta0(logits_res, [9, 11], t_prob, lim_passo=2)
+        if out_r[0] == 11:
+            cont_11 += 1
+        elif out_r[0] == 25:
+            cont_25 += 1
+    assert cont_11 + cont_25 == 200
+    assert 25 <= cont_11 <= 80  # ~50 esperado (25% de 200) -> prova δ=0 residual exata!

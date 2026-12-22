@@ -53,6 +53,7 @@ from redline.engine.tekken_tokenizer import (
     ID_FIM_PENSAR_TEKKEN,
     ID_PENSAR_TEKKEN,
     TokenizadorTekkenV15,
+    gerar_call_id_tekken,
 )
 
 
@@ -75,6 +76,7 @@ RADIX_MAX_BYTES_PADRAO_M5 = int(1.2 * 1024**3)
 PREFILL_IDX_SCORES_MAX_BYTES_M5 = 256 * 1024 * 1024
 PREFILL_CHUNK_MAX_PADRAO_M5 = 4096
 PREFILL_CHUNK_PREEMPTIVO_M5 = 2048
+PASSO_CHECKPOINT_RADIX_M5 = 4096
 M_MAX_SCRATCH_M5 = 32
 MTP_PROF_PERMITIDAS_M5 = (3, 5, 7)
 MTP_AL_PROMOVER_M5 = 3.4
@@ -746,6 +748,7 @@ class _TrabalhoM5:
     passos_mtp: int = 0
     passos_lookup: int = 0
     toks_aceitos_total: int = 0
+    drafts_propostos_total: int = 0
     indice_lookup: _IndiceSufixoM5 | None = None
     usar_mtp: bool = False
     usar_lookup: bool = False
@@ -3742,6 +3745,10 @@ class MotorMistral5MI350:
                 ev_kv = getattr(ent_t2, "evento_copia", None)
                 if ev_kv is not None:
                     self._ev_kv_tier2_por_vaga[vaga] = ev_kv
+                    if tem_mtp_ef:
+                        # A28: ordena na GPU a cópia D2H do slot `fim-1` zerado antes de o prefill seguinte
+                        # sobrescrever `mtp_k_cache[pag_ult, 63]` com `ids_in[fim]` em checkpoints intermediários.
+                        torch.cuda.current_stream().wait_event(ev_kv)
             return
 
         hashes = self._hashes_blocos_radix(ids_prefixo, self.tam_pagina, nb)
@@ -3935,39 +3942,66 @@ class MotorMistral5MI350:
 
             chunk_lim = getattr(self, "_prefill_chunk_max", PREFILL_CHUNK_MAX_PADRAO_M5)
             pos_ck_alvo = ((n_in - 1) // self.tam_pagina) * self.tam_pagina if (usar_radix and n_in >= self.tam_pagina + 1) else 0
+            usar_ck_interm = bool(usar_radix and getattr(self, "_cache_tier2", None) is not None)
             pos = pos_radix
+            yield {
+                "tipo": "fase",
+                "fase": "lendo",
+                "progresso": float(pos) / max(1, n_in),
+                "consumidos": int(pos),
+                "base": int(pos_radix),
+                "tokens_reaproveitados": int(pos_radix),
+            }
             h_last: torch.Tensor | None = None
             while pos < n_in:
                 fim = min(pos + chunk_lim, n_in)
+                if usar_ck_interm:
+                    prox_ck_4k = ((pos // PASSO_CHECKPOINT_RADIX_M5) + 1) * PASSO_CHECKPOINT_RADIX_M5
+                    if pos < prox_ck_4k < fim and prox_ck_4k < n_in:
+                        fim = prox_ck_4k
                 if pos_ck_alvo > pos and pos_ck_alvo < fim:
                     fim = pos_ck_alvo
+                eh_checkpoint = bool(
+                    usar_radix
+                    and fim > pos_radix
+                    and fim < n_in
+                    and (fim == pos_ck_alvo or (usar_ck_interm and fim % PASSO_CHECKPOINT_RADIX_M5 == 0))
+                )
                 with self._lock:
                     self._sincronizar_bt0_vaga(vaga, bt_req_gpu)
                     h_chunk = self._prefill_chunk_vaga(vaga, ids_entrada[pos:fim], paginas, pos)
                     if usar_mtp:
-                        if pos_ck_alvo > 0 and fim == pos_ck_alvo:
-                            # A28: popula MTP somente até `pos_ck_alvo - 2` (dentro de `ids_entrada[:pos_ck_alvo]`)
-                            # antes do snapshot Radix, e em seguida preenche `pos_ck_alvo - 1` para o pedido atual.
+                        if eh_checkpoint:
+                            # A28: popula MTP somente até `fim - 2` antes do snapshot Radix/Tier-2,
+                            # e em seguida preenche `fim - 1` para o pedido atual.
                             if fim - pos > 1:
                                 self._prefill_mtp_chunk(ids_entrada[pos + 1 : fim], h_chunk[:-1], paginas, pos)
-                            if pos_ck_alvo > pos_radix:
-                                self._salvar_prefixo_radix(
-                                    ids_entrada[:pos_ck_alvo],
-                                    vaga,
-                                    paginas,
-                                    tem_mtp=True,
-                                    h_last=h_chunk[-1:].contiguous(),
-                                )
+                            self._salvar_prefixo_radix(
+                                ids_entrada[:fim],
+                                vaga,
+                                paginas,
+                                tem_mtp=True,
+                                h_last=h_chunk[-1:].contiguous(),
+                            )
                             self._prefill_mtp_chunk([ids_entrada[fim]], h_chunk[-1:], paginas, fim - 1)
                         else:
                             if fim < n_in:
                                 self._prefill_mtp_chunk(ids_entrada[pos + 1 : fim + 1], h_chunk, paginas, pos)
                             elif fim - pos > 1:
                                 self._prefill_mtp_chunk(ids_entrada[pos + 1 : fim], h_chunk[:-1], paginas, pos)
-                    elif pos_ck_alvo > 0 and fim == pos_ck_alvo and pos_ck_alvo > pos_radix:
-                        self._salvar_prefixo_radix(ids_entrada[:pos_ck_alvo], vaga, paginas, tem_mtp=False)
+                    elif eh_checkpoint:
+                        self._salvar_prefixo_radix(ids_entrada[:fim], vaga, paginas, tem_mtp=False)
                     h_last = h_chunk[-1:].contiguous()
                 pos = fim
+                if pos < n_in:
+                    yield {
+                        "tipo": "fase",
+                        "fase": "lendo",
+                        "progresso": min(0.999, float(pos) / max(1, n_in)),
+                        "consumidos": int(pos),
+                        "base": int(pos_radix),
+                        "tokens_reaproveitados": int(pos_radix),
+                    }
             assert h_last is not None
 
             vistos: set[int] = set()
@@ -4027,6 +4061,7 @@ class MotorMistral5MI350:
             passos_mtp = 0
             passos_lookup = 0
             toks_aceitos_total = 0
+            drafts_propostos_total = 0
             cap_paginas_tok = len(paginas) * self.tam_pagina
 
             while len(gerados) < max_tokens_ef:
@@ -4418,13 +4453,23 @@ class MotorMistral5MI350:
                 toks_aceitos_total += n_acc
                 if origem_spec.startswith("mtp"):
                     passos_mtp += 1
+                    suf_mtp = origem_spec[3:]
+                    n_prop_mtp = int(suf_mtp) if suf_mtp.isdigit() else 3
+                    n_prop_eff = n_prop_mtp if usou_chain_gpu else len(drafts)
+                    drafts_propostos_total += max(0, min(n_prop_eff, lim_passo - 1))
                     if mtp_adaptativo:
                         al_janela_mtp.append(n_acc)
                         prof_mtp_atual = _atualizar_prof_mtp_adaptativa(prof_mtp_atual, prof_mtp_max, al_janela_mtp)
                 elif origem_spec == "lookup":
                     passos_lookup += 1
+                    drafts_propostos_total += max(0, min(len(drafts), lim_passo - 1))
 
                 t_dec_parcial = max(1e-6, time.perf_counter() - t_dec0)
+                taxa_aceit_parcial = (
+                    round(max(0.0, min(1.0, (toks_aceitos_total - passos_decode) / drafts_propostos_total)), 4)
+                    if drafts_propostos_total > 0
+                    else 0.0
+                )
                 # Yield fora de `self._lock` (A15/A48) com métricas vivas (A18)
                 yield {
                     "tipo": "tokens",
@@ -4434,6 +4479,7 @@ class MotorMistral5MI350:
                     "tokens_saida": len(gerados),
                     "decode_tok_s": max(1, len(gerados) - 1) / t_dec_parcial,
                     "mtp_tokens_por_passo": toks_aceitos_total / max(1, passos_decode),
+                    "mtp_aceitacao": taxa_aceit_parcial,
                 }
 
             with self._lock:
@@ -4441,6 +4487,11 @@ class MotorMistral5MI350:
             t_dec = max(1e-6, time.perf_counter() - t_dec0)
             n_dec_toks = max(1, len(gerados) - 1)
             texto = self.tokenizador.decode(gerados, skip_special_tokens=False)
+            taxa_aceit_final = (
+                round(max(0.0, min(1.0, (toks_aceitos_total - passos_decode) / drafts_propostos_total)), 4)
+                if drafts_propostos_total > 0
+                else 0.0
+            )
             yield {
                 "tipo": "resumo",
                 "texto": texto,
@@ -4452,6 +4503,7 @@ class MotorMistral5MI350:
                 "prefill_tok_s": max(1, n_in - pos_radix) / max(1e-6, t_ttft),
                 "decode_tok_s": n_dec_toks / t_dec,
                 "mtp_tokens_por_passo": toks_aceitos_total / max(1, passos_decode),
+                "mtp_aceitacao": taxa_aceit_final,
                 "passos_decode": passos_decode,
                 "passos_mtp": passos_mtp,
                 "passos_lookup": passos_lookup,
@@ -5203,6 +5255,14 @@ class MotorMistral5MI350:
                     "prefill_tok_s": max(1, len(trab.ids_entrada) - trab.pos_radix) / max(1e-6, trab.t_ttft_ms / 1000.0),
                     "decode_tok_s": n_dec_toks / t_dec,
                     "mtp_tokens_por_passo": trab.toks_aceitos_total / max(1, trab.passos_decode),
+                    "mtp_aceitacao": (
+                        round(
+                            max(0.0, min(1.0, (trab.toks_aceitos_total - trab.passos_decode) / trab.drafts_propostos_total)),
+                            4,
+                        )
+                        if trab.drafts_propostos_total > 0
+                        else 0.0
+                    ),
                     "passos_decode": trab.passos_decode,
                     "passos_mtp": trab.passos_mtp,
                     "passos_lookup": trab.passos_lookup,
@@ -5234,12 +5294,16 @@ class MotorMistral5MI350:
         trab: _TrabalhoM5,
         emitidos: list[int],
         origem: str,
+        *,
+        drafts_propostos: int | None = None,
     ) -> bool:
         """Atualiza métricas/estado de host de `trab` e enfileira `{"tipo": "tokens", ...}` sem bloquear a GPU.
 
         @param trab Trabalho que produziu `emitidos`.
         @param emitidos Tokens aceitos neste passo (`len >= 1`).
         @param origem Origem do passo (`"mtp3"`, `"mtp5"`, `"mtp7"`, `"lookup"`, `"none"`).
+        @param drafts_propostos Quantidade real de tokens draft propostos e elegíveis neste passo; quando omitido,
+                                infere pelo sufixo de `origem` (`mtpN` -> `N`, `lookup` -> `7`).
         @return `True` se o trabalho terminou (EOS, `max_tokens`, contexto ou cancelado), `False` se continua.
         @llmdoc Executado em paralelo enquanto a GPU já executa o próximo passo no esquema duplo-buffer.
         """
@@ -5253,6 +5317,9 @@ class MotorMistral5MI350:
         trab.toks_aceitos_total += n_acc
         if origem.startswith("mtp"):
             trab.passos_mtp += 1
+            suf_mtp = origem[3:]
+            n_prop = int(drafts_propostos) if drafts_propostos is not None else (int(suf_mtp) if suf_mtp.isdigit() else 3)
+            trab.drafts_propostos_total += max(0, n_prop)
             if trab.mtp_adaptativo:
                 trab.al_janela.append(n_acc)
                 trab.prof_mtp_atual = _atualizar_prof_mtp_adaptativa(
@@ -5260,8 +5327,18 @@ class MotorMistral5MI350:
                 )
         elif origem == "lookup":
             trab.passos_lookup += 1
+            n_prop = int(drafts_propostos) if drafts_propostos is not None else 7
+            trab.drafts_propostos_total += max(0, n_prop)
 
         t_dec_parcial = max(1e-6, time.perf_counter() - trab.t_dec0)
+        taxa_aceit_mtp = (
+            round(
+                max(0.0, min(1.0, (trab.toks_aceitos_total - trab.passos_decode) / trab.drafts_propostos_total)),
+                4,
+            )
+            if trab.drafts_propostos_total > 0
+            else 0.0
+        )
         if not trab.cancelado.is_set():
             trab.fila_saida.put_nowait({
                 "tipo": "tokens",
@@ -5271,6 +5348,7 @@ class MotorMistral5MI350:
                 "tokens_saida": len(trab.gerados),
                 "decode_tok_s": max(1, len(trab.gerados) - 1) / t_dec_parcial,
                 "mtp_tokens_por_passo": trab.toks_aceitos_total / max(1, trab.passos_decode),
+                "mtp_aceitacao": taxa_aceit_mtp,
             })
 
         cap_pags = len(trab.paginas) * self.tam_pagina
@@ -5765,6 +5843,15 @@ class MotorMistral5MI350:
                 if (trab.usar_radix and n_in >= self.tam_pagina + 1)
                 else 0
             )
+            if not trab.cancelado.is_set():
+                trab.fila_saida.put_nowait({
+                    "tipo": "fase",
+                    "fase": "lendo",
+                    "progresso": float(pos_radix) / max(1, n_in),
+                    "consumidos": int(pos_radix),
+                    "base": int(pos_radix),
+                    "tokens_reaproveitados": int(pos_radix),
+                })
             return "ok", _PrefillEmCursoM5(trabalho=trab, pos=pos_radix, pos_ck_alvo=pos_ck_alvo, h_last=None)
         except Exception as exc:
             self._finalizar_trabalho_m5(trab, ativos, erro=exc)
@@ -5780,7 +5867,8 @@ class MotorMistral5MI350:
         @param pf Estado do prefill em andamento.
         @param ativos Lista de trabalhos em decode ativo.
         @return `True` se o prefill concluiu (ou foi cancelado/falhou), `False` se ainda há chunks restantes.
-        @llmdoc Preserva estritamente a invariante A28 ao salvar checkpoint Radix/Tier-2 e prepara `tok0` + `h_acc_mtp`.
+        @llmdoc Salva checkpoints intermediários Radix/Tier-2 a cada `PASSO_CHECKPOINT_RADIX_M5` (`4096`) e no fim
+                (preservando A28), emite eventos `fase=lendo` para o dashboard e prepara `tok0` + `h_acc_mtp`.
         """
         trab = pf.trabalho
         if trab.cancelado.is_set():
@@ -5795,8 +5883,19 @@ class MotorMistral5MI350:
             else self._prefill_chunk_max
         )
         fim = min(pf.pos + chunk_lim, n_in)
+        usar_ck_interm = bool(trab.usar_radix and getattr(self, "_cache_tier2", None) is not None)
+        if usar_ck_interm:
+            prox_ck_4k = ((pf.pos // PASSO_CHECKPOINT_RADIX_M5) + 1) * PASSO_CHECKPOINT_RADIX_M5
+            if pf.pos < prox_ck_4k < fim and prox_ck_4k < n_in:
+                fim = prox_ck_4k
         if pf.pos_ck_alvo > pf.pos and pf.pos_ck_alvo < fim:
             fim = pf.pos_ck_alvo
+        eh_checkpoint = bool(
+            trab.usar_radix
+            and fim > trab.pos_radix
+            and fim < n_in
+            and (fim == pf.pos_ck_alvo or (usar_ck_interm and fim % PASSO_CHECKPOINT_RADIX_M5 == 0))
+        )
 
         try:
             assert trab.bt_gpu is not None
@@ -5804,29 +5903,37 @@ class MotorMistral5MI350:
             self._sincronizar_bt0_vaga(trab.vaga, trab.bt_gpu)
             h_chunk = self._prefill_chunk_vaga(trab.vaga, ids_in[pf.pos : fim], trab.paginas, pf.pos)
             if trab.usar_mtp:
-                if pf.pos_ck_alvo > 0 and fim == pf.pos_ck_alvo:
+                if eh_checkpoint:
                     if fim - pf.pos > 1:
                         self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos)
-                    if pf.pos_ck_alvo > trab.pos_radix:
-                        self._salvar_prefixo_radix(
-                            ids_in[: pf.pos_ck_alvo],
-                            trab.vaga,
-                            trab.paginas,
-                            tem_mtp=True,
-                            h_last=h_chunk[-1:].contiguous(),
-                        )
+                    self._salvar_prefixo_radix(
+                        ids_in[:fim],
+                        trab.vaga,
+                        trab.paginas,
+                        tem_mtp=True,
+                        h_last=h_chunk[-1:].contiguous(),
+                    )
                     self._prefill_mtp_chunk([ids_in[fim]], h_chunk[-1:], trab.paginas, fim - 1)
                 else:
                     if fim < n_in:
                         self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim + 1], h_chunk, trab.paginas, pf.pos)
                     elif fim - pf.pos > 1:
                         self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos)
-            elif pf.pos_ck_alvo > 0 and fim == pf.pos_ck_alvo and pf.pos_ck_alvo > trab.pos_radix:
-                self._salvar_prefixo_radix(ids_in[: pf.pos_ck_alvo], trab.vaga, trab.paginas, tem_mtp=False)
+            elif eh_checkpoint:
+                self._salvar_prefixo_radix(ids_in[:fim], trab.vaga, trab.paginas, tem_mtp=False)
 
             pf.h_last = h_chunk[-1:].contiguous()
             pf.pos = fim
             if pf.pos < n_in:
+                if not trab.cancelado.is_set():
+                    trab.fila_saida.put_nowait({
+                        "tipo": "fase",
+                        "fase": "lendo",
+                        "progresso": min(0.999, float(pf.pos) / max(1, n_in)),
+                        "consumidos": int(pf.pos),
+                        "base": int(trab.pos_radix),
+                        "tokens_reaproveitados": int(trab.pos_radix),
+                    })
                 return False
 
             # Concluiu prefill: amostra `tok0`, emite 1º evento e insere em `ativos`
@@ -6176,17 +6283,100 @@ class MotorMistral5MI350:
                 trab.h_acc_mtp = self._buf_h_final[:n_acc].clone()
                 trab.pos_mtp_ini = pos_prev
 
-        if self._publicar_passo_trabalho_m5(trab, emitidos, origem_spec):
+        n_drafts_prop = max(0, min(T_blk, lim_passo) - 1)
+        if self._publicar_passo_trabalho_m5(trab, emitidos, origem_spec, drafts_propostos=n_drafts_prop):
             self._finalizar_trabalho_m5(trab, ativos)
 
+    def _verificar_bloco_estocastico_delta0(
+        self,
+        logits_vaga: torch.Tensor,
+        bloco_toks: list[int],
+        trab: _TrabalhoM5,
+        lim_passo: int,
+    ) -> list[int]:
+        """Executa verificação especulativa exata (`δ = 0` Leviathan ou greedy com `presence_penalty`) para 1 vaga.
+
+        @param logits_vaga Tensor FP32 `[T_spec, VOCAB_M5]` já validado como finito.
+        @param bloco_toks Lista de `T_spec` tokens `[ancora, d1, ..., d_{T-1}]` avaliados pelo trunk.
+        @param trab Trabalho com parâmetros de amostragem (`temperatura`, `top_p`, `top_k`, `presence_penalty`, `vistos`).
+        @param lim_passo Máximo de tokens emitíveis nesta vaga neste passo.
+        @return Lista não-vazia de `1..min(T_spec, lim_passo)` tokens aceitos/corrigidos.
+        @llmdoc Constrói o índice de `presence_penalty` uma única vez por vaga (evitando `T_spec` transferências H2D)
+                e aplica a regra exata de Leviathan para proposta determinística (`q = delta_d`, provada `δ = 0`).
+        """
+        T_blk = len(bloco_toks)
+        pp = float(trab.presence_penalty)
+        vistos_base = set(trab.vistos)
+        idx_base: torch.Tensor | None = None
+        vals_base: torch.Tensor | None = None
+        if pp != 0.0 and vistos_base:
+            idx_base = torch.tensor(list(vistos_base), dtype=torch.long, device=logits_vaga.device)
+            vals_base = torch.full((idx_base.numel(),), -pp, dtype=torch.float32, device=logits_vaga.device)
+        novos_vistos: set[int] = set()
+
+        def _logits_com_pp(row_idx: int) -> torch.Tensor:
+            l_row = logits_vaga[row_idx]
+            if pp == 0.0 or (idx_base is None and not novos_vistos):
+                return l_row
+            l_mod = l_row.clone()
+            if idx_base is not None and vals_base is not None:
+                l_mod.index_add_(0, idx_base, vals_base)
+            for tok_n in novos_vistos:
+                l_mod[tok_n] -= pp
+            return l_mod
+
+        emitidos: list[int] = []
+        if trab.temperatura <= 0.0:
+            for i in range(T_blk):
+                tg_i = int(torch.argmax(_logits_com_pp(i)).item())
+                emitidos.append(tg_i)
+                if tg_i not in vistos_base:
+                    novos_vistos.add(tg_i)
+                if i + 1 < T_blk and tg_i != bloco_toks[i + 1]:
+                    break
+        else:
+            aceitou_tudo = True
+            for i in range(T_blk - 1):
+                p_i = self._probabilidades_de_logits(
+                    _logits_com_pp(i), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k,
+                )
+                d_cand = bloco_toks[i + 1]
+                p_d = float(p_i[d_cand].item())
+                if float(torch.rand((), device=logits_vaga.device).item()) < p_d:
+                    emitidos.append(d_cand)
+                    if d_cand not in vistos_base:
+                        novos_vistos.add(d_cand)
+                else:
+                    res_p = p_i.clone()
+                    res_p[d_cand] = 0.0
+                    s_res = float(res_p.sum().item())
+                    res_p = (res_p / s_res) if s_res > 1e-12 else p_i
+                    tok_corr = int(torch.multinomial(res_p, 1).item())
+                    emitidos.append(tok_corr)
+                    if tok_corr not in vistos_base:
+                        novos_vistos.add(tok_corr)
+                    aceitou_tudo = False
+                    break
+            if aceitou_tudo:
+                p_last = self._probabilidades_de_logits(
+                    _logits_com_pp(T_blk - 1), temperatura=trab.temperatura, top_p=trab.top_p, top_k=trab.top_k,
+                )
+                emitidos.append(int(torch.multinomial(p_last, 1).item()))
+
+        n_acc = min(len(emitidos), lim_passo)
+        emitidos = emitidos[:n_acc]
+        if trab.parar_em_eos and self.tokenizador.eos_token_id in emitidos:
+            emitidos = emitidos[: emitidos.index(self.tokenizador.eos_token_id) + 1]
+        return emitidos
+
     def _executar_passo_decode_lote_m5(self, ativos: list[_TrabalhoM5]) -> None:
-        """Executa 1 passo de Continuous Batching real (`B = 2..vagas`) via Batch MTP3 (`T=4`) ou Batch `T=1`.
+        """Executa 1 passo de Continuous Batching real (`B = 2..vagas`) via Batch MTP (`T=4`/`T=2`) ou Batch `T=1`.
 
         @param ativos Lista de `B >= 2` trabalhos ativos.
         @return None
-        @llmdoc Em lotes 100% greedy com MTP disponível, ativa Batch MTP3 `T=4` em `B <= _batch_mtp3_max_b`
-                (`B = 2..8`, `M <= 32`) com HIP Graph + overlap duplo-buffer; em lotes mistos/estocásticos,
-                usa Batch `T=1` com amostragem individual por vaga (100% lossless).
+        @llmdoc Em lotes 100% greedy com MTP, usa Batch MTP assíncrono com overlap duplo-buffer; em lotes
+                estocásticos (`T > 0`, `presence_penalty != 0`) ou mistos com MTP + PODA2, usa Batch MTP
+                Leviathan `δ = 0` sobre os grafos HIP de lote (`B = 2..8`, `M <= 32`); caso contrário cai em Batch `T=1`.
         """
         B = len(ativos)
         mudou_lote = self._sincronizar_lote_gpu_m5(ativos)
@@ -6202,16 +6392,28 @@ class MotorMistral5MI350:
             self._mtp is not None
             and all(t.greedy_poda and t.usar_mtp and t.h_acc_mtp is not None for t in ativos)
         )
+        todos_estoc_mtp = (
+            (not todos_greedy_mtp)
+            and self._mtp is not None
+            and self.usar_poda2
+            and self.poda_w_i8 is not None
+            and all(t.usar_mtp and t.h_acc_mtp is not None for t in ativos)
+        )
         T_spec = 4 if B <= self._batch_mtp3_max_b else 2
         if B * T_spec > self._m_max_scratch:
             T_spec = 2 if (B * 2 <= self._m_max_scratch) else 1
-        pode_batch_mtp = (
+        pode_batch_mtp_greedy = (
             todos_greedy_mtp
             and T_spec > 1
             and all(lim_b >= T_spec for lim_b in lim_passos)
         )
+        pode_batch_mtp_estoc = (
+            todos_estoc_mtp
+            and T_spec > 1
+            and all(lim_b >= T_spec for lim_b in lim_passos)
+        )
 
-        if pode_batch_mtp:
+        if pode_batch_mtp_greedy or pode_batch_mtp_estoc:
             M_spec = B * T_spec
             if mudou_lote or not self._lote_em_mtp or self._lote_t_spec_ativo != T_spec:
                 # Semeia estado MTP em lote preservando invariante causal exata
@@ -6235,7 +6437,80 @@ class MotorMistral5MI350:
                 self._lote_t_spec_ativo = T_spec
 
             max_p_passo = max(t.pos_cur for t in ativos) + T_spec
-            self._lancar_batch_mtp_async_m5(ativos, T_spec, lim_passos, max_p_passo)
+            if pode_batch_mtp_greedy:
+                self._lancar_batch_mtp_async_m5(ativos, T_spec, lim_passos, max_p_passo)
+                return
+
+            # Batch MTP Estocástico Leviathan δ=0 (T > 0 / presence_penalty / lote misto) sobre HIP Graphs!
+            cap_cur = self._bucket_ctx_grafo(max_p_passo + 2) if self.usar_hip_graph else 0
+            if cap_cur > 0:
+                self._obter_ou_capturar_grafo_mtp_batch(B, T_spec, ctx_cap=cap_cur).replay()
+                self._obter_ou_capturar_grafo_decode(
+                    B, False, ctx_cap=cap_cur, T=T_spec, modo_spec_gdp=True, commit_greedy_spec=False,
+                ).replay()
+            else:
+                self._mtp_batch_chain_em_buffers(B, T_spec, max_seq_len=max_p_passo)
+                self._passo_decode_em_buffers(
+                    B, False, max_seq_len=max_p_passo, T=T_spec,
+                    modo_spec_gdp=True, commit_greedy_spec=False,
+                )
+
+            logits_blk = F.linear(self._buf_h_final[:M_spec], self.output_weight).float()
+            if not torch.isfinite(logits_blk).all():
+                raise RuntimeError("D-R32-1 numerical fault: non-finite logits in stochastic batch MTP")
+            errs_chain = [int(x) for x in self._buf_mtp_chain_err[:B].tolist()]
+            for b_e, ec in enumerate(errs_chain):
+                if ec not in (0, 2):
+                    raise RuntimeError(f"CABECA-PODA D-R32-1 fault in stochastic batch MTP slot={b_e} err={ec}")
+            bloco_gpu = [int(x) for x in self._buf_tok_in[:M_spec].tolist()]
+
+            na_list: list[int] = [1] * B
+            emit_flat: list[int] = [0] * M_spec
+            em_por_vaga: list[list[int]] = []
+            pos_prevs: list[int] = []
+            for b, trab in enumerate(ativos):
+                base = b * T_spec
+                pos_prevs.append(trab.pos_cur)
+                emit_b = self._verificar_bloco_estocastico_delta0(
+                    logits_blk[base : base + T_spec],
+                    bloco_gpu[base : base + T_spec],
+                    trab,
+                    lim_passos[b],
+                )
+                n_acc_b = len(emit_b)
+                na_list[b] = n_acc_b
+                emit_flat[base : base + n_acc_b] = emit_b
+                em_por_vaga.append(emit_b)
+
+            self._buf_spec_n_aceitos[:B].copy_(torch.tensor(na_list, dtype=torch.int32, device=self.device))
+            self._buf_spec_emit[:M_spec].copy_(torch.tensor(emit_flat, dtype=torch.int32, device=self.device))
+            self._buf_pos_base[:B].copy_(self._buf_pos_cur_dev[:B])
+            st_p = self._stream_ptr()
+            sl_p = self._buf_slot_ids[:B].data_ptr()
+            na_p = self._buf_spec_n_aceitos[:B].data_ptr()
+            for gi in range(self.num_gdp):
+                _checar_rc(
+                    self.lib.mk_m5_gdp_commit_spec(
+                        self._buf_gdp_conv_ring[gi].data_ptr(), self.gdp_conv[gi].data_ptr(),
+                        self._buf_gdp_S_snap[gi].data_ptr(), self.gdp_S[gi].data_ptr(),
+                        sl_p, na_p, B, T_spec, st_p,
+                    ),
+                    "mk_m5_gdp_commit_spec",
+                )
+
+            origem_lote = f"mtp{T_spec - 1}"
+            finalizados_est: list[_TrabalhoM5] = []
+            for b, trab in enumerate(ativos):
+                base = b * T_spec
+                emit_b = em_por_vaga[b]
+                n_acc_b = len(emit_b)
+                trab.toks_acc_mtp = list(emit_b)
+                trab.h_acc_mtp = self._buf_h_final[base : base + n_acc_b].clone()
+                trab.pos_mtp_ini = pos_prevs[b]
+                if self._publicar_passo_trabalho_m5(trab, emit_b, origem_lote):
+                    finalizados_est.append(trab)
+            for fin in finalizados_est:
+                self._finalizar_trabalho_m5(fin, ativos)
             return
 
         # Caminho Batch T=1 (misto greedy + estocástico, presence_penalty != 0, modo_spec='none' ou cauda de contexto)
@@ -6492,6 +6767,9 @@ class MotorMistral5MI350:
                                     self._executar_passo_decode_b1_m5(ativos[0], ativos)
                                 else:
                                     self._executar_passo_decode_lote_m5(ativos)
+                                if self._voo_m5 is None:
+                                    # A2: passos síncronos (T>0, Lookup, Batch MTP estocástico) também avançam a janela de preempção.
+                                    passos_desde_prefill += 1
                             except Exception as exc:
                                 self._voo_m5 = None
                                 for t_err in list(ativos):
@@ -6596,9 +6874,8 @@ class MotorMistral5MI350:
         stops = [str(s) for s in (requisicao.get("stop") or requisicao.get("parar") or []) if s]
         max_stop_len = max((len(s) for s in stops), default=0)
 
-        yield {"tipo": "inicio", "tokens_entrada": len(ids_in)}
-
         if max_tokens == 0:
+            yield {"tipo": "inicio", "tokens_entrada": len(ids_in), "tokens_reaproveitados": 0}
             yield {
                 "tipo": "fim",
                 "motivo": "max_tokens",
@@ -6608,6 +6885,15 @@ class MotorMistral5MI350:
                 "ttft_ms": 0.0,
                 "tok_s": 0.0,
                 "mtp_tokens_por_passo": 1.0,
+                "mtp_aceitacao": 0.0,
+                "metricas": {
+                    "ttft_ms": 0.0,
+                    "tok_s": 0.0,
+                    "decode_tok_s": 0.0,
+                    "tempo_por_token_ms": 0.0,
+                    "mtp_aceitacao": 0.0,
+                    "mtp_tokens_por_passo": 1.0,
+                },
             }
             return
 
@@ -6691,7 +6977,7 @@ class MotorMistral5MI350:
                 return {"tipo": "texto", "delta": bruto_fallback, "tokens": toks_ev}
 
             if not call_id:
-                call_id = f"call_{num_chamadas}"
+                call_id = gerar_call_id_tekken()
             num_chamadas += 1
             return {
                 "tipo": "chamada",
@@ -6708,6 +6994,7 @@ class MotorMistral5MI350:
         ttft_ms_acum = 0.0
         decode_tok_s_acum = 0.0
         mtp_tpp_acum = 1.0
+        mtp_aceit_acum = 0.0
 
         modo_spec_req = str(requisicao.get("modo_spec") or "auto")
         usar_escalonador = (
@@ -6726,15 +7013,37 @@ class MotorMistral5MI350:
                 top_p=top_p, top_k=top_k, presence_penalty=presence_penalty,
                 modo_spec=modo_spec_req,
             )
+        emitiu_inicio_stream = False
         try:
+            emitiu_gerando_stream = False
             for ev in gen:
+                if "tokens_reaproveitados" in ev and ev["tokens_reaproveitados"] is not None:
+                    tokens_reaproveitados_acum = max(
+                        tokens_reaproveitados_acum,
+                        int(ev["tokens_reaproveitados"]),
+                    )
+                if not emitiu_inicio_stream:
+                    emitiu_inicio_stream = True
+                    yield {
+                        "tipo": "inicio",
+                        "tokens_entrada": len(ids_in),
+                        "tokens_reaproveitados": tokens_reaproveitados_acum,
+                    }
+                if ev["tipo"] == "fase":
+                    yield ev
+                    continue
                 if ev["tipo"] == "resumo":
                     resumo = ev
                     break
                 if t_primeiro is None:
                     t_primeiro = time.perf_counter()
-                if "tokens_reaproveitados" in ev:
-                    tokens_reaproveitados_acum = int(ev["tokens_reaproveitados"])
+                if not emitiu_gerando_stream:
+                    emitiu_gerando_stream = True
+                    yield {
+                        "tipo": "fase",
+                        "fase": "gerando",
+                        "tokens_reaproveitados": tokens_reaproveitados_acum,
+                    }
                 if "ttft_ms" in ev and ev["ttft_ms"]:
                     ttft_ms_acum = float(ev["ttft_ms"])
                 elif ttft_ms_acum <= 0.0:
@@ -6743,6 +7052,8 @@ class MotorMistral5MI350:
                     decode_tok_s_acum = float(ev["decode_tok_s"])
                 if "mtp_tokens_por_passo" in ev and ev["mtp_tokens_por_passo"]:
                     mtp_tpp_acum = float(ev["mtp_tokens_por_passo"])
+                if "mtp_aceitacao" in ev and ev["mtp_aceitacao"] is not None:
+                    mtp_aceit_acum = float(ev["mtp_aceitacao"])
 
                 ids_ev = ev["ids"]
                 for tid in ids_ev:
@@ -6787,6 +7098,13 @@ class MotorMistral5MI350:
                                 tool_id_bytes.extend(b_tc)
                             elif tool_estado == "args":
                                 tool_args_bytes.extend(b_tc)
+                        if tool_tokens % 32 == 0:
+                            # A8: mantém o canal NDJSON vivo e atualiza `output_tokens` no dashboard durante tool calls longas.
+                            yield {
+                                "tipo": "fase",
+                                "fase": "gerando",
+                                "tokens_saida": tokens_saida_acum,
+                            }
                         continue
                     if tid == id_think:
                         if buf_bytes and not em_raciocinio:
@@ -6861,15 +7179,38 @@ class MotorMistral5MI350:
             dt_dec = max(1e-6, agora - (t_primeiro or t_req0))
             decode_tok_s_acum = tokens_saida_acum / dt_dec
 
+        if not emitiu_inicio_stream:
+            yield {
+                "tipo": "inicio",
+                "tokens_entrada": resumo.get("tokens_entrada", len(ids_in)),
+                "tokens_reaproveitados": resumo.get("tokens_reaproveitados", tokens_reaproveitados_acum),
+            }
+
+        decode_tok_s_final = float(resumo.get("decode_tok_s", decode_tok_s_acum))
+        ttft_ms_final = float(resumo.get("ttft_ms", ttft_ms_acum))
+        mtp_tpp_final = float(resumo.get("mtp_tokens_por_passo", mtp_tpp_acum))
+        mtp_aceit_final = float(resumo.get("mtp_aceitacao", mtp_aceit_acum))
+        tempo_por_tok_ms_final = round(1000.0 / decode_tok_s_final, 3) if decode_tok_s_final > 0.0 else 0.0
         yield {
             "tipo": "fim",
             "motivo": motivo,
             "tokens_entrada": resumo.get("tokens_entrada", len(ids_in)),
             "tokens_reaproveitados": resumo.get("tokens_reaproveitados", tokens_reaproveitados_acum),
             "tokens_saida": resumo.get("tokens_saida", tokens_saida_acum),
-            "ttft_ms": resumo.get("ttft_ms", ttft_ms_acum),
-            "tok_s": resumo.get("decode_tok_s", decode_tok_s_acum),
-            "mtp_tokens_por_passo": resumo.get("mtp_tokens_por_passo", mtp_tpp_acum),
+            "ttft_ms": ttft_ms_final,
+            "tok_s": decode_tok_s_final,
+            "decode_tok_s": decode_tok_s_final,
+            "tempo_por_token_ms": tempo_por_tok_ms_final,
+            "mtp_tokens_por_passo": mtp_tpp_final,
+            "mtp_aceitacao": mtp_aceit_final,
+            "metricas": {
+                "ttft_ms": round(ttft_ms_final, 3),
+                "tok_s": round(decode_tok_s_final, 3),
+                "decode_tok_s": round(decode_tok_s_final, 3),
+                "tempo_por_token_ms": tempo_por_tok_ms_final,
+                "mtp_aceitacao": round(max(0.0, min(1.0, mtp_aceit_final)), 4),
+                "mtp_tokens_por_passo": round(mtp_tpp_final, 4),
+            },
         }
 
     def _metricas_cache_radix(self) -> dict[str, Any]:
