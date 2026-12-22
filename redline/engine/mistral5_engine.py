@@ -394,6 +394,9 @@ def _carregar_lib_mistral5(pasta_core: Path) -> ctypes.CDLL:
 
     # Exports opcionais das prioridades 1/2/3/5 em `mistral5.so` (fallback limpo se `.so` antigo estiver em uso)
     assinaturas_opcionais: dict[str, list[Any]] = {
+        "mk_m5_moe_build_tiles_bm128": [vp, vp, vp, ci, vp],
+        "mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16": [vp] * 9 + [cf, ci, ci, vp],
+        "mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32": [vp] * 9 + [ci, ci, vp],
         "mk_m5_moe_build_tiles_bm64": [vp, vp, vp, ci, vp],
         "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16": [vp] * 9 + [cf, ci, ci, vp],
         "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32": [vp] * 9 + [ci, ci, vp],
@@ -860,7 +863,14 @@ class MotorMistral5MI350:
         self.tokenizador = TokenizadorTekkenV15(self.pasta_modelo)
         self.lib = _carregar_lib_mistral5(self.pasta_core)
 
-        # Vincula handles opcionais das prioridades 1/2/3/5 e prefill v2 em `mistral5.so`
+        # Vincula handles opcionais das prioridades 1/2/3/5 e prefill v2/v3 em `mistral5.so`
+        self._fn_moe_build_tiles_bm128 = getattr(self.lib, "mk_m5_moe_build_tiles_bm128", None)
+        self._fn_moe_bm128_bn128_w1_quant = getattr(
+            self.lib, "mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16", None
+        )
+        self._fn_moe_bm128_bn128_w2_scatter = getattr(
+            self.lib, "mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32", None
+        )
         self._fn_moe_build_tiles_bm64 = getattr(self.lib, "mk_m5_moe_build_tiles_bm64", None)
         self._fn_moe_bm64_bn128_w1_quant = getattr(
             self.lib, "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16", None
@@ -1302,10 +1312,17 @@ class MotorMistral5MI350:
             torch.empty((self._num_paginas_kv, self.tam_pagina, DSA_IDX_LINHA_BYTES), dtype=torch.uint8, device=self.device)
             for _ in range(self.num_dsa)
         ]
+        # Zera a página scratch exclusiva (página 0) para que capturas HIP Graph nunca leiam lixo/NaN de torch.empty
+        for di in range(self.num_dsa):
+            self.dsa_kv_cache[di][self._pagina_scratch_captura].zero_()
+            self.dsa_idx_cache[di][self._pagina_scratch_captura].zero_()
         if self._mtp is not None:
             self.mtp_k_cache = torch.empty((self._num_paginas_kv, self.tam_pagina, 256), dtype=torch.bfloat16, device=self.device)
             self.mtp_v_cache = torch.empty((self._num_paginas_kv, self.tam_pagina, 256), dtype=torch.bfloat16, device=self.device)
             self.mtp_idx_cache = torch.empty((self._num_paginas_kv, self.tam_pagina, DSA_IDX_LINHA_BYTES), dtype=torch.uint8, device=self.device)
+            self.mtp_k_cache[self._pagina_scratch_captura].zero_()
+            self.mtp_v_cache[self._pagina_scratch_captura].zero_()
+            self.mtp_idx_cache[self._pagina_scratch_captura].zero_()
         else:
             self.mtp_k_cache = None
             self.mtp_v_cache = None
@@ -1869,6 +1886,19 @@ class MotorMistral5MI350:
                     )
         self._gemm_bf16_decode(self._buf_moe_znorm[:M], up_w, ffn_out)
 
+    def _obter_scores_idx_contiguos(self, M: int, max_seq_len: int) -> torch.Tensor:
+        """Retorna tensor 100% contíguo `[M, max_seq_len]` FP32 para `mk_m5_dsa_indexer_scores_fp8`.
+
+        @param M Número de tokens no passo (`1.._m_max_scratch`).
+        @param max_seq_len Comprimento máximo de contexto da janela (`> dsa_topk`).
+        @return Tensor `[M, max_seq_len]` FP32 com `stride == (max_seq_len, 1)` (sempre contíguo).
+        @llmdoc Evita fatiamento não-contíguo `[:M, :max_seq_len]` (stride `_buf_idx_scores_cap != max_seq_len`),
+                que causava leitura de lixo/`NaN` em `tok >= 1` quando `M > 1` e `2048 < max_seq_len < _buf_idx_scores_cap`.
+        """
+        if max_seq_len <= self._buf_idx_scores_cap:
+            return self._buf_idx_scores.view(-1)[: M * max_seq_len].view(M, max_seq_len)
+        return torch.empty((M, max_seq_len), dtype=torch.float32, device=self.device)
+
     def _passo_decode_em_buffers(
         self,
         B: int,
@@ -2035,10 +2065,7 @@ class MotorMistral5MI350:
                         "mk_m5_layernorm_bf16",
                     )
                     self._gemm_bf16_decode(self._buf_idx_qln[:M], bl.idx_wq_b, self._buf_idx_qb[:M])
-                    if max_seq_len <= self._buf_idx_scores_cap:
-                        scores_idx = self._buf_idx_scores[:M, :max_seq_len]
-                    else:
-                        scores_idx = torch.empty((M, max_seq_len), dtype=torch.float32, device=self.device)
+                    scores_idx = self._obter_scores_idx_contiguos(M, max_seq_len)
                     _checar_rc(
                         self.lib.mk_m5_dsa_indexer_scores_fp8(
                             self._buf_idx_qb[:M].data_ptr(), iw_c.data_ptr(),
@@ -2282,7 +2309,7 @@ class MotorMistral5MI350:
                 "mk_m5_layernorm_bf16",
             )
             self._gemm_bf16_decode(self._buf_idx_qln[:M], mtp.idx_wq_b, self._buf_idx_qb[:M])
-            scores_idx = self._buf_idx_scores[:M, :max_seq_len] if max_seq_len <= self._buf_idx_scores_cap else torch.empty((M, max_seq_len), dtype=torch.float32, device=self.device)
+            scores_idx = self._obter_scores_idx_contiguos(M, max_seq_len)
             _checar_rc(
                 self.lib.mk_m5_dsa_indexer_scores_fp8(
                     self._buf_idx_qb[:M].data_ptr(), iw_c.data_ptr(),
@@ -3191,14 +3218,27 @@ class MotorMistral5MI350:
                 M_tot = int(flat_e.numel())
                 znorm = znorm_buf
 
+                fn_build_bm128 = getattr(self, "_fn_moe_build_tiles_bm128", None)
+                fn_bm128_w1 = getattr(self, "_fn_moe_bm128_bn128_w1_quant", None)
+                fn_bm128_w2 = getattr(self, "_fn_moe_bm128_bn128_w2_scatter", None)
                 fn_build_bm64 = getattr(self, "_fn_moe_build_tiles_bm64", None)
                 fn_bn128_w1 = getattr(self, "_fn_moe_bm64_bn128_w1_quant", None)
                 fn_bn128_w2 = getattr(self, "_fn_moe_bm64_bn128_w2_scatter", None)
                 fn_bm64_w1 = getattr(self, "_fn_moe_bm64_w1_quant", None)
                 fn_bm64_w2 = getattr(self, "_fn_moe_bm64_w2_scatter", None)
-                if fn_build_bm64 is not None and fn_bn128_w1 is not None and fn_bn128_w2 is not None:
-                    # Prefill v2: ZERO `torch.unique_consecutive` (ZERO sync CPU-GPU!), `tile_meta` O(1),
-                    # `BM=64, BN=128, BK=128` (`Occ=4`) cortando leituras de `z_fp8`/`h_fp8` pela metade!
+                # A/B em silício na MI350X: em L<=4096 (~80 tok/expert, padrão `PREFILL_CHUNK_MAX_PADRAO_M5=4096`
+                # preservando margem de HBM3E no perfil 8x1M) BM=64 evita padding; em opt-in `M5_PREFILL_CHUNK_MAX>=6144`
+                # (ex.: chunk=8192 em perfis com folga de VRAM), BM=128 economiza ~213 ms em 112k (-42% tráfego HBM3E).
+                usar_bm128 = (
+                    L >= 6144
+                    and fn_build_bm128 is not None
+                    and fn_bm128_w1 is not None
+                    and fn_bm128_w2 is not None
+                )
+                if usar_bm128 or (fn_build_bm64 is not None and fn_bn128_w1 is not None and fn_bn128_w2 is not None):
+                    # Prefill v2/v3: ZERO `torch.unique_consecutive` (ZERO sync CPU-GPU!), `tile_meta` O(1);
+                    # usa `BM=128, BN=128` (`512` threads, `Occ=2`=16 waves/CU) em `L >= 6144` e `BM=64, BN=128`
+                    # (`256` threads, `Occ=4`) em `L < 6144`.
                     z_fp8 = z_fp8_buf
                     z_sc = z_sc_buf
                     _checar_rc(
@@ -3209,41 +3249,72 @@ class MotorMistral5MI350:
                     )
                     tok_ord_i32 = tok_ord.to(torch.int32).contiguous()
                     ordem_i32 = ordem.to(torch.int32).contiguous()
-                    max_tiles_64 = (M_tot + 63) // 64 + NUM_ESPECIALISTAS_M5
-                    if self._buf_prefill_tile_meta.shape[0] < max_tiles_64:
-                        self._buf_prefill_tile_meta = torch.empty((max_tiles_64, 3), dtype=torch.int32, device=self.device)
-                    tile_meta_64 = self._buf_prefill_tile_meta
-                    d_nt_64 = self._buf_prefill_d_ntiles
-                    _checar_rc(
-                        fn_build_bm64(
-                            e_ord.data_ptr(), tile_meta_64.data_ptr(), d_nt_64.data_ptr(), M_tot, st,
-                        ),
-                        "mk_m5_moe_build_tiles_bm64",
-                    )
-
-                    h_fp8 = h_fp8_buf
-                    h_sc = h_sc_buf
-                    _checar_rc(
-                        fn_bn128_w1(
-                            z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
-                            tile_meta_64.data_ptr(), d_nt_64.data_ptr(),
-                            bl.moe_w1_u8.data_ptr(), bl.moe_s1_u8.data_ptr(),
-                            h_fp8.data_ptr(), h_sc.data_ptr(),
-                            self.clamp_scale, max_tiles_64, M_tot, st,
-                        ),
-                        "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16",
-                    )
-
-                    parcial_f32 = parcial_f32_buf
-                    _checar_rc(
-                        fn_bn128_w2(
-                            h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
-                            tile_meta_64.data_ptr(), d_nt_64.data_ptr(),
-                            bl.moe_w2_u8.data_ptr(), bl.moe_s2_u8.data_ptr(),
-                            parcial_f32.data_ptr(), max_tiles_64, M_tot, st,
-                        ),
-                        "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32",
-                    )
+                    bm_ativo = 128 if usar_bm128 else 64
+                    max_tiles_at = (M_tot + bm_ativo - 1) // bm_ativo + NUM_ESPECIALISTAS_M5
+                    if self._buf_prefill_tile_meta.shape[0] < max_tiles_at:
+                        self._buf_prefill_tile_meta = torch.empty((max_tiles_at, 3), dtype=torch.int32, device=self.device)
+                    tile_meta_at = self._buf_prefill_tile_meta
+                    d_nt_at = self._buf_prefill_d_ntiles
+                    if usar_bm128:
+                        assert fn_build_bm128 is not None and fn_bm128_w1 is not None and fn_bm128_w2 is not None
+                        _checar_rc(
+                            fn_build_bm128(
+                                e_ord.data_ptr(), tile_meta_at.data_ptr(), d_nt_at.data_ptr(), M_tot, st,
+                            ),
+                            "mk_m5_moe_build_tiles_bm128",
+                        )
+                        h_fp8 = h_fp8_buf
+                        h_sc = h_sc_buf
+                        _checar_rc(
+                            fn_bm128_w1(
+                                z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+                                tile_meta_at.data_ptr(), d_nt_at.data_ptr(),
+                                bl.moe_w1_u8.data_ptr(), bl.moe_s1_u8.data_ptr(),
+                                h_fp8.data_ptr(), h_sc.data_ptr(),
+                                self.clamp_scale, max_tiles_at, M_tot, st,
+                            ),
+                            "mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16",
+                        )
+                        parcial_f32 = parcial_f32_buf
+                        _checar_rc(
+                            fn_bm128_w2(
+                                h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+                                tile_meta_at.data_ptr(), d_nt_at.data_ptr(),
+                                bl.moe_w2_u8.data_ptr(), bl.moe_s2_u8.data_ptr(),
+                                parcial_f32.data_ptr(), max_tiles_at, M_tot, st,
+                            ),
+                            "mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32",
+                        )
+                    else:
+                        assert fn_build_bm64 is not None and fn_bn128_w1 is not None and fn_bn128_w2 is not None
+                        _checar_rc(
+                            fn_build_bm64(
+                                e_ord.data_ptr(), tile_meta_at.data_ptr(), d_nt_at.data_ptr(), M_tot, st,
+                            ),
+                            "mk_m5_moe_build_tiles_bm64",
+                        )
+                        h_fp8 = h_fp8_buf
+                        h_sc = h_sc_buf
+                        _checar_rc(
+                            fn_bn128_w1(
+                                z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+                                tile_meta_at.data_ptr(), d_nt_at.data_ptr(),
+                                bl.moe_w1_u8.data_ptr(), bl.moe_s1_u8.data_ptr(),
+                                h_fp8.data_ptr(), h_sc.data_ptr(),
+                                self.clamp_scale, max_tiles_at, M_tot, st,
+                            ),
+                            "mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16",
+                        )
+                        parcial_f32 = parcial_f32_buf
+                        _checar_rc(
+                            fn_bn128_w2(
+                                h_fp8.data_ptr(), h_sc.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+                                tile_meta_at.data_ptr(), d_nt_at.data_ptr(),
+                                bl.moe_w2_u8.data_ptr(), bl.moe_s2_u8.data_ptr(),
+                                parcial_f32.data_ptr(), max_tiles_at, M_tot, st,
+                            ),
+                            "mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32",
+                        )
 
                     fn_red10 = getattr(self, "_fn_moe_reduzir10_rmsnorm", None)
                     if fn_red10 is not None:
@@ -4114,19 +4185,20 @@ class MotorMistral5MI350:
                 "tokens_reaproveitados": int(pos_radix),
             }
             h_last: torch.Tensor | None = None
+            passo_ck = max(PASSO_CHECKPOINT_RADIX_M5, chunk_lim)
             while pos < n_in:
                 fim = min(pos + chunk_lim, n_in)
                 if usar_ck_interm:
-                    prox_ck_4k = ((pos // PASSO_CHECKPOINT_RADIX_M5) + 1) * PASSO_CHECKPOINT_RADIX_M5
-                    if pos < prox_ck_4k < fim and prox_ck_4k < n_in:
-                        fim = prox_ck_4k
+                    prox_ck = ((pos // passo_ck) + 1) * passo_ck
+                    if pos < prox_ck < fim and prox_ck < n_in:
+                        fim = prox_ck
                 if pos_ck_alvo > pos and pos_ck_alvo < fim:
                     fim = pos_ck_alvo
                 eh_checkpoint = bool(
                     usar_radix
                     and fim > pos_radix
                     and fim < n_in
-                    and (fim == pos_ck_alvo or (usar_ck_interm and fim % PASSO_CHECKPOINT_RADIX_M5 == 0))
+                    and (fim == pos_ck_alvo or (usar_ck_interm and fim % passo_ck == 0))
                 )
                 with self._lock:
                     self._sincronizar_bt0_vaga(vaga, bt_req_gpu)
@@ -6033,8 +6105,10 @@ class MotorMistral5MI350:
         @param pf Estado do prefill em andamento.
         @param ativos Lista de trabalhos em decode ativo.
         @return `True` se o prefill concluiu (ou foi cancelado/falhou), `False` se ainda há chunks restantes.
-        @llmdoc Salva checkpoints intermediários Radix/Tier-2 a cada `PASSO_CHECKPOINT_RADIX_M5` (`4096`) e no fim
-                (preservando A28), emite eventos `fase=lendo` para o dashboard e prepara `tok0` + `h_acc_mtp`.
+        @llmdoc Salva checkpoints intermediários Radix/Tier-2 a cada `max(PASSO_CHECKPOINT_RADIX_M5, chunk_lim)`
+                (`4096` no padrão ou sob preempção; acompanha `M5_PREFILL_CHUNK_MAX` quando `> 4096` ocioso para não
+                truncar o opt-in `BM=128`) e no fim (preservando A28), emite eventos `fase=lendo` para o dashboard e
+                prepara `tok0` + `h_acc_mtp`.
         """
         trab = pf.trabalho
         if trab.cancelado.is_set():
@@ -6050,17 +6124,18 @@ class MotorMistral5MI350:
         )
         fim = min(pf.pos + chunk_lim, n_in)
         usar_ck_interm = bool(trab.usar_radix and getattr(self, "_cache_tier2", None) is not None)
+        passo_ck = max(PASSO_CHECKPOINT_RADIX_M5, chunk_lim)
         if usar_ck_interm:
-            prox_ck_4k = ((pf.pos // PASSO_CHECKPOINT_RADIX_M5) + 1) * PASSO_CHECKPOINT_RADIX_M5
-            if pf.pos < prox_ck_4k < fim and prox_ck_4k < n_in:
-                fim = prox_ck_4k
+            prox_ck = ((pf.pos // passo_ck) + 1) * passo_ck
+            if pf.pos < prox_ck < fim and prox_ck < n_in:
+                fim = prox_ck
         if pf.pos_ck_alvo > pf.pos and pf.pos_ck_alvo < fim:
             fim = pf.pos_ck_alvo
         eh_checkpoint = bool(
             trab.usar_radix
             and fim > trab.pos_radix
             and fim < n_in
-            and (fim == pf.pos_ck_alvo or (usar_ck_interm and fim % PASSO_CHECKPOINT_RADIX_M5 == 0))
+            and (fim == pf.pos_ck_alvo or (usar_ck_interm and fim % passo_ck == 0))
         )
 
         try:

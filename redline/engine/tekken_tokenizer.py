@@ -474,8 +474,16 @@ class TokenizadorTekkenV15:
                     ids.extend(self.encode(texto, add_special_tokens=False))
                 ids.append(id_fim_tool_res)
 
-        if add_generation_prompt and prefixo_forcado:
-            ids.extend(self.codificar_prefixo_forcado(prefixo_forcado))
+        if add_generation_prompt:
+            if prefixo_forcado:
+                ids.extend(self.codificar_prefixo_forcado(prefixo_forcado))
+            elif esforco_efetivo is None and (enable_thinking is False or reasoning_effort is not None):
+                # Mistral 5 Flash é always-reasoning (default High quando sem [MODEL_SETTINGS]):
+                # para qualquer desligamento explícito (`enable_thinking=False` ou `reasoning_effort`
+                # normalizado para `None`, ex.: "none"/"off"/"false"/"0"/""), anexar [THINK][/THINK]
+                # vazio após [/INST] força 0 tokens de pensamento sem quebrar [TOOL_CALLS] nem invalidar o Radix.
+                ids.append(self.id_pensar_abre)
+                ids.append(self.id_pensar_fecha)
         return ids
 
     def apply_chat_template(

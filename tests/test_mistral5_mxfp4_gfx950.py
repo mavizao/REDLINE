@@ -37,6 +37,7 @@ import ctypes
 import json
 import os
 import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -185,8 +186,11 @@ def test_tekken_v15_e_carregamento_mi300_worker(tmp_path: Path) -> None:
     chat_ids = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=False)
     assert chat_ids[0] == ID_BOS_TEKKEN
     assert ID_INST_TEKKEN in chat_ids
-    assert chat_ids[-1] == ID_FIM_INST_TEKKEN
-    assert tok.id_pensar_abre not in chat_ids
+    assert chat_ids[-3:] == [ID_FIM_INST_TEKKEN, tok.id_pensar_abre, tok.id_pensar_fecha]
+
+    chat_none = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}])
+    assert chat_none[-1] == ID_FIM_INST_TEKKEN
+    assert tok.id_pensar_abre not in chat_none
 
     chat_think = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], enable_thinking=True)
     assert chat_think[-1] == ID_FIM_INST_TEKKEN
@@ -301,7 +305,7 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
     _criar_tekken_sintetico(tmp_path)
     tok = TokenizadorTekkenV15(tmp_path)
 
-    # A29/A58 + V15 oficial: enable_thinking=False -> None (omite [MODEL_SETTINGS], sem "none" nem [THINK][/THINK])
+    # A29/A58 + V15 oficial: enable_thinking=False -> None (omite [MODEL_SETTINGS] e anexa [THINK][/THINK] após [/INST])
     assert normalizar_esforco_raciocinio("high", enable_thinking=False) is None
     assert normalizar_esforco_raciocinio("none") is None
     assert normalizar_esforco_raciocinio("medium") == "high"
@@ -317,8 +321,13 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
     )
     txt_sem_pensar = tok.decode(ids_sem_pensar, skip_special_tokens=False)
     assert "[MODEL_SETTINGS]" not in txt_sem_pensar
-    assert "[THINK]" not in txt_sem_pensar
-    assert txt_sem_pensar == "<s>[INST]Oi[/INST]"
+    assert txt_sem_pensar == "<s>[INST]Oi[/INST][THINK][/THINK]"
+
+    ids_none_eff = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort="none")
+    assert tok.decode(ids_none_eff, skip_special_tokens=False) == "<s>[INST]Oi[/INST][THINK][/THINK]"
+
+    ids_default_cru = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}])
+    assert tok.decode(ids_default_cru, skip_special_tokens=False) == "<s>[INST]Oi[/INST]"
 
     # Ordem oficial InstructTokenizerV15: <s> -> [SYSTEM_PROMPT] -> [AVAILABLE_TOOLS] -> [MODEL_SETTINGS] -> [INST]
     tools_ex = [{"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}]
@@ -342,6 +351,16 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
         ids_xh, skip_special_tokens=False
     )
 
+    # A4: todos os valores de desligamento do `_MAPA_ESFORCO_TEKKEN` anexan [THINK][/THINK] após [/INST],
+    # enquanto `(enable_thinking=None, reasoning_effort=None)` mantém o padrão High sem [THINK][/THINK].
+    for off_val in ("none", "off", "false", "0", ""):
+        ids_off = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}], reasoning_effort=off_val)
+        txt_off = tok.decode(ids_off, skip_special_tokens=False)
+        assert "[MODEL_SETTINGS]" not in txt_off
+        assert txt_off == "<s>[INST]Oi[/INST][THINK][/THINK]"
+    ids_padrao = tok.formatar_chat_ids([{"role": "user", "content": "Oi"}])
+    assert tok.decode(ids_padrao, skip_special_tokens=False) == "<s>[INST]Oi[/INST]"
+
     # A5: mensagem system/developer tardia permanece na posição cronológica sem alterar o prefixo Radix!
     ids_late_sys = tok.formatar_chat_ids(
         [
@@ -358,7 +377,7 @@ def test_tekken_v15_sistema_esforco_ipc_ferramentas_e_prefixo(tmp_path: Path) ->
         "<s>[SYSTEM_PROMPT]Instrução inicial.[/SYSTEM_PROMPT]"
         "[INST]Turno 1[/INST]Resp 1</s>"
         "[SYSTEM_PROMPT]Aviso tardio.[/SYSTEM_PROMPT]"
-        "[INST]Turno 2[/INST]"
+        "[INST]Turno 2[/INST][THINK][/THINK]"
     )
     ids_sis = tok.formatar_chat_ids(
         [{"papel": "usuario", "conteudo": "Pergunta"}],
@@ -2183,20 +2202,30 @@ def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
     torch.cuda.synchronize()
     assert int(d_nt[0].item()) == 0
 
-    # A4: eid inválido fora de [0, 511] sinaliza fail-loud (d_ntiles == -1 e NaN propagado no W2)
+    # A4+A7: eid inválido fora de [0, 511] sinaliza fail-loud (d_ntiles == -1 e TODAS as M_tot linhas de W1/W2 envenenadas)
     e_bad = e_ord.clone()
     e_bad[0] = 999
     assert lib.mk_m5_moe_build_tiles_bm64(e_bad.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), M_tot, st) == 0
+    h1_bad_64 = torch.zeros_like(h1_v1)
+    hs1_bad_64 = torch.zeros_like(hs1_v1)
     p_bad = torch.zeros_like(p_v1)
+    assert lib.mk_m5_moe_grouped_bm64_bn128_w1_quant_mxfp8_bf16(
+        z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+        tile_meta.data_ptr(), d_nt.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h1_bad_64.data_ptr(), hs1_bad_64.data_ptr(),
+        16.0, max_tiles, M_tot, st,
+    ) == 0
     assert lib.mk_m5_moe_grouped_bm64_bn128_w2_scatter_f32(
-        h1_v1.data_ptr(), hs1_v1.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        h1_bad_64.data_ptr(), hs1_bad_64.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
         tile_meta.data_ptr(), d_nt.data_ptr(),
         w2_u8.data_ptr(), s2_u8.data_ptr(), p_bad.data_ptr(),
         max_tiles, M_tot, st,
     ) == 0
     torch.cuda.synchronize()
     assert int(d_nt[0].item()) == -1
-    assert bool(torch.isnan(p_bad.view(-1)[0]).item())
+    assert bool((h1_bad_64[:, 0] == 0x7F).all().item())
+    assert bool((hs1_bad_64[:, 0] == 0xFF).all().item())
+    assert bool(torch.isnan(p_bad[:, :, 0]).all().item())
 
     assert lib.mk_m5_moe_build_tiles_bm64(e_ord.data_ptr(), tile_meta.data_ptr(), d_nt.data_ptr(), M_tot, st) == 0
     h1_v2 = torch.empty_like(h1_v1)
@@ -2219,6 +2248,62 @@ def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
     assert torch.equal(hs1_v1, hs1_v2)
     assert torch.equal(p_v1, p_v2)
 
+    # 1b) MoE build_tiles_bm128 + bm128_bn128_w1/w2 vs bm64 (0-ULP) + M_tot=0 + fail-loud (eid fora de faixa e e_ord desordenado)
+    max_tiles_128 = (M_tot + 127) // 128 + NUM_ESPECIALISTAS_M5
+    tile_meta_128 = torch.empty((max_tiles_128, 3), dtype=torch.int32, device=dev)
+    d_nt_128 = torch.tensor([999], dtype=torch.int32, device=dev)
+    assert lib.mk_m5_moe_build_tiles_bm128(e_ord.data_ptr(), tile_meta_128.data_ptr(), d_nt_128.data_ptr(), 0, st) == 0
+    torch.cuda.synchronize()
+    assert int(d_nt_128[0].item()) == 0
+
+    # A2+A3: eid inválido OU e_ord fora de ordem -> d_ntiles = -1 e TODAS as M_tot linhas de parcial_f32 (0..L-1) envenenadas com NaN
+    e_desord = e_ord.clone()
+    e_desord[0] = 50
+    e_desord[1] = 10
+    for e_err in (e_bad, e_desord):
+        assert lib.mk_m5_moe_build_tiles_bm128(e_err.data_ptr(), tile_meta_128.data_ptr(), d_nt_128.data_ptr(), M_tot, st) == 0
+        h1_bad_128 = torch.zeros_like(h1_v1)
+        hs1_bad_128 = torch.zeros_like(hs1_v1)
+        p_bad_128 = torch.zeros_like(p_v1)
+        assert lib.mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16(
+            z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+            tile_meta_128.data_ptr(), d_nt_128.data_ptr(),
+            w1_u8.data_ptr(), s1_u8.data_ptr(), h1_bad_128.data_ptr(), hs1_bad_128.data_ptr(),
+            16.0, max_tiles_128, M_tot, st,
+        ) == 0
+        assert lib.mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32(
+            h1_bad_128.data_ptr(), hs1_bad_128.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+            tile_meta_128.data_ptr(), d_nt_128.data_ptr(),
+            w2_u8.data_ptr(), s2_u8.data_ptr(), p_bad_128.data_ptr(),
+            max_tiles_128, M_tot, st,
+        ) == 0
+        torch.cuda.synchronize()
+        assert int(d_nt_128[0].item()) == -1
+        assert bool((h1_bad_128[:, 0] == 0x7F).all().item())
+        assert bool((hs1_bad_128[:, 0] == 0xFF).all().item())
+        assert bool(torch.isnan(p_bad_128[:, :, 0]).all().item())
+
+    assert lib.mk_m5_moe_build_tiles_bm128(e_ord.data_ptr(), tile_meta_128.data_ptr(), d_nt_128.data_ptr(), M_tot, st) == 0
+    h1_v3 = torch.empty_like(h1_v1)
+    hs1_v3 = torch.empty_like(hs1_v1)
+    p_v3 = torch.empty_like(p_v1)
+    assert lib.mk_m5_moe_grouped_bm128_bn128_w1_quant_mxfp8_bf16(
+        z_fp8.data_ptr(), z_sc.data_ptr(), tok_ord_i32.data_ptr(),
+        tile_meta_128.data_ptr(), d_nt_128.data_ptr(),
+        w1_u8.data_ptr(), s1_u8.data_ptr(), h1_v3.data_ptr(), hs1_v3.data_ptr(),
+        16.0, max_tiles_128, M_tot, st,
+    ) == 0
+    assert lib.mk_m5_moe_grouped_bm128_bn128_w2_scatter_f32(
+        h1_v3.data_ptr(), hs1_v3.data_ptr(), ordem_i32.data_ptr(), w_ord.data_ptr(),
+        tile_meta_128.data_ptr(), d_nt_128.data_ptr(),
+        w2_u8.data_ptr(), s2_u8.data_ptr(), p_v3.data_ptr(),
+        max_tiles_128, M_tot, st,
+    ) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(h1_v1, h1_v3)
+    assert torch.equal(hs1_v1, hs1_v3)
+    assert torch.equal(p_v1, p_v3)
+
     # 2) DSA Top-K 2048 Radix com máscara causal, zeros de ReLU, empates nos 22 bits superiores e NaN
     scores = torch.randn((32, 4096), dtype=torch.float32, device=dev)
     scores[:, 2500:] = float("-inf")
@@ -2232,21 +2317,26 @@ def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
     assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_rx2.data_ptr(), 32, 4096, 2048, st) == 0
     assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_rx.data_ptr(), 32, 1024, 2048, st) == -1
     torch.cuda.synchronize()
-    # A1+A2: 100% determinístico entre execuções e bit-idêntico ao `torch.topk` (ordem + desempate por índice crescente)!
+    # A1+A2+v3: 100% determinístico entre execuções, estritamente crescente em índice KV, mesmo conjunto de valores
+    # de `torch.topk` e desempate determinístico pelos `k_eq` menores índices KV em empates no pivô!
     assert torch.equal(out_rx, out_rx2)
     ref_top = torch.topk(scores, k=2048, dim=-1)
-    ref_vals, ref_idx = ref_top.values, ref_top.indices.to(torch.int32)
+    ref_vals = ref_top.values
     rx_long = out_rx.long()
     assert bool((rx_long >= 0).all() and (rx_long < 4096).all())
-    rx_sorted_idx = torch.sort(rx_long, dim=-1).values
-    assert bool((rx_sorted_idx[:, 1:] > rx_sorted_idx[:, :-1]).all())
+    assert bool((rx_long[:, 1:] > rx_long[:, :-1]).all())
     rx_vals = torch.gather(scores, 1, rx_long)
     # NaN presente na linha 1 (D-R32-1) e linhas finitas (incluindo linha 0 com empates nos 22 bits e zeros de ReLU)
-    # 100% bit-idênticas em valores E em ordem exata de índices ao `torch.topk`!
+    # com mesmo conjunto de valores de `torch.topk` e desempate determinístico pelos menores índices KV:
     assert bool(torch.isnan(rx_vals[1]).any())
     for r_i in (0, 2, 15, 31):
-        assert torch.equal(rx_vals[r_i], ref_vals[r_i])
-        assert torch.equal(out_rx[r_i], ref_idx[r_i])
+        assert torch.equal(torch.sort(rx_vals[r_i], descending=True).values, ref_vals[r_i])
+        piv = ref_vals[r_i, -1]
+        gt_idx = torch.nonzero(scores[r_i] > piv, as_tuple=False).view(-1)
+        eq_idx = torch.nonzero(scores[r_i] == piv, as_tuple=False).view(-1)
+        k_eq = 2048 - int(gt_idx.numel())
+        esperado_ord = torch.sort(torch.cat([gt_idx, eq_idx[:k_eq]])).values.to(torch.int32)
+        assert torch.equal(out_rx[r_i], esperado_ord)
 
     # 3) GDP WY strided vs contiguous (0-ULP)
     qkv_gate = torch.randn((L, 30720), dtype=torch.bfloat16, device=dev)
@@ -2281,3 +2371,126 @@ def test_gpu_prefill_v2_moe_bn128_topk_radix_e_gdp_strided_gfx950() -> None:
     assert torch.equal(S1, S2)
     assert torch.equal(of1, of2)
     assert torch.equal(ob1, ob2)
+
+    # 4) Regressão crítica A5 (MTP/Spec em 8x1M): exercita `_passo_decode_em_buffers` E `_mtp_passo_em_buffers`
+    # diretamente sobre `MotorMistral5MI350` com `_buf_idx_scores` pré-preenchido com `NaN` (`stride = 131072 != 4096`)
+    # e kernel GPU real `mk_m5_dsa_indexer_scores_fp8`, garantindo contiguidade e zero NaN nas 4 linhas `tok=0..3`!
+    from redline.engine.mistral5_engine import MotorMistral5MI350
+
+    M_idx = 4
+    cap_grande = 131072
+    max_seq_sub = 4096
+    n_pags_sub = max_seq_sub // 64
+    idx_cache = torch.zeros((n_pags_sub, 64, 132), dtype=torch.uint8, device=dev)
+    dummy_t = torch.zeros((M_idx, 8704), dtype=torch.bfloat16, device=dev)
+
+    class _LibStubIdxReal:
+        """Encaminha `mk_m5_dsa_indexer_scores_fp8` para o binário real GPU e no-op nos demais kernels."""
+
+        def __getattr__(self, nome: str):
+            if nome == "mk_m5_dsa_indexer_scores_fp8":
+                return lib.mk_m5_dsa_indexer_scores_fp8
+            return lambda *args, **kwargs: 0
+
+    m_stub = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m_stub.lib = _LibStubIdxReal()
+    m_stub.device = dev
+    m_stub.eps = 1e-5
+    m_stub.idx_eps = 1e-6
+    m_stub.max_forget = 0.0
+    m_stub.dsa_topk = 2048
+    m_stub.tam_pagina = 64
+    m_stub._max_pags_por_seq = n_pags_sub
+    m_stub._n_splits_dsa = 1
+    m_stub.usar_poda2 = False
+    m_stub.tok_embeddings = dummy_t
+    m_stub.wide_readout_logit = dummy_t
+    m_stub.norm_weight = dummy_t
+    m_stub._buf_streams = torch.zeros((M_idx, 3, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_x_mixer = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_x_sc = dummy_t
+    m_stub._buf_x_ffn = dummy_t
+    m_stub._buf_mixer_out = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_ffn_out = dummy_t
+    m_stub._buf_sh_out = dummy_t
+    m_stub._buf_h_final = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_tok_in = torch.zeros((M_idx,), dtype=torch.int32, device=dev)
+    m_stub._buf_slot_ids = torch.zeros((1,), dtype=torch.int32, device=dev)
+    m_stub._buf_tok_to_req = torch.zeros((M_idx,), dtype=torch.int32, device=dev)
+    m_stub._buf_kv_slot_map = torch.zeros((M_idx,), dtype=torch.int32, device=dev)
+    m_stub._buf_seq_lens = torch.tensor([2500, 2501, 2502, 2503], dtype=torch.int32, device=dev)
+    m_stub._buf_block_table = torch.arange(n_pags_sub, dtype=torch.int32, device=dev).unsqueeze(0)
+    m_stub._buf_dsa_qkv = dummy_t
+    m_stub._buf_dsa_q = dummy_t
+    m_stub._buf_dsa_k = dummy_t
+    m_stub._buf_dsa_v = dummy_t
+    m_stub._buf_idx_kw = torch.zeros((M_idx, 136), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_idx_ik = torch.zeros((M_idx, 128), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_idx_iw = torch.rand((M_idx, 8), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_idx_qln = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_idx_qb = torch.randn((M_idx, 1024), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_idx_scores_cap = cap_grande
+    m_stub._buf_idx_scores = torch.full((M_idx, cap_grande), float("nan"), dtype=torch.float32, device=dev)
+    m_stub._buf_idx_topk = torch.zeros((M_idx, 2048), dtype=torch.int32, device=dev)
+    m_stub._buf_dsa_pout = dummy_t
+    m_stub._buf_dsa_plse = dummy_t
+    m_stub._buf_dsa_aout = torch.zeros((M_idx, 64, 128), dtype=torch.bfloat16, device=dev)
+    m_stub.dsa_kv_cache = [idx_cache]
+    m_stub.dsa_idx_cache = [idx_cache]
+    m_stub.mtp_k_cache = dummy_t
+    m_stub.mtp_v_cache = dummy_t
+    m_stub.mtp_idx_cache = idx_cache
+    m_stub._buf_mtp_tok_in = torch.zeros((M_idx,), dtype=torch.int32, device=dev)
+    m_stub._buf_mtp_h_in = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_mtp_out = torch.zeros((M_idx, 5632), dtype=torch.bfloat16, device=dev)
+    m_stub._buf_mtp_eh = dummy_t
+    m_stub._buf_mtp_res = dummy_t
+    m_stub._buf_mtp_x = dummy_t
+    m_stub._stream_ptr = lambda: st
+    m_stub._gemm_bf16_decode = lambda *args, **kwargs: None
+    m_stub._gate_e_moe_decode_em_buffers = lambda *args, **kwargs: None
+
+    bl_dsa = types.SimpleNamespace(
+        mixer="dsa", ffn="none", dsa_idx=0,
+        attn_r_logit=dummy_t, attn_norm_w=dummy_t, attn_w_logit=dummy_t, attn_ret_logit=dummy_t,
+        sc_r_logit=dummy_t, sc_norm_w=dummy_t,
+        dsa_wqkv=dummy_t, idx_wk_wp=dummy_t, idx_k_ln_w=dummy_t, idx_k_ln_b=dummy_t,
+        idx_q_ln_w=dummy_t, idx_q_ln_b=dummy_t, idx_wq_b=dummy_t, dsa_wo=dummy_t,
+    )
+    m_stub.blocos = [bl_dsa]
+    m_stub._mtp = types.SimpleNamespace(
+        norm_e=dummy_t, norm_h=dummy_t, linear=dummy_t, attn_norm=dummy_t,
+        dsa_wqkv=dummy_t, idx_wk_wp=dummy_t, idx_k_ln_w=dummy_t, idx_k_ln_b=dummy_t,
+        idx_q_ln_w=dummy_t, idx_q_ln_b=dummy_t, idx_wq_b=dummy_t, dsa_wo=dummy_t,
+        ffn_norm=dummy_t, moe_sh_w1=dummy_t, moe_sh_w2=dummy_t, moe_gate_w=dummy_t,
+        moe_biases=dummy_t, moe_down_w=dummy_t, moe_w1_u8=dummy_t, moe_s1_u8=dummy_t,
+        moe_w2_u8=dummy_t, moe_s2_u8=dummy_t, moe_norm_w=dummy_t, moe_up_w=dummy_t,
+        norm=dummy_t,
+    )
+    m_stub._buf_sh_h = dummy_t
+
+    capturas_scores: list[tuple[bool, tuple[int, ...], tuple[int, ...], torch.Tensor]] = []
+    topk_orig = torch.topk
+
+    def _spy_topk(inp, *args, **kwargs):
+        capturas_scores.append((inp.is_contiguous(), tuple(inp.shape), tuple(inp.stride()), inp.detach().clone()))
+        return topk_orig(inp, *args, **kwargs)
+
+    torch.topk = _spy_topk  # type: ignore[assignment]
+    try:
+        m_stub._passo_decode_em_buffers(1, False, max_seq_sub, T=M_idx)
+        m_stub._buf_idx_scores.fill_(float("nan"))
+        m_stub._mtp_passo_em_buffers(M_idx, max_seq_sub, False)
+    finally:
+        torch.topk = topk_orig  # type: ignore[assignment]
+
+    torch.cuda.synchronize()
+    assert len(capturas_scores) == 2
+    for eh_contig, shp_cap, str_cap, scores_cap in capturas_scores:
+        assert eh_contig and shp_cap == (M_idx, max_seq_sub)
+        assert str_cap == (max_seq_sub, 1)
+        assert not bool(torch.isnan(scores_cap).any().item())
+        for ti_m in range(M_idx):
+            sl_i = int(m_stub._buf_seq_lens[ti_m].item())
+            assert bool(torch.isfinite(scores_cap[ti_m, :sl_i]).all().item())
+            assert bool(torch.isneginf(scores_cap[ti_m, sl_i:]).all().item())
