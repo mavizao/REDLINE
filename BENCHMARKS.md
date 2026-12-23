@@ -181,7 +181,7 @@ Measured on live MI300X production serving ([`benchmarks/evidence/mi300x/structu
 
 ## 6. AMD Instinct MI350X (`gfx950` CDNA4 · 288 GiB HBM3E) Definitive Benchmarks
 
-Measured on quiet **single MI350X silicon** (`gfx950` CDNA4, `256` CUs, `287.69 GiB` HBM3E, `160 KiB` LDS/CU, `251.70 GiB` Host RAM, `24` vCPUs, ROCm 10.2, December 22, 2026) with native CDNA4 instructions (`MFMA 16×16×32_bf16`, `mfma_scale_f32_16x16x128_f8f6f4` for OCP FP8 `E4M3FN` and hardware `MXFP4 E2M1+E8M0`, and `v_cvt_scalef32_pk_bf16_fp4`), `256`-CU grids, and double-buffered `160 KiB` LDS tiles.
+Measured on quiet **single MI350X silicon** (`gfx950` CDNA4, `256` CUs, `287.69 GiB` HBM3E @ **`6.87–7.01 TB/s`** sustained pure non-temporal read vs `6.38 TB/s` cached [`+7.7%` NT advantage, `86–88%` of `8.0 TB/s` peak], `160 KiB` LDS/CU, `251.70 GiB` Host RAM, `24` vCPUs, ROCm 10.2, dynamic per-silicon auto-tuning `sclk_min=2200MHz, ppt0=1000W`, December 22, 2026) with native CDNA4 instructions (`MFMA 16×16×32_bf16`, `mfma_scale_f32_16x16x128_f8f6f4` for OCP FP8 `E4M3FN` and hardware `MXFP4 E2M1+E8M0`, `v_cvt_pk_f32_fp8`, and `v_cvt_scalef32_pk_bf16_fp4`), `256`-CU grids, Dual-Stream MoE || Mixer execution inside Full-Step HIP Graphs, and double-buffered `160 KiB` LDS tiles.
 
 ### 6.1 Native CDNA4 (`gfx950`) ELF / ISA Gate Attestation (All 6 `.so` Libraries)
 
@@ -192,14 +192,14 @@ Compiled with `-O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wn
 | `flash_decode.so` | 1,288.8 KB | **148** | **128** *(Occ=4)* | **0** | 100 | **92.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
 | `qwen4_decode.so` | 1,538.6 KB | **173** | **128** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
 | `dflash2_draft.so` | 391.7 KB | **45** | **124** *(Occ=4)* | **0** | 105 | **64.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `mistral5.so` | 469.6 KB | **75** | **118** *(Occ=4)* | **0** | 72 | **44.1 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `mistral5.so` | 814.6 KB | **120** | **128** *(Occ=4)* | **0** | 84 | **69.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
 | `prefill.so` | 636.4 KB | **84** | `<= 128` *(hot)* | 82 | 95 | **32.0 KiB** | **0 / 0** | **0 B** | aux only (`5`) | **PASS** |
 | `speculative_tree.so` | 178.0 KB | **5** | 338 *(GDN reg state)* | 82 | 68 | **2.8 KiB** | **0 / 0** | **0 B** | **0** *(CDNA4 gate)* | **PASS** |
-| **Total Engine (All 6 `.so`)** | **4,503.1 KB** | **530** | **100% `<=128` Decode** | **0** *(decode)* | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode + tree + M5)* | **PASS** |
+| **Total Engine (All 6 `.so`)** | **4,848.1 KB** | **575** | **100% `<=128` Decode** | **0** *(decode)* | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode + tree + M5)* | **PASS** |
 
 ### 6.2 Mistral 5 Flash MXFP4 (`Mistral5-Flash-422B` / `NemoChonk-Flash-422B-A24B-Preview` · ~229–235 GiB HBM3E · up to `8 × 1,048,576`)
 
-Single-GPU native CDNA4 execution of the full `422B` (`24B` active) Wide-Residual (`52` blocks: `40` GDP Householder-3 + `12` DSA Sparse MQA `HQ=32, HKV=1, D=256, topk=2048`, `36` Shortcut Latent MoE MXFP4 `512E top-10` + `4` Dense FFN + native `mtp_layers.0`), `~229–235 GiB` HBM3E resident (shared KV pool up to `~4.16M` tokens across `8 × 1,048,576` slots + `139.2 GiB` Tier-2 RAM CoW), Tekken V15 (`InstructTokenizerV15` 1:1) with official sampling defaults (`T=1.0, top_p=1.0, top_k=0, min_p=0.005, pp=0.0`), and `100%` lossless MXFP4 checkpoint precision (`golden_tok0_match=True`, `m4_vs_m1 argmax 4/4`, `radix_bit_exact=True` with `h_diff=0.0e+00`, `106/106` GPU+CPU pytest passing on MI350X including WY GDP strided `0-ULP`, MoE `BM=64, BN=128` `0-ULP`, DSA Attn MFMA `Occ=4` `V=1.0` bit-exact + NaN D-R32-1, deterministic Radix Top-K 2048 `torch.equal` bit-identical to `torch.topk`, and random MXFP4 E2M1+E8M0 vs FP32 dequantized reference):
+Single-GPU native CDNA4 execution of the full `422B` (`24B` active) Wide-Residual (`52` blocks: `40` GDP Householder-3 + `12` DSA Sparse MQA `HQ=32, HKV=1, D=256, topk=2048`, `36` Shortcut Latent MoE MXFP4 `512E top-10` + `4` Dense FFN + native `mtp_layers.0`), `~229–235 GiB` HBM3E resident (shared KV pool up to `~4.16M` tokens across `8 × 1,048,576` slots + `139.2 GiB` Tier-2 RAM CoW), Tekken V15 (`InstructTokenizerV15` 1:1) with official sampling defaults (`T=1.0, top_p=1.0, top_k=0, min_p=0.005, pp=0.0`), `102` boot-precaptured Full-Step HIP Graphs (`2.28 s`, `+492.0 MiB` HBM3E, covering `caps=[2048, 16384, 24576, 32768, 65536, 131072]`), dynamic per-silicon clock/power auto-tuning (`2200 MHz` / `1000 W` PPT0 on MI350X; `2100 MHz` / `750 W` on MI300X), and `100%` lossless MXFP4 checkpoint precision (`golden_tok0_match=True`, `m4_vs_m1 argmax 4/4`, `radix_bit_exact=True` with `h_diff=0.0e+00`, `torch.equal` bit-exact across Dual-Stream Prefill, Persistent MoE, DSA SplitKV-MFMA strided, `gdp_spec_strided`, and Multi-CTA Parallel LDS Top-K 2048):
 
 | Workload / Regime | Sampling & Speculation | Throughput (`tok/s`) | Per-User (`tok/s/u`) | Eff. AL | Parity / Speedup vs Baseline |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -208,16 +208,43 @@ Single-GPU native CDNA4 execution of the full `422B` (`24B` active) Wide-Residua
 | **`B=1` Code (Red-Black Tree)** | Adaptive Deep MTP `3 ↔ 7` (`mtp_auto` / `mtp7`), `T=0.0` | **255.6** / **256.5** | **255.6** / **256.5** | **4.54–4.82** | **`+5.5%`** vs MTP3 (`242.3`), **`31.8×`** vs PyTorch, bit-exact |
 | **`B=1` Math (Prime Proof)** | Adaptive Deep MTP `3 ↔ 7` (`mtp_auto`), `T=0.0` | **233.1** | **233.1** | **3.61** | **`+5.7%`** vs MTP3 (`220.6`), **`28.9×`** vs PyTorch, bit-exact |
 | **`B=1` QA (Paxos)** | Adaptive MTP (`T=0.0`) / MTP3 (`T=0.7 δ=0`) | **192.6** / **157.9–166.5** | **192.6** / **157.9–166.5** | **2.70** / **2.62–2.84** | **`0.0%`** overhead vs MTP3 (`192.3`), **`23.9×`** vs PyTorch |
+| **`B=1` Java / Prose (`PODA2` Draft Argmax Fase 1)** | `mtp3`, `T=0.0` | **239.6** *(Java)* / **166.8** *(Prose)* | **239.6** / **166.8** | **2.97** / **2.07** | **`+8.3%`** vs full draft PODA2 (`221.3` / `154.0`), `0` acceptance loss |
 | **`B=1` Auto Edit (Refactor)** | Lookup `T=8` + Adaptive MTP, `T=0.0` | **340.30** *(peak)* / **220.6** *(long)* | **340.30** / **220.6** | **5.378** | **`42.2×`** vs PyTorch |
 | **`B=2` Diverse Batch** | MTP3 `T=4`, `T=0.0` | **370.64** | **185.32** | **3.175** | **`2.08×`** vs `T=1` (`178.62`), `2/2` bit-exact 128 tok |
 | **`B=4` Diverse Batch (4 distinct)** | MTP3 `T=4`, `T=0.0` | **468.62** | **117.16** | **2.761** | **`1.59×`** vs `T=1` (`294.66`), `4/4` exact 16 tok |
 | **`B=8` Diverse Batch (4×2)** | MTP1 `T=2` *(calibrated default `B>4`)*¹, `T=0.0` | **752.32** | **94.04** | **1.814** | **`1.35×`** vs `T=1` (`559.43`), `8/8` exact |
 | **`B=8` Shared Batch** | MTP1 `T=2`, `T=0.0` | **1,023.02** | **127.88** | **1.954** | **`1.45×`** vs `T=1` (`705.44`), **`126.8×`** vs PyTorch, `8/8` bit-exact |
 | **Continuous Batching (`B=4` / `B=8` Live Scheduler)** | Async double-buffer overlap + batch short/warm admission + **`139.2 GiB` Tier-2 RAM CoW** (`3.17 ms` restore) | **252.4** (`B=4`) / **417.2** (`B=8` wall) | **63.1** / **52.2** | — | **`+33.5%`** (`189.0 → 252.4`) / **`+36.6%`** (`305.5 → 417.2`), `B=8` avg TTFT **`728 → 206 ms`** (**`3.53×`**), `0` evictions |
-| **Cold Prefill `16k` v2 (`9cb5033`, MoE `BM64×BN128` + DSA `Occ=4` + Deterministic Radix Top-K + WY Strided)** | `chunk = 4096` (default) / `chunk = 8192`, `0%` prefix reuse | **12,906** (`4096`) / **13,813** (`8192`) | TTFT **1,269 ms** / **1,186 ms** | — | **`+43.0%`** (`4096`, `bit_exact=True`) / **`+53.0%`** (`8192`) vs v1 (`1,815 ms` / `9,028 tok/s`); **`5.45×`** vs pre-WY `16k` (`6.92 s`) |
-| **Cold Prefill `112k` (`114,688` tok) v2 (`9cb5033`, Full Deterministic Top-K)** | `chunk = 4096` (default) / `chunk = 8192`, `0%` prefix reuse | **11,569** (`4096`) / **12,300** (`8192`) | TTFT **9.91 s** / **9.32 s** | — | **`+44.3%`** (`4096`, **`-4.39 s`**) / **`+53.4%`** (`8192`, **`-4.98 s`**) vs v1 (`14.31 s` / `8,017 tok/s`), **`100%` `bit_exact=True`** across runs |
+| **Cold Prefill `16k` v4 + Dual-Stream (`chunk=8192` default, 1-pass `snap_gdp_em_offset`)** | Counting-Sort GPU + XCD-Swizzle 3-stage LDS MoE `BM128×BN128` + MoE \|\| Mixer (`0%` prefix reuse) | **14,580.0** | TTFT **1,123.7 ms** | — | **`6.16×`** vs pre-WY `16k` (`6.92 s`); **`+13.0%`** vs v2 `chunk=4096` (`12,906 tok/s`); Dual-Stream `-9.0 ms` (`+0.80%`, `torch.equal=True`) |
+| **Cold Prefill `64k` (`65,536` tok) v4 + Dual-Stream** | `chunk = 8192`, `0%` prefix reuse | **14,019.3** | TTFT **4,674.7 ms** | — | Dual-Stream `-32.9 ms` (`+0.70%` vs `4,707.7 ms`, `torch.equal=True`) |
+| **Cold Prefill `128k` (`130,800` tok) v4 + Dual-Stream** | `chunk = 8192`, Multi-CTA Parallel LDS Top-K, `0%` prefix reuse | **12,989** | TTFT **10.070 s** | — | Sustained `~13.0k tok/s` cold prefill on `422B` at `128k` context |
 | **Warm Radix Prefix Cache (`4k`)** | `4,032 / 4,096` tokens reused (HBM3E + Tier-2 CoW) | Warm TTFT **56.5 ms** | — | — | **`9.6×`** vs v1 cold `4k` (`540 ms`), **`30.6×`** vs initial cold `4k` (`1,730 ms`), **`h_diff = 0.0e+00`** bit-exact |
-| **`CABECA-PODA2` MFMA Kernel** | `M=8` / `M=16` (`V = 262,144`) | **348.8 µs** / **407.8 µs** | — | — | **`1.32×`** / **`1.23×`** vs `rocBLAS` (`0-ULP` exact) |
+
+#### 6.2.1 Mistral 5 Decode Step Latency & Long-Context Scaling (Warmed MI350X @ `2200 MHz` / `1000 W` PPT0)
+
+Head-to-head A/B comparing `15c5416` baseline vs the Dual-Stream + DSA SplitKV-MFMA + Indexer MFMA + Persistent MoE `BN=64` (`1024×768` / `1024×1024`) + Decode Fusions (`a–g`) + GPU Leviathan `δ=0` package:
+
+| Window (`B`, `T`, Context, Sampling) | Baseline (`15c5416`) | Dual-Stream OFF | **Dual-Stream ON (Default)** | Speedup vs Baseline | DS ON vs OFF |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`B=1, T=1, 16.7k, T=1.0, min_p=0.005`** | `13.44 ms` | `9.624 ms` | **`8.835 ms`** | **`1.52×`** | **`-8.2%`** |
+| **`B=1, T=4, 16.7k, T=1.0, min_p=0.005`** | `21.48 ms` | `16.432 ms` | **`13.875 ms`** | **`1.55×`** | **`-15.6%`** |
+| **`B=1, T=4, 64k / 128k, T=1.0, min_p=0.005`** | — | — | **`14.28 ms`** (`64k`) / **`14.92 ms`** (`128k`) | `+0.35 ms` (`64k`) / `+0.99 ms` (`128k`) vs `16.7k` (`13.93 ms`) | — |
+| **`B=8, T=2, 16.7k, T=0.0`** | `30.54 ms` | `22.22 ms` | **`19.49 ms`** (`974 W`) | **`1.57×`** | **`-12.2%`** |
+| **`B=8, T=2, 16.7k, T=1.0, min_p=0.005`** | `30.54 ms` | `22.11 ms` | **`19.96–20.05 ms`** (`969 W`) | **`1.53×`** | **`-9.7%`** |
+| **`B=8, T=2, 64k, T=1.0, min_p=0.005`** | — | — | **`21.24 ms`** | `+1.19 ms` vs `16.7k` | — |
+| **`B=8, T=4, 16.7k, T=1.0, min_p=0.005`** | `49.96 ms` | — | **`29.14–29.68 ms`** | **`1.68×–1.71×`** | — |
+
+#### 6.2.2 Native CDNA4 Micro-Kernel Speedups & HBM3E Bandwidth Floor (MI350X)
+
+| Kernel / Micro-Benchmark | Baseline | **Optimized CDNA4 (`gfx950`)** | Speedup & Numerical Attestation |
+| :--- | :---: | :---: | :---: |
+| **HBM3E Pure Sustained Read (`1–2 GiB`, `4096` blocks)** | `6.38 TB/s` *(cached)* | **`6.87–7.01 TB/s`** *(`uint4` non-temporal)* | **`+7.7%`** NT advantage (`86–88%` of `8.0 TB/s`; `~31 GB` `B=1 T=1` floor ≈ `4.45–4.51 ms`) |
+| **DSA SplitKV-MFMA FP8 (`topk=2048, n_splits=16`)** | `411.7 / 528.0 / 821.1 µs` *(`M=1/16/32` scalar)* | **`36.2 / 40.4 / 50.2 µs`** | **`11.4× / 13.1× / 16.4×`** (`8.3×` vs `prefill_mfma` `300.1 µs` at `M=1`); strided `0-ULP` |
+| **DSA Indexer Decode MFMA (`cap=32k`, strided `8840`)** | `28.6 / 126.4 / 234.8 µs` *(`B=1 T=4 / B=8 T=2 / B=8 T=4`)* | **`4.6 / 13.0 / 14.5 µs`** | **`6.17× / 9.70× / 16.19×`** |
+| **Top-K 2048 Parallel Stage 2 in LDS (`L=1 / L=4 / L=16`)** | `2,743.6 µs` *(`1M, L=16`)* | **`74.5–83.0 µs`** (`64k`) · **`91.5–101.6 µs`** (`128k`) · **`177.0 / 179.2 / 203.3 µs`** (`1M`) | **`1.80–1.95×`** (`64k`), **`2.99–3.25×`** (`128k`), **`4.60–4.98×`** (`256k`), **`10.20×–13.49×`** (`1M`), **`100%` `torch.equal`** |
+| **`gdp_spec_strided` vs `unpack + gdp_spec`** | `31.80 / 30.44 / 41.22 µs` *(`M=4/16/32`)* | **`25.32 / 23.20 / 34.64 µs`** | **`1.256× / 1.312× / 1.190×`** (`0-ULP` bit-exact) |
+| **`gate_down` Split-K=4 (`512 CTAs`)** | `16.4 / 18.1 µs` *(`M=16/32`)* | **`11.3 / 11.6 µs`** | **`1.46× / 1.56×`** |
+| **`CABECA-PODA2` MFMA (`V=262,144`)** | `rocBLAS` | **`348.8 µs`** (`M=8`) / **`407.8 µs`** (`M=16`) | **`1.32×`** / **`1.23×`** (`0-ULP` exact, Cauchy-Schwarz L2 bound) |
 
 ¹ *A/B silicon calibration on 8 distinct prompts proved `MTP1 T=2` (`640.8–644.8 tok/s`, `8/8` bit-exact) beats `MTP3 T=4` (`575.2 tok/s`, `8/8` bit-exact, even with the `1.34×` faster `M=32` grouped MoE MXFP4 kernel) by **`+12%`** at `B=8` because 512-expert routing fans out to `~240` unique experts/layer at `M=32` vs `~139` at `M=16`. Accordingly, `_batch_mtp3_max_b = 4` is the calibrated default (`M5_BATCH_MTP3_MAX_B=8` remains available for highly correlated batches).*
 

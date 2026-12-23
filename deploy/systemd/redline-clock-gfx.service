@@ -1,10 +1,15 @@
 [Unit]
-Description=REDLINE MI300X Minimum GFX Clock Floor (2100 MHz)
-After=multi-user.target
+Description=REDLINE AMD Instinct Dynamic GPU Clock and Power Auto-Tuning (SCLK/FCLK/PPT0)
+After=systemd-modules-load.service
+Before=redline-worker.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'if [ -x /opt/rocm/bin/amd-smi ]; then /opt/rocm/bin/amd-smi set -g 0 -L sclk min 2100; elif [ -x /opt/rocm/core-10.2/bin/amd-smi ]; then /opt/rocm/core-10.2/bin/amd-smi set -g 0 -L sclk min 2100; fi'
+WorkingDirectory=/opt/redline
+Environment=PYTHONPATH=/opt/redline
+Environment=PATH=/opt/rocm/core-10.2/bin:/opt/rocm/bin:/opt/redline/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-/etc/redline/worker.env
+ExecStart=/bin/sh -c 'if [ -x /opt/redline/.venv/bin/python ]; then exec /opt/redline/.venv/bin/python -m redline.engine.gpu_arch --aplicar-clock; else exec python3 -m redline.engine.gpu_arch --aplicar-clock; fi'
 
 [Install]
 WantedBy=multi-user.target

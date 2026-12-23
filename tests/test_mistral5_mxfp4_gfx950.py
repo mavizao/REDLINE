@@ -3405,3 +3405,1437 @@ def test_claude_wrapper_sh_e_ps1_paridade_e_seguranca(tmp_path: Path) -> None:
             f"Credencial {chave_proibida!r} ausente do bloco de remocao Remove-Item em claude-wrapper.ps1"
         )
 
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_dsa_splitkv_mfma_vs_escalar_e_strided() -> None:
+    """Valida `mk_m5_dsa_attn_splitkv_fp8` e `mk_m5_dsa_attn_splitkv_strided_fp8` vs `mk_m5_dsa_attn_splitkv_escalar_fp8`.
+
+    @return None
+    @llmdoc Testa `M in (1, 4, 16, 32)` com `topk in (128, 2048)` e `n_splits=16`, verificando paridade numérica
+            `< 1e-2` contra a referência escalar, igualdade bit-exata (`torch.equal`) do caminho `strided`
+            (`q_stride=8840`) e propagação D-R32-1 de `NaN` tanto em `Q` quanto no cache `KV` FP8.
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import _carregar_lib_mistral5
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    vp = ctypes.c_void_p
+    ci = ctypes.c_int
+    fn_esc = getattr(lib, "mk_m5_dsa_attn_splitkv_escalar_fp8")
+    fn_esc.argtypes = [vp] * 9 + [ci] * 5 + [vp]
+    fn_esc.restype = ci
+
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    g = torch.Generator(device=dev)
+    g.manual_seed(202601)
+
+    tam_pag = 64
+    max_seq = 2304
+    max_pags = (max_seq + tam_pag - 1) // tam_pag  # 36
+    n_splits = 16
+    kv_cache = torch.zeros((max_pags, tam_pag, 528), dtype=torch.uint8, device=dev)
+    k_all = torch.randn((max_seq, 256), dtype=torch.bfloat16, device=dev, generator=g) * 0.15
+    v_all = torch.randn((max_seq, 256), dtype=torch.bfloat16, device=dev, generator=g) * 0.15
+    smap_all = torch.arange(max_seq, dtype=torch.int32, device=dev)
+    assert (
+        lib.mk_m5_dsa_kv_write_fp8(
+            k_all.data_ptr(), v_all.data_ptr(), kv_cache.data_ptr(), smap_all.data_ptr(), max_seq, tam_pag, st
+        )
+        == 0
+    )
+
+    bt = torch.arange(max_pags, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+
+    for M in (1, 4, 16, 32):
+        qkv_idx = torch.randn((M, 8840), dtype=torch.bfloat16, device=dev, generator=g) * 0.15
+        q_contig = qkv_idx[:, :8192].contiguous()
+        t2r = torch.zeros((M,), dtype=torch.int32, device=dev)
+        pout_esc = torch.empty((M, n_splits, 32, 256), dtype=torch.float32, device=dev)
+        plse_esc = torch.empty((M, n_splits, 32), dtype=torch.float32, device=dev)
+        out_esc = torch.empty((M, 32, 256), dtype=torch.bfloat16, device=dev)
+        pout_mfma = torch.empty_like(pout_esc)
+        plse_mfma = torch.empty_like(plse_esc)
+        out_mfma = torch.empty_like(out_esc)
+        pout_str = torch.empty_like(pout_esc)
+        plse_str = torch.empty_like(plse_esc)
+        out_str = torch.empty_like(out_esc)
+
+        for topk, usar_idx in ((128, True), (2048, True), (2048, False)):
+            if usar_idx:
+                seq_lens = torch.full((M,), max_seq, dtype=torch.int32, device=dev)
+                idx_base = torch.arange(topk, dtype=torch.int32, device=dev)
+                topk_idx = torch.stack([(idx_base + (m * 7)) % max_seq for m in range(M)], dim=0).contiguous()
+                tk_ptr = topk_idx.data_ptr()
+            else:
+                seq_lens = torch.tensor(
+                    [min(2048, 256 + m * 57) for m in range(M)], dtype=torch.int32, device=dev
+                )
+                tk_ptr = 0
+
+            assert (
+                fn_esc(
+                    q_contig.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(),
+                    seq_lens.data_ptr(), tk_ptr, pout_esc.data_ptr(), plse_esc.data_ptr(),
+                    out_esc.data_ptr(), M, max_pags, tam_pag, topk, n_splits, st,
+                )
+                == 0
+            )
+            assert (
+                lib.mk_m5_dsa_attn_splitkv_fp8(
+                    q_contig.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(),
+                    seq_lens.data_ptr(), tk_ptr, pout_mfma.data_ptr(), plse_mfma.data_ptr(),
+                    out_mfma.data_ptr(), M, max_pags, tam_pag, topk, n_splits, st,
+                )
+                == 0
+            )
+            assert (
+                lib.mk_m5_dsa_attn_splitkv_strided_fp8(
+                    qkv_idx.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r.data_ptr(),
+                    seq_lens.data_ptr(), tk_ptr, pout_str.data_ptr(), plse_str.data_ptr(),
+                    out_str.data_ptr(), M, max_pags, tam_pag, topk, n_splits, 8840, st,
+                )
+                == 0
+            )
+            torch.cuda.synchronize()
+            assert torch.isfinite(out_esc).all() and torch.isfinite(out_mfma).all()
+            max_abs = float((out_mfma.float() - out_esc.float()).abs().max().item())
+            assert max_abs < 1e-2, f"Divergência SplitKV MFMA vs escalar em M={M}, topk={topk}: {max_abs}"
+            assert torch.equal(out_str, out_mfma), f"SplitKV strided divergiu do contíguo em M={M}, topk={topk}"
+
+    # Propagação D-R32-1: NaN em Q e NaN no cache KV
+    qkv_nan = torch.randn((2, 8840), dtype=torch.bfloat16, device=dev, generator=g) * 0.15
+    qkv_nan[0, 0] = float("nan")
+    qkv_nan[1, 7 * 256 + 11] = float("nan")
+    q_nan = qkv_nan[:, :8192].contiguous()
+    t2r2 = torch.zeros((2,), dtype=torch.int32, device=dev)
+    slen2 = torch.full((2,), 256, dtype=torch.int32, device=dev)
+    pout2 = torch.empty((2, n_splits, 32, 256), dtype=torch.float32, device=dev)
+    plse2 = torch.empty((2, n_splits, 32), dtype=torch.float32, device=dev)
+    out_q_nan = torch.empty((2, 32, 256), dtype=torch.bfloat16, device=dev)
+    out_q_nan_str = torch.empty_like(out_q_nan)
+    assert (
+        lib.mk_m5_dsa_attn_splitkv_fp8(
+            q_nan.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r2.data_ptr(),
+            slen2.data_ptr(), 0, pout2.data_ptr(), plse2.data_ptr(), out_q_nan.data_ptr(),
+            2, max_pags, tam_pag, 2048, n_splits, st,
+        )
+        == 0
+    )
+    assert (
+        lib.mk_m5_dsa_attn_splitkv_strided_fp8(
+            qkv_nan.data_ptr(), kv_cache.data_ptr(), bt.data_ptr(), t2r2.data_ptr(),
+            slen2.data_ptr(), 0, pout2.data_ptr(), plse2.data_ptr(), out_q_nan_str.data_ptr(),
+            2, max_pags, tam_pag, 2048, n_splits, 8840, st,
+        )
+        == 0
+    )
+    torch.cuda.synchronize()
+    assert bool(torch.isnan(out_q_nan[0, 0]).any().item())
+    assert bool(torch.isnan(out_q_nan[1, 7]).any().item())
+    assert bool(torch.isnan(out_q_nan_str[0, 0]).any().item())
+    assert bool(torch.isnan(out_q_nan_str[1, 7]).any().item())
+
+    # NaN em KV (posição 0 envenenada)
+    kv_cache_nan = kv_cache.clone()
+    k_nan = torch.zeros((1, 256), dtype=torch.bfloat16, device=dev)
+    v_ok = torch.zeros((1, 256), dtype=torch.bfloat16, device=dev)
+    k_nan[0, 3] = float("nan")
+    smap0 = torch.zeros((1,), dtype=torch.int32, device=dev)
+    assert (
+        lib.mk_m5_dsa_kv_write_fp8(
+            k_nan.data_ptr(), v_ok.data_ptr(), kv_cache_nan.data_ptr(), smap0.data_ptr(), 1, tam_pag, st
+        )
+        == 0
+    )
+    q_ok = torch.randn((2, 8192), dtype=torch.bfloat16, device=dev, generator=g) * 0.15
+    out_kv_nan = torch.empty((2, 32, 256), dtype=torch.bfloat16, device=dev)
+    assert (
+        lib.mk_m5_dsa_attn_splitkv_fp8(
+            q_ok.data_ptr(), kv_cache_nan.data_ptr(), bt.data_ptr(), t2r2.data_ptr(),
+            slen2.data_ptr(), 0, pout2.data_ptr(), plse2.data_ptr(), out_kv_nan.data_ptr(),
+            2, max_pags, tam_pag, 2048, n_splits, st,
+        )
+        == 0
+    )
+    torch.cuda.synchronize()
+    assert bool(torch.isnan(out_kv_nan[0]).any().item())
+    assert bool(torch.isnan(out_kv_nan[1]).any().item())
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_dsa_indexer_decode_mfma_e_strided() -> None:
+    """Valida `mk_m5_dsa_indexer_scores_decode_mfma_fp8` e variante strided (`w_stride=8840`) vs `mk_m5_dsa_indexer_scores_fp8`.
+
+    @return None
+    @llmdoc Testa `B=1 T=4` e `B=8 T=2` verificando paridade `< 1e-3` sobre todas as posições causais,
+            máscara `-inf` fora do comprimento causal, bit-exatidão da leitura strided e propagação NaN D-R32-1.
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import _carregar_lib_mistral5
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    g = torch.Generator(device=dev)
+    g.manual_seed(202602)
+
+    tam_pag = 64
+    max_seq = 512
+    max_pags = max_seq // tam_pag  # 8
+    n_pags_pool = 32
+    idx_cache = torch.zeros((n_pags_pool, tam_pag, 132), dtype=torch.uint8, device=dev)
+    total_toks_kv = n_pags_pool * tam_pag
+    ik_in = torch.randn((total_toks_kv, 128), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
+    ln_w = (torch.randn((128,), dtype=torch.bfloat16, device=dev, generator=g) * 0.2 + 1.0).contiguous()
+    ln_b = (torch.randn((128,), dtype=torch.bfloat16, device=dev, generator=g) * 0.05).contiguous()
+    smap = torch.arange(total_toks_kv, dtype=torch.int32, device=dev)
+    assert (
+        lib.mk_m5_dsa_indexer_k_write_fp8(
+            ik_in.data_ptr(), ln_w.data_ptr(), ln_b.data_ptr(), idx_cache.data_ptr(), smap.data_ptr(),
+            1e-6, 1e-10, total_toks_kv, tam_pag, st,
+        )
+        == 0
+    )
+
+    for B, T in ((1, 4), (8, 2)):
+        M = B * T
+        q_idx = torch.randn((M, 8, 128), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+        qkv_idx = torch.randn((M, 8840), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+        w_idx = qkv_idx[:, 8832:8840].contiguous()
+        bt = torch.tensor(
+            [[(b * 3 + p) % n_pags_pool for p in range(max_pags)] for b in range(B)],
+            dtype=torch.int32,
+            device=dev,
+        )
+        t2r = torch.tensor([b for b in range(B) for _ in range(T)], dtype=torch.int32, device=dev)
+        seq_lens = torch.tensor(
+            [min(max_seq, 73 + b * 47 + t) for b in range(B) for t in range(T)],
+            dtype=torch.int32,
+            device=dev,
+        )
+
+        sc_ref = torch.empty((M, max_seq), dtype=torch.float32, device=dev)
+        sc_mfma = torch.empty((M, max_seq), dtype=torch.float32, device=dev)
+        sc_str = torch.empty((M, max_seq), dtype=torch.float32, device=dev)
+
+        assert (
+            lib.mk_m5_dsa_indexer_scores_fp8(
+                q_idx.data_ptr(), w_idx.data_ptr(), idx_cache.data_ptr(), bt.data_ptr(),
+                t2r.data_ptr(), seq_lens.data_ptr(), sc_ref.data_ptr(), M, max_seq, max_pags, tam_pag, st,
+            )
+            == 0
+        )
+        assert (
+            lib.mk_m5_dsa_indexer_scores_decode_mfma_fp8(
+                q_idx.data_ptr(), w_idx.data_ptr(), idx_cache.data_ptr(), bt.data_ptr(),
+                t2r.data_ptr(), seq_lens.data_ptr(), sc_mfma.data_ptr(), B, T, max_seq, max_pags, tam_pag, st,
+            )
+            == 0
+        )
+        assert (
+            lib.mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8(
+                q_idx.data_ptr(), qkv_idx.data_ptr() + 8832 * 2, idx_cache.data_ptr(), bt.data_ptr(),
+                t2r.data_ptr(), seq_lens.data_ptr(), sc_str.data_ptr(), B, T, max_seq, max_pags, tam_pag, 8840, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+
+        pos = torch.arange(max_seq, device=dev).unsqueeze(0)
+        mask_val = pos < seq_lens.unsqueeze(1)
+        assert torch.isfinite(sc_mfma[mask_val]).all()
+        assert torch.isneginf(sc_mfma[~mask_val]).all()
+        assert torch.isneginf(sc_ref[~mask_val]).all()
+        max_abs = float((sc_mfma[mask_val] - sc_ref[mask_val]).abs().max().item())
+        assert max_abs < 1e-3, f"Divergência Indexer Decode MFMA em B={B}, T={T}: {max_abs}"
+        assert torch.equal(sc_str, sc_mfma), f"Indexer Decode strided divergiu do contíguo em B={B}, T={T}"
+
+        # D-R32-1: NaN em q_idx propaga NaN nas posições causais
+        q_nan = q_idx.clone()
+        q_nan[0, 0, 0] = float("nan")
+        sc_nan = torch.empty_like(sc_mfma)
+        assert (
+            lib.mk_m5_dsa_indexer_scores_decode_mfma_fp8(
+                q_nan.data_ptr(), w_idx.data_ptr(), idx_cache.data_ptr(), bt.data_ptr(),
+                t2r.data_ptr(), seq_lens.data_ptr(), sc_nan.data_ptr(), B, T, max_seq, max_pags, tam_pag, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        assert bool(torch.isnan(sc_nan[0, : int(seq_lens[0].item())]).all().item())
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_dsa_topk2048_split_multi_cta_lds() -> None:
+    """Valida `mk_m5_dsa_topk2048_split_f32` multi-CTA em LDS contra `mk_m5_dsa_topk2048_radix_f32`.
+
+    @return None
+    @llmdoc Exercita todos os níveis de árvore (`n_splits in (2, 4, 6, 8, 12, 16, 32)`) com zeros exatos de ReLU,
+            empates massivos no pivô, `-Inf` e `NaN` (D-R32-1), exigindo igualdade 100% bit-exata (`torch.equal`),
+            saída estritamente crescente e preservação de todos os `NaN` no topo.
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import _carregar_lib_mistral5
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    g = torch.Generator(device=dev)
+    g.manual_seed(202603)
+
+    L = 4
+    topk = 2048
+    max_pos = 32 * topk + 313  # 65849: suporta até n_splits=32 e testa borda não-múltipla de 256
+    scores = torch.randn((L, max_pos), dtype=torch.float32, device=dev, generator=g)
+
+    # Linha 0: distribuição normal com zeros exatos de ReLU e cauda -inf
+    scores[0] = torch.where(scores[0] < 0.0, torch.zeros_like(scores[0]), scores[0])
+    scores[0, max_pos - 1500 :] = float("-inf")
+
+    # Linha 1: empates pesados exatamente no pivô (4096 posições idênticas em 1.5f + 512 maiores + 0.0f/-inf)
+    scores[1].zero_()
+    scores[1, 100:612] = torch.linspace(2.0, 3.0, 512, device=dev, dtype=torch.float32)
+    scores[1, 1000:5096] = 1.5
+    scores[1, max_pos - 2048 :] = float("-inf")
+
+    # Linha 2: quase tudo zero exato de ReLU com poucos positivos e -inf espalhados
+    scores[2].zero_()
+    scores[2, :250] = torch.linspace(0.1, 1.0, 250, device=dev, dtype=torch.float32)
+    scores[2, 30000:35000] = float("-inf")
+
+    # Linha 3: NaN (D-R32-1) atravessando splits distintos (início, meio e fim) + -inf
+    scores[3] = torch.where(scores[3] < 0.0, torch.zeros_like(scores[3]), scores[3])
+    pos_nans = [17, max_pos // 2 + 5, max_pos - 11]
+    for p_nan in pos_nans:
+        scores[3, p_nan] = float("nan")
+    scores[3, 5000:6000] = float("-inf")
+
+    out_ref = torch.empty((L, topk), dtype=torch.int32, device=dev)
+    assert lib.mk_m5_dsa_topk2048_radix_f32(scores.data_ptr(), out_ref.data_ptr(), L, max_pos, topk, st) == 0
+    torch.cuda.synchronize()
+    assert bool((out_ref[:, 1:] > out_ref[:, :-1]).all().item())
+    ref_l3_set = set(out_ref[3].tolist())
+    for p_nan in pos_nans:
+        assert p_nan in ref_l3_set, f"NaN na posição {p_nan} ausente da referência radix"
+
+    for n_splits in (2, 4, 6, 8, 12, 16, 32):
+        cand_vals = torch.empty((L, n_splits * topk), dtype=torch.float32, device=dev)
+        cand_idx = torch.empty((L, n_splits * topk), dtype=torch.int32, device=dev)
+        out_split = torch.empty((L, topk), dtype=torch.int32, device=dev)
+        assert (
+            lib.mk_m5_dsa_topk2048_split_f32(
+                scores.data_ptr(), cand_vals.data_ptr(), cand_idx.data_ptr(), out_split.data_ptr(),
+                L, max_pos, topk, n_splits, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out_split, out_ref), f"TopK split divergiu bit-a-bit do radix em n_splits={n_splits}"
+        assert bool((out_split[:, 1:] > out_split[:, :-1]).all().item())
+        out_l3_set = set(out_split[3].tolist())
+        for p_nan in pos_nans:
+            assert p_nan in out_l3_set, f"NaN na posição {p_nan} perdido em n_splits={n_splits}"
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_moe_persistente_bn64_e_rotear_agrupar_fast() -> None:
+    """Valida `mk_m5_moe_rotear_agrupar_fast` e MoE persistente `BN=64` (`m16` e `m32` sem agrupar).
+
+    @return None
+    @llmdoc Verifica: (1) `mk_m5_moe_rotear_agrupar_fast` bit-exato frente a `mk_m5_moe_rotear_sigmoid_topk10` +
+            agrupamento original (todos os 512 especialistas, incluindo empates); (2) `mk_m5_moe_m16_persist_sem_agrupar`
+            (`M=1, 4, 16`) e `mk_m5_moe_m32_persist_sem_agrupar` (`M=1, 16, 32`) com pesos E2M1 e escalas E8M0 aleatórias
+            atingindo `>= 99.5%` `<= 1 ULP` BF16 e `< 5e-2` abs contra referência FP32 dequantizada (e `torch.equal`
+            entre `persist_sem_agrupar` e `moe_m{16,32}_mxfp4_bf16`).
+    """
+    import torch
+
+    from redline.engine.mistral5_engine import _carregar_lib_mistral5
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    g = torch.Generator(device=dev)
+    g.manual_seed(202604)
+
+    # Parte 1: `mk_m5_moe_rotear_agrupar_fast` vs `mk_m5_moe_rotear_sigmoid_topk10` + agrupamento original (512 especialistas)
+    biases_512 = torch.randn((512,), dtype=torch.float32, device=dev, generator=g) * 0.25
+    routed_scale = 3.16
+    for M_rt, stride_tks in ((1, 16), (4, 16), (16, 16), (32, 32)):
+        logits = torch.randn((M_rt, 512), dtype=torch.float32, device=dev, generator=g)
+        # Injeta empates exatos em (logit + bias) para validar desempate determinístico pelo menor eid
+        logits[0, 10] = 2.0 - float(biases_512[10].item())
+        logits[0, 270] = 2.0 - float(biases_512[270].item())
+        logits[0, 500] = 2.0 - float(biases_512[500].item())
+
+        tk_ids_ref = torch.empty((M_rt, 10), dtype=torch.int32, device=dev)
+        tk_w_ref = torch.empty((M_rt, 10), dtype=torch.float32, device=dev)
+        assert (
+            lib.mk_m5_moe_rotear_sigmoid_topk10(
+                logits.data_ptr(), biases_512.data_ptr(), tk_ids_ref.data_ptr(), tk_w_ref.data_ptr(),
+                routed_scale, M_rt, st,
+            )
+            == 0
+        )
+
+        tk_ids_fast = torch.empty((M_rt, 10), dtype=torch.int32, device=dev)
+        tk_w_fast = torch.empty((M_rt, 10), dtype=torch.float32, device=dev)
+        u_eid = torch.empty((M_rt * 10,), dtype=torch.int32, device=dev)
+        u_cnt = torch.empty((M_rt * 10,), dtype=torch.int32, device=dev)
+        u_tks = torch.empty((M_rt * 10, stride_tks), dtype=torch.int32, device=dev)
+        d_nu = torch.empty((1,), dtype=torch.int32, device=dev)
+        assert (
+            lib.mk_m5_moe_rotear_agrupar_fast(
+                logits.data_ptr(), biases_512.data_ptr(), tk_ids_fast.data_ptr(), tk_w_fast.data_ptr(),
+                u_eid.data_ptr(), u_cnt.data_ptr(), u_tks.data_ptr(), d_nu.data_ptr(),
+                routed_scale, M_rt, stride_tks, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+
+        assert torch.equal(tk_ids_fast, tk_ids_ref), f"topk_ids divergiu em M={M_rt}"
+        assert torch.equal(tk_w_fast, tk_w_ref), f"topk_w divergiu em M={M_rt}"
+
+        # Valida agrupamento contra referência exata de `topk_ids_ref` (ordem crescente de eid + conjunto exato de tks)
+        grupos_ref: dict[int, list[int]] = {}
+        flat_ids = tk_ids_ref.view(-1).tolist()
+        for tk_flat, eid in enumerate(flat_ids):
+            grupos_ref.setdefault(int(eid), []).append(tk_flat)
+        eids_ord = sorted(grupos_ref.keys())
+        nu_obs = int(d_nu[0].item())
+        assert nu_obs == len(eids_ord)
+        assert u_eid[:nu_obs].tolist() == eids_ord
+        assert u_cnt[:nu_obs].tolist() == [len(grupos_ref[e]) for e in eids_ord]
+        for idx_u, e in enumerate(eids_ord):
+            cnt_e = len(grupos_ref[e])
+            assert sorted(u_tks[idx_u, :cnt_e].tolist()) == grupos_ref[e]
+
+    # Parte 2: MoE Persistente `BN=64` (`m16` e `m32` sem agrupar) vs referência FP32 dequantizada
+    n_exp_sub = 24
+    w1_u8 = torch.randint(0, 256, (n_exp_sub, 7168, 768), dtype=torch.uint8, device=dev, generator=g)
+    s1_u8 = torch.randint(122, 126, (n_exp_sub, 7168, 48), dtype=torch.uint8, device=dev, generator=g)
+    w2_u8 = torch.randint(0, 256, (n_exp_sub, 1536, 3584), dtype=torch.uint8, device=dev, generator=g)
+    s2_u8 = torch.randint(122, 126, (n_exp_sub, 1536, 224), dtype=torch.uint8, device=dev, generator=g)
+    norm_moe = (torch.randn((1536,), dtype=torch.bfloat16, device=dev, generator=g) * 0.25 + 1.0).contiguous()
+    biases_sub = torch.full((512,), -1e4, dtype=torch.float32, device=dev)
+    biases_sub[:n_exp_sub] = torch.randn((n_exp_sub,), dtype=torch.float32, device=dev, generator=g) * 0.2
+
+    lut_e2m1 = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=dev,
+    )
+
+    def _dequant_mxfp4(w_u8_2d: torch.Tensor, s_u8_2d: torch.Tensor) -> torch.Tensor:
+        lo = lut_e2m1[(w_u8_2d & 0x0F).long()]
+        hi = lut_e2m1[((w_u8_2d >> 4) & 0x0F).long()]
+        vals = torch.stack((lo, hi), dim=-1).reshape(w_u8_2d.shape[0], -1, 32)
+        sc = torch.ldexp(torch.ones_like(s_u8_2d, dtype=torch.float32), s_u8_2d.to(torch.int32) - 127)
+        return (vals * sc.unsqueeze(-1)).reshape(w_u8_2d.shape[0], -1)
+
+    # Pré-dequantiza apenas os 24 especialistas em FP32 uma vez para referência exata rápida
+    w1_f32_sub = [_dequant_mxfp4(w1_u8[e], s1_u8[e]) for e in range(n_exp_sub)]
+    w2_f32_sub = [_dequant_mxfp4(w2_u8[e], s2_u8[e]) for e in range(n_exp_sub)]
+
+    def _ref_moe_fp32(z_bf16: torch.Tensor, tk_ids: torch.Tensor, tk_w: torch.Tensor) -> torch.Tensor:
+        M_loc = int(z_bf16.shape[0])
+        z_f32 = z_bf16.float()
+        linhas = []
+        for mi in range(M_loc):
+            soma_tok = torch.zeros((1536,), dtype=torch.float32, device=dev)
+            for ki in range(10):
+                eid = int(tk_ids[mi, ki].item())
+                pre = torch.mv(w1_f32_sub[eid], z_f32[mi])
+                clamped = (16.0 * torch.tanh(pre / 16.0)).to(torch.bfloat16).float()
+                h_ref = torch.relu(clamped).pow(2).to(torch.bfloat16)
+                soma_tok = soma_tok + torch.mv(w2_f32_sub[eid], h_ref.float()) * float(tk_w[mi, ki].item())
+            inv_rms = torch.rsqrt(soma_tok.pow(2).mean() + 1e-5)
+            linhas.append((soma_tok * inv_rms * norm_moe.float()).to(torch.bfloat16))
+        return torch.stack(linhas, dim=0)
+
+    casos_moe = [
+        ("m16", 1, 16, lib.mk_m5_moe_m16_persist_sem_agrupar, lib.mk_m5_moe_m16_mxfp4_bf16),
+        ("m16", 4, 16, lib.mk_m5_moe_m16_persist_sem_agrupar, lib.mk_m5_moe_m16_mxfp4_bf16),
+        ("m16", 16, 16, lib.mk_m5_moe_m16_persist_sem_agrupar, lib.mk_m5_moe_m16_mxfp4_bf16),
+        ("m32", 1, 32, lib.mk_m5_moe_m32_persist_sem_agrupar, lib.mk_m5_moe_m32_mxfp4_bf16),
+        ("m32", 16, 32, lib.mk_m5_moe_m32_persist_sem_agrupar, lib.mk_m5_moe_m32_mxfp4_bf16),
+        ("m32", 32, 32, lib.mk_m5_moe_m32_persist_sem_agrupar, lib.mk_m5_moe_m32_mxfp4_bf16),
+    ]
+    for nome_v, M_m, stride_tks, fn_persist, fn_orig in casos_moe:
+        z_m = torch.randn((M_m, 1536), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
+        lg_m = torch.full((M_m, 512), -1e4, dtype=torch.float32, device=dev)
+        lg_m[:, :n_exp_sub] = torch.randn((M_m, n_exp_sub), dtype=torch.float32, device=dev, generator=g)
+        tk_ids = torch.empty((M_m, 10), dtype=torch.int32, device=dev)
+        tk_w = torch.empty((M_m, 10), dtype=torch.float32, device=dev)
+        u_eid = torch.empty((M_m * 10,), dtype=torch.int32, device=dev)
+        u_cnt = torch.empty((M_m * 10,), dtype=torch.int32, device=dev)
+        u_tks = torch.empty((M_m * 10, stride_tks), dtype=torch.int32, device=dev)
+        d_nu = torch.empty((1,), dtype=torch.int32, device=dev)
+        h_inter = torch.empty((M_m, 10, 7168), dtype=torch.bfloat16, device=dev)
+        parc = torch.empty((M_m, 10, 1536), dtype=torch.float32, device=dev)
+        out_p = torch.empty((M_m, 1536), dtype=torch.bfloat16, device=dev)
+
+        assert (
+            lib.mk_m5_moe_rotear_agrupar_fast(
+                lg_m.data_ptr(), biases_sub.data_ptr(), tk_ids.data_ptr(), tk_w.data_ptr(),
+                u_eid.data_ptr(), u_cnt.data_ptr(), u_tks.data_ptr(), d_nu.data_ptr(),
+                routed_scale, M_m, stride_tks, st,
+            )
+            == 0
+        )
+        assert (
+            fn_persist(
+                z_m.data_ptr(), tk_w.data_ptr(), w1_u8.data_ptr(), s1_u8.data_ptr(),
+                w2_u8.data_ptr(), s2_u8.data_ptr(), norm_moe.data_ptr(),
+                u_eid.data_ptr(), u_cnt.data_ptr(), u_tks.data_ptr(), d_nu.data_ptr(),
+                h_inter.data_ptr(), parc.data_ptr(), out_p.data_ptr(),
+                16.0, 1e-5, M_m, st,
+            )
+            == 0
+        )
+        # Confere também contra o wrapper `mk_m5_moe_m{16,32}_mxfp4_bf16` (com agrupamento interno)
+        u_eid2 = torch.empty_like(u_eid)
+        u_cnt2 = torch.empty_like(u_cnt)
+        u_tks2 = torch.empty_like(u_tks)
+        d_nu2 = torch.empty_like(d_nu)
+        h_inter2 = torch.empty_like(h_inter)
+        parc2 = torch.empty_like(parc)
+        out_o = torch.empty_like(out_p)
+        assert (
+            fn_orig(
+                z_m.data_ptr(), tk_ids.data_ptr(), tk_w.data_ptr(),
+                w1_u8.data_ptr(), s1_u8.data_ptr(), w2_u8.data_ptr(), s2_u8.data_ptr(),
+                norm_moe.data_ptr(), u_eid2.data_ptr(), u_cnt2.data_ptr(), u_tks2.data_ptr(),
+                d_nu2.data_ptr(), h_inter2.data_ptr(), parc2.data_ptr(), out_o.data_ptr(),
+                16.0, 1e-5, M_m, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+
+        out_ref = _ref_moe_fp32(z_m, tk_ids, tk_w)
+        assert torch.isfinite(out_p).all() and torch.isfinite(out_o).all()
+        diff_abs = float((out_p.float() - out_ref.float()).abs().max().item())
+        assert diff_abs < 5e-2, f"MoE persist {nome_v} M={M_m} excedeu 5e-2 abs: {diff_abs}"
+        mask = out_ref.float().abs() >= 1e-2
+        ulp_diff = (_bf16_ord_tensor(out_p) - _bf16_ord_tensor(out_ref)).abs()[mask]
+        frac_1ulp = float((ulp_diff <= 1).float().mean().item())
+        assert frac_1ulp >= 0.995, (
+            f"MoE persist {nome_v} M={M_m} excedeu tolerância BF16: frac<=1ULP={frac_1ulp:.4f}"
+        )
+        assert torch.equal(out_p, out_o), f"MoE persist_sem_agrupar divergiu de moe_{nome_v}_mxfp4_bf16 em M={M_m}"
+
+
+@pytest.mark.skipif(_SO_M5 is None or not _tem_gpu_gfx950(), reason="Requires MI350X gfx950 GPU and mistral5.so")
+def test_gpu_gfx950_fusoes_decode_a_ate_e() -> None:
+    """Valida em GPU real `gfx950` as fusões `a–e` de decode do Mistral 5.
+
+    @return None
+    @llmdoc Cobre:
+            (a) `mk_m5_gemm_bf16_gate_down_sk_decode_nt` e `mk_m5_gemm_bf16_gate_down_decode_nt` em `M=16, 32`
+                vs `F.linear` FP32 (`max_abs < 1e-3`);
+            (d-GDP) `mk_m5_gdp_spec_strided_bf16` vs `mk_m5_unpack_gdp_qkv_bf16 + mk_m5_gdp_spec_bf16` em
+                `M=4, 16, 32` (`0-ULP` bit-exato em `onorm` e `S_snap`);
+            (e) `mk_m5_poda2_draft_argmax_fase1_bf16` em `M=1, 8` (argmax consistente em caso bem-separado + D-R32-1);
+            (c) `mk_m5_mtp_batch_gather_pass0_ultimo` em `B=4, T=4` (coleta exata do último token aceito por vaga);
+            (d-DSA) `mk_m5_unpack_dsa_qkv_fundido_bf16` e `mk_m5_dsa_kv_write_strided_fp8` bit-exatos vs não-strided.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    from redline.engine.mistral5_engine import _carregar_lib_mistral5
+
+    so = _localizar_mistral5_so()
+    assert so is not None
+    lib = _carregar_lib_mistral5(so.parent)
+    dev = torch.device("cuda:0")
+    st = torch.cuda.current_stream().cuda_stream
+    g = torch.Generator(device=dev)
+    g.manual_seed(202605)
+
+    # (a) gate_down Split-K=4 e padrão em M=16, 32 vs F.linear FP32 (< 1e-3)
+    W_gd = torch.randn((2048, 5632), dtype=torch.bfloat16, device=dev, generator=g) * 0.02
+    W_g = W_gd[:512].contiguous()
+    W_d = W_gd[512:].contiguous()
+    for M_gd in (16, 32):
+        X_gd = torch.randn((M_gd, 5632), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
+        sk_parc = torch.empty((M_gd, 4, 2048), dtype=torch.float32, device=dev)
+        g_sk = torch.empty((M_gd, 512), dtype=torch.float32, device=dev)
+        z_sk = torch.empty((M_gd, 1536), dtype=torch.bfloat16, device=dev)
+        g_std = torch.empty_like(g_sk)
+        z_std = torch.empty_like(z_sk)
+        assert (
+            lib.mk_m5_gemm_bf16_gate_down_sk_decode_nt(
+                X_gd.data_ptr(), W_gd.data_ptr(), sk_parc.data_ptr(), g_sk.data_ptr(), z_sk.data_ptr(), M_gd, st
+            )
+            == 0
+        )
+        assert (
+            lib.mk_m5_gemm_bf16_gate_down_decode_nt(
+                X_gd.data_ptr(), W_gd.data_ptr(), g_std.data_ptr(), z_std.data_ptr(), M_gd, st
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        g_ref = F.linear(X_gd.float(), W_g.float())
+        z_ref_f32 = F.linear(X_gd.float(), W_d.float())
+        z_ref = z_ref_f32.to(torch.bfloat16)
+        assert float((g_sk - g_ref).abs().max().item()) < 1e-3
+        assert float((g_std - g_ref).abs().max().item()) < 1e-3
+        assert float((z_sk.float() - z_ref.float()).abs().max().item()) < 1e-2
+        assert float((z_std.float() - z_ref.float()).abs().max().item()) < 1e-2
+        mask_z = z_ref.float().abs() >= 1e-2
+        assert int((_bf16_ord_tensor(z_sk) - _bf16_ord_tensor(z_ref)).abs()[mask_z].max().item()) <= 1
+        assert int((_bf16_ord_tensor(z_std) - _bf16_ord_tensor(z_ref)).abs()[mask_z].max().item()) <= 1
+
+    # (d-GDP) `mk_m5_gdp_spec_strided_bf16` vs `mk_m5_unpack_gdp_qkv_bf16 + mk_m5_gdp_spec_bf16` (0-ULP em M=4, 16, 32)
+    n_slots_gdp = 8
+    conv_state = torch.randn((n_slots_gdp, 28160, 3), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+    conv_w = torch.randn((28160, 4), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+    a_log = (torch.randn((40,), dtype=torch.bfloat16, device=dev, generator=g) * 0.1 - 1.0).contiguous()
+    dt_bias = (torch.randn((40,), dtype=torch.bfloat16, device=dev, generator=g) * 0.1).contiguous()
+    S_pool = torch.randn((n_slots_gdp, 40, 64, 128), dtype=torch.float32, device=dev, generator=g) * 0.05
+    o_norm_w = (torch.randn((2560,), dtype=torch.bfloat16, device=dev, generator=g) * 0.2 + 1.0).contiguous()
+
+    for B_g, T_g in ((1, 4), (4, 4), (8, 4)):
+        M_g = B_g * T_g
+        qkv_gate_db = torch.randn((M_g, 30880), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+        qkv_gate_sep = qkv_gate_db[:, :30720].contiguous()
+        decay_beta_sep = qkv_gate_db[:, 30720:].contiguous()
+        qkv_c = torch.empty((M_g, 28160), dtype=torch.bfloat16, device=dev)
+        gate_c = torch.empty((M_g, 2560), dtype=torch.bfloat16, device=dev)
+        dec_c = torch.empty((M_g, 40), dtype=torch.bfloat16, device=dev)
+        bet_c = torch.empty((M_g, 120), dtype=torch.bfloat16, device=dev)
+        slot_ids = torch.arange(B_g, dtype=torch.int32, device=dev)
+
+        conv_ring_ref = torch.empty((B_g, 28160, 3 + T_g), dtype=torch.bfloat16, device=dev)
+        S_snap_ref = torch.empty((B_g, T_g, 40, 64, 128), dtype=torch.float32, device=dev)
+        out_f32_ref = torch.empty((M_g, 40, 64), dtype=torch.float32, device=dev)
+        onorm_ref = torch.empty((M_g, 2560), dtype=torch.bfloat16, device=dev)
+
+        assert (
+            lib.mk_m5_unpack_gdp_qkv_bf16(
+                qkv_gate_sep.data_ptr(), decay_beta_sep.data_ptr(),
+                qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(), M_g, st,
+            )
+            == 0
+        )
+        assert (
+            lib.mk_m5_gdp_spec_bf16(
+                qkv_c.data_ptr(), gate_c.data_ptr(), dec_c.data_ptr(), bet_c.data_ptr(),
+                conv_state.data_ptr(), conv_ring_ref.data_ptr(), conv_w.data_ptr(),
+                a_log.data_ptr(), dt_bias.data_ptr(), S_pool.data_ptr(), S_snap_ref.data_ptr(),
+                slot_ids.data_ptr(), out_f32_ref.data_ptr(), o_norm_w.data_ptr(), onorm_ref.data_ptr(),
+                B_g, T_g, -20.0, 1e-5, st,
+            )
+            == 0
+        )
+
+        qkv_gate_db_str = qkv_gate_db.clone()
+        conv_ring_str = torch.empty_like(conv_ring_ref)
+        S_snap_str = torch.empty_like(S_snap_ref)
+        out_f32_str = torch.empty_like(out_f32_ref)
+        onorm_str = torch.empty_like(onorm_ref)
+        assert (
+            lib.mk_m5_gdp_spec_strided_bf16(
+                qkv_gate_db_str.data_ptr(), conv_state.data_ptr(), conv_ring_str.data_ptr(), conv_w.data_ptr(),
+                a_log.data_ptr(), dt_bias.data_ptr(), S_pool.data_ptr(), S_snap_str.data_ptr(),
+                slot_ids.data_ptr(), out_f32_str.data_ptr(), o_norm_w.data_ptr(), onorm_str.data_ptr(),
+                B_g, T_g, -20.0, 1e-5, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(onorm_str, onorm_ref) and float((onorm_str.float() - onorm_ref.float()).abs().max().item()) == 0.0
+        assert torch.equal(S_snap_str, S_snap_ref) and float((S_snap_str - S_snap_ref).abs().max().item()) == 0.0
+        assert torch.equal(conv_ring_str, conv_ring_ref)
+
+    # (e) `mk_m5_poda2_draft_argmax_fase1_bf16` em M=1, 8 (consistência com argmax da cabeça completa + D-R32-1)
+    V_poda = 4096
+    n_blks_poda = (V_poda + 255) // 256
+    W_lm = torch.randn((V_poda, 5632), dtype=torch.bfloat16, device=dev, generator=g) * 0.02
+    for M_p in (1, 8):
+        h_p = torch.randn((M_p, 5632), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
+        W_caso = W_lm.clone()
+        alvos = [37 + m * 311 for m in range(M_p)]
+        for m, vid in enumerate(alvos):
+            W_caso[vid] = (h_p[m].float() * 0.5).to(torch.bfloat16)
+        W_i8 = torch.empty((V_poda, 5632), dtype=torch.int8, device=dev)
+        w_sc = torch.empty((V_poda,), dtype=torch.float32, device=dev)
+        w_err = torch.empty((V_poda,), dtype=torch.float32, device=dev)
+        assert (
+            lib.mk_m5_poda2_construir_sombra_i8(
+                W_caso.data_ptr(), W_i8.data_ptr(), w_sc.data_ptr(), w_err.data_ptr(), V_poda, st
+            )
+            == 0
+        )
+        sc_vals = torch.empty((M_p, n_blks_poda), dtype=torch.float32, device=dev)
+        sc_ids = torch.empty((M_p, n_blks_poda), dtype=torch.int32, device=dev)
+        tok_out = torch.empty((M_p,), dtype=torch.int32, device=dev)
+        err_out = torch.zeros((M_p,), dtype=torch.int32, device=dev)
+        assert (
+            lib.mk_m5_poda2_draft_argmax_fase1_bf16(
+                h_p.data_ptr(), W_i8.data_ptr(), w_sc.data_ptr(), 0,
+                sc_vals.data_ptr(), sc_ids.data_ptr(), tok_out.data_ptr(), err_out.data_ptr(),
+                M_p, V_poda, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        ref_argmax = torch.matmul(h_p.float(), W_caso.float().t()).argmax(dim=-1).to(torch.int32)
+        assert err_out.tolist() == [0] * M_p
+        assert tok_out.tolist() == alvos
+        assert torch.equal(tok_out, ref_argmax)
+
+        # D-R32-1: NaN na linha 0 -> err_out[0] == 1 e tok_out[0] == -1
+        h_nan = h_p.clone()
+        h_nan[0, 19] = float("nan")
+        err_out.zero_()
+        assert (
+            lib.mk_m5_poda2_draft_argmax_fase1_bf16(
+                h_nan.data_ptr(), W_i8.data_ptr(), w_sc.data_ptr(), 0,
+                sc_vals.data_ptr(), sc_ids.data_ptr(), tok_out.data_ptr(), err_out.data_ptr(),
+                M_p, V_poda, st,
+            )
+            == 0
+        )
+        torch.cuda.synchronize()
+        assert int(err_out[0].item()) == 1 and int(tok_out[0].item()) == -1
+
+    # (c) `mk_m5_mtp_batch_gather_pass0_ultimo` em B=4, T=4
+    B_g0, T_g0 = 4, 4
+    M_g0 = B_g0 * T_g0
+    qkv_in = torch.randn((M_g0, 8840), dtype=torch.bfloat16, device=dev, generator=g)
+    xnorm_in = torch.randn((M_g0, 5632), dtype=torch.bfloat16, device=dev, generator=g)
+    res_in = torch.randn((M_g0, 5632), dtype=torch.bfloat16, device=dev, generator=g)
+    seq_in = torch.arange(100, 100 + M_g0, dtype=torch.int32, device=dev)
+    t2r_in = torch.tensor([b for b in range(B_g0) for _ in range(T_g0)], dtype=torch.int32, device=dev)
+    n_aceitos = torch.tensor([1, 2, 4, 3], dtype=torch.int32, device=dev)
+    qkv_out = torch.empty((B_g0, 8840), dtype=torch.bfloat16, device=dev)
+    xnorm_out = torch.empty((B_g0, 5632), dtype=torch.bfloat16, device=dev)
+    res_out = torch.empty((B_g0, 5632), dtype=torch.bfloat16, device=dev)
+    seq_out = torch.empty((B_g0,), dtype=torch.int32, device=dev)
+    t2r_out = torch.empty((B_g0,), dtype=torch.int32, device=dev)
+    assert (
+        lib.mk_m5_mtp_batch_gather_pass0_ultimo(
+            qkv_in.data_ptr(), xnorm_in.data_ptr(), res_in.data_ptr(), seq_in.data_ptr(), t2r_in.data_ptr(),
+            n_aceitos.data_ptr(), qkv_out.data_ptr(), xnorm_out.data_ptr(), res_out.data_ptr(),
+            seq_out.data_ptr(), t2r_out.data_ptr(), B_g0, T_g0, st,
+        )
+        == 0
+    )
+    torch.cuda.synchronize()
+    for b, na in enumerate((1, 2, 4, 3)):
+        src = b * T_g0 + (na - 1)
+        assert torch.equal(qkv_out[b], qkv_in[src])
+        assert torch.equal(xnorm_out[b], xnorm_in[src])
+        assert torch.equal(res_out[b], res_in[src])
+        assert int(seq_out[b].item()) == int(seq_in[src].item())
+        assert int(t2r_out[b].item()) == int(t2r_in[src].item())
+
+    # (d-DSA) `mk_m5_unpack_dsa_qkv_fundido_bf16` e `mk_m5_dsa_kv_write_strided_fp8` bit-exatos vs não-strided
+    M_dsa = 8
+    qkv_idx_d = torch.randn((M_dsa, 8840), dtype=torch.bfloat16, device=dev, generator=g) * 0.2
+    qkv_sep = qkv_idx_d[:, :8704].contiguous()
+    idx_sep = qkv_idx_d[:, 8704:].contiguous()
+    q_ref = torch.empty((M_dsa, 8192), dtype=torch.bfloat16, device=dev)
+    k_ref = torch.empty((M_dsa, 256), dtype=torch.bfloat16, device=dev)
+    v_ref = torch.empty((M_dsa, 256), dtype=torch.bfloat16, device=dev)
+    ik_ref = torch.empty((M_dsa, 128), dtype=torch.bfloat16, device=dev)
+    iw_ref = torch.empty((M_dsa, 8), dtype=torch.bfloat16, device=dev)
+    q_fus = torch.empty_like(q_ref)
+    k_fus = torch.empty_like(k_ref)
+    v_fus = torch.empty_like(v_ref)
+    ik_fus = torch.empty_like(ik_ref)
+    iw_fus = torch.empty_like(iw_ref)
+    assert (
+        lib.mk_m5_unpack_dsa_qkv_bf16(
+            qkv_sep.data_ptr(), idx_sep.data_ptr(),
+            q_ref.data_ptr(), k_ref.data_ptr(), v_ref.data_ptr(), ik_ref.data_ptr(), iw_ref.data_ptr(), M_dsa, st,
+        )
+        == 0
+    )
+    assert (
+        lib.mk_m5_unpack_dsa_qkv_fundido_bf16(
+            qkv_idx_d.data_ptr(),
+            q_fus.data_ptr(), k_fus.data_ptr(), v_fus.data_ptr(), ik_fus.data_ptr(), iw_fus.data_ptr(), M_dsa, st,
+        )
+        == 0
+    )
+    kv_cache_ref = torch.zeros((2, 64, 528), dtype=torch.uint8, device=dev)
+    kv_cache_str = torch.zeros_like(kv_cache_ref)
+    smap_d = torch.tensor([0, 3, 17, 63, 64, 70, 99, 127], dtype=torch.int32, device=dev)
+    assert (
+        lib.mk_m5_dsa_kv_write_fp8(
+            k_ref.data_ptr(), v_ref.data_ptr(), kv_cache_ref.data_ptr(), smap_d.data_ptr(), M_dsa, 64, st
+        )
+        == 0
+    )
+    assert (
+        lib.mk_m5_dsa_kv_write_strided_fp8(
+            qkv_idx_d.data_ptr(), kv_cache_str.data_ptr(), smap_d.data_ptr(), M_dsa, 64, 8840, st
+        )
+        == 0
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(q_fus, q_ref)
+    assert torch.equal(k_fus, k_ref)
+    assert torch.equal(v_fus, v_ref)
+    assert torch.equal(ik_fus, ik_ref)
+    assert torch.equal(iw_fus, iw_ref)
+    assert torch.equal(kv_cache_str, kv_cache_ref)
+
+
+def test_escolher_t_lote_m5_adaptativo_item_g_e_prefill_dual_stream_cpu() -> None:
+    """Valida em CPU a política adaptativa de `T` em `B > 4` (item `g`) e a configuração de `M5_PREFILL_DUAL_STREAM`.
+
+    @return None
+    @llmdoc Verifica promoção `T=2 -> T=4` com alta aceitação (`EMA >= 0.72`), proteção contra oscilação durante
+            cooldown de 8 passos, rebaixamento `T=4 -> T=2` sob baixa aceitação (`EMA < 0.52`), limites de
+            `_m_max_scratch` e presença do flag `M5_PREFILL_DUAL_STREAM` no código do motor.
+    """
+    m = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m._m_max_scratch = 32
+    m._fn_moe_m32 = object()
+    m._batch_mtp3_max_b = 4
+    m._batch_mtp_adaptativo_b5 = True
+    m._ema_acc_lote_b5 = 0.55
+    m._t_lote_b5_ativo = 2
+    m._cooldown_t_lote_b5 = 0
+
+    # B <= 4 usa sempre T=4 quando M=32 está disponível
+    assert m._escolher_t_lote_m5(1) == 4
+    assert m._escolher_t_lote_m5(4) == 4
+    # B > 4 inicia conservador em T=2 sob modo adaptativo
+    assert m._escolher_t_lote_m5(6) == 2
+    assert m._escolher_t_lote_m5(8) == 2
+
+    # Alta aceitação (100% dos rascunhos aceitos em T=2 -> n=2) promove T=2 -> T=4 e arma cooldown=8
+    for _ in range(4):
+        m._atualizar_politica_t_lote_b5(8, 2, [2] * 8)
+    assert m._ema_acc_lote_b5 >= 0.72
+    assert m._t_lote_b5_ativo == 4
+    assert m._cooldown_t_lote_b5 > 0
+    assert m._escolher_t_lote_m5(8) == 4
+
+    # Durante o cooldown, mesmo com aceitação 0% (n=1 em T=4), mantém T=4 sem oscilar
+    m._atualizar_politica_t_lote_b5(8, 4, [1] * 8)
+    assert m._escolher_t_lote_m5(8) == 4
+
+    # Após esgotar o cooldown com baixa aceitação sustentada, EMA cai abaixo de 0.52 e rebaixa para T=2
+    for _ in range(12):
+        m._atualizar_politica_t_lote_b5(8, 4, [1] * 8)
+    assert m._ema_acc_lote_b5 < 0.52
+    assert m._t_lote_b5_ativo == 2
+    assert m._escolher_t_lote_m5(8) == 2
+
+    # Com adaptativo desabilitado ou _m_max_scratch restrito, respeita teto seguro
+    m._t_lote_b5_ativo = 4
+    m._m_max_scratch = 16
+    assert m._escolher_t_lote_m5(8) == 2
+    m._m_max_scratch = 8
+    assert m._escolher_t_lote_m5(8) == 1
+    m._m_max_scratch = 32
+    m._batch_mtp_adaptativo_b5 = False
+    assert m._escolher_t_lote_m5(8) == 2
+
+    # Confere integração de `M5_PREFILL_DUAL_STREAM` em `mistral5_engine.py`
+    eng_src = (Path(__file__).resolve().parents[1] / "redline" / "engine" / "mistral5_engine.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'os.environ.get("M5_PREFILL_DUAL_STREAM", "1")' in eng_src
+    assert 'getattr(self, "_usar_dual_stream_prefill", False)' in eng_src
+
+
+def test_precaptura_grafos_boot_caps_131072_e_102_grafos_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Valida em CPU `_precapturar_grafos_boot` com caps até `131072` (102 grafos) e `_metricas_precaptura_boot`.
+
+    @param monkeypatch Fixture do pytest para stubar chamadas `torch.cuda.*` em ambiente CPU hermético.
+    @return None
+    @llmdoc Verifica que todos os 6 buckets `[2048, 16384, 24576, 32768, 65536, 131072]` são pré-capturados,
+            gerando exatamente 102 entradas em `_grafos_decode` (17 grafos × 6 caps incluindo `B=8 T=4` adaptativo),
+            populando `_metricas_precaptura_boot` e restaurando os buffers scratch no `finally`.
+    """
+    import torch
+
+    m = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m.device = torch.device("cpu")
+    m.contexto_maximo = 262144
+    m._buf_idx_scores_cap = 131072
+    m._max_pags_por_seq = 2048
+    m.tam_pagina = 64
+    m.vagas = 8
+    m._m_max_scratch = 32
+    m._batch_mtp3_max_b = 4
+    m._batch_mtp_adaptativo_b5 = True
+    m._fn_moe_m32 = object()
+    m.usar_poda2 = True
+    m.poda_w_i8 = object()
+    m._fn_poda2_amostrar_lev = object()
+    m._mtp = object()
+    m.num_gdp = 1
+    m.num_dsa = 1
+    m._pagina_scratch_captura = 0
+    m._grafos_decode = {}
+
+    m._buf_slot_ids = torch.zeros((8,), dtype=torch.int32)
+    m.gdp_S = [torch.ones((1, 1), dtype=torch.float32)]
+    m.gdp_conv = [torch.ones((1, 1), dtype=torch.float32)]
+    m.dsa_kv_cache = [torch.ones((1, 4), dtype=torch.uint8)]
+    m.dsa_idx_cache = [torch.ones((1, 4), dtype=torch.uint8)]
+    m.mtp_k_cache = torch.ones((1, 4), dtype=torch.float32)
+    m.mtp_v_cache = torch.ones((1, 4), dtype=torch.float32)
+    m.mtp_idx_cache = torch.ones((1, 4), dtype=torch.uint8)
+    m._buf_tok_in = torch.ones((4,), dtype=torch.int64)
+    m._buf_mtp_tok_in = torch.ones((4,), dtype=torch.int64)
+    m._buf_h_final = torch.ones((4,), dtype=torch.float32)
+    m._buf_mtp_h_in = torch.ones((4,), dtype=torch.float32)
+    m._buf_block_table = torch.ones((8, 2), dtype=torch.int32)
+    m._buf_seq_lens = torch.zeros((8,), dtype=torch.int32)
+    m._buf_kv_slot_map = torch.ones((4,), dtype=torch.int32)
+    m._buf_tok_to_req = torch.ones((4,), dtype=torch.int32)
+
+    chamadas_mem = [0]
+
+    def _fake_mem_info() -> tuple[int, int]:
+        chamadas_mem[0] += 1
+        total = 288 * (1024 ** 3)
+        if chamadas_mem[0] == 1:
+            return (100 * (1024 ** 3), total)
+        # Simula +128 MiB consumidos pelos grafos pré-capturados
+        return (100 * (1024 ** 3) - 128 * (1024 ** 2), total)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _fake_mem_info)
+
+    def _stub_dec(B: int, usar_poda: bool, *, ctx_cap: int, T: int, **_kw: Any) -> None:
+        m._grafos_decode[("dec", B, T, ctx_cap, usar_poda)] = object()
+
+    def _stub_mtp_chain(k_pre: int, *, ctx_cap: int, prof: int) -> None:
+        m._grafos_decode[("mtp_chain", k_pre, ctx_cap, prof)] = object()
+
+    def _stub_mtp_batch(B: int, T: int, *, ctx_cap: int) -> None:
+        m._grafos_decode[("mtp_batch", B, T, ctx_cap)] = object()
+
+    m._obter_ou_capturar_grafo_decode = _stub_dec  # type: ignore[method-assign]
+    m._obter_ou_capturar_grafo_mtp3_chain = _stub_mtp_chain  # type: ignore[method-assign]
+    m._obter_ou_capturar_grafo_mtp_batch = _stub_mtp_batch  # type: ignore[method-assign]
+
+    m._precapturar_grafos_boot()
+
+    met = m._metricas_precaptura_boot
+    assert met["caps"] == [2048, 16384, 24576, 32768, 65536, 131072]
+    assert met["n_grafos"] == 102
+    assert abs(float(met["hbm_delta_mib"]) - 128.0) < 0.1
+    assert float(met["hbm_used_gib"]) > 188.0
+    assert float(met["hbm_free_gib"]) < 100.0
+    assert float(met["tempo_s"]) >= 0.0
+    # Verifica limpeza final dos buffers de estado
+    assert m._buf_slot_ids.tolist() == list(range(8))
+    assert bool((m.gdp_S[0] == 0).all().item())
+    assert bool((m.dsa_kv_cache[0][0] == 0).all().item())
+    assert bool((m._buf_seq_lens == 1).all().item())
+
+    # Caso sem caps elegíveis (contexto_maximo < 2048)
+    m.contexto_maximo = 1024
+    m._precapturar_grafos_boot()
+    assert m._metricas_precaptura_boot["n_grafos"] == 0
+    assert m._metricas_precaptura_boot["caps"] == []
+
+
+def test_dsa_topk_em_buffers_selecao_n_splits_cpu() -> None:
+    """Valida em CPU a seleção dinâmica de `n_splits` em `_dsa_topk_em_buffers` (`16` em `128k..256k`, `32` em `>256k`).
+
+    @return None
+    @llmdoc Garante que `_dsa_topk_em_buffers` use `radix` em `<= 16384`, `n_splits=4` em `<= 32768`, `8` em `<= 65536`,
+            `16` em `128k..256k`, `32` em `> 256k` (512k..1M) e respeite o limite de capacidade do buffer `s1`.
+    """
+    import torch
+
+    m = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    m.dsa_topk = 2048
+    m._buf_idx_topk = torch.empty((4, 2048), dtype=torch.int32)
+    m._buf_dec_topk_s1_vals = torch.empty((4, 32 * 2048), dtype=torch.float32)
+    m._buf_dec_topk_s1_idx = torch.empty((4, 32 * 2048), dtype=torch.int32)
+    m._stream_ptr = lambda: 0  # type: ignore[method-assign]
+
+    chamadas: list[tuple[str, int, int | None]] = []
+
+    def _spy_radix(_sc_ptr: int, _out_ptr: int, M_arg: int, max_seq: int, topk: int, _st: int) -> int:
+        assert topk == 2048
+        chamadas.append(("radix", max_seq, None))
+        return 0
+
+    def _spy_split(
+        _sc_ptr: int, _s1v: int, _s1i: int, _out_ptr: int, M_arg: int, max_seq: int, topk: int, n_splits: int, _st: int
+    ) -> int:
+        assert topk == 2048
+        chamadas.append(("split", max_seq, n_splits))
+        return 0
+
+    m._fn_dsa_topk2048_radix = _spy_radix
+    m._fn_dsa_topk2048_split = _spy_split
+
+    scores_dummy = torch.empty((2, 16), dtype=torch.float32)
+    for max_seq, esp in (
+        (16384, ("radix", 16384, None)),
+        (24576, ("split", 24576, 4)),
+        (32768, ("split", 32768, 4)),
+        (65536, ("split", 65536, 8)),
+        (131072, ("split", 131072, 16)),
+        (262144, ("split", 262144, 16)),
+        (524288, ("split", 524288, 32)),
+        (1048576, ("split", 1048576, 32)),
+    ):
+        chamadas.clear()
+        ptr = m._dsa_topk_em_buffers(scores_dummy, 2, max_seq)
+        assert ptr == m._buf_idx_topk[:2].data_ptr()
+        assert chamadas == [esp], f"Esperado {esp} para max_seq={max_seq}, obtido {chamadas}"
+
+    # Limite físico do buffer s1 (ex.: capacidade máxima de 8 splits) é respeitado mesmo em 512k
+    m._buf_dec_topk_s1_vals = torch.empty((4, 8 * 2048), dtype=torch.float32)
+    chamadas.clear()
+    m._dsa_topk_em_buffers(scores_dummy, 2, 524288)
+    assert chamadas == [("split", 524288, 8)]
+
+
+def test_auto_tuning_clock_gpu_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida em CPU todos os cenários do auto-tuning dinâmico de clock/potência em `redline/engine/gpu_arch.py`.
+
+    @param monkeypatch Fixture do pytest para isolar variáveis de ambiente, `os.geteuid` e chamadas `amd-smi`.
+    @param tmp_path Diretório temporário para simular árvores sysfs (`drm/card*`, `pp_od_clk_voltage`, `hwmon`).
+    @param capsys Captura stdout/stderr para validar avisos operacionais em inglês.
+    @return None
+    @llmdoc Cobre: (1) `REDLINE_AUTO_CLOCK_LOCK=0`, `amd-smi` ausente e execução sem root; (2) `_extrair_bdf_por_amd_smi`
+            multi-GPU; (3) `_localizar_sysfs_gpu` direto em `tmp_path` (1 GPU sem BDF, 2 GPUs sem BDF -> `None` A11,
+            e match exato por BDF para `gpu_idx=1`); (4) `_detectar_alvo_para_tuning` via `amd-smi static` e
+            `_ler_ppt0_max_w` via fallback `amd-smi set -h`; (5) `resolver_gpu_fisica_padrao` (A6); (6) `NOT_SUPPORTED`
+            em `fclk` silencioso vs `sclk`/`ppt0` gerando erro + CLI exit != 0 (A7); (7) aviso de `sclk_max < nominal`
+            (A9); (8) `ppt0_anterior_w` + log `(was ...W)` + `REDLINE_AUTO_POWER_CAP=0` (A10); (9) `redline-clock-gfx.service`
+            (A5), `build_worker_env` (A8) e `worker_daemon.py`/`__main__.py` sem `gpu_idx=0` hardcoded (A6).
+    """
+    import subprocess as _subprocess
+
+    from redline.__main__ import build_worker_env
+    from redline.engine import gpu_arch
+
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("REDLINE_AUTO_POWER_CAP", raising=False)
+    monkeypatch.delenv("REDLINE_GPU_ARCH", raising=False)
+    monkeypatch.delenv("MK_ALVO_GPU", raising=False)
+
+    # 1) REDLINE_AUTO_CLOCK_LOCK=0 -> disabled_by_env
+    monkeypatch.setenv("REDLINE_AUTO_CLOCK_LOCK", "0")
+    res_env = gpu_arch.aplicar_tuning_clock_gpu()
+    assert res_env == {"aplicado": False, "motivo": "disabled_by_env"}
+    monkeypatch.setenv("REDLINE_AUTO_CLOCK_LOCK", "1")
+
+    # 2) amd-smi ausente -> amd_smi_not_found
+    monkeypatch.setattr(gpu_arch, "_localizar_amd_smi", lambda: None)
+    res_no_smi = gpu_arch.aplicar_tuning_clock_gpu()
+    assert res_no_smi == {"aplicado": False, "motivo": "amd_smi_not_found"}
+
+    # 3) sem privilégio root -> requires_root, aviso em inglês, sem exceção e sem invocar subprocesso/sudo
+    monkeypatch.setattr(gpu_arch, "_localizar_amd_smi", lambda: "/opt/rocm/bin/amd-smi")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    def _proibir_exec(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("amd-smi/sudo não deve ser invocado sem root")
+
+    monkeypatch.setattr(gpu_arch, "_executar_comando_smi", _proibir_exec)
+    res_noroot = gpu_arch.aplicar_tuning_clock_gpu()
+    out_noroot = capsys.readouterr().out
+    assert res_noroot == {"aplicado": False, "motivo": "requires_root"}
+    assert "requires root" in out_noroot.lower()
+    assert "sudo" not in out_noroot.lower()
+
+    # 4) Helpers reais sem mockar _localizar_sysfs_gpu:
+    # 4a) _extrair_bdf_por_amd_smi com saída real multi-GPU de `amd-smi list` (gpu_idx=2)
+    saida_list_multi = (
+        "GPU: 0\n"
+        "    BDF: 0000:11:00.0\n"
+        "    UUID: 11111111-0000-1000-8000-000000000000\n"
+        "GPU: 1\n"
+        "    BDF: 0000:51:00.0\n"
+        "    UUID: 22222222-0000-1000-8000-000000000000\n"
+        "GPU: 2\n"
+        "    BDF: 0000:C1:00.0\n"
+        "    UUID: 33333333-0000-1000-8000-000000000000\n"
+    )
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(cmd, 0, saida_list_multi, ""),
+    )
+    assert gpu_arch._extrair_bdf_por_amd_smi("/opt/rocm/bin/amd-smi", 2) == "0000:c1:00.0"
+    assert gpu_arch._extrair_bdf_por_amd_smi("/opt/rocm/bin/amd-smi", 0) == "0000:11:00.0"
+    assert gpu_arch._extrair_bdf_por_amd_smi("/opt/rocm/bin/amd-smi", 9) is None
+
+    # 4b) _localizar_sysfs_gpu com tmp_path: 1 GPU sem BDF vs 2 GPUs sem BDF (-> None, A11) vs BDF casando gpu_idx=1
+    drm_1gpu = tmp_path / "drm_1gpu"
+    (drm_1gpu / "card0" / "device").mkdir(parents=True)
+    (drm_1gpu / "card0" / "device" / "vendor").write_text("0x1a03\n", encoding="utf-8")  # ASPEED VGA
+    (drm_1gpu / "card1" / "device").mkdir(parents=True)
+    (drm_1gpu / "card1" / "device" / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (drm_1gpu / "card1" / "device" / "pp_od_clk_voltage").write_text("OD_SCLK:\n0: 500Mhz\n1: 2200Mhz\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(cmd, 1, "", "list failed"),
+    )
+    assert gpu_arch._localizar_sysfs_gpu("/opt/rocm/bin/amd-smi", 0, raiz_drm=drm_1gpu, raiz_pci=tmp_path / "pci_vazio") == (
+        drm_1gpu / "card1" / "device"
+    )
+    assert gpu_arch._localizar_sysfs_gpu("/opt/rocm/bin/amd-smi", 1, raiz_drm=drm_1gpu, raiz_pci=tmp_path / "pci_vazio") is None
+
+    drm_2gpu = tmp_path / "drm_2gpu"
+    (drm_2gpu / "card0" / "device").mkdir(parents=True)
+    (drm_2gpu / "card0" / "device" / "vendor").write_text("0x1a03\n", encoding="utf-8")
+    for idx_c, bdf_c in ((1, "0000:11:00.0"), (2, "0000:51:00.0")):
+        d = drm_2gpu / f"card{idx_c}" / "device"
+        d.mkdir(parents=True)
+        (d / "vendor").write_text("0x1002\n", encoding="utf-8")
+        (d / "pp_od_clk_voltage").write_text("OD_SCLK:\n0: 500Mhz\n1: 2200Mhz\n", encoding="utf-8")
+        (d / "uevent").write_text(f"DRIVER=amdgpu\nPCI_SLOT_NAME={bdf_c}\n", encoding="utf-8")
+
+    # Sem BDF em multi-GPU -> DEVE retornar None (nunca adivinhar placa, A11)
+    assert gpu_arch._localizar_sysfs_gpu("/opt/rocm/bin/amd-smi", 0, raiz_drm=drm_2gpu, raiz_pci=tmp_path / "pci_vazio") is None
+    assert gpu_arch._localizar_sysfs_gpu("/opt/rocm/bin/amd-smi", 1, raiz_drm=drm_2gpu, raiz_pci=tmp_path / "pci_vazio") is None
+
+    # Com BDF de `amd-smi list` casando `gpu_idx=1` -> retorna exatamente `card2/device`
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(cmd, 0, saida_list_multi, ""),
+    )
+    assert gpu_arch._localizar_sysfs_gpu("/opt/rocm/bin/amd-smi", 1, raiz_drm=drm_2gpu, raiz_pci=tmp_path / "pci_vazio") == (
+        drm_2gpu / "card2" / "device"
+    )
+
+    # 4c) _detectar_alvo_para_tuning via `amd-smi static`
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(
+            cmd, 0, "GPU: 0\n    ASIC:\n        MARKET_NAME: AMD Instinct MI350X\n        TARGET_GRAPHICS_VERSION: gfx950\n", ""
+        ),
+    )
+    assert gpu_arch._detectar_alvo_para_tuning("/opt/rocm/bin/amd-smi", 0, None) == "gfx950"
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(
+            cmd, 0, "GPU: 0\n    ASIC:\n        MARKET_NAME: AMD Instinct MI300X\n", ""
+        ),
+    )
+    assert gpu_arch._detectar_alvo_para_tuning("/opt/rocm/bin/amd-smi", 0, None) == "gfx942"
+
+    # 4d) _ler_ppt0_max_w via fallback `amd-smi set -h`
+    monkeypatch.setattr(
+        gpu_arch,
+        "_executar_comando_smi",
+        lambda cmd, **_kw: _subprocess.CompletedProcess(
+            cmd, 0, "usage: amd-smi set ...\n  -o POWER_CAP  PPT0 max cap: 1000 W\n", ""
+        ),
+    )
+    assert gpu_arch._ler_ppt0_max_w("/opt/rocm/bin/amd-smi", 0, None) == 1000
+
+    # 5) resolver_gpu_fisica_padrao (A6): ROCR, HIP, composição ROCR+HIP e recusa segura (`None`) para UUID/fora-do-range
+    assert gpu_arch.resolver_gpu_fisica_padrao({}) == 0
+    assert gpu_arch.resolver_gpu_fisica_padrao({"ROCR_VISIBLE_DEVICES": "3"}) == 3
+    assert gpu_arch.resolver_gpu_fisica_padrao({"HIP_VISIBLE_DEVICES": "1"}) == 1
+    assert gpu_arch.resolver_gpu_fisica_padrao({"ROCR_VISIBLE_DEVICES": "2,3", "HIP_VISIBLE_DEVICES": "1"}) == 3
+    assert gpu_arch.resolver_gpu_fisica_padrao({"ROCR_VISIBLE_DEVICES": "2,3", "HIP_VISIBLE_DEVICES": "0"}) == 2
+    assert gpu_arch.resolver_gpu_fisica_padrao({"ROCR_VISIBLE_DEVICES": "GPU-deadbeef"}) is None
+    assert "skipping auto-tuning" in capsys.readouterr().err
+    assert gpu_arch.resolver_gpu_fisica_padrao({"ROCR_VISIBLE_DEVICES": "2", "HIP_VISIBLE_DEVICES": "4"}) is None
+    assert "out of range" in capsys.readouterr().err
+
+    # 5b) UUID em ROCR_VISIBLE_DEVICES faz aplicar_tuning_clock_gpu pular sem tocar na GPU 0 (A6)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "GPU-deadbeef")
+    res_uuid = gpu_arch.aplicar_tuning_clock_gpu(silencioso=True)
+    assert res_uuid == {"aplicado": False, "motivo": "unresolvable_visible_devices"}
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    capsys.readouterr()
+
+    # 6) Mock gfx950 (MI350X) fim-a-fim sem mockar _localizar_sysfs_gpu:
+    #    - ROCR=2,3 + HIP=1 -> gpu_idx resolvido == 3 (A6)
+    #    - fclk=1500 retornando AMDSMI_STATUS_NOT_SUPPORTED silencioso (A7)
+    #    - power1_cap=700W -> power1_cap_max=1000W com log `ppt0=1000W (was 700W)` e `ppt0_anterior_w=700` (A10)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    drm_950 = tmp_path / "drm_950"
+    dev_950 = drm_950 / "card1" / "device"
+    (dev_950 / "hwmon" / "hwmon0").mkdir(parents=True)
+    (dev_950 / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (dev_950 / "uevent").write_text("DRIVER=amdgpu\nPCI_SLOT_NAME=0000:d1:00.0\n", encoding="utf-8")
+    (dev_950 / "pp_od_clk_voltage").write_text(
+        "OD_SCLK:\n0: 500Mhz\n1: 2200Mhz\nOD_FCLK:\n0: 400Mhz\n1: 1500Mhz\n",
+        encoding="utf-8",
+    )
+    (dev_950 / "hwmon" / "hwmon0" / "power1_cap").write_text("700000000\n", encoding="utf-8")
+    (dev_950 / "hwmon" / "hwmon0" / "power1_cap_max").write_text("1000000000\n", encoding="utf-8")
+
+    _orig_localizar_sysfs = gpu_arch._localizar_sysfs_gpu
+    monkeypatch.setattr(
+        gpu_arch,
+        "_localizar_sysfs_gpu",
+        lambda smi, idx: _orig_localizar_sysfs(smi, idx, raiz_drm=drm_950, raiz_pci=tmp_path / "pci_vazio"),
+    )
+
+    cmds_950: list[list[str]] = []
+
+    def _mock_smi_950(cmd: list[str], *, timeout_s: int = 10) -> _subprocess.CompletedProcess[str]:
+        _ = timeout_s
+        cmds_950.append(list(cmd))
+        assert "sudo" not in cmd
+        if cmd[1] == "list":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 3\n    BDF: 0000:d1:00.0\n", "")
+        if cmd[1:3] == ["metric", "-g"]:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 3\n    CLOCK:\n        GFX_0:\n            MAX_CLK: 2200 MHz\n", "")
+        if cmd[1] == "set" and "fclk" in cmd:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 3\n    AMDSMI_STATUS_NOT_SUPPORTED\n", "")
+        if cmd[1] == "set":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 3\n    AMDSMI_STATUS_SUCCESS\n", "")
+        return _subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gpu_arch, "_executar_comando_smi", _mock_smi_950)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    res_950 = gpu_arch.aplicar_tuning_clock_gpu(alvo="gfx950", silencioso=False)
+    cap_950 = capsys.readouterr()
+    assert res_950 == {
+        "aplicado": True,
+        "alvo": "gfx950",
+        "gpu_idx": 3,
+        "sclk_mhz": 2200,
+        "fclk_mhz": None,
+        "ppt0_w": 1000,
+        "ppt0_anterior_w": 700,
+        "avisos": [],
+        "erros": [],
+    }
+    assert "ppt0=1000W (was 700W)" in cap_950.out
+    assert any(c == ["/opt/rocm/bin/amd-smi", "set", "-g", "3", "-L", "sclk", "min", "2200"] for c in cmds_950)
+    assert any(c == ["/opt/rocm/bin/amd-smi", "set", "-g", "3", "-L", "fclk", "min", "1500"] for c in cmds_950)
+    assert any(c == ["/opt/rocm/bin/amd-smi", "set", "-g", "3", "-o", "1000", "ppt0"] for c in cmds_950)
+
+    # 6b) REDLINE_AUTO_POWER_CAP=0 mantém power cap customizado enquanto trava SCLK (A10)
+    cmds_950.clear()
+    monkeypatch.setenv("REDLINE_AUTO_POWER_CAP", "0")
+    res_no_pcap = gpu_arch.aplicar_tuning_clock_gpu(alvo="gfx950", silencioso=True)
+    assert res_no_pcap["aplicado"] is True
+    assert res_no_pcap["sclk_mhz"] == 2200
+    assert res_no_pcap["ppt0_w"] is None
+    assert res_no_pcap["ppt0_anterior_w"] == 700
+    assert not any("ppt0" in c for c in cmds_950)
+    monkeypatch.delenv("REDLINE_AUTO_POWER_CAP", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+
+    # 7) NOT_SUPPORTED em sclk e ppt0 gera erro explícito e `_executar_cli` retorna != 0 (A7)
+    def _mock_smi_notsup_all(cmd: list[str], *, timeout_s: int = 10) -> _subprocess.CompletedProcess[str]:
+        _ = timeout_s
+        if cmd[1] == "list":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    BDF: 0000:d1:00.0\n", "")
+        if cmd[1:3] == ["metric", "-g"]:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    CLOCK:\n        GFX_0:\n            MAX_CLK: 2200 MHz\n", "")
+        if cmd[1] == "set":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    AMDSMI_STATUS_NOT_SUPPORTED\n", "")
+        return _subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gpu_arch, "_executar_comando_smi", _mock_smi_notsup_all)
+    res_notsup = gpu_arch.aplicar_tuning_clock_gpu(gpu_idx=0, alvo="gfx950", silencioso=True)
+    assert res_notsup["aplicado"] is False
+    assert any(e.startswith("sclk:") for e in res_notsup["erros"])
+    assert any(e.startswith("ppt0:") for e in res_notsup["erros"])
+    assert not any(e.startswith("fclk:") for e in res_notsup["erros"])
+    assert gpu_arch._executar_cli(["--aplicar-clock", "--gpu", "0", "--alvo", "gfx950", "--silencioso"]) != 0
+
+    # 8) Aviso explícito em `avisos` e `stderr` quando `sclk_max < nominal` (A9)
+    def _mock_smi_low_sclk(cmd: list[str], *, timeout_s: int = 10) -> _subprocess.CompletedProcess[str]:
+        _ = timeout_s
+        if cmd[1] == "list":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    BDF: 0000:d1:00.0\n", "")
+        if cmd[1:3] == ["metric", "-g"]:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    CLOCK:\n        GFX_0:\n            MAX_CLK: 1800 MHz\n", "")
+        if cmd[1] == "set" and "fclk" in cmd:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    AMDSMI_STATUS_NOT_SUPPORTED\n", "")
+        if cmd[1] == "set":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    AMDSMI_STATUS_SUCCESS\n", "")
+        return _subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gpu_arch, "_executar_comando_smi", _mock_smi_low_sclk)
+    res_low = gpu_arch.aplicar_tuning_clock_gpu(gpu_idx=0, alvo="gfx950", silencioso=False)
+    cap_low = capsys.readouterr()
+    assert res_low["sclk_mhz"] == 1800
+    assert any("current sclk_max=1800MHz is below nominal 2200MHz for gfx950" in a for a in res_low["avisos"])
+    assert "current sclk_max=1800MHz is below nominal 2200MHz for gfx950" in cap_low.err
+
+    # 9) Mock gfx942 (MI300X): sclk_max=2100, ppt0_max=750, sem fclk
+    drm_942 = tmp_path / "drm_942"
+    dev_942 = drm_942 / "card1" / "device"
+    (dev_942 / "hwmon" / "hwmon1").mkdir(parents=True)
+    (dev_942 / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (dev_942 / "pp_od_clk_voltage").write_text("OD_SCLK:\n0: 500Mhz\n1: 2100Mhz\n", encoding="utf-8")
+    (dev_942 / "hwmon" / "hwmon1" / "power1_cap_max").write_text("750000000\n", encoding="utf-8")
+    monkeypatch.setattr(
+        gpu_arch,
+        "_localizar_sysfs_gpu",
+        lambda smi, idx: _orig_localizar_sysfs(smi, idx, raiz_drm=drm_942, raiz_pci=tmp_path / "pci_vazio"),
+    )
+
+    cmds_942: list[list[str]] = []
+
+    def _mock_smi_942(cmd: list[str], *, timeout_s: int = 10) -> _subprocess.CompletedProcess[str]:
+        _ = timeout_s
+        cmds_942.append(list(cmd))
+        assert "sudo" not in cmd
+        if cmd[1] == "list":
+            return _subprocess.CompletedProcess(cmd, 1, "", "")
+        if cmd[1:3] == ["metric", "-g"]:
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    CLOCK:\n        GFX_0:\n            MAX_CLK: 2100 MHz\n", "")
+        if cmd[1] == "set":
+            return _subprocess.CompletedProcess(cmd, 0, "GPU: 0\n    AMDSMI_STATUS_SUCCESS\n", "")
+        return _subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gpu_arch, "_executar_comando_smi", _mock_smi_942)
+    res_942 = gpu_arch.aplicar_tuning_clock_gpu(gpu_idx=0, alvo="gfx942", silencioso=True)
+    assert res_942 == {
+        "aplicado": True,
+        "alvo": "gfx942",
+        "gpu_idx": 0,
+        "sclk_mhz": 2100,
+        "fclk_mhz": None,
+        "ppt0_w": 750,
+        "ppt0_anterior_w": None,
+        "avisos": [],
+        "erros": [],
+    }
+    assert any(c == ["/opt/rocm/bin/amd-smi", "set", "-g", "0", "-L", "sclk", "min", "2100"] for c in cmds_942)
+    assert any(c == ["/opt/rocm/bin/amd-smi", "set", "-g", "0", "-o", "750", "ppt0"] for c in cmds_942)
+    assert not any("fclk" in c for c in cmds_942)
+
+    # 10) Verificação do serviço systemd (A5, A6, A10), build_worker_env (A8) e integração sem gpu_idx=0 hardcoded (A6)
+    raiz_repo = Path(__file__).resolve().parents[1]
+    service_txt = (raiz_repo / "deploy" / "systemd" / "redline-clock-gfx.service").read_text(encoding="utf-8")
+    assert "redline.engine.gpu_arch --aplicar-clock" in service_txt
+    assert "--gpu 0" not in service_txt
+    assert "EnvironmentFile=-/etc/redline/worker.env" in service_txt
+    assert "2100" not in service_txt
+    assert "After=multi-user.target" not in service_txt
+    assert "After=systemd-modules-load.service" in service_txt
+    assert "Before=redline-worker.service" in service_txt
+    assert "WantedBy=multi-user.target" in service_txt
+
+    env_hip_only = build_worker_env(
+        {"HIP_VISIBLE_DEVICES": "1"},
+        core_dir=tmp_path,
+        dflash2_path=None,
+        disable_dflash2=True,
+    )
+    assert env_hip_only["HIP_VISIBLE_DEVICES"] == "1"
+    assert "ROCR_VISIBLE_DEVICES" not in env_hip_only
+
+    env_rocr_only = build_worker_env(
+        {"ROCR_VISIBLE_DEVICES": "2"},
+        core_dir=tmp_path,
+        dflash2_path=None,
+        disable_dflash2=True,
+    )
+    assert env_rocr_only["ROCR_VISIBLE_DEVICES"] == "2"
+    assert "HIP_VISIBLE_DEVICES" not in env_rocr_only
+
+    env_default_vis = build_worker_env(
+        {},
+        core_dir=tmp_path,
+        dflash2_path=None,
+        disable_dflash2=True,
+    )
+    assert env_default_vis["HIP_VISIBLE_DEVICES"] == "0"
+    assert env_default_vis["ROCR_VISIBLE_DEVICES"] == "0"
+
+    wd_txt = (raiz_repo / "redline" / "engine" / "worker_daemon.py").read_text(encoding="utf-8")
+    main_txt = (raiz_repo / "redline" / "__main__.py").read_text(encoding="utf-8")
+    assert "aplicar_tuning_clock_gpu(alvo=" in wd_txt
+    assert "aplicar_tuning_clock_gpu(gpu_idx=0" not in wd_txt
+    assert "aplicar_tuning_clock_gpu(alvo=" in main_txt
+    assert "aplicar_tuning_clock_gpu(gpu_idx=0" not in main_txt
+
+    # 11) A13/A15 (grade canônica ociosa para chunk_max=8192 e chunk_max=2048) e A14 (fechar() pós erro fatal)
+    import threading as _threading
+    from redline.engine.mistral5_engine import (
+        MotorMistral5MI350,
+        _eh_fronteira_canonica_radix,
+        _proximo_fim_canonico_radix,
+    )
+
+    assert _eh_fronteira_canonica_radix(4096, 8192) is True
+    assert _eh_fronteira_canonica_radix(8192, 8192) is True
+    assert _eh_fronteira_canonica_radix(16384, 8192) is True
+    assert _eh_fronteira_canonica_radix(2048, 8192) is False
+    assert _eh_fronteira_canonica_radix(2944, 8192) is False
+    assert _eh_fronteira_canonica_radix(6144, 8192) is False
+    assert _eh_fronteira_canonica_radix(2048, 2048) is True
+    assert _eh_fronteira_canonica_radix(4096, 2048) is True
+    assert _eh_fronteira_canonica_radix(3072, 3072) is True
+    assert _eh_fronteira_canonica_radix(4096, 3072) is True
+    assert _eh_fronteira_canonica_radix(7168, 3072) is True
+    assert _eh_fronteira_canonica_radix(8192, 3072) is True
+    assert _eh_fronteira_canonica_radix(2048, 3072) is False
+    assert _eh_fronteira_canonica_radix(4032, 4032) is True
+    assert _eh_fronteira_canonica_radix(4096, 4032) is True
+    assert _eh_fronteira_canonica_radix(8192, 6144) is True
+    assert _eh_fronteira_canonica_radix(12288, 6144) is True
+    assert _eh_fronteira_canonica_radix(6144, 6144) is False
+    assert _proximo_fim_canonico_radix(0, 8192, True) == 4096
+    assert _proximo_fim_canonico_radix(4096, 8192, True) == 8192
+    assert _proximo_fim_canonico_radix(8192, 8192, True) == 16384
+    assert _proximo_fim_canonico_radix(0, 2048, True) == 2048
+    assert _proximo_fim_canonico_radix(2048, 2048, True) == 4096
+    assert _proximo_fim_canonico_radix(0, 3072, True) == 3072
+    assert _proximo_fim_canonico_radix(3072, 3072, True) == 4096
+    assert _proximo_fim_canonico_radix(4096, 3072, True) == 7168
+    assert _proximo_fim_canonico_radix(7168, 3072, True) == 8192
+
+    stub_m = MotorMistral5MI350.__new__(MotorMistral5MI350)
+    stub_m._lock = _threading.RLock()
+    stub_m._vaga_cond = _threading.Condition(stub_m._lock)
+    stub_m._fechado = True
+    stub_m._recursos_limpos = False
+    stub_m._grafos_decode = {("k",): (None, {})}
+    stub_m._buf_gdp_wy_ws = object()
+    limpou_t2: list[bool] = []
+
+    class _T2Stub:
+        def limpar(self) -> None:
+            limpou_t2.append(True)
+
+    stub_m._cache_tier2 = _T2Stub()
+    stub_m.fechar()
+    assert stub_m._recursos_limpos is True
+    assert limpou_t2 == [True]
+    assert stub_m._grafos_decode == {}
+    assert stub_m._buf_gdp_wy_ws is None
+    stub_m.fechar()
+    assert limpou_t2 == [True]
+

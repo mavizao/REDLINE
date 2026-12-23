@@ -38,6 +38,7 @@ from redline.engine.flash_next_engine import (
     MotorStandaloneMI300,
 )
 from redline.engine.gpu_arch import (
+    aplicar_tuning_clock_gpu,
     detectar_alvo_gpu,
     pasta_core_padrao_gpu,
 )
@@ -379,12 +380,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.core is None:
         args.core = pasta_core_padrao_gpu()
 
-    os.environ.setdefault("MK_ALVO_GPU", detectar_alvo_gpu())
+    alvo_gpu = detectar_alvo_gpu()
+    os.environ.setdefault("MK_ALVO_GPU", alvo_gpu)
     eh_mistral5 = _detectar_modelo_mistral5(args.modelo)
     eh_qwen4 = (not eh_mistral5) and _detectar_modelo_qwen4(args.modelo)
     max_vagas = 16 if eh_qwen4 else 8
     if args.vagas < 1 or args.vagas > max_vagas:
         parser.error(f"--vagas must be in [1, {max_vagas}] (got {args.vagas})")
+    aplicar_tuning_clock_gpu(alvo=alvo_gpu)
     if eh_mistral5:
         ctx_max = int(args.contexto_max) if args.contexto_max is not None else CONTEXTO_PADRAO_DAEMON
         if ctx_max > CONTEXTO_MAXIMO_MISTRAL5:

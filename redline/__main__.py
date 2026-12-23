@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu
+from redline.engine.gpu_arch import aplicar_tuning_clock_gpu, detectar_alvo_gpu, pasta_core_padrao_gpu
 from redline.server import aviso_pacote_ausente
 
 
@@ -117,8 +117,9 @@ def build_worker_env(
     env.setdefault("MK_ALVO_GPU", detectar_alvo_gpu())
     env.setdefault("HSA_ENABLE_SDMA", "0")
     env.setdefault("GPU_MAX_HW_QUEUES", "8")
-    env.setdefault("HIP_VISIBLE_DEVICES", "0")
-    env.setdefault("ROCR_VISIBLE_DEVICES", "0")
+    if "HIP_VISIBLE_DEVICES" not in env and "ROCR_VISIBLE_DEVICES" not in env:
+        env["HIP_VISIBLE_DEVICES"] = "0"
+        env["ROCR_VISIBLE_DEVICES"] = "0"
     env.setdefault("PYTHONUNBUFFERED", "1")
     env["REDLINE_BUILD_DIR"] = str(core_dir)
 
@@ -309,6 +310,8 @@ def _run_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    aplicar_tuning_clock_gpu(alvo=alvo)
 
     max_context = int(args.max_context) if args.max_context is not None else default_ctx
 
