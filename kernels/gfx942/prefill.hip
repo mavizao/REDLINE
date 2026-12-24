@@ -5251,17 +5251,52 @@ __global__ __launch_bounds__(64, 8) void kernel_qsa_prefill_esparso_splitkv_comb
 // =================================================================================================
 // 4j. SELETOR INDEXER QSA FUNDIDO (FASE A: MFMA BF16 + FASE B: RADIX TOP-K EM 15.404 B LDS: FAST-PATH 2 PASSADAS + FALLBACK 4 PASSADAS)
 // =================================================================================================
-// Fase A (v12): calcula `scores[q, g] = sum_{h=0..3} dot_f32(iq[q, h], comp[g]) / sqrt(128)` diretamente
-// acumulando as 4 cabeças nos mesmos AccVGPRs (ZERO tensor `[4, L, G]` na HBM3!) e pula blocos
-// inteiramente acima da diagonal causal (ZERO escrita morta de `-INFINITY`, pois `kernel_qsa_radix_top512`
-// só lê `g < G_efetivo <= (inicio_pos + q + 1) >> 2`!).
+// Fase A: calcula `scores[q, g] = sum_{h=0..3} relu(dot_f32(iq[q, h], comp[g])) / sqrt(128)`, com o corte em cada
+// cabeça antes da soma, como no `Qwen4ExpTextQSAIndexer`. As linhas da MFMA são pares `(consulta, cabeça)`, então as 4
+// cabeças de um escore ficam no mesmo lane (ZERO tensor `[4, L, G]` na HBM3!). Pula blocos inteiramente acima da diagonal
+// causal (ZERO escrita morta de `-INFINITY`, pois `kernel_qsa_radix_top512` só lê
+// `g < G_efetivo <= (inicio_pos + q + 1) >> 2`!).
 // Grid = ((G + 63) / 64, (L + 127) / 128), Block = 256 (4 waves, BM=128 = 2× reuso de `lds_comp`, BN=64).
 // LDS = `lds_comp[64][32]` = 16.384 B exatos (swizzle XOR `col ^ (row & 15u)` = 0 conflito de banco nas leituras,
-// 4 CTAs/CU = 16 waves/CU -> `+33%` ocupação vs 16.896 B!), loads `U32x4` de `iq_rope` (`2×` menos instruções).
-// @llmdoc Mantém 16.384 B LDS (`Occ=4`), 0 spill e 0 `private_seg`. Nota numérica: o carregamento `U32x4`
-//         em `b*32 + grupo*8 + {0..3}/{4..7}` altera a ordem associativa das somas FP32 das MFMAs em relação
-//         à v11 (não é bit-exato e pode diferir em cancelamento próximo a zero; validado em silício na MI300X
-//         com `32/32` tokens greedy idênticos em Qwen4 64k e Flash-Next 64k/128k).
+// 4 CTAs/CU = 16 waves/CU -> `+33%` ocupação vs 16.896 B!).
+
+// @llmdoc 16 vetores BF16 de 128 dimensões repartidos na wave: `d[b]` tem as dimensões `b * 32 + (lane >> 4) * 8 .. + 7`
+//         do vetor `lane & 15`.
+struct QsaBloco16 {
+    uint4 d[4];
+};
+
+// @llmdoc `relu` que preserva `NaN`, como `torch.relu`. `-0.0` passa como está: a chave do radix trata `-0.0` e `+0.0` como iguais.
+__device__ __forceinline__ float qsa_relu(float x) {
+    return (x < 0.0f) ? 0.0f : x;
+}
+
+/**
+ * Escore da consulta `lane >> 4` do bloco `q` no grupo `lane & 15` do bloco `c`.
+ *
+ * @param q Consultas: linha `i` = consulta `i >> 2`, cabeça `i & 3`.
+ * @param c Chaves comprimidas dos 16 grupos.
+ * @return `((relu(r0) + relu(r1)) + (relu(r2) + relu(r3))) / sqrt(128)`.
+ * @llmdoc 8× `MFMA 16x16x16 BF16`: para cada `b = 0..3`, as 4 dimensões baixas e depois as 4 altas de `d[b]`.
+ */
+__device__ __forceinline__ float qsa_escore_bloco(const QsaBloco16& q, const QsaBloco16& c) {
+    F32x4 r = F32x4{0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
+            __builtin_bit_cast(I16x4, make_uint2(q.d[b].x, q.d[b].y)),
+            __builtin_bit_cast(I16x4, make_uint2(c.d[b].x, c.d[b].y)), r, 0, 0, 0
+        );
+        r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
+            __builtin_bit_cast(I16x4, make_uint2(q.d[b].z, q.d[b].w)),
+            __builtin_bit_cast(I16x4, make_uint2(c.d[b].z, c.d[b].w)), r, 0, 0, 0
+        );
+    }
+    return ((qsa_relu(r[0]) + qsa_relu(r[1])) + (qsa_relu(r[2]) + qsa_relu(r[3]))) * 0.08838834764831845f;
+}
+
+// @llmdoc Mantém 16.384 B LDS (`Occ=4`), 0 spill e 0 `private_seg`. Os escores são sempre `>= 0`, com muitos zeros exatos:
+//         o empate se resolve no menor `g` em `kernel_qsa_radix_top512`.
 __global__ __launch_bounds__(256, 4) void kernel_qsa_indexer_scores_mfma(
     const uint16_t* __restrict__ iq_rope,
     const uint16_t* __restrict__ comp_all,
@@ -5326,123 +5361,55 @@ __global__ __launch_bounds__(256, 4) void kernel_qsa_indexer_scores_mfma(
     const uint32_t q0_m0 = q_blk_base + (wave << 4);
     if (q0_m0 >= L) return;
     const uint32_t q0_m1 = q0_m0 + 64u;
-    const bool tem_m1 = (q0_m1 < L);
-    const uint32_t q_lane0 = q0_m0 + off16;
-    const uint32_t q_lane1 = q0_m1 + off16;
-    const bool ok0 = (q_lane0 < L);
-    const bool ok1 = tem_m1 && (q_lane1 < L);
 
-    F32x4 acc0[4];
-    F32x4 acc1[4];
+    // Chaves dos 64 grupos em registrador (4 blocos de 16 grupos x 128 dimensões): 1 leitura de LDS para todas as consultas.
+    QsaBloco16 c[4];
     #pragma unroll
     for (uint32_t tn = 0u; tn < 4u; ++tn) {
-        acc0[tn] = F32x4{0.0f, 0.0f, 0.0f, 0.0f};
-        acc1[tn] = F32x4{0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            const uint32_t col_lo = ((b << 3) + (grupo << 1)) ^ off16;
+            const uint64_t lo = lds_comp[(tn << 4) + off16][col_lo];
+            const uint64_t hi = lds_comp[(tn << 4) + off16][col_lo ^ 1u];
+            c[tn].d[b] = make_uint4(uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32));
+        }
     }
 
-    auto u32x4_lo_i16x4 = [](const U32x4& v) -> I16x4 {
-        const uint64_t lo = uint64_t(v[0]) | (uint64_t(v[1]) << 32);
-        return __builtin_bit_cast(I16x4, lo);
+    // 8 blocos de 4 consultas por wave: `m = 0..3` em `q0_m0` e `m = 4..7` em `q0_m1`, com a base sempre crescente.
+    auto base_consultas = [&](uint32_t m) -> uint32_t {
+        return ((m < 4u) ? q0_m0 : q0_m1) + ((m & 3u) << 2);
     };
-    auto u32x4_hi_i16x4 = [](const U32x4& v) -> I16x4 {
-        const uint64_t hi = uint64_t(v[2]) | (uint64_t(v[3]) << 32);
-        return __builtin_bit_cast(I16x4, hi);
+    auto ler_consultas = [&](uint32_t q_base) -> QsaBloco16 {
+        // Linha sem consulta repete a primeira do bloco, que existe: o resultado dela nunca é gravado.
+        const uint32_t q_lin = (q_base + (off16 >> 2) < L) ? (q_base + (off16 >> 2)) : q_base;
+        const uint4* v4 = reinterpret_cast<const uint4*>(
+            iq_rope + (uint64_t(q_lin) * 4u + (off16 & 3u)) * 128u
+        ) + grupo;
+        QsaBloco16 r;
+        #pragma unroll
+        for (uint32_t b = 0u; b < 4u; ++b) r.d[b] = v4[b * 4u];
+        return r;
     };
 
-    const uint16_t* iq_base0 = ok0 ? (iq_rope + uint64_t(q_lane0) * 512u + uint64_t(grupo) * 8u) : nullptr;
-    const uint16_t* iq_base1 = ok1 ? (iq_rope + uint64_t(q_lane1) * 512u + uint64_t(grupo) * 8u) : nullptr;
+    QsaBloco16 a = ler_consultas(q0_m0);
+    #pragma unroll 1
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        const uint32_t q_base = base_consultas(m);
+        if (q_base >= L) break;
+        QsaBloco16 a_prox = a;
+        if (m < 7u && base_consultas(m + 1u) < L) a_prox = ler_consultas(base_consultas(m + 1u));
 
-    // 4 blocos de K=32 (D=128): dispara pares de cabeças `(h=0,1)` e `(h=2,3)` em rajada (4× `global_load_dwordx4` em voo,
-    // ZERO `if (tem_m1)` no laço MFMA -> elimina cópias `v_mov_b64` de PHI e 24+ `s_waitcnt vmcnt(0)` seriais!).
-    #pragma unroll
-    for (uint32_t b = 0u; b < 4u; ++b) {
-        const uint32_t col_lo = ((b << 3) + (grupo << 1)) ^ off16;
-        const uint32_t col_hi = col_lo ^ 1u;
-        I16x4 b_lo[4];
-        I16x4 b_hi[4];
+        const uint32_t q = q_base + grupo;
+        const uint32_t max_g = (inicio_pos + q + 1u) >> 2;
+        const uint32_t g_lim = (max_g < G) ? max_g : G;
+        float* dst = scores_out + uint64_t(q) * G;
         #pragma unroll
         for (uint32_t tn = 0u; tn < 4u; ++tn) {
-            const uint32_t r = (tn << 4) + off16;
-            b_lo[tn] = __builtin_bit_cast(I16x4, lds_comp[r][col_lo]);
-            b_hi[tn] = __builtin_bit_cast(I16x4, lds_comp[r][col_hi]);
+            const uint32_t g = g_base + (tn << 4) + off16;
+            const float sc = qsa_escore_bloco(a, c[tn]);
+            if (q < L && g < g_lim) dst[g] = sc;
         }
-        const uint32_t d_blk = b << 5;
-        #pragma unroll
-        for (uint32_t hp = 0u; hp < 2u; ++hp) {
-            const uint32_t h0_off = ((hp << 1) << 7) + d_blk;
-            U32x4 r0_a = U32x4{0u, 0u, 0u, 0u};
-            U32x4 r0_b = U32x4{0u, 0u, 0u, 0u};
-            U32x4 r1_a = U32x4{0u, 0u, 0u, 0u};
-            U32x4 r1_b = U32x4{0u, 0u, 0u, 0u};
-            if (ok0) {
-                r0_a = *reinterpret_cast<const U32x4*>(iq_base0 + h0_off);
-                r0_b = *reinterpret_cast<const U32x4*>(iq_base0 + h0_off + 128u);
-            }
-            if (ok1) {
-                r1_a = *reinterpret_cast<const U32x4*>(iq_base1 + h0_off);
-                r1_b = *reinterpret_cast<const U32x4*>(iq_base1 + h0_off + 128u);
-            }
-
-            const I16x4 a0a_lo = u32x4_lo_i16x4(r0_a);
-            const I16x4 a0a_hi = u32x4_hi_i16x4(r0_a);
-            const I16x4 a0b_lo = u32x4_lo_i16x4(r0_b);
-            const I16x4 a0b_hi = u32x4_hi_i16x4(r0_b);
-            const I16x4 a1a_lo = u32x4_lo_i16x4(r1_a);
-            const I16x4 a1a_hi = u32x4_hi_i16x4(r1_a);
-            const I16x4 a1b_lo = u32x4_lo_i16x4(r1_b);
-            const I16x4 a1b_hi = u32x4_hi_i16x4(r1_b);
-
-            #pragma unroll
-            for (uint32_t tn = 0u; tn < 4u; ++tn) {
-                acc0[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0a_lo, b_lo[tn], acc0[tn], 0, 0, 0);
-                acc1[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1a_lo, b_lo[tn], acc1[tn], 0, 0, 0);
-                acc0[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0a_hi, b_hi[tn], acc0[tn], 0, 0, 0);
-                acc1[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1a_hi, b_hi[tn], acc1[tn], 0, 0, 0);
-            }
-            #pragma unroll
-            for (uint32_t tn = 0u; tn < 4u; ++tn) {
-                acc0[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0b_lo, b_lo[tn], acc0[tn], 0, 0, 0);
-                acc1[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1b_lo, b_lo[tn], acc1[tn], 0, 0, 0);
-                acc0[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0b_hi, b_hi[tn], acc0[tn], 0, 0, 0);
-                acc1[tn] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1b_hi, b_hi[tn], acc1[tn], 0, 0, 0);
-            }
-        }
-    }
-
-    constexpr float INV_SQRT_128 = 0.08838834764831845f;
-    #pragma unroll
-    for (uint32_t reg = 0u; reg < 4u; ++reg) {
-        const uint32_t q = q0_m0 + (grupo << 2) + reg;
-        if (q < L) {
-            const uint32_t max_g = (inicio_pos + q + 1u) >> 2;
-            const uint32_t g_lim = (max_g < G) ? max_g : G;
-            float* dst = scores_out + uint64_t(q) * G;
-            #pragma unroll
-            for (uint32_t tn = 0u; tn < 4u; ++tn) {
-                const uint32_t g = g_base + (tn << 4) + off16;
-                if (g < g_lim) {
-                    dst[g] = acc0[tn][reg] * INV_SQRT_128;
-                }
-            }
-        }
-    }
-    if (tem_m1) {
-        #pragma unroll
-        for (uint32_t reg = 0u; reg < 4u; ++reg) {
-            const uint32_t q = q0_m1 + (grupo << 2) + reg;
-            if (q < L) {
-                const uint32_t max_g = (inicio_pos + q + 1u) >> 2;
-                const uint32_t g_lim = (max_g < G) ? max_g : G;
-                float* dst = scores_out + uint64_t(q) * G;
-                #pragma unroll
-                for (uint32_t tn = 0u; tn < 4u; ++tn) {
-                    const uint32_t g = g_base + (tn << 4) + off16;
-                    if (g < g_lim) {
-                        dst[g] = acc1[tn][reg] * INV_SQRT_128;
-                    }
-                }
-            }
-        }
+        a = a_prox;
     }
 }
 

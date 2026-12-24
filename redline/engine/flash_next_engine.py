@@ -17,7 +17,6 @@ from __future__ import annotations
 import array
 import contextlib
 import ctypes
-import hashlib
 import json
 import math
 import mmap
@@ -30,7 +29,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import OrderedDict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -49,10 +48,10 @@ from redline.engine.prefill import (
     digest_midias_ate,
     executar_prefill_matricial,
     executar_um_chunk_prefill_matricial,
+    fim_do_bloco,
     finalizar_prefill_matricial,
     preparar_entrada_multimodal,
     preparar_prefill_matricial,
-    selecionar_midias_cauda_prefill,
 )
 
 from redline.engine.gpu_arch import (
@@ -62,7 +61,14 @@ from redline.engine.gpu_arch import (
     pasta_core_padrao_gpu,
     placa_ativa,
 )
-from redline.engine.vision_tower import mesclar_embeddings_multimodais
+from redline.engine.fila_curta import LIMIAR_PREFILL_CURTO, MAX_CURTOS_POR_INTERVALO, retirar_curto
+from redline.engine.midia_prefill import EmbeddingsPrompt
+from redline.engine.controle_saida import ControleSaida, VocabularioControle
+from redline.engine.formato_qwen import (  # noqa: F401
+    CodificadorFlashNext,
+    _CacheTokenizacaoSegmentosImStart,
+    _formatar_prompt_ids_sanitizado,
+)
 from redline.engine.host_resources import (
     ESPERA_OCIOSO_S,
     BLOCO_PAGINAS_KV_TIER2_PADRAO,
@@ -97,17 +103,43 @@ BUCKETS_LOTE_HIPGRAPH_MI300 = (1, 2, 3, 4, 5, 6, 7, 8)
 BUCKETS_T8_MI300 = (1, 2)
 PLE_COLUNAS = 160
 PLE_SHARDS = 128
-CONTEXTO_MAXIMO_ABI = 524288
+CONTEXTO_MAXIMO_ABI = 1048576
 CONTEXTO_PADRAO_FLASH = 262144
 VOCAB_QWEN38 = 248320
 T_PASSO_MTP = 4
 PASSOS_DRAFT_MTP = 3
 T_PASSO_LOOKUP_T8 = 8
+T_PASSO_CONTROLE = 1
+# `mk_fn_lm_head_logits_bf16` só atende de 9 linhas para cima. Cada linha é calculada à parte e os pesos são lidos uma vez só,
+# então pedir 9 para usar as primeiras dá os mesmos valores pelo mesmo custo.
+LINHAS_MIN_LOGITS_FLASH = 9
 LOOKUP_K_MAX_T8 = 7
 LOOKUP_MIN_PROPS_T8 = 4
 LOOKUP_MIN_NGRAM = 5
 LOOKUP_MAX_NGRAM = 16
 LOOKUP_CONTEXTO_JANELA = 8
+# Campos do pedido que exigem `ControleSaida`; sem nenhum deles o decode segue o caminho especulativo.
+CAMPOS_CONTROLE_SAIDA = (
+    "semente",
+    "frequency_penalty",
+    "repetition_penalty",
+    "logit_bias",
+    "logprobs",
+    "orcamento_raciocinio",
+    "formato_resposta",
+)
+# Tokens que o caminho especulativo ainda pode aceitar depois de decidido um passo: o maior bloco do passo e o do passo
+# seguinte, que pode já ter sido lançado na placa. Com menos que isso de folga no orçamento de raciocínio, a vaga anda de 1 em 1.
+MARGEM_PASSO_UNICO = 2 * T_PASSO_LOOKUP_T8
+# Tokens que encerram o preenchimento do meio além do fim de turno: depois deles o modelo começaria outro trecho ou arquivo.
+MARCADORES_FIM_PREENCHIMENTO_QWEN = (
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<|repo_name|>",
+    "<|file_sep|>",
+)
 LIMIAR_STAGING_SHARD_BYTES = 512 * 1024 * 1024
 RESERVA_RAM_HOST_GB = 24.0
 CACHE_RAM_MIN_TOKENS = 512
@@ -1547,6 +1579,55 @@ class _TrabalhoDecodificacao:
     dflash2_bloco_ids: list[int] = field(default_factory=list)
     passos_dflash2: int = 0
     tokens_dflash2: int = 0
+    controle: ControleSaida | None = None
+    tokens_observados: int = 0
+    passo_sozinho: bool = False  # pedido com semente: o arredondamento dos logits muda com o tamanho do lote
+    descartar_cache: bool = False
+    leitura_longa: bool = False  # estimada como curta, mas o cache não serviu: não tenta mais passar na frente
+
+
+def tem_folga_paginas_entre_chunks(
+    alocador: Any,
+    slots: Sequence[Any],
+    contexto_max: int,
+    cand: Any,
+    ativos: Sequence[Any],
+    longo: Any | None,
+) -> bool:
+    """Verifica se há páginas QSA para admitir `cand` entre dois chunks de `longo` sem faltar no decode de ninguém (A4).
+
+    @param alocador Alocador de páginas do motor. Sem `paginas_livres`, não há o que conferir.
+    @param slots Todos os slots de usuário.
+    @param contexto_max Contexto máximo por slot.
+    @param cand Pedido curto candidato.
+    @param ativos Pedidos em decode.
+    @param longo Pedido cuja leitura está parada, com as páginas do prompt já reservadas, ou `None`.
+    @return `True` quando o pool comporta o prompt e o `max_tokens` de `cand`, o que falta gerar em `ativos` e o
+            `max_tokens` de `longo`.
+    @llmdoc Conta o prompt inteiro de `cand` do lado da demanda e, do lado da oferta, soma às páginas livres as exclusivas
+            dos slots ociosos: num acerto de cache em slot ocioso, as páginas do prefixo se cancelam dos dois lados.
+            Usada pelo Flash e pelo Qwen4.
+    """
+    livres = getattr(alocador, "paginas_livres", None)
+    if not isinstance(livres, int):
+        return True
+
+    def paginas(tokens: int) -> int:
+        return (tokens + T_PASSO_LOOKUP_T8 + PAGINA_QSA - 1) // PAGINA_QSA
+
+    def a_gerar(trab: Any, pos: int, feitos: int) -> int:
+        return min(max(0, int(trab.max_tokens) - feitos), max(0, contexto_max - pos))
+
+    n_cand = len(cand.prompt_ids)
+    necessarias = paginas(n_cand + a_gerar(cand, n_cand, 0))
+    necessarias += sum(paginas(a_gerar(t, max(0, int(t.pos_atual)), len(t.gerados))) for t in ativos)
+    if longo is not None:
+        necessarias += paginas(a_gerar(longo, len(longo.prompt_ids), 0))
+    if livres >= necessarias:
+        return True
+    em_uso = {pag for st in slots if st.ocupado for pag in st.paginas}
+    recuperaveis = {pag for st in slots if not st.ocupado for pag in st.paginas} - em_uso
+    return livres + len(recuperaveis) >= necessarias
 
 
 @dataclass
@@ -1959,498 +2040,60 @@ def _empacotar_params_amostragem_lote(
             np_params_lote[r, :6] = 0
 
 
-_MARCADOR_VISAO_IMAGEM = "<|vision_start|><|image_pad|><|vision_end|>"
-_MARCADOR_VISAO_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
-_TOKENS_ESPECIAIS_CONTROLE_BASE: tuple[str, ...] = (
-    "<|endoftext|>",
-    "<|im_start|>",
-    "<|im_end|>",
-    "<|object_ref_start|>",
-    "<|object_ref_end|>",
-    "<|box_start|>",
-    "<|box_end|>",
-    "<|quad_start|>",
-    "<|quad_end|>",
-    "<|vision_start|>",
-    "<|vision_end|>",
-    "<|vision_pad|>",
-    "<|image_pad|>",
-    "<|video_pad|>",
-    "<|fim_prefix|>",
-    "<|fim_middle|>",
-    "<|fim_suffix|>",
-    "<|fim_pad|>",
-    "<|repo_name|>",
-    "<|file_sep|>",
-    "<|audio_start|>",
-    "<|audio_end|>",
-    "<|audio_pad|>",
-    "<tool_call>",
-    "</tool_call>",
-    "<tool_response>",
-    "</tool_response>",
-    "<think>",
-    "</think>",
-    "<tts_pad>",
-    "<tts_text_bos>",
-    "<tts_text_eod>",
-    "<tts_text_bos_single>",
-)
+def codificar_prompt_cru(codificador: Any, prompt: Any, sufixo: Any = None, *, vocab: int = VOCAB_QWEN38) -> list[int]:
+    """Converte um prompt sem template em IDs, sem acrescentar token algum além dos marcadores de preenchimento do meio.
 
-
-def _coletar_tokens_controle(tokenizador: Any) -> tuple[str, ...]:
-    """Coleta todos os tokens especiais de controle/ChatML/visão/ferramentas/raciocínio (`<...>`) do tokenizador.
-
-    @param tokenizador Tokenizador HuggingFace.
-    @return Tupla deduplicada ordenada por comprimento decrescente.
-    @llmdoc Combina a lista oficial Qwen3.8/Qwen4 (`<|...|>`, `<tool_call>`, `</tool_call>`, `<tool_response>`,
-            `</tool_response>`, `<think>`, `</think>`, `<tts_*>`) com `all_special_tokens`/`additional_special_tokens`
-            para impedir injeção de qualquer token especial de controle antes de `apply_chat_template` (A3).
+    @param codificador Codificador da conversa do modelo, com `codificar(texto)`.
+    @param prompt Texto ou lista de IDs.
+    @param sufixo Texto que vem depois do trecho a gerar, ou `None` para simplesmente continuar o prompt.
+    @param vocab Tamanho da linha de logits: limite dos IDs aceitos.
+    @return Lista de IDs pronta para o prefill.
+    @throws ValueError Tipo ou ID inválido, ou vocabulário sem os marcadores de preenchimento.
+    @llmdoc Marcador especial escrito no texto vira o token especial, como em qualquer completação crua. Com `sufixo`, monta
+            `<|fim_prefix|>prompt<|fim_suffix|>sufixo<|fim_middle|>`, o formato de preenchimento do meio do Qwen.
     """
-    conjunto: set[str] = set(_TOKENS_ESPECIAIS_CONTROLE_BASE)
-    for atr in ("all_special_tokens", "additional_special_tokens"):
-        vals = getattr(tokenizador, atr, None)
-        if isinstance(vals, (list, tuple, set)):
-            for tok in vals:
-                if isinstance(tok, str) and tok.startswith("<") and tok.endswith(">") and len(tok) > 2:
-                    conjunto.add(tok)
-    return tuple(sorted(conjunto, key=len, reverse=True))
+    if isinstance(prompt, str):
+        ids = codificador.codificar(prompt)
+    elif isinstance(prompt, list):
+        for tid in prompt:
+            if isinstance(tid, bool) or not isinstance(tid, int) or not 0 <= tid < vocab:
+                raise ValueError(f"prompt token ids must be integers in [0, {vocab - 1}], got {tid!r}")
+        ids = list(prompt)
+    else:
+        raise ValueError("prompt must be a string or a list of token ids")
+    if sufixo is None:
+        return ids
+    if not isinstance(sufixo, str):
+        raise ValueError("suffix must be a string")
+    antes, entre, meio = (codificador.codificar(m) for m in ("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"))
+    if not len(antes) == len(entre) == len(meio) == 1:
+        raise ValueError("suffix is not supported by this model")
+    return [*antes, *ids, *entre, *codificador.codificar(sufixo), *meio]
 
 
-def _sanitizar_texto_controle(texto: str, tokens_controle: tuple[str, ...]) -> str:
-    """Neutraliza tokens especiais `<...>` em texto não confiável inserindo `\\u200b` logo após `<`.
+def criar_controle_saida(
+    requisicao: dict[str, Any], prompt_ids: Sequence[int], vocabulario: VocabularioControle
+) -> ControleSaida | None:
+    """Cria o controle de saída do pedido quando ele usa algum recurso controlado.
 
-    @param texto Texto arbitrário de campo não confiável (mensagem, sistema, argumentos ou ferramenta).
-    @param tokens_controle Tupla de tokens especiais `<...>` a neutralizar.
-    @return Texto sanitizado idempotente que nunca produz IDs especiais de controle ao tokenizar.
-    @llmdoc Segue o mesmo escape de `sanitizar_marcadores_visao` (`<\\u200b|...` para `<|...|>` e
-            `<\\u200btool_call>` / `<\\u200b/tool_response>` / `<\\u200bthink>` para marcadores XML especiais Qwen),
-            garantindo fast-path O(1) quando `<` não ocorre e idempotência em textos já sanitizados (A3).
+    @param requisicao Pedido recebido do servidor.
+    @param prompt_ids IDs do prompt, para saber se o raciocínio já começa aberto.
+    @param vocabulario Vocabulário de controle do motor.
+    @return `ControleSaida`, ou `None` para o pedido comum.
+    @throws ValueError Valor inválido, esquema não suportado ou `ignorar_eos` junto de formato JSON.
+    @llmdoc O raciocínio está aberto quando a última marca do prompt é a que o abre; o fim de turno também o encerra.
     """
-    if "<" not in texto:
-        return texto
-    for tok in tokens_controle:
-        if tok in texto:
-            texto = texto.replace(tok, "<\u200b" + tok[1:])
-    return texto
-
-
-def _sanitizar_estrutura_controle(valor: Any, tokens_controle: tuple[str, ...]) -> Any:
-    """Sanitiza recursivamente strings em estruturas aninhadas (`tool_calls`, definições de `tools`).
-
-    @param valor Valor arbitrário (`str`, `dict`, `list`, `tuple` ou escalar).
-    @param tokens_controle Tupla de tokens especiais `<...>` a neutralizar.
-    @return Nova estrutura sem mutar a entrada, com todas as strings sanitizadas.
-    @llmdoc Protege argumentos de `tool_calls`, `tool_call_id` e esquemas JSON de `ferramentas` contra
-            injeção de delimitadores ChatML ou marcadores visuais falsos.
-    """
-    if isinstance(valor, str):
-        return _sanitizar_texto_controle(valor, tokens_controle)
-    if isinstance(valor, dict):
-        return {
-            (
-                _sanitizar_texto_controle(k, tokens_controle) if isinstance(k, str) else k
-            ): _sanitizar_estrutura_controle(v, tokens_controle)
-            for k, v in valor.items()
-        }
-    if isinstance(valor, list):
-        return [_sanitizar_estrutura_controle(item, tokens_controle) for item in valor]
-    if isinstance(valor, tuple):
-        return tuple(_sanitizar_estrutura_controle(item, tokens_controle) for item in valor)
-    return valor
-
-
-def _fila_marcadores_midias(midias: list[dict[str, Any]] | None) -> list[str]:
-    """Deriva a sequência ordenada de marcadores visuais confiáveis correspondentes aos itens reais em `midias`.
-
-    @param midias Lista opcional de mídias validadas (`imagem`/`pdf`/`video`).
-    @return Fila ordenada de strings `_MARCADOR_VISAO_IMAGEM` / `_MARCADOR_VISAO_VIDEO`.
-    @llmdoc Cada item `imagem`/`pdf` autoriza exatamente 1 `_MARCADOR_VISAO_IMAGEM` e cada `video` autoriza
-            exatamente 1 `_MARCADOR_VISAO_VIDEO`; qualquer marcador excedente ou fora de ordem é sanitizado.
-    """
-    if not midias:
-        return []
-    fila: list[str] = []
-    for item in midias:
-        if not isinstance(item, dict):
-            continue
-        tipo = str(item.get("tipo") or "").strip().lower()
-        if tipo in ("imagem", "image", "pdf"):
-            fila.append(_MARCADOR_VISAO_IMAGEM)
-        elif tipo == "video":
-            fila.append(_MARCADOR_VISAO_VIDEO)
-    return fila
-
-
-def _sanitizar_conteudo_mensagem(
-    bruto: Any,
-    *,
-    papel: str,
-    fila_marcadores: list[str],
-    tokens_controle: tuple[str, ...],
-) -> str:
-    """Sanitiza o `conteudo`/`content` de uma mensagem preservando apenas os marcadores confiáveis de `midias`.
-
-    @param bruto Valor bruto de `conteudo`/`content` (`str`, lista de partes ou `None`).
-    @param papel Papel ChatML normalizado (`user`, `assistant`, `system`, `tool`).
-    @param fila_marcadores Fila mutável de marcadores confiáveis ainda não consumidos (ordem de `midias`).
-    @param tokens_controle Tupla de tokens especiais `<...>` a neutralizar.
-    @return String sanitizada pronta para `apply_chat_template`.
-    @llmdoc Apenas mensagens `user`/`tool` podem carregar marcadores confiáveis de `midias`. Em listas de
-            partes, blocos `text`/`refusal` são sempre sanitizados sem consumir a fila de mídias, enquanto
-            blocos visuais explícitos consomem o próximo marcador esperado.
-    """
-    if bruto is None:
-        return ""
-    aceita_midia = papel in ("user", "tool")
-    if isinstance(bruto, list):
-        pedacos_partes: list[str] = []
-        for parte in bruto:
-            if isinstance(parte, dict):
-                tipo = str(parte.get("type") or "").strip().lower()
-                if tipo == "text":
-                    pedacos_partes.append(_sanitizar_texto_controle(str(parte.get("text") or ""), tokens_controle))
-                elif tipo == "refusal":
-                    pedacos_partes.append(_sanitizar_texto_controle(str(parte.get("refusal") or ""), tokens_controle))
-                elif tipo in ("image", "image_url", "input_image", "pdf", "document"):
-                    if aceita_midia and fila_marcadores and fila_marcadores[0] == _MARCADOR_VISAO_IMAGEM:
-                        pedacos_partes.append(fila_marcadores.pop(0))
-                elif tipo in ("video", "video_url"):
-                    if aceita_midia and fila_marcadores and fila_marcadores[0] == _MARCADOR_VISAO_VIDEO:
-                        pedacos_partes.append(fila_marcadores.pop(0))
-                else:
-                    pedacos_partes.append(_sanitizar_texto_controle(str(parte), tokens_controle))
-            else:
-                pedacos_partes.append(_sanitizar_texto_controle(str(parte), tokens_controle))
-        return "".join(pedacos_partes)
-
-    texto = bruto if isinstance(bruto, str) else str(bruto)
-    if not aceita_midia or not fila_marcadores or "<|" not in texto:
-        return _sanitizar_texto_controle(texto, tokens_controle)
-
-    pedacos: list[str] = []
-    pos = 0
-    tam = len(texto)
-    while pos < tam and fila_marcadores:
-        esperado = fila_marcadores[0]
-        idx = texto.find(esperado, pos)
-        if idx < 0:
-            break
-        if idx > pos:
-            pedacos.append(_sanitizar_texto_controle(texto[pos:idx], tokens_controle))
-        pedacos.append(fila_marcadores.pop(0))
-        pos = idx + len(esperado)
-    if pos < tam:
-        pedacos.append(_sanitizar_texto_controle(texto[pos:], tokens_controle))
-    return "".join(pedacos)
-
-
-_CACHE_SEG_TOK_SEPARADOR = "<|im_start|>"
-_CACHE_SEG_TOK_MAX_ENTRADAS = 4096
-_CACHE_SEG_TOK_MAX_TOKENS = 2_000_000
-
-
-class _CacheTokenizacaoSegmentosImStart:
-    """Cache LRU thread-safe por segmento `<|im_start|>` para tokenização 100% bit-exata em conversas longas.
-
-    @llmdoc Em tokenizadores ByteLevel BPE do Qwen (`Qwen4-35B-A3B` e `Qwen3.8-Flash-Next`), `<|im_start|>` é um
-            `AddedToken` especial literal (`lstrip=False, rstrip=False, single_word=False, normalized=False`) que
-            atua como barreira incondicional do pré-tokenizador, tornando cada turno independente dos demais.
-            Antes de ativar, executa um auto-teste único (`< 0,2 ms`) garantindo equivalência bit-exata. Armazena
-            os IDs em `array('I')` (4 bytes/token, teto fixo de ~8 MiB sem reter texto).
-    """
-
-    def __init__(self, tokenizador: Any) -> None:
-        self._trava = threading.Lock()
-        self._cache: OrderedDict[tuple[bytes, int], array.array] = OrderedDict()
-        self._total_tokens: int = 0
-        self._ativo: bool = self._verificar_seguranca(tokenizador)
-
-    @staticmethod
-    def _verificar_seguranca(tokenizador: Any) -> bool:
-        try:
-            vocab = tokenizador.get_vocab() if hasattr(tokenizador, "get_vocab") else None
-            if not isinstance(vocab, dict):
-                return False
-            tid = vocab.get(_CACHE_SEG_TOK_SEPARADOR)
-            if tid is None:
-                return False
-            added = getattr(tokenizador, "added_tokens_decoder", None)
-            if not isinstance(added, dict):
-                return False
-            at = added.get(tid)
-            if at is None:
-                return False
-            if (
-                str(getattr(at, "content", "")) != _CACHE_SEG_TOK_SEPARADOR
-                or bool(getattr(at, "lstrip", False))
-                or bool(getattr(at, "rstrip", False))
-                or bool(getattr(at, "single_word", False))
-                or bool(getattr(at, "normalized", False))
-            ):
-                return False
-            # Auto-teste único (< 0,2 ms) comprovando aditividade bit-exata na fronteira <|im_start|>.
-            p0 = "abc \n"
-            p1 = f"{_CACHE_SEG_TOK_SEPARADOR}user\nhello world!<|im_end|>\n"
-            p2 = f"{_CACHE_SEG_TOK_SEPARADOR}assistant\n"
-            inteiro = list(tokenizador.encode(p0 + p1 + p2, add_special_tokens=False))
-            partes = (
-                list(tokenizador.encode(p0, add_special_tokens=False))
-                + list(tokenizador.encode(p1, add_special_tokens=False))
-                + list(tokenizador.encode(p2, add_special_tokens=False))
-            )
-            return inteiro == partes
-        except Exception:
-            return False
-
-    def codificar(self, tokenizador: Any, texto: str) -> list[int]:
-        """Codifica `texto` usando cache LRU por segmento `<|im_start|>` quando seguro e vantajoso.
-
-        @param tokenizador Tokenizador HF com `.encode(..., add_special_tokens=False)`.
-        @param texto String já formatada por `apply_chat_template`.
-        @return Lista de IDs inteiros bit-exata a `list(tokenizador.encode(texto, add_special_tokens=False))`.
-        @llmdoc Em textos curtos (`< 1024` chars) ou sem `<|im_start|>`, delega direto ao `encode` original.
-        """
-        if not self._ativo or len(texto) < 1024 or _CACHE_SEG_TOK_SEPARADOR not in texto:
-            return list(tokenizador.encode(texto, add_special_tokens=False))
-
-        partes = texto.split(_CACHE_SEG_TOK_SEPARADOR)
-        if len(partes) <= 2:
-            return list(tokenizador.encode(texto, add_special_tokens=False))
-
-        saida: list[int] = []
-        for idx, parte in enumerate(partes):
-            seg = parte if idx == 0 else (_CACHE_SEG_TOK_SEPARADOR + parte)
-            if not seg:
-                continue
-            chave = (hashlib.blake2b(seg.encode("utf-8"), digest_size=24).digest(), len(seg))
-            with self._trava:
-                arr_hit = self._cache.get(chave)
-                if arr_hit is not None:
-                    self._cache.move_to_end(chave)
-            if arr_hit is not None:
-                saida.extend(arr_hit)
-                continue
-
-            ids_seg = list(tokenizador.encode(seg, add_special_tokens=False))
-            saida.extend(ids_seg)
-            if ids_seg and len(ids_seg) <= (_CACHE_SEG_TOK_MAX_TOKENS // 4):
-                try:
-                    arr_novo = array.array("I", ids_seg)
-                except OverflowError:
-                    continue
-                with self._trava:
-                    if chave not in self._cache:
-                        self._cache[chave] = arr_novo
-                        self._total_tokens += len(arr_novo)
-                    else:
-                        self._cache.move_to_end(chave)
-                    while (
-                        len(self._cache) > _CACHE_SEG_TOK_MAX_ENTRADAS
-                        or self._total_tokens > _CACHE_SEG_TOK_MAX_TOKENS
-                    ):
-                        _, arr_ev = self._cache.popitem(last=False)
-                        self._total_tokens -= len(arr_ev)
-        return saida
-
-
-def _obter_cache_seg_tokenizador(tokenizador: Any) -> _CacheTokenizacaoSegmentosImStart | None:
-    """Obtém ou inicializa o `_CacheTokenizacaoSegmentosImStart` anexado à instância do tokenizador.
-
-    @param tokenizador Instância do tokenizador.
-    @return Cache pronto ou `None` se o objeto não permitir atributos.
-    """
-    cache = getattr(tokenizador, "_redline_cache_seg_im_start", None)
-    if cache is not None:
-        return cache
-    cache = _CacheTokenizacaoSegmentosImStart(tokenizador)
-    try:
-        setattr(tokenizador, "_redline_cache_seg_im_start", cache)
-    except AttributeError:
+    if all(requisicao.get(campo) is None for campo in CAMPOS_CONTROLE_SAIDA):
         return None
-    return cache
-
-
-def _chat_com_system_tardio_em_user(chat: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Converte mensagens `system` em índice `> 0` para `user` envolto em `<system-reminder>` sem mutar `chat`.
-
-    @param chat Lista de mensagens ChatML já sanitizadas para `apply_chat_template`.
-    @return Nova lista onde apenas entradas com índice `> 0` e `role == 'system'` viram `role == 'user'` com
-            `<system-reminder>\\n...\\n</system-reminder>`.
-    @llmdoc Fallback automático para templates que rejeitam `system` fora da posição 0 (como `Qwen3.8-Flash-Next`),
-            preservando ordem cronológica e cache de prefixo KV sem alterar o bloco `system` inicial.
-    """
-    saida: list[dict[str, Any]] = []
-    for idx, item in enumerate(chat):
-        if idx > 0 and item.get("role") == "system":
-            conteudo = str(item.get("content") or "")
-            novo_item = dict(item)
-            novo_item["role"] = "user"
-            novo_item["content"] = f"<system-reminder>\n{conteudo}\n</system-reminder>"
-            saida.append(novo_item)
-        else:
-            saida.append(item)
-    return saida
-
-
-def _template_suporta_system_tardio(tokenizador: Any) -> bool:
-    """Sonda uma única vez (e memoriza no tokenizador) se `apply_chat_template` aceita `system` em índice `> 0`.
-
-    @param tokenizador Tokenizador do motor com `apply_chat_template`.
-    @return True quando o template renderiza `role='system'` após mensagens de conversa (ex.: `Qwen4-35B-A3B`);
-            False quando recusa `system` não-inicial (ex.: `Qwen3.8-Flash-Next`).
-    @llmdoc Usa sonda determinística mínima (2 vs 5 mensagens curtas, < 0,2 ms uma única vez por instância),
-            eliminando heurísticas por texto de exceção em requisições reais e impedindo falso negativo permanente
-            no Qwen4 quando um pedido real falha por outro motivo. Se nem a sonda base renderizar, retorna True sem
-            memorizar para que a chamada real falhe alto com a exceção original.
-    """
-    cache = getattr(tokenizador, "_redline_suporta_system_tardio", None)
-    if isinstance(cache, bool):
-        return cache
-    sonda_base = [
-        {"role": "system", "content": "s0"},
-        {"role": "user", "content": "u1"},
-    ]
-    sonda_tardia = [
-        {"role": "system", "content": "s0"},
-        {"role": "user", "content": "u1"},
-        {"role": "assistant", "content": "a1"},
-        {"role": "system", "content": "s2"},
-        {"role": "user", "content": "u2"},
-    ]
-    try:
-        tokenizador.apply_chat_template(sonda_base, tokenize=False, add_generation_prompt=True)
-    except Exception:
-        return True
-    try:
-        tokenizador.apply_chat_template(sonda_tardia, tokenize=False, add_generation_prompt=True)
-        suporta = True
-    except Exception:
-        suporta = False
-    try:
-        setattr(tokenizador, "_redline_suporta_system_tardio", suporta)
-    except Exception:
-        pass
-    return suporta
-
-
-def _formatar_prompt_ids_sanitizado(
-    tokenizador: Any,
-    mensagens: list[dict[str, Any]],
-    *,
-    sistema: str = "",
-    ferramentas: list[Any] | None = None,
-    variaveis_template: dict[str, Any] | None = None,
-    prefixo_forcado: str = "",
-    midias: list[dict[str, Any]] | None = None,
-) -> list[int]:
-    """Aplica sanitização de tokens de controle/ChatML/visão e renderiza o prompt em IDs de tokens.
-
-    @param tokenizador Tokenizador do motor com `apply_chat_template` e `encode`.
-    @param mensagens Lista de mensagens `{papel, conteudo, ...}` do contrato HTTP/IPC.
-    @param sistema Prompt de sistema opcional.
-    @param ferramentas Lista opcional de definições de ferramentas.
-    @param variaveis_template Opções de template (ex.: `enable_thinking`).
-    @param prefixo_forcado Prefixo de saída forçada quando aplicável.
-    @param midias Lista opcional de mídias reais cujos marcadores posicionais devem ser preservados intactos.
-    @return Lista de IDs inteiros prontos para prefill.
-    @llmdoc Compartilhada por `MotorStandaloneMI300` e `MotorQwen4MI300` (A6/A3): neutraliza todos os tokens
-            especiais `<...>` (`<|...|>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`,
-            `<think>`, `</think>`, `<tts_*>`) em campos não confiáveis antes de `apply_chat_template`, preservando
-            os delimitadores gerados pelo template, `<tool_call>` em `prefixo_forcado` confiável e os marcadores
-            visuais correspondentes a `midias`. Mensagens `system` tardias (índice `> 0`) são enviadas nativamente
-            ao template (suportado por `Qwen4-35B-A3B`); se o template recusar `system` fora da posição 0 (como
-            `Qwen3.8-Flash-Next`), aplica fallback automático para `role="user"` com `<system-reminder>` na mesma
-            posição cronológica após sonda determinística única (`_template_suporta_system_tardio`), mantendo
-            fail-loud quando não há nenhuma mensagem `user` real.
-    """
-    mapa_papel = {
-        "usuario": "user",
-        "assistente": "assistant",
-        "sistema": "system",
-        "ferramenta": "tool",
-        "user": "user",
-        "assistant": "assistant",
-        "system": "system",
-        "tool": "tool",
-    }
-    tokens_controle = _coletar_tokens_controle(tokenizador)
-    fila_marcadores = _fila_marcadores_midias(midias)
-
-    chat: list[dict[str, Any]] = []
-    if sistema:
-        chat.append({"role": "system", "content": _sanitizar_texto_controle(sistema, tokens_controle)})
-    for m in mensagens:
-        papel = mapa_papel.get(str(m.get("papel") or m.get("role") or "user"), "user")
-        bruto_conteudo = m.get("conteudo") if "conteudo" in m else m.get("content", "")
-        conteudo = _sanitizar_conteudo_mensagem(
-            bruto_conteudo,
-            papel=papel,
-            fila_marcadores=fila_marcadores,
-            tokens_controle=tokens_controle,
-        )
-        item_chat: dict[str, Any] = {"role": papel, "content": conteudo}
-        if m.get("chamadas"):
-            item_chat["tool_calls"] = [
-                {
-                    "id": _sanitizar_texto_controle(str(c.get("id") or ""), tokens_controle),
-                    "type": "function",
-                    "function": {
-                        "name": _sanitizar_texto_controle(str(c["nome"]), tokens_controle),
-                        "arguments": _sanitizar_estrutura_controle(c["argumentos"], tokens_controle),
-                    },
-                }
-                for c in m["chamadas"]
-            ]
-        elif m.get("tool_calls"):
-            item_chat["tool_calls"] = _sanitizar_estrutura_controle(m["tool_calls"], tokens_controle)
-        if papel == "tool":
-            id_ch = m.get("id_chamada") if "id_chamada" in m else m.get("tool_call_id")
-            if id_ch is not None:
-                item_chat["tool_call_id"] = _sanitizar_estrutura_controle(id_ch, tokens_controle)
-        chat.append(item_chat)
-
-    kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
-    variaveis = variaveis_template or {}
-    if prefixo_forcado:
-        kwargs["enable_thinking"] = False
-    elif "enable_thinking" in variaveis:
-        kwargs["enable_thinking"] = bool(variaveis["enable_thinking"])
-    elif "reasoning_effort" in variaveis:
-        kwargs["enable_thinking"] = True
-    else:
-        kwargs["enable_thinking"] = False
-    if (
-        kwargs["enable_thinking"]
-        and "reasoning_effort" in variaveis
-        and variaveis["reasoning_effort"] is not None
-    ):
-        kwargs["reasoning_effort"] = str(variaveis["reasoning_effort"])
-    if ferramentas:
-        kwargs["tools"] = _sanitizar_estrutura_controle(ferramentas, tokens_controle)
-
-    def _renderizar_template(mensagens_chat: list[dict[str, Any]]) -> str:
-        return tokenizador.apply_chat_template(mensagens_chat, **kwargs)
-
-    tem_system_tardio = any(item.get("role") == "system" for item in chat[1:])
-    if tem_system_tardio and not _template_suporta_system_tardio(tokenizador):
-        if not any(item.get("role") == "user" for item in chat):
-            raise ValueError(
-                "No user query found in messages (late system message cannot substitute a user turn)."
-            )
-        texto = _renderizar_template(_chat_com_system_tardio_em_user(chat))
-    else:
-        texto = _renderizar_template(chat)
-
-    if prefixo_forcado:
-        # `prefixo_forcado` é gerado pelo servidor (`<tool_call>\n...` em `ferramentas.py`), logo preserva
-        # delimitadores `<tool_call>` confiáveis enquanto neutraliza qualquer delimitador ChatML/visão `<|...|>`.
-        tokens_controle_chatml = tuple(tok for tok in tokens_controle if tok.startswith("<|"))
-        texto = texto + _sanitizar_texto_controle(prefixo_forcado, tokens_controle_chatml)
-    cache_seg = _obter_cache_seg_tokenizador(tokenizador)
-    if cache_seg is not None:
-        return cache_seg.codificar(tokenizador, texto)
-    return list(tokenizador.encode(texto, add_special_tokens=False))
+    formato = requisicao.get("formato_resposta")
+    if requisicao.get("ignorar_eos") and formato is not None and formato != {"tipo": "text"}:
+        # Terminado o JSON só o fim é permitido: ignorá-lo encheria a resposta de marcas de fim.
+        raise ValueError("ignore_eos cannot be combined with response_format")
+    marcas = {vocabulario.id_abre_raciocinio, vocabulario.id_fecha_raciocinio, *vocabulario.ids_fim}
+    ultima = next((tid for tid in reversed(prompt_ids) if tid in marcas), None)
+    return ControleSaida.do_pedido(
+        requisicao, vocabulario=vocabulario, raciocinio_aberto=ultima == vocabulario.id_abre_raciocinio
+    )
 
 
 def _localizar_libamdhip64() -> Path:
@@ -2536,7 +2179,68 @@ def _deintercalar_q_gate_bf16(q_proj: Any, num_cabecas: int = 24, dim_cabeca: in
     return gate, q
 
 
-def _construir_tabela_rope(torch: Any, max_posicoes: int, rotary: int, theta: float, device: str) -> tuple[Any, Any]:
+def _parametros_yarn_flash(text_config: Mapping[str, Any], contexto_max: int) -> tuple[float, int]:
+    """Decide o fator YaRN do Qwen3.8-Flash-Next pelo contexto configurado no motor.
+
+    @param text_config `text_config` do `config.json` do checkpoint.
+    @param contexto_max Contexto máximo por vaga em tokens.
+    @return Tupla `(fator, contexto_original)`. O fator é `1.0` (YaRN desligado) até o contexto nativo e, acima dele,
+            `contexto_max / contexto_original` (`2.0` em 524.288 tokens e `4.0` em 1.048.576).
+    @throws ValueError Se o `config.json` já trouxer outro `rope_type`, que o motor não aplicaria.
+    @llmdoc Segue o README do modelo: YaRN é estático, prejudica textos curtos e só deve ser ligado quando o contexto passa do
+            nativo, com o fator do tamanho em uso.
+    """
+    rope_params = text_config.get("rope_parameters") or {}
+    rope_type = str(rope_params.get("rope_type") or "default")
+    if rope_type != "default":
+        raise ValueError(
+            f"config.json rope_type must stay 'default', got {rope_type!r}: the engine enables YaRN by itself from the "
+            "configured max context"
+        )
+    contexto_original = int(text_config.get("max_position_embeddings") or CONTEXTO_PADRAO_FLASH)
+    if contexto_max <= contexto_original:
+        return 1.0, contexto_original
+    return contexto_max / contexto_original, contexto_original
+
+
+def _frequencias_yarn(
+    torch: Any, rotary: int, theta: float, fator: float, contexto_original: int
+) -> tuple[Any, float]:
+    """Calcula as frequências inversas e o fator de atenção do YaRN.
+
+    @param torch Módulo torch.
+    @param rotary Dimensão rotatória (64 no Qwen3.8-Flash-Next).
+    @param theta Base RoPE.
+    @param fator Fator de extensão do contexto (`> 1`).
+    @param contexto_original Contexto nativo do modelo em tokens.
+    @return Tupla `(inv_freq, escala)`: `inv_freq` FP32 `[rotary // 2]` na CPU e a escala que multiplica cos e sin.
+    @llmdoc Mesmas contas e mesma ordem de `_compute_yarn_parameters` do `transformers` 5.27.1, com `beta_fast = 32`,
+            `beta_slow = 1` e limites arredondados, para o resultado sair igual bit a bit.
+    """
+    meia = rotary // 2
+
+    def _dimensao(rotacoes: float) -> float:
+        return (rotary * math.log(contexto_original / (rotacoes * 2 * math.pi))) / (2 * math.log(theta))
+
+    inicio = max(math.floor(_dimensao(32)), 0)
+    fim = min(math.ceil(_dimensao(1)), rotary - 1)
+    rampa = torch.clamp((torch.arange(meia, dtype=torch.float32) - inicio) / (fim - inicio), 0, 1)
+    peso_nativo = 1 - rampa
+    periodos = theta ** (torch.arange(0, rotary, 2, dtype=torch.float32) / rotary)
+    inv_freq = (1.0 / (fator * periodos)) * (1 - peso_nativo) + (1.0 / periodos) * peso_nativo
+    return inv_freq, 0.1 * math.log(fator) + 1.0
+
+
+def _construir_tabela_rope(
+    torch: Any,
+    max_posicoes: int,
+    rotary: int,
+    theta: float,
+    device: str,
+    *,
+    fator_yarn: float = 1.0,
+    contexto_original: int = CONTEXTO_PADRAO_FLASH,
+) -> tuple[Any, Any]:
     """Pré-calcula `(cos_cache, sin_cache)` `[max_posicoes, rotary // 2]` em BF16 para RoPE/MRoPE.
 
     @param torch Módulo torch.
@@ -2544,15 +2248,24 @@ def _construir_tabela_rope(torch: Any, max_posicoes: int, rotary: int, theta: fl
     @param rotary Dimensão rotatória (64 no Qwen3.8-Flash-Next → 32 frequências).
     @param theta Base RoPE (`rope_theta`, 10_000_000 no Qwen3.8-Flash-Next).
     @param device Dispositivo de destino (`cuda:0`).
+    @param fator_yarn Fator de extensão do contexto; `1.0` monta a tabela nativa, sem YaRN.
+    @param contexto_original Contexto nativo em tokens, usado só com YaRN.
     @return Tupla `(cos_cache, sin_cache)` contíguos em BF16 na GPU.
     @llmdoc Usa exatamente a expressão de `modelo/operacoes.py:frequencias_rope` em FP32 na CPU
-            antes de converter para BF16 na GPU.
+            antes de converter para BF16 na GPU. Com YaRN, a escala de atenção já entra em cos e sin: toda camada que lê a
+            tabela (QSA, indexador e rascunho MTP, em texto ou M-RoPE 3D) recebe o ajuste sem conta própria.
     """
-    inv_freq = theta ** (-torch.arange(0, rotary, 2, dtype=torch.float32) / float(rotary))
     posicoes = torch.arange(0, max_posicoes, dtype=torch.float32)
-    angulos = torch.outer(posicoes, inv_freq)
-    cos_cache = angulos.cos().to(dtype=torch.bfloat16, device=device).contiguous()
-    sin_cache = angulos.sin().to(dtype=torch.bfloat16, device=device).contiguous()
+    if fator_yarn > 1.0:
+        inv_freq, escala = _frequencias_yarn(torch, rotary, theta, fator_yarn, contexto_original)
+        angulos = torch.outer(posicoes, inv_freq)
+        cos, sin = angulos.cos() * escala, angulos.sin() * escala
+    else:
+        inv_freq = theta ** (-torch.arange(0, rotary, 2, dtype=torch.float32) / float(rotary))
+        angulos = torch.outer(posicoes, inv_freq)
+        cos, sin = angulos.cos(), angulos.sin()
+    cos_cache = cos.to(dtype=torch.bfloat16, device=device).contiguous()
+    sin_cache = sin.to(dtype=torch.bfloat16, device=device).contiguous()
     return cos_cache, sin_cache
 
 
@@ -2711,6 +2424,7 @@ class CarregadorPesosQwen38MI300:
         torch: Any,
         *,
         rope_posicoes: int = CONTEXTO_MAXIMO_ABI,
+        contexto_max: int = CONTEXTO_PADRAO_FLASH,
         carregar_mtp: bool = True,
         perfil_host: PerfilRecursosHost | None = None,
         log: Any = None,
@@ -2720,11 +2434,13 @@ class CarregadorPesosQwen38MI300:
         @param pasta_modelo Diretório contendo `config.json` e `model.safetensors.index.json`.
         @param torch Módulo torch já configurado em ROCm.
         @param rope_posicoes Número de posições para `cos_cache`/`sin_cache`.
+        @param contexto_max Contexto máximo por vaga; acima do nativo, a tabela de posições usa YaRN.
         @param carregar_mtp Se True, carrega também os pesos `mtp.*` (~2,51 GiB) para especulação MTP3.
         @param perfil_host Perfil dinâmico de CPU/RAM para dimensionar as threads de carga paralela de shards.
         @param log Callback opcional `log(msg)` para telemetria de carregamento.
         @return None
         @throws FileNotFoundError Se `config.json` ou `model.safetensors.index.json` não existirem.
+        @throws ValueError Se o `config.json` trouxer um `rope_type` diferente de `default`.
         """
         self.pasta_modelo = Path(pasta_modelo)
         self.torch = torch
@@ -2740,6 +2456,7 @@ class CarregadorPesosQwen38MI300:
 
         self.config = json.loads(arq_cfg.read_text(encoding="utf-8"))
         self.text_config = self.config.get("text_config") or self.config
+        self.fator_yarn, self.contexto_original = _parametros_yarn_flash(self.text_config, int(contexto_max))
         self.weight_map: dict[str, str] = json.loads(arq_idx.read_text(encoding="utf-8"))["weight_map"]
         self.tensores_gpu: dict[str, Any] = {}
         self.tabela_ple: TabelaPLEHostRegistrada | None = None
@@ -2770,7 +2487,15 @@ class CarregadorPesosQwen38MI300:
         # 1. Pré-calcula tabela RoPE compartilhada entre todas as 12 camadas QSA target e a camada 0 draft.
         rope_params = self.text_config.get("rope_parameters") or {}
         rope_theta = float(rope_params.get("rope_theta", self.text_config.get("rope_theta", 10_000_000.0)))
-        cos_cache, sin_cache = _construir_tabela_rope(t, self.rope_posicoes, 64, rope_theta, "cuda:0")
+        cos_cache, sin_cache = _construir_tabela_rope(
+            t, self.rope_posicoes, 64, rope_theta, "cuda:0",
+            fator_yarn=self.fator_yarn, contexto_original=self.contexto_original,
+        )
+        if self.fator_yarn > 1.0:
+            self._log(
+                f"[loader] YaRN enabled for long context: factor={self.fator_yarn:g}, "
+                f"original context={self.contexto_original}."
+            )
         for camada in CAMADAS_QSA_QWEN38:
             base_qsa = f"model.layers.{camada}.self_attn"
             self.tensores_gpu[f"{base_qsa}.rotary_emb.cos_cache"] = cos_cache
@@ -3303,7 +3028,8 @@ class MotorStandaloneMI300:
 
         @param pasta_modelo Caminho do checkpoint `Qwen3.8-Flash-Next-FP8`.
         @param pasta_core Diretório contendo os binários HIP compilados (`flash_decode.so`, `prefill.so`, `dflash2_draft.so`, `speculative_tree.so`), ou `None` para `pasta_core_padrao_gpu()`.
-        @param contexto_max Contexto máximo por vaga em tokens (múltiplo de 16 até 524288, padrão 262144).
+        @param contexto_max Contexto máximo por vaga em tokens (múltiplo de 16 até 1048576, padrão 262144). Acima de 262144,
+               o motor liga o YaRN com fator `contexto_max / 262144`.
         @param vagas Número de slots simultâneos servidos pelo escalonador (1..8, padrão 8 -> pool paginado 8×262k).
         @param habilitar_lookup_compartilhado Habilita índice compartilhado de Lookup entre sessões em implantação single-tenant.
         @param log Callback de log opcional.
@@ -3387,7 +3113,15 @@ class MotorStandaloneMI300:
 
         self._log("[engine] Loading the official tokenizer from the checkpoint...")
         self.tokenizador = AutoTokenizer.from_pretrained(str(self.pasta_modelo), local_files_only=True)
+        self._formato_conversa = CodificadorFlashNext(self.pasta_modelo)
         self.eos_ids = self._extrair_eos_ids()
+        self._vocabulario_controle = VocabularioControle.de_tokenizador_hf(
+            self.tokenizador,
+            tamanho_logits=VOCAB_QWEN38,
+            ids_fim=self.eos_ids,
+            encerramento_raciocinio="\n</think>\n\n",
+            separador_pos_raciocinio="\n\n",
+        )
 
         # Carrega pesos target + MTP na HBM3 + tabela PLE na RAM (registrada no HIP depois de alocar os pools).
         perfil_carga = PerfilRecursosHost.detectar(reserva_ram_gb=RESERVA_RAM_HOST_GB)
@@ -3395,6 +3129,7 @@ class MotorStandaloneMI300:
             self.pasta_modelo,
             torch,
             rope_posicoes=max(self.contexto_max + 16, 262144),
+            contexto_max=self.contexto_max,
             carregar_mtp=True,
             perfil_host=perfil_carga,
             log=self._log,
@@ -3407,6 +3142,8 @@ class MotorStandaloneMI300:
             device="cuda:0",
             dtype=torch.bfloat16,
             log=self._log,
+            tokenizador=self.tokenizador,
+            limite_tokens=self.contexto_max,
         )
 
         # Gera os tensores exatos de CABECA-PODA (`poda2`, INT8 + escala + cota rigorosa) na GPU (< 0,5 s).
@@ -3981,6 +3718,26 @@ class MotorStandaloneMI300:
         if tem_h_cuda:
             h_staged = stg["h_alvo"].view(h_salvar.shape).copy_(h_salvar.detach(), non_blocking=True)
         return mapa_staged, h_staged, stg
+
+    def _copiar_estados_para_ram(self, fontes: Mapping[str, Any], destinos: Mapping[str, Any]) -> Any:
+        """Copia os estados de um checkpoint para a RAM sem parar a stream principal.
+
+        @param fontes Mapa `{nome: tensor}` dos estados na GPU (ou já na CPU).
+        @param destinos Mapa `{nome: tensor fixado}` do checkpoint, sem cópia pendente.
+        @return Evento que marca o fim da cópia.
+        @llmdoc A stream principal só copia para o staging na HBM; a transferência PCIe corre na stream de cópia.
+        """
+        estagio, _h, descritor = self._estagiar_estados_gpu_para_tier2(dict(fontes), None)
+        pares = []
+        for nome, origem in estagio.items():
+            if bool(getattr(origem, "is_cuda", False)):
+                pares.append((destinos[nome], origem))
+            else:
+                destinos[nome].copy_(origem)
+        evento = self._cache_ram.copiar_para_ram(pares)
+        if descritor is not None:
+            descritor["evento_d2h"] = evento
+        return evento
 
     def _liberar_plano_fork_pendente(self, estado: EstadoSlotMI300) -> None:
         """Descarta eventual plano de Fork H2H pendente em `estado`, decrementando `em_uso_fork`.
@@ -5318,7 +5075,9 @@ class MotorStandaloneMI300:
         @param stream Ponteiro `hipStream_t`.
         @param contexto Rótulo curto (`'gdn'` ou `'qsa'`).
         @return None
-        @llmdoc Reutiliza `bufs["moe_parcial_rotas"]` (`2,62 MB >= 640 KiB`) disjunto do sub-bloco MoE.
+        @llmdoc Em `L > 16`, `mk_fn_out_proj_hc_injetar_sk2_bf16` despacha o kernel 1-passe `0-ULP` double-buffer
+                na CDNA4 (1 lançamento, sem tocar no scratch) ou Split-K=2 reutilizando `bufs["moe_parcial_rotas"]`
+                (`2,62 MB >= 640 KiB`, disjunto do sub-bloco MoE) na CDNA3.
         """
         lib = self._lib_flash_decode
         parcial = bufs["moe_parcial_rotas"]
@@ -6054,6 +5813,7 @@ class MotorStandaloneMI300:
         bufs = self._hg_bufs
         chave = (int(B), int(T), int(eh_longo))
         grafo = self._hg_grafos_target.get(chave)
+        corpo = self._corpo_passo_controle_hipgraph_flash if T == T_PASSO_CONTROLE else self._corpo_target_hipgraph_flash
         if grafo is None:
             slots_b = list(bufs["slots_ativos"][:B])
             bkp = self._salvar_estados_recorrentes_slots(slots_b)
@@ -6063,22 +5823,18 @@ class MotorStandaloneMI300:
                 taps_dest_cap = self._taps_dest_mtp3_se_ativo(B, T, bufs)
                 with t.cuda.stream(st_cap):
                     if taps_dest_cap is not None:
-                        self._corpo_target_hipgraph_flash(
-                            B, T, eh_longo, bufs, int(st_cap.cuda_stream), taps_dflash2_dest=taps_dest_cap
-                        )
+                        corpo(B, T, eh_longo, bufs, int(st_cap.cuda_stream), taps_dflash2_dest=taps_dest_cap)
                     else:
-                        self._corpo_target_hipgraph_flash(B, T, eh_longo, bufs, int(st_cap.cuda_stream))
+                        corpo(B, T, eh_longo, bufs, int(st_cap.cuda_stream))
                 st_cap.synchronize()
                 self._restaurar_estados_recorrentes_slots(bkp)
                 t.cuda.synchronize()
                 grafo = t.cuda.CUDAGraph()
                 with t.cuda.graph(grafo, stream=st_cap):
                     if taps_dest_cap is not None:
-                        self._corpo_target_hipgraph_flash(
-                            B, T, eh_longo, bufs, int(st_cap.cuda_stream), taps_dflash2_dest=taps_dest_cap
-                        )
+                        corpo(B, T, eh_longo, bufs, int(st_cap.cuda_stream), taps_dflash2_dest=taps_dest_cap)
                     else:
-                        self._corpo_target_hipgraph_flash(B, T, eh_longo, bufs, int(st_cap.cuda_stream))
+                        corpo(B, T, eh_longo, bufs, int(st_cap.cuda_stream))
                 st_cap.synchronize()
             finally:
                 try:
@@ -6089,6 +5845,36 @@ class MotorStandaloneMI300:
             self._hg_grafos_target[chave] = grafo
         grafo.replay()
         self._registrar_gdn_replay_sujo(bufs["slots_ativos"][:B])
+
+    def _corpo_passo_controle_hipgraph_flash(
+        self, B: int, T: int, eh_longo: int, bufs: dict[str, Any], stream: int, *, taps_dflash2_dest: Any = None
+    ) -> None:
+        """Corpo do passo de 1 token das vagas com `ControleSaida`: target, linha completa de logits e commit do estado.
+
+        @param B Bucket de lote (`1..8`).
+        @param T Sempre `T_PASSO_CONTROLE`.
+        @param eh_longo `0` denso ou `1` esparso Top-512.
+        @param bufs Dicionário `_hg_bufs`.
+        @param stream Endereço `hipStream_t`.
+        @param taps_dflash2_dest Destino dos taps do DFlash2, ou `None`.
+        @return None
+        @llmdoc Grava `lm_logits_bf16[:B]`. O commit já entra aqui porque o token da âncora é sempre aceito: quem chama deixa
+                `aceitos_por_req` em 1. Sem rascunho, um grafo só e nenhuma espera entre as partes.
+        """
+        self._corpo_target_hipgraph_flash(B, T, eh_longo, bufs, stream, com_argmax=False, taps_dflash2_dest=taps_dflash2_dest)
+        _verificar_chamada_flash_hip(
+            self._lib_flash_decode.mk_fn_lm_head_logits_bf16(
+                bufs["mixed_final"].data_ptr(),
+                self.pesos_gpu["lm_head.weight"].data_ptr(),
+                bufs["lm_logits_bf16"].data_ptr(),
+                bufs["lm_max_vals"].data_ptr(),
+                max(LINHAS_MIN_LOGITS_FLASH, B * T),
+                VOCAB_QWEN38,
+                stream,
+            ),
+            f"mk_fn_lm_head_logits_bf16(controle, B={B})",
+        )
+        self._corpo_draft_hipgraph_flash(B, T, eh_longo, bufs, stream)
 
     def _garantir_grafo_draft_hipgraph_flash(self, B: int, T: int, eh_longo: int) -> Any:
         """Garante em cache o HIP Graph de commit/rollback + draft `(B, T, eh_longo)` sem executá-lo.
@@ -6881,6 +6667,7 @@ class MotorStandaloneMI300:
         for b_t8 in self._buckets_t8:
             if self._usar_hipgraph_para_bucket(b_t8, t_passo=T_PASSO_LOOKUP_T8):
                 pares_captura.append((b_t8, T_PASSO_LOOKUP_T8))
+        pares_captura.extend([(b, T_PASSO_CONTROLE) for b, t_p in pares_captura if t_p == T_PASSO_MTP])
         if not pares_captura:
             return
         self._log(f"[engine] Pre-capturing HIP Graphs Occ=4 (pairs={pares_captura})...")
@@ -6919,7 +6706,8 @@ class MotorStandaloneMI300:
                 t.cuda.synchronize()
                 for eh_longo in (0, 1):
                     self._executar_target_hipgraph_flash(b, t_p, eh_longo)
-                    self._executar_draft_hipgraph_flash(b, t_p, eh_longo)
+                    if t_p != T_PASSO_CONTROLE:
+                        self._executar_draft_hipgraph_flash(b, t_p, eh_longo)
                     t.cuda.synchronize()
                 if (
                     b == 1
@@ -8349,7 +8137,8 @@ class MotorStandaloneMI300:
 
         @param trabalhos Lista não vazia de requisições ativas (`1 <= len(trabalhos) <= b_exec`).
         @param b_exec Bucket de execução (`1..8`).
-        @param t_passo Janela de tokens por requisição (`T_PASSO_MTP=4` ou `T_PASSO_LOOKUP_T8=8`).
+        @param t_passo Janela de tokens por requisição (`T_PASSO_MTP=4`, `T_PASSO_LOOKUP_T8=8` ou `T_PASSO_CONTROLE=1`, em que
+                       o `ControleSaida` de todos os `trabalhos` escolhe o token).
         @param propostas_t8 Lista de rascunhos Lookup (somente quando `t_passo == T_PASSO_LOOKUP_T8`).
         @return None (atualiza `trabalhos` in-place em greedy e `temperatura > 0`).
         @throws ValueError Se `pos_atual + t_passo` exceder `self.contexto_max` ou `self.colunas_qsa * PAGINA_QSA`,
@@ -8504,6 +8293,8 @@ class MotorStandaloneMI300:
                         if len(props) < LOOKUP_K_MAX_T8:
                             props.extend([0] * (LOOKUP_K_MAX_T8 - len(props)))
                     props = props[:LOOKUP_K_MAX_T8]
+                elif t_passo == T_PASSO_CONTROLE:
+                    props = []
                 else:
                     props = [int(trab.drafts[0]), int(trab.drafts[1]), int(trab.drafts[2])]
                 drafts_por_req.append(props)
@@ -8802,6 +8593,10 @@ class MotorStandaloneMI300:
         # Caindo no caminho de 2 grafos (`target + draft`): materializa eventual pendência anterior antes de sobrescrever `x_hc`.
         self._materializar_estado_b1_se_pendente()
 
+        if t_passo == T_PASSO_CONTROLE:
+            self._concluir_passo_controlado_flash(trabalhos, b_exec, eh_longo_target)
+            return
+
         # Garante captura dos grafos de draft elegíveis ANTES do replay do target (A8): se a captura sob demanda
         # do draft falhar, aborta o passo antes de executar o replay do target e sem mutar o estado vivo do lote.
         regimes_draft_pre = (eh_longo_target,)
@@ -9016,6 +8811,138 @@ class MotorStandaloneMI300:
                 buf_slot.copy_(bufs["x_hc"][row_ult : row_ult + 1], non_blocking=True)
                 st.h_alvo_ultimo = buf_slot
                 trab.tok_atual = -1
+
+    @staticmethod
+    def _vagas_em_passo_unico(trabalhos: Sequence[_TrabalhoDecodificacao]) -> list[_TrabalhoDecodificacao]:
+        """Atualiza o controle com os tokens aceitos no caminho especulativo e devolve as vagas que têm de andar de 1 em 1.
+
+        @param trabalhos Trabalhos ativos do passo.
+        @return Trabalhos cujo controle exige passo único agora (vazio no lote sem controle).
+        @llmdoc Os tokens saem de `trab.gerados`, que todos os caminhos de decode preenchem na ordem; por isso nenhum deles
+                precisa avisar o controle. `tokens_observados` já conta os que o próprio controle escolheu.
+        """
+        exigem: list[_TrabalhoDecodificacao] = []
+        for trab in trabalhos:
+            controle = getattr(trab, "controle", None)
+            if controle is None:
+                continue
+            novos = trab.gerados[trab.tokens_observados :]
+            if novos:
+                controle.observar(novos)
+                trab.tokens_observados += len(novos)
+            if controle.exige_passo_unico(MARGEM_PASSO_UNICO):
+                exigem.append(trab)
+        return exigem
+
+    def _concluir_passo_controlado_flash(
+        self, trabalhos: list[_TrabalhoDecodificacao], b_exec: int, eh_longo: int
+    ) -> None:
+        """Executa o passo de 1 token já preparado no host e avança cada vaga com o token que o controle dela escolheu.
+
+        @param trabalhos Trabalhos com `ControleSaida`, na ordem das faixas.
+        @param b_exec Bucket de execução.
+        @param eh_longo Regime da atenção no target.
+        @return None
+        @llmdoc A única espera pela GPU é a leitura do token dentro de `ControleSaida.escolher`. O KV do rascunho MTP fica em
+                `draft_pendente_*`, como no Lookup `T=8`, e os taps entram na fila do DFlash2: o caminho especulativo encontra a
+                vaga em dia quando o orçamento de raciocínio devolve o pedido a ele.
+        """
+        bufs = self._hg_bufs
+        bufs["aceitos_por_req"][:b_exec].fill_(1)
+        self._executar_target_hipgraph_flash(b_exec, T_PASSO_CONTROLE, eh_longo)
+        self._passos_por_bucket[b_exec] = self._passos_por_bucket.get(b_exec, 0) + 1
+        self._passos_hipgraph_por_bucket[b_exec] = self._passos_hipgraph_por_bucket.get(b_exec, 0) + 1
+        tokens, falhas = self._escolher_tokens_controlados(trabalhos)
+        self._registrar_taps_mtp3_para_dflash2(
+            trabalhos, b_exec, T_PASSO_CONTROLE, [1] * len(trabalhos), [int(trab.pos_atual) for trab in trabalhos]
+        )
+        for r, trab in enumerate(trabalhos):
+            st = trab.estado
+            assert st is not None
+            if r in falhas:
+                self._falhar_trabalho(trab, falhas[r], resetar_slot=True)
+                continue
+            novo, pos_ant = tokens[r], int(trab.pos_atual)
+            if float(getattr(trab, "presence_penalty", 0.0)) != 0.0:
+                self._marcar_presenca_tokens_host_flash(st.slot_id, (novo,))
+            st.gdn_write_pos = 0
+            st.num_accepted_prev = 1
+            st._ple_ngram_sujo_hipgraph = True
+            if st.draft_pendente_pos is None:
+                st.draft_pendente_pos = pos_ant
+            st.draft_pendente_h.append(bufs["x_hc"][r : r + 1].detach().clone())
+            st.draft_pendente_ids.append(novo)
+            comprometidos = [int(trab.tok_atual)]
+            st.tokens_em_cache.extend(comprometidos)
+            self._lookup_adicionar(st, comprometidos, registrar_compartilhado=False)
+            self._acumular_lookup_compartilhado_trabalho(trab, comprometidos)
+            if len(st.draft_pendente_ids) >= LIMITE_DRAFT_PENDENTE_TOKENS:
+                self._sincronizar_draft_pendente(st)
+            trab.passos_mtp += 1
+            trab.tokens_mtp += 1
+            trab.soma_lote_exec += b_exec
+            trab.pos_atual += 1
+
+            self._publicar_logprobs(trab)
+            parou = self._consumir_lote_tokens_trabalho(trab, [novo])
+            if not parou and (len(trab.gerados) >= trab.max_tokens or trab.pos_atual + T_PASSO_MTP > self.contexto_max):
+                trab.motivo_fim = "max_tokens"
+                parou = True
+            if parou:
+                self._materializar_linha_x_hc_para_slot(st, r)
+                trab.tok_atual = -1
+            else:
+                st.h_alvo_ultimo = None
+                trab.tok_atual = novo
+                trab.drafts = [0] * PASSOS_DRAFT_MTP
+
+    def _escolher_tokens_controlados(
+        self, trabalhos: Sequence[_TrabalhoDecodificacao]
+    ) -> tuple[list[int], dict[int, str]]:
+        """Deixa o controle de cada pedido escolher o token na linha completa de logits da faixa dele.
+
+        @param trabalhos Trabalhos com `ControleSaida`, na ordem das faixas do passo recém-lançado.
+        @return `(tokens, falhas)`: um token por faixa e a mensagem de erro das faixas em que a escolha falhou.
+        @llmdoc Lê `lm_logits_bf16`, sem a poda. A faixa que falha leva o token da âncora, que ninguém usa: quem chama encerra o
+                pedido dela. Logit não finito vira `falha_numerica`, que também tira o prefixo do cache de RAM.
+        """
+        t = self.torch
+        logits = self._hg_bufs["lm_logits_bf16"]
+        tokens: list[int] = []
+        falhas: dict[int, str] = {}
+        for r, trab in enumerate(trabalhos):
+            try:
+                tokens.append(
+                    trab.controle.escolher(
+                        logits[r],
+                        temperatura=trab.temperatura,
+                        top_p=trab.top_p,
+                        top_k=trab.top_k,
+                        min_p=trab.min_p,
+                        presence_penalty=trab.presence_penalty,
+                    )
+                )
+                trab.tokens_observados += 1
+            except Exception as exc:
+                tokens.append(int(trab.tok_atual))
+                if bool(t.isfinite(logits[r]).all().item()):
+                    falhas[r] = f"{type(exc).__name__}: {exc}"
+                else:
+                    trab.falha_numerica = True
+        return tokens, falhas
+
+    @staticmethod
+    def _publicar_logprobs(trab: _TrabalhoDecodificacao) -> None:
+        """Põe na fila de saída as probabilidades que o controle registrou para os tokens recém-escolhidos.
+
+        @param trab Trabalho com `controle`.
+        @return None
+        @llmdoc Chamado antes de `_consumir_lote_tokens_trabalho`: o evento precede o texto do token, mesmo quando o texto
+                fica retido por caractere incompleto ou sequência de parada, e inclui o token de fim, que não gera texto.
+        """
+        tokens = trab.controle.drenar_logprobs()
+        if tokens:
+            trab.fila_saida.put({"tipo": "logprobs", "tokens": tokens})
 
     def _novo_uid_conversa_lookup(self) -> str:
         """Gera um identificador monotonicamente único por requisição para isolamento de sentinelas (A10).
@@ -11706,20 +11633,29 @@ class MotorStandaloneMI300:
             d2h_ja_enfileirado=True,
         )
 
-    def _executar_passo_lote_mtp3(self, trabalhos: list[_TrabalhoDecodificacao]) -> None:
+    def _executar_passo_lote_mtp3(self, trabalhos: list[_TrabalhoDecodificacao], *, com_controle: bool = False) -> None:
         """Executa 1 lançamento do megakernel `T=4 + MTP3` (`608 CTAs`) para `N = len(trabalhos)` usuários em paralelo.
 
         @param trabalhos Lista não vazia de requisições ativas (`1 <= len(trabalhos) <= self.vagas`).
+        @param com_controle `True` só na chamada interna, em que todos os `trabalhos` andam 1 token pelo `ControleSaida`.
         @return None (atualiza `trabalhos` in-place e enfileira eventos de texto/fim em `trabalho.fila_saida`).
         @llmdoc Reserva páginas QSA individualmente por trabalho antes do lançamento (A14), falhando e liberando
                 apenas o trabalho que esgotou o pool sem derrubar os demais. Preenche as faixas `0..N-1` com slots
                 reais e `N..B-1` com os slots/páginas dummy dedicados (`self.vagas + d`).
+                Lote misto anda em partes: primeiro as vagas comuns, pelo caminho que seguiriam sozinhas, depois as que o
+                `ControleSaida` manda andar de 1 em 1 token, juntas em um passo `T=1`. Pedido com semente anda em um passo só
+                dele: o tamanho do lote e a posição das outras vagas mudam o arredondamento dos logits, e a mesma semente
+                tem de dar a mesma resposta. Não há passo antecipado enquanto houver vaga controlada, porque os passos dividem
+                os mesmos buffers.
         """
         # Fast-path Overlap Host-GPU (v12): se o passo atual já foi lançado em voo no passo anterior para este
         # mesmo lote, pula `garantir_paginas`, checagem `T=8` e seleção de bucket e coleta direto na GPU!
         voo = getattr(self, "_passo_megagrafo_em_voo", None)
         if voo is not None:
             if voo["trabalhos"] == tuple(trabalhos):
+                if self._vagas_em_passo_unico(trabalhos):
+                    # O passo em voo cabe na margem; o próximo já não pode ser antecipado.
+                    self._overlap_autorizado_passo = False
                 if voo.get("modo") == "dflash2":
                     self._executar_passo_lote_dflash2_flash(
                         trabalhos,
@@ -11740,6 +11676,20 @@ class MotorStandaloneMI300:
                 # sincronizada, limpou `_passo_megagrafo_em_voo` e falhou/resetou os trabalhos em voo; preserva
                 # eventuais trabalhos inocentes de `trabalhos`. Erros HIP/OOM propagam fail-loud!
                 pass
+
+        controlados = [] if com_controle else self._vagas_em_passo_unico(trabalhos)
+        if controlados:
+            self._overlap_autorizado_passo = False
+            ids_controlados = {id(trab) for trab in controlados}
+            grupos = [[trab] for trab in controlados if trab.passo_sozinho]
+            grupos.append([trab for trab in controlados if not trab.passo_sozinho])
+            comuns = [trab for trab in trabalhos if id(trab) not in ids_controlados]
+            if comuns:
+                self._executar_passo_lote_mtp3(comuns)
+            for grupo in grupos:
+                if grupo:
+                    self._executar_passo_lote_mtp3(grupo, com_controle=True)
+            return
 
         # 1. Garante páginas físicas QSA em 1 única chamada por trabalho antes de escolher o bucket (A14):
         #    quando HIP Graph está ativo, já reserva `pos_atual + T_PASSO_MTP + 2` (cobrindo target + cadeia draft `d2/d3`).
@@ -11776,9 +11726,9 @@ class MotorStandaloneMI300:
         if getattr(self, "_usar_dflash2", False):
             b_exec_df = self._escolher_bucket_lote(n_ativos)
             t_df = self._dflash2_bloco_para_lote(b_exec_df)
-            if self._dflash2_rehabilitar_ativo():
+            if not com_controle and self._dflash2_rehabilitar_ativo():
                 self._preparar_repromocao_dflash2_trabalhos(trabalhos, b_exec_df, t_df)
-            if self._dflash2_elegivel_trabalhos(trabalhos, b_exec_df, t_df):
+            if not com_controle and self._dflash2_elegivel_trabalhos(trabalhos, b_exec_df, t_df):
                 for trab_df in trabalhos:
                     assert trab_df.estado is not None
                     alvo_pags_df = min(self.contexto_max, trab_df.pos_atual + t_df)
@@ -11806,7 +11756,7 @@ class MotorStandaloneMI300:
                 trab_fb.dflash2_bloco_ids = []
 
         # 1b. Seleção dinâmica do bucket `T=8` (`Lookup K=7`, 0 ms de draft na GPU) para `B in (1, 2)`.
-        t8_hg_ativo = self._usar_hipgraph_para_bucket(n_ativos, t_passo=T_PASSO_LOOKUP_T8)
+        t8_hg_ativo = not com_controle and self._usar_hipgraph_para_bucket(n_ativos, t_passo=T_PASSO_LOOKUP_T8)
         if (
             t8_hg_ativo
             and all(
@@ -11852,7 +11802,13 @@ class MotorStandaloneMI300:
                     )
                     return
 
-        # 1c. Descarrega eventual KV pendente do draft MTP (acumulado em passos `T=8`) antes do grafo `T=4`.
+        if com_controle:
+            self._executar_passo_lote_hipgraph_flash(
+                trabalhos, self._escolher_bucket_lote(n_ativos), t_passo=T_PASSO_CONTROLE
+            )
+            return
+
+        # 1c. Descarrega eventual KV pendente do draft MTP (acumulado em passos `T=8` e `T=1`) antes do grafo `T=4`.
         for trab in trabalhos:
             st = trab.estado
             if st is not None and st.draft_pendente_h:
@@ -12117,20 +12073,12 @@ class MotorStandaloneMI300:
                     estado.ckpt_prompt_h_alvo = None
                     return
             assert estado.ckpt_prompt_estados is not None
-            for nome_est, tensor_gpu in self._estados_slot_gpu.items():
-                src_slice = tensor_gpu[s_id]
-                src_det = src_slice.detach() if callable(getattr(src_slice, "detach", None)) else src_slice
-                estado.ckpt_prompt_estados[nome_est].copy_(src_det, non_blocking=usar_pinned)
-            usar_evento_cuda = cuda_mod is not None and (
-                not callable(getattr(cuda_mod, "is_available", None))
-                or (tem_cuda_src and bool(cuda_mod.is_available()))
-            )
-            if usar_evento_cuda and callable(getattr(cuda_mod, "Event", None)):
-                ev_ckpt = cuda_mod.Event()
-                ev_ckpt.record()
-                estado.ckpt_prompt_evento = ev_ckpt
-            elif usar_evento_cuda and callable(getattr(cuda_mod, "synchronize", None)):
-                cuda_mod.synchronize()
+            fontes = {nome_est: tensor_gpu[s_id] for nome_est, tensor_gpu in self._estados_slot_gpu.items()}
+            if usar_pinned:
+                estado.ckpt_prompt_evento = self._copiar_estados_para_ram(fontes, estado.ckpt_prompt_estados)
+            else:
+                for nome_est, src_est in fontes.items():
+                    estado.ckpt_prompt_estados[nome_est].copy_(src_est)
             estado.ckpt_prompt_tokens = (
                 list(trab.prompt_ids[:pos_salva])
                 if isinstance(trab.prompt_ids, list)
@@ -12211,16 +12159,13 @@ class MotorStandaloneMI300:
             estados_cpu = self._alocar_dict_ckpt_prompt_pinned(s_id, usar_pinned=usar_pinned)
             if estados_cpu is None:
                 return None
-            for nome_est, tensor_gpu in self._estados_slot_gpu.items():
-                src_slice = tensor_gpu[s_id]
-                src_det = src_slice.detach() if callable(getattr(src_slice, "detach", None)) else src_slice
-                estados_cpu[nome_est].copy_(src_det, non_blocking=usar_pinned)
+            fontes = {nome_est: tensor_gpu[s_id] for nome_est, tensor_gpu in self._estados_slot_gpu.items()}
             ev_ckpt: Any = None
-            if tem_cuda_src and cuda_mod is not None and callable(getattr(cuda_mod, "Event", None)):
-                ev_ckpt = cuda_mod.Event()
-                ev_ckpt.record()
-            elif tem_cuda_src and cuda_mod is not None and callable(getattr(cuda_mod, "synchronize", None)):
-                cuda_mod.synchronize()
+            if usar_pinned:
+                ev_ckpt = self._copiar_estados_para_ram(fontes, estados_cpu)
+            else:
+                for nome_est, src_est in fontes.items():
+                    estados_cpu[nome_est].copy_(src_est)
             h_salvo = h_ckpt.detach().clone()
         pos_puro_lim = min(pos_salva, max(0, int(pos_prefill_puro)))
         ckpt = CheckpointPrefixoMI300(
@@ -12813,7 +12758,7 @@ class MotorStandaloneMI300:
     def _iniciar_prefill_trabalho(
         self, trab: _TrabalhoDecodificacao
     ) -> tuple[_PrefillEmCursoMI300 | None, bool]:
-        """Seleciona slot livre, restaura cache/ckpt, codifica visão e prepara o prefill chunk a chunk.
+        """Seleciona slot livre, restaura cache/ckpt, planeja as mídias novas e prepara o prefill chunk a chunk.
 
         @param trab Trabalho pendente pronto para admissão na GPU.
         @return Tupla `(prefill_em_curso, entrou_decode_imediato)`. Quando `prefill_em_curso` não é `None`,
@@ -13218,13 +13163,7 @@ class MotorStandaloneMI300:
                     return
                 fatia_dr = src_dr[estado.slot_id].detach()
                 eh_cuda_dr = bool(getattr(fatia_dr, "is_cuda", False))
-                cuda_m = getattr(self.torch, "cuda", None)
-                usar_nb_dr = bool(
-                    eh_cuda_dr
-                    and cuda_m is not None
-                    and callable(getattr(cuda_m, "is_available", None))
-                    and cuda_m.is_available()
-                )
+                destinos_dr: list[Any] = []
                 atualizou_cp = False
                 if (
                     pos_ckpt_alvo is not None
@@ -13233,67 +13172,37 @@ class MotorStandaloneMI300:
                     and len(estado.ckpt_prompt_tokens) == int(pos_salva)
                     and chave_dr in estado.ckpt_prompt_estados
                 ):
-                    self._sincronizar_evento_ckpt_prompt(estado)
-                    estado.ckpt_prompt_estados[chave_dr].copy_(fatia_dr, non_blocking=usar_nb_dr)
+                    destinos_dr.append(estado.ckpt_prompt_estados[chave_dr])
                     atualizou_cp = True
                 ckpt_m_dr = estado.ckpts_prefixo.get(int(pos_salva))
                 atualizou_cm = False
                 if ckpt_m_dr is not None and not ckpt_m_dr.invalidado and chave_dr in ckpt_m_dr.estados_cpu:
-                    if ckpt_m_dr.evento_copia is not None:
-                        ckpt_m_dr.evento_copia.synchronize()
-                        ckpt_m_dr.evento_copia = None
-                    ckpt_m_dr.estados_cpu[chave_dr].copy_(fatia_dr, non_blocking=usar_nb_dr)
+                    destinos_dr.append(ckpt_m_dr.estados_cpu[chave_dr])
                     atualizou_cm = True
-                if eh_cuda_dr and cuda_m is not None and (atualizou_cp or atualizou_cm):
-                    if callable(getattr(cuda_m, "Event", None)):
-                        ev_dr = cuda_m.Event()
-                        ev_dr.record()
-                        if atualizou_cp:
-                            estado.ckpt_prompt_evento = ev_dr
-                        if atualizou_cm and ckpt_m_dr is not None:
-                            ckpt_m_dr.evento_copia = ev_dr
-                    elif callable(getattr(cuda_m, "synchronize", None)):
-                        cuda_m.synchronize()
+                if destinos_dr and eh_cuda_dr:
+                    # Na stream de cópia, depois da captura: o evento novo cobre as duas.
+                    copia_dr = fatia_dr.clone()
+                    ev_dr = self._cache_ram.copiar_para_ram([(d, copia_dr) for d in destinos_dr])
+                    if atualizou_cp:
+                        estado.ckpt_prompt_evento = ev_dr
+                    if atualizou_cm:
+                        ckpt_m_dr.evento_copia = ev_dr
+                else:
+                    for destino in destinos_dr:
+                        destino.copy_(fatia_dr)
 
-            # Codificação visual standalone (somente para as mídias novas presentes na cauda [reaproveitados:]).
-            inputs_embeds_mm: Any = None
-            inputs_embeds_offset_mm: int = 0
-            if (trab.midias_imagens or trab.midias_videos) and self._torre_visual is not None and self._cfg_visao is not None:
-                cfg_v = self._cfg_visao
-                trecho_novo = trab.prompt_ids[reaproveitados:]
-                tem_vis_novo = any(
-                    tid == cfg_v.image_token_id or tid == cfg_v.video_token_id for tid in trecho_novo
+            # Só planeja as mídias novas da cauda [reaproveitados:]; a torre roda bloco a bloco durante os chunks.
+            embeddings_mm: EmbeddingsPrompt | None = None
+            if trab.midias_imagens or trab.midias_videos:
+                embeddings_mm = EmbeddingsPrompt.da_parte_nova(
+                    self._torre_visual,
+                    self._cfg_visao,
+                    self.pesos_gpu["model.embed_tokens.weight"],
+                    trab.prompt_ids,
+                    reaproveitados,
+                    trab.midias_imagens,
+                    trab.midias_videos,
                 )
-                if tem_vis_novo:
-                    imgs_cauda, vids_cauda = selecionar_midias_cauda_prefill(
-                        trab.prompt_ids,
-                        reaproveitados,
-                        trab.midias_imagens,
-                        trab.midias_videos,
-                        cfg_v,
-                    )
-                    with self.torch.inference_mode():
-                        emb_imgs = (
-                            self._torre_visual.codificar_midias(imgs_cauda)
-                            if imgs_cauda
-                            else None
-                        )
-                        emb_vids = (
-                            self._torre_visual.codificar_midias(vids_cauda)
-                            if vids_cauda
-                            else None
-                        )
-                        ids_cauda_gpu = self.torch.tensor(trecho_novo, dtype=self.torch.long, device="cuda:0")
-                        emb_texto = self.pesos_gpu["model.embed_tokens.weight"][ids_cauda_gpu]
-                        inputs_embeds_mm = mesclar_embeddings_multimodais(
-                            emb_texto,
-                            ids_cauda_gpu,
-                            emb_imgs,
-                            emb_vids,
-                            cfg_v,
-                            in_place=True,
-                        )
-                        inputs_embeds_offset_mm = int(reaproveitados)
 
             cfg_mrope = getattr(self, "_cfg_visao", None)
             kw_prefill: dict[str, Any] = dict(
@@ -13313,8 +13222,7 @@ class MotorStandaloneMI300:
                 h_alvo_anterior=estado.h_alvo_ultimo if reaproveitados > 0 else None,
                 pos_checkpoint=pos_ckpt_alvo,
                 callback_checkpoint=_capturar_checkpoint_prefixo if pos_ckpt_alvo is not None else None,
-                inputs_embeds=inputs_embeds_mm,
-                inputs_embeds_offset=inputs_embeds_offset_mm,
+                inputs_embeds=embeddings_mm,
                 posicoes_mrope_3d=trab.pos_mrope_3d,
                 mrope_section=cfg_mrope.mrope_section if cfg_mrope is not None else (11, 11, 10),
                 mrope_interleaved=cfg_mrope.mrope_interleaved if cfg_mrope is not None else True,
@@ -13505,10 +13413,12 @@ class MotorStandaloneMI300:
                 trab.estado = None
 
     def _executar_um_chunk_prefill_trabalho(self, prefill: _PrefillEmCursoMI300) -> bool:
-        """Executa exatamente 1 chunk adaptativo.
+        """Executa exatamente 1 chunk adaptativo, ou 1 bloco da torre visual que esse chunk ainda espera.
 
         @param prefill Contexto `_PrefillEmCursoMI300` retornado por `_iniciar_prefill_trabalho`.
         @return `True` se ainda restam chunks; `False` se o último chunk acabou de concluir.
+        @llmdoc O bloco da torre só enfileira trabalho na placa. Com outras vagas gerando, espera a placa aqui, para o
+                escalonador medir a duração real do bloco ao dimensionar a rajada de decode.
         @llmdoc Ajusta `ctx.chunk_tamanho` dinamicamente por chunk: usa `chunk_tamanho_ocioso` (`16384`) quando
                 `prefill.modo_preemptivo` é `False` (0% regressão de TTFT ocioso) e limita ao menor entre
                 `chunk_tamanho_ocioso` e `self._flash_chunk_prefill_preemptivo` (padrão `4096`) quando `ativos` está
@@ -13523,7 +13433,10 @@ class MotorStandaloneMI300:
             or getattr(self, "_flash_chunk_prefill", CHUNK_PREFILL_FLASH_PADRAO)
         )
         if hasattr(ctx, "chunk_tamanho"):
-            if bool(getattr(prefill, "modo_preemptivo", False)):
+            # O corte dos pedaços muda o arredondamento: com semente, é sempre o mesmo, haja ou não outra vaga gerando.
+            if bool(getattr(prefill, "modo_preemptivo", False)) or bool(
+                getattr(getattr(prefill, "trab", None), "passo_sozinho", False)
+            ):
                 chunk_preemp = int(
                     getattr(
                         self,
@@ -13541,13 +13454,9 @@ class MotorStandaloneMI300:
         executa_chunk = not bool(getattr(ctx, "concluido", False)) and pos0_ch < tot_ch
         if rastreio is not None and executa_chunk and hasattr(ctx, "chunk_tamanho"):
             pos1_prev = min(tot_ch, pos0_ch + int(ctx.chunk_tamanho))
-            ckpt_alvo_ctx = getattr(ctx, "ckpt_alvo", None)
-            if ckpt_alvo_ctx is not None and pos0_ch < int(ckpt_alvo_ctx) < pos1_prev:
-                pos1_prev = int(ckpt_alvo_ctx)
-            for p_ext in getattr(ctx, "posicoes_ckpt_extra", ()) or ():
-                if pos0_ch < int(p_ext) < pos1_prev:
-                    pos1_prev = int(p_ext)
-                    break
+            pos1_prev = fim_do_bloco(
+                pos0_ch, pos1_prev, getattr(ctx, "ckpt_alvo", None), getattr(ctx, "posicoes_ckpt_extra", ()) or ()
+            )
             avanca_prev, modo_prev = (
                 _avancar_modo_grade_prefill_puro(rastreio.modo_grade, pos0_ch, pos1_prev)
                 if (rastreio.ativo and pos0_ch == rastreio.pos_atual)
@@ -13558,6 +13467,13 @@ class MotorStandaloneMI300:
             rastreio.modo_grade_se_pos1 = modo_prev if avanca_prev else rastreio.modo_grade
 
         tem_mais = executar_um_chunk_prefill_matricial(ctx)
+        if (
+            getattr(ctx, "inputs_embeds", None) is not None
+            and prefill.modo_preemptivo
+            and executa_chunk
+            and ctx.pos_atual == pos0_ch
+        ):
+            self._sincronizar_stream_corrente()
 
         if rastreio is not None and executa_chunk:
             pos1_real = int(getattr(ctx, "pos_atual", pos0_ch))
@@ -13736,7 +13652,21 @@ class MotorStandaloneMI300:
         trab.buf_lookup_compartilhado = [int(tk) for tk in cauda_prompt]
         trab.sobreposicao_lookup_comp = len(trab.buf_lookup_compartilhado)
 
-        if trab.temperatura <= 0.0 or trab.top_p <= 0.0:
+        # Com `max_tokens = 0` nenhum token sai, e o controle não chega a escolher.
+        controle = getattr(trab, "controle", None) if trab.max_tokens > 0 else None
+        if controle is not None and not controle.exige_passo_unico(MARGEM_PASSO_UNICO):
+            controle = None
+        if controle is not None:
+            trab.tokens_observados = 1
+            tok_atual = controle.escolher(
+                res_pre["logits_ultimo"][0],
+                temperatura=trab.temperatura,
+                top_p=trab.top_p,
+                top_k=trab.top_k,
+                min_p=trab.min_p,
+                presence_penalty=trab.presence_penalty,
+            )
+        elif trab.temperatura <= 0.0 or trab.top_p <= 0.0:
             tok_atual = res_pre["greedy_token"]
         else:
             tk_pre = int(getattr(trab, "top_k", 0))
@@ -13747,7 +13677,9 @@ class MotorStandaloneMI300:
                 )
             else:
                 tok_atual = self._amostrar_logits(res_pre["logits_ultimo"][0], trab.temperatura, trab.top_p)
-        drafts = self._selecionar_drafts_com_lookup(estado, tok_atual, list(res_pre["draft_tokens"]))
+        drafts = list(res_pre["draft_tokens"])
+        if controle is None:
+            drafts = self._selecionar_drafts_com_lookup(estado, tok_atual, drafts)
 
         trab.fila_saida.put(
             {
@@ -13776,6 +13708,8 @@ class MotorStandaloneMI300:
             self._finalizar_trabalho(trab)
             return True, False
 
+        if controle is not None:
+            self._publicar_logprobs(trab)
         parou = self._consumir_lote_tokens_trabalho(trab, [tok_atual])
         if parou or len(trab.gerados) >= trab.max_tokens or trab.pos_atual + T_PASSO_MTP > self.contexto_max:
             if not parou:
@@ -13784,10 +13718,11 @@ class MotorStandaloneMI300:
             return True, False
         return False, True
 
-    def _abortar_prefill_em_curso(self, prefill: _PrefillEmCursoMI300) -> None:
+    def _abortar_prefill_em_curso(self, prefill: _PrefillEmCursoMI300, *, encerrar_trabalho: bool = True) -> None:
         """Cancela limpo um prefill em andamento entre chunks, preservando prefixo intacto quando seguro.
 
         @param prefill Contexto `_PrefillEmCursoMI300` cujo trabalho foi cancelado pelo cliente.
+        @param encerrar_trabalho Com `False`, só libera o slot: o pedido continua aberto para voltar à fila.
         @return None
         @llmdoc Descarta tensores temporários do prefill, sincroniza a stream GPU antes de liberar páginas e
                 decide com segurança se o prefixo reaproveitado pode ser preservado no slot (A3):
@@ -13858,9 +13793,10 @@ class MotorStandaloneMI300:
                 st.ultimo_acesso = time.monotonic()
                 st.ocupado = False
             trab.estado = None
-            trab.tok_atual = -1
-            trab._encerrado = True
-            trab.fila_saida.put(None)
+            if encerrar_trabalho:
+                trab.tok_atual = -1
+                trab._encerrado = True
+                trab.fila_saida.put(None)
 
     def _admitir_e_prefillar(self, trab: _TrabalhoDecodificacao) -> bool:
         """Aloca slot livre, executa o prefill matricial paginado completo e emite os eventos iniciais do trabalho.
@@ -13918,7 +13854,10 @@ class MotorStandaloneMI300:
         st = trab.estado
         try:
             self._acumular_lookup_compartilhado_trabalho(trab, [], forcar_flush=True)
-            if st is not None:
+            if st is not None and getattr(trab, "descartar_cache", False):
+                # `usar_cache: false`: nada do pedido fica na vaga nem vai para o cache de RAM.
+                self._resetar_estado_slot(st, salvar_em_ram=False)
+            elif st is not None:
                 self._materializar_estado_b1_se_pendente(st)
                 self._garantir_gdn_comitado_slots([st.slot_id])
                 if bool(getattr(st, "dflash2_valido", False)) and int(getattr(st, "dflash2_taps_pend_n", 0)) > 0:
@@ -13990,10 +13929,129 @@ class MotorStandaloneMI300:
             trab._encerrado = True
             trab.fila_saida.put(None)
 
-    def _estimar_novos_tokens_coalescencia(self, p_cand: _TrabalhoDecodificacao) -> int:
+    def _cabe_entre_chunks(
+        self,
+        trab: _TrabalhoDecodificacao,
+        ativos: list[_TrabalhoDecodificacao],
+        longo: _PrefillEmCursoMI300,
+    ) -> bool:
+        """Diz se `trab` pode passar na frente de `longo`: no máximo `LIMIAR_PREFILL_CURTO` tokens fora do cache.
+
+        @param trab Pedido da fila.
+        @param ativos Pedidos em decode.
+        @param longo Leitura parada entre dois chunks.
+        @return `True` se a leitura é curta e sobram páginas para todos.
+        @llmdoc Desconta o que está nos slots e, se preciso, o que está no cache da RAM. Neste, só olha as entradas que
+                deixariam até esse tanto de fora.
+        """
+        if trab.leitura_longa:
+            return False
+        if self._estimar_novos_tokens_coalescencia(trab, limiar_curto=LIMIAR_PREFILL_CURTO) > LIMIAR_PREFILL_CURTO:
+            if trab.resetar_sempre or not self._cache_ram_habilitado():
+                return False
+            ent = self._cache_ram.buscar_melhor_prefixo(
+                trab.prompt_ids,
+                min_tokens=len(trab.prompt_ids) - LIMIAR_PREFILL_CURTO - 1,
+                contar_miss=False,
+                contar_hit=False,
+            )
+            if (
+                ent is None
+                or ent.h_alvo_ultimo is None
+                or digest_midias_ate(trab.faixas_midias, len(ent.tokens), trab.digest_midia) != b""
+            ):
+                return False
+        return tem_folga_paginas_entre_chunks(
+            self._alocador_qsa, self._slots, self.contexto_max, trab, ativos, longo.trab
+        )
+
+    def _admitir_curtos_entre_chunks(self, longo: _PrefillEmCursoMI300, ativos: list[_TrabalhoDecodificacao]) -> None:
+        """Atende os pedidos curtos da fila enquanto a leitura de `longo` está parada entre dois chunks.
+
+        @param longo Leitura parada, que mantém o slot e as páginas dela. Se ela mesma é curta, ninguém passa na frente.
+        @param ativos Pedidos em decode; recebe os que entrarem.
+        @return None
+        @llmdoc Chamar sob `_trava_gpu` e sem passo em voo. Entram no máximo `MAX_CURTOS_POR_INTERVALO`. Quem não cabe nos
+                slots ou nas páginas livres continua na fila. Se o cache não servir na hora da admissão e a leitura ficar
+                longa, o pedido volta para o lugar dele na fila.
+        """
+        if len(longo.trab.prompt_ids) - longo.reaproveitados <= LIMIAR_PREFILL_CURTO:
+            return
+        for _ in range(MAX_CURTOS_POR_INTERVALO):
+            if len(ativos) + 1 >= self.vagas or self._fechado:
+                return
+            with self._cond_escalonador:
+                achado = retirar_curto(self._fila_pendentes, lambda t: self._cabe_entre_chunks(t, ativos, longo))
+            if achado is None:
+                return
+            trab, pos_fila = achado
+            self._em_curso_gpu = len(ativos) + 2
+            self._lote_previsto_prefill = len(ativos) + 2 + len(self._fila_pendentes)
+            self._decode_ativo_durante_admissao = bool(ativos)
+            try:
+                prefill, entrou = self._iniciar_prefill_trabalho(trab)
+            finally:
+                self._decode_ativo_durante_admissao = False
+                self._lote_previsto_prefill = 0
+            if prefill is None:
+                if entrou:
+                    ativos.append(trab)
+                continue
+            if len(trab.prompt_ids) - prefill.reaproveitados > LIMIAR_PREFILL_CURTO:
+                self._abortar_prefill_em_curso(prefill, encerrar_trabalho=False)
+                trab.leitura_longa = True
+                with self._cond_escalonador:
+                    self._fila_pendentes.insert(pos_fila, trab)
+                continue
+            while self._avancar_prefill_em_curso(prefill, ativos, preemptivo=False):
+                pass
+
+    def _avancar_prefill_em_curso(
+        self, prefill: _PrefillEmCursoMI300, ativos: list[_TrabalhoDecodificacao], *, preemptivo: bool
+    ) -> bool:
+        """Executa um chunk de `prefill` e, no último, conclui a admissão.
+
+        @param prefill Leitura em curso.
+        @param ativos Pedidos em decode; recebe o dono da leitura quando ela termina.
+        @param preemptivo `True` usa o chunk menor, para voltar logo ao decode dos outros.
+        @return `True` se ainda faltam chunks; `False` se terminou, foi cancelado ou falhou.
+        @llmdoc Fora do modo preemptivo espera a placa terminar o chunk, para um pedido que chegou enquanto ela trabalhava ser
+                visto antes do próximo. O chunk seguinte já esperaria por ela, na cópia dos tokens.
+        """
+        trab = prefill.trab
+        finalizado = False
+        try:
+            if trab.cancelado.is_set():
+                self._abortar_prefill_em_curso(prefill)
+                return False
+            prefill.modo_preemptivo = preemptivo
+            if self._executar_um_chunk_prefill_trabalho(prefill):
+                if not preemptivo:
+                    self._sincronizar_stream_corrente()
+                return True
+            res_pre = self._finalizar_prefill_trabalho(prefill)
+            finalizado, entrou = self._concluir_admissao_trabalho(
+                trab,
+                prefill.estado,
+                prefill.reaproveitados,
+                res_pre,
+                ckpt_salvo_no_prefill=prefill.ckpt_salvo_flag[0],
+            )
+            if entrou:
+                ativos.append(trab)
+        except Exception as exc:
+            self._limpar_contexto_prefill(prefill)
+            if not finalizado:
+                self._falhar_trabalho(trab, f"{type(exc).__name__}: {exc}", resetar_slot=True)
+        return False
+
+    def _estimar_novos_tokens_coalescencia(
+        self, p_cand: _TrabalhoDecodificacao, *, limiar_curto: int = LIMIAR_PREFILL_CURTO_COALESCENCIA
+    ) -> int:
         """Estima a quantidade líquida de novos tokens de prefill de `p_cand` sem tocar GPU nem mutar slots.
 
         @param p_cand Trabalho pendente candidato à coalescência de admissão antes do 1º passo de decode.
+        @param limiar_curto Prompt até este tamanho nem consulta os slots.
         @return Inteiro `>= 0` com o total estimado de tokens novos após descontar hits HBM3 ou Fork H2H.
         @llmdoc Consulta apenas em CPU os slots livres/ocupados (`tokens_em_cache`, `ckpt_prompt_tokens` e
                 `ckpts_prefixo`) usando `_prefixo_igual_rapido` (fast-reject em 3 pontos). Permite coalescer
@@ -14002,7 +14060,7 @@ class MotorStandaloneMI300:
         """
         prompt_ids = p_cand.prompt_ids
         n_prompt = len(prompt_ids)
-        if n_prompt <= LIMIAR_PREFILL_CURTO_COALESCENCIA or bool(getattr(p_cand, "resetar_sempre", False)):
+        if n_prompt <= limiar_curto or bool(getattr(p_cand, "resetar_sempre", False)):
             return n_prompt
         slots = getattr(self, "_slots", ())
         if not slots:
@@ -14187,7 +14245,7 @@ class MotorStandaloneMI300:
         @llmdoc Elimina contenção de trava GPU: múltiplas requisições HTTP/IPC chegam em paralelo e são agrupadas
                 automaticamente no menor bucket `B in 1..8` em cada passo de decode. Quando `ativos` está não
                 vazio, executa prefill chunked preemptivo adaptativo intercalando uma rajada adaptativa de passos de
-                decode.
+                decode. Entre dois chunks de uma leitura longa, com ou sem `ativos`, entram antes os pedidos curtos da fila.
         """
         ativos: list[_TrabalhoDecodificacao] = []
         prefill_em_curso: _PrefillEmCursoMI300 | None = None
@@ -14300,6 +14358,8 @@ class MotorStandaloneMI300:
                                 self._acumular_lookup_compartilhado_trabalho(trab, [], forcar_flush=True)
                                 if trab.estado is not None:
                                     self._materializar_estado_b1_se_pendente(trab.estado, descartar=True)
+                                    if getattr(trab, "descartar_cache", False):
+                                        self._resetar_estado_slot(trab.estado, salvar_em_ram=False)
                                     trab.estado.ultimo_acesso = time.monotonic()
                                     trab.estado.ocupado = False
                                     trab.estado = None
@@ -14364,52 +14424,25 @@ class MotorStandaloneMI300:
                         is not MotorStandaloneMI300._admitir_e_prefillar
                     )
 
+                    if prefill_em_curso is not None and (not ativos or passos_decode_restantes_preemp <= 0):
+                        passos_decode_restantes_preemp = 0
+                        self._admitir_curtos_entre_chunks(prefill_em_curso, ativos)
+
                     if not ativos:
                         passos_decode_restantes_preemp = 0
-                        # Sem ninguém decodificando: executa todos os chunks restantes direto (zero overhead)
-                        # apenas até a 1ª requisição entrar em `ativos`; as restantes voltam para a frente de
-                        # `_fila_pendentes` para admissão preemptiva (intercalando decode entre chunks, A6).
+                        # Sem ninguém decodificando: um chunk cheio da leitura em curso por volta do laço.
                         if prefill_em_curso is not None:
-                            ctx_dir = prefill_em_curso
-                            prefill_em_curso = None
-                            trab_dir = ctx_dir.trab
                             self._em_curso_gpu = 1
-                            finalizado_dir = False
-                            try:
-                                abortado = False
-                                while True:
-                                    if trab_dir.cancelado.is_set():
-                                        self._abortar_prefill_em_curso(ctx_dir)
-                                        abortado = True
-                                        break
-                                    ctx_dir.modo_preemptivo = False
-                                    if not self._executar_um_chunk_prefill_trabalho(ctx_dir):
-                                        break
-                                if not abortado:
-                                    res_pre = self._finalizar_prefill_trabalho(ctx_dir)
-                                    finalizado_dir, entrou_dir = self._concluir_admissao_trabalho(
-                                        trab_dir,
-                                        ctx_dir.estado,
-                                        ctx_dir.reaproveitados,
-                                        res_pre,
-                                        ckpt_salvo_no_prefill=ctx_dir.ckpt_salvo_flag[0],
-                                    )
-                                    if entrou_dir:
-                                        ativos.append(trab_dir)
-                            except Exception as exc_dir:
-                                self._limpar_contexto_prefill(ctx_dir)
-                                if not finalizado_dir:
-                                    self._falhar_trabalho(
-                                        trab_dir, f"{type(exc_dir).__name__}: {exc_dir}", resetar_slot=True
-                                    )
+                            if not self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=False):
+                                prefill_em_curso = None
 
                         # A6 + Coalescência de Admissão Curta:
                         # - Quando `ativos` está vazio e chegam múltiplos prefills CURTOS de 1 chunk (ex. rajada B=8),
                         #   coalesce até `self.vagas` dentro de `ORCAMENTO_PREFILL_CURTO_COALESCENCIA` (com re-poll
                         #   não-bloqueante de `_fila_pendentes`) para saltar direto ao bucket cheio sem 14 passos
                         #   subutilizados de rampa de subida/descida.
-                        # - Em qualquer prefill multi-chunk (real ou teste A6), interrompe imediatamente após a 1ª
-                        #   requisição ingressar em `ativos` preservando 100% o contrato A6.
+                        # - Uma leitura maior que `LIMIAR_PREFILL_CURTO` vira `prefill_em_curso` e anda um chunk por volta do
+                        #   laço, para os pedidos curtos entrarem antes de cada um. As outras vão até o fim aqui.
                         coalescer_ativo = bool(not admitir_sobrescrito)
                         tokens_rajada = 0
                         rajada_curta_ativa = False
@@ -14440,38 +14473,17 @@ class MotorStandaloneMI300:
                                     rajada_curta_ativa = novos_p0_im <= LIMIAR_PREFILL_CURTO_COALESCENCIA
                                     tokens_rajada += novos_p0_im
                                 continue
+                            novos_p0 = len(p.prompt_ids) - pre_p0.reaproveitados
+                            if novos_p0 > LIMIAR_PREFILL_CURTO:
+                                prefill_em_curso = pre_p0
+                                idx_restante = idx_p + 1
+                                break
                             era_curto_p0 = self._prefill_elegivel_coalescencia_curta(pre_p0)
-                            novos_p0 = max(0, len(p.prompt_ids) - int(pre_p0.reaproveitados))
-                            finalizado_p0 = False
-                            try:
-                                abortado_p0 = False
-                                while True:
-                                    if p.cancelado.is_set():
-                                        self._abortar_prefill_em_curso(pre_p0)
-                                        abortado_p0 = True
-                                        break
-                                    pre_p0.modo_preemptivo = False
-                                    if not self._executar_um_chunk_prefill_trabalho(pre_p0):
-                                        break
-                                if not abortado_p0:
-                                    res_p0 = self._finalizar_prefill_trabalho(pre_p0)
-                                    finalizado_p0, entrou_fim_p0 = self._concluir_admissao_trabalho(
-                                        p,
-                                        pre_p0.estado,
-                                        pre_p0.reaproveitados,
-                                        res_p0,
-                                        ckpt_salvo_no_prefill=pre_p0.ckpt_salvo_flag[0],
-                                    )
-                                    if entrou_fim_p0:
-                                        ativos.append(p)
-                                        rajada_curta_ativa = era_curto_p0
-                                        tokens_rajada += novos_p0
-                            except Exception as exc_p0:
-                                self._limpar_contexto_prefill(pre_p0)
-                                if not finalizado_p0:
-                                    self._falhar_trabalho(
-                                        p, f"{type(exc_p0).__name__}: {exc_p0}", resetar_slot=True
-                                    )
+                            while self._avancar_prefill_em_curso(pre_p0, ativos, preemptivo=False):
+                                pass
+                            if ativos:
+                                rajada_curta_ativa = era_curto_p0
+                                tokens_rajada += novos_p0
 
                         fila_coalescer = novos_admitir[idx_restante:]
                         while (
@@ -14528,36 +14540,9 @@ class MotorStandaloneMI300:
                                 # Multi-chunk detectado: preserva A6 sem rodar nenhum chunk antes do 1º decode de `ativos`.
                                 prefill_em_curso = pre_c
                                 break
-                            novos_c = max(0, len(p_cand.prompt_ids) - int(pre_c.reaproveitados))
-                            finalizado_c = False
-                            try:
-                                abortado_c = False
-                                while True:
-                                    if p_cand.cancelado.is_set():
-                                        self._abortar_prefill_em_curso(pre_c)
-                                        abortado_c = True
-                                        break
-                                    pre_c.modo_preemptivo = False
-                                    if not self._executar_um_chunk_prefill_trabalho(pre_c):
-                                        break
-                                if not abortado_c:
-                                    res_c = self._finalizar_prefill_trabalho(pre_c)
-                                    finalizado_c, entrou_fim_c = self._concluir_admissao_trabalho(
-                                        p_cand,
-                                        pre_c.estado,
-                                        pre_c.reaproveitados,
-                                        res_c,
-                                        ckpt_salvo_no_prefill=pre_c.ckpt_salvo_flag[0],
-                                    )
-                                    if entrou_fim_c:
-                                        ativos.append(p_cand)
-                                        tokens_rajada += novos_c
-                            except Exception as exc_c:
-                                self._limpar_contexto_prefill(pre_c)
-                                if not finalizado_c:
-                                    self._falhar_trabalho(
-                                        p_cand, f"{type(exc_c).__name__}: {exc_c}", resetar_slot=True
-                                    )
+                            tokens_rajada += max(0, len(p_cand.prompt_ids) - int(pre_c.reaproveitados))
+                            while self._avancar_prefill_em_curso(pre_c, ativos, preemptivo=False):
+                                pass
                         if fila_coalescer:
                             devolver_pendentes = fila_coalescer
                     else:
@@ -14589,44 +14574,14 @@ class MotorStandaloneMI300:
 
                             if prefill_em_curso is not None:
                                 self._em_curso_gpu = len(ativos) + 1
-                                trab_pre = prefill_em_curso.trab
-                                if trab_pre.cancelado.is_set():
-                                    self._abortar_prefill_em_curso(prefill_em_curso)
-                                    prefill_em_curso = None
+                                t0_chunk_pre = time.perf_counter()
+                                if self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=True):
+                                    dt_chunk_ms = (time.perf_counter() - t0_chunk_pre) * 1000.0
+                                    passos_decode_restantes_preemp = (
+                                        self._calcular_passos_decode_preemptivo_a6(dt_chunk_ms) - 1
+                                    )
                                 else:
-                                    finalizado_pre = False
-                                    try:
-                                        prefill_em_curso.modo_preemptivo = True
-                                        t0_chunk_pre = time.perf_counter()
-                                        tem_mais = self._executar_um_chunk_prefill_trabalho(prefill_em_curso)
-                                        dt_chunk_ms = (time.perf_counter() - t0_chunk_pre) * 1000.0
-                                        if not tem_mais:
-                                            res_pre = self._finalizar_prefill_trabalho(prefill_em_curso)
-                                            ctx_fim = prefill_em_curso
-                                            prefill_em_curso = None
-                                            finalizado_pre, entrou_pre = self._concluir_admissao_trabalho(
-                                                trab_pre,
-                                                ctx_fim.estado,
-                                                ctx_fim.reaproveitados,
-                                                res_pre,
-                                                ckpt_salvo_no_prefill=ctx_fim.ckpt_salvo_flag[0],
-                                            )
-                                            if entrou_pre:
-                                                ativos.append(trab_pre)
-                                        else:
-                                            passos_cfg = self._calcular_passos_decode_preemptivo_a6(dt_chunk_ms)
-                                            passos_decode_restantes_preemp = max(0, passos_cfg - 1)
-                                    except Exception as exc_pre:
-                                        if prefill_em_curso is not None:
-                                            self._limpar_contexto_prefill(prefill_em_curso)
-                                        prefill_em_curso = None
-                                        passos_decode_restantes_preemp = 0
-                                        if not finalizado_pre:
-                                            self._falhar_trabalho(
-                                                trab_pre,
-                                                f"{type(exc_pre).__name__}: {exc_pre}",
-                                                resetar_slot=True,
-                                            )
+                                    prefill_em_curso = None
 
                     self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
                     if not ativos:
@@ -15031,16 +14986,15 @@ class MotorStandaloneMI300:
         @param mensagens Lista de mensagens `{papel, conteudo, ...}` do contrato `MotorMI300`.
         @param sistema Prompt de sistema opcional.
         @param ferramentas Lista de ferramentas opcionais.
-        @param variaveis_template Opções de template (ex.: `enable_thinking`).
+        @param variaveis_template `enable_thinking`, `reasoning_effort`, `preserve_thinking` e `add_vision_id`.
         @param prefixo_forcado Prefixo de saída forçada quando aplicável.
-        @param midias Lista opcional de mídias reais cujos marcadores posicionais devem ser preservados intactos.
+        @param midias Lista opcional de mídias reais, na ordem das partes visuais das mensagens.
         @return Lista de IDs inteiros do prompt pronto para prefill.
-        @llmdoc Mapeia papéis internos (`usuario`/`assistente`/`sistema`/`ferramenta`) para os papéis ChatML
-                oficiais (`user`/`assistant`/`system`/`tool`) e sanitiza tokens especiais `<|...|>` em campos
-                não confiáveis antes de `apply_chat_template`, preservando os marcadores confiáveis de `midias`.
+        @throws ErroFormatoConversa Conversa ou opção que o template recusa.
+        @llmdoc Marcador de controle escrito pelo cliente é tokenizado como texto comum. O adaptador HTTP conta tokens com o
+                mesmo `CodificadorFlashNext`.
         """
-        return _formatar_prompt_ids_sanitizado(
-            self.tokenizador,
+        return self._formato_conversa.formatar(
             mensagens,
             sistema=sistema,
             ferramentas=ferramentas,
@@ -15155,11 +15109,14 @@ class MotorStandaloneMI300:
 
         @param requisicao Dicionário recebido do socket Unix (`/run/redline/worker-mi300.sock`).
         @param midias Lista opcional de mídias (`imagem`/`video`/`pdf`); quando omitida usa `requisicao.get("midias")`.
-        @return Iterador de dicionários no protocolo `inicio`/`fase`/`texto`/`fim`/`erro`.
+        @return Iterador de dicionários no protocolo `inicio`/`fase`/`logprobs`/`texto`/`fim`/`erro`.
         @throws ValueError Se `max_tokens`, `temperatura` ou `top_p` forem inválidos (`NaN`, `Inf`, negativos ou fora da faixa).
         @llmdoc Valida parâmetros de amostragem antes de admitir na fila GPU (A14), executa `formatar_prompt_ids`
                 e eventual pré-processamento multimodal no `PoolPreprocessamentoCPU` fora do escalonador GPU,
                 respeita explicitamente `max_tokens=0` / `top_p=0.0` (A22) e cancela se o cliente fechar.
+                Campos opcionais: `prompt_cru` (texto ou ids, no lugar das mensagens), `sufixo` (preencher o meio),
+                `ignorar_eos`, `usar_cache: false` e os de `ControleSaida.do_pedido`. Valor inválido em qualquer um deles
+                vira `erro` com `pedido_invalido` antes da fila da GPU.
         """
         id_req = str(requisicao.get("id") or "req_mi300")
         mensagens = requisicao.get("mensagens") or []
@@ -15197,19 +15154,43 @@ class MotorStandaloneMI300:
             else _validar_presence_penalty_flash(pp_bruto)
         )
         parar = [str(p) for p in (requisicao.get("parar") or []) if p]
+        prompt_cru = requisicao.get("prompt_cru")
+        sufixo = requisicao.get("sufixo")
+        ignorar_eos = requisicao.get("ignorar_eos")
+        usar_cache = requisicao.get("usar_cache")
 
         def _iter_eventos() -> Iterator[dict[str, Any]]:
             pool_prep = self._pool_prep
+            eh_cru = prompt_cru is not None or sufixo is not None
             try:
-                prompt_ids = pool_prep.tokenizar_async(
-                    self.formatar_prompt_ids,
-                    mensagens,
-                    sistema=sistema,
-                    ferramentas=ferramentas,
-                    variaveis_template=variaveis,
-                    prefixo_forcado=prefixo_forcado,
-                    midias=midias_req,
-                ).result()
+                for nome, valor in (("ignore_eos", ignorar_eos), ("cache_prompt", usar_cache)):
+                    if valor is not None and not isinstance(valor, bool):
+                        raise ValueError(f"{nome} must be a boolean")
+                if eh_cru:
+                    if mensagens or sistema or ferramentas or prefixo_forcado or midias_req:
+                        raise ValueError("a raw prompt cannot be combined with messages, tools or media")
+                    prompt_ids = pool_prep.tokenizar_async(
+                        codificar_prompt_cru, self._formato_conversa, prompt_cru, sufixo
+                    ).result()
+                    if sufixo is not None and not ignorar_eos:
+                        parar.extend(MARCADORES_FIM_PREENCHIMENTO_QWEN)
+            except ValueError as exc:
+                yield {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
+                return
+            except RuntimeError as exc:
+                yield {"tipo": "erro", "mensagem": str(exc)}
+                return
+            try:
+                if not eh_cru:
+                    prompt_ids = pool_prep.tokenizar_async(
+                        self.formatar_prompt_ids,
+                        mensagens,
+                        sistema=sistema,
+                        ferramentas=ferramentas,
+                        variaveis_template=variaveis,
+                        prefixo_forcado=prefixo_forcado,
+                        midias=midias_req,
+                    ).result()
             except RuntimeError as exc:
                 yield {"tipo": "erro", "mensagem": str(exc)}
                 return
@@ -15251,6 +15232,16 @@ class MotorStandaloneMI300:
                 return
             max_tok_efetivo = min(max_tokens, self.contexto_max - n_entrada)
 
+            controle: ControleSaida | None = None
+            if any(requisicao.get(campo) is not None for campo in CAMPOS_CONTROLE_SAIDA):
+                try:
+                    controle = criar_controle_saida(requisicao, prompt_ids, self._vocabulario_controle)
+                except ValueError as exc:
+                    yield {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
+                    return
+                if controle is not None:
+                    controle.iniciar_prompt(prompt_ids)
+
             trab = _TrabalhoDecodificacao(
                 id_req=id_req,
                 prompt_ids=prompt_ids,
@@ -15258,8 +15249,8 @@ class MotorStandaloneMI300:
                 temperatura=temperatura,
                 top_p=top_p,
                 parar=parar,
-                parar_em_eos=True,
-                resetar_sempre=False,
+                parar_em_eos=not ignorar_eos,
+                resetar_sempre=usar_cache is False,
                 conversa_uid=self._novo_uid_conversa_lookup(),
                 digest_midia=prep_mm.digest_midia if prep_mm is not None else b"",
                 pos_mrope_3d=prep_mm.pos_mrope_3d if prep_mm is not None else None,
@@ -15270,6 +15261,9 @@ class MotorStandaloneMI300:
                 min_p=min_p,
                 presence_penalty=presence_penalty,
                 faixas_midias=prep_mm.faixas_midias if prep_mm is not None else (),
+                controle=controle,
+                passo_sozinho=controle is not None and requisicao.get("semente") is not None,
+                descartar_cache=usar_cache is False,
             )
             try:
                 self._enfileirar_trabalho(trab)

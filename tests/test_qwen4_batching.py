@@ -30,6 +30,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import ctypes
 import inspect
@@ -71,6 +72,7 @@ from redline.engine.qwen4_engine import (
 )
 from redline.engine.prefill import EntradaMultimodalPreparada
 from redline.engine.gpu_arch import carregar_biblioteca, placa_ativa
+from redline.engine.host_resources import CachePrefixoTier2RAM
 from redline.engine.placas import gfx942
 from motor_simulado import motor_vazio, torch_parcial
 
@@ -1998,7 +2000,7 @@ def test_a7_abortar_prefill_preserva_prefixo_hit_tokens_em_cache() -> None:
 
 
 def test_a9_ckpt_prompt_usa_evento_sem_sync_global_e_ignora_micro_continuacao() -> None:
-    """Valida A9: `_capturar_ckpt_prompt_slot` registra `cuda.Event().record()` sem chamar `cuda.synchronize()`
+    """Valida A9: `_capturar_ckpt_prompt_slot` grava um evento só, na stream de cópia, sem chamar `cuda.synchronize()`
     global (sincronizando apenas no restore/evict/regravação) e `_finalizar_prefill_slot` pula o fallback de
     `ckpt_prompt` em micro-continuações `< 256` tokens."""
     sync_global_chamadas = 0
@@ -2008,18 +2010,36 @@ def test_a9_ckpt_prompt_usa_evento_sem_sync_global_e_ignora_micro_continuacao() 
         def __init__(self) -> None:
             self.recorded = 0
             self.synced = 0
+            self.stream: Any = None
             eventos_criados.append(self)
 
-        def record(self) -> None:
+        def record(self, stream: Any = None) -> None:
             self.recorded += 1
+            self.stream = stream
 
         def synchronize(self) -> None:
             self.synced += 1
 
+    class _StreamFake:
+        def wait_stream(self, _outra: Any) -> None:
+            return None
+
+    stream_principal = _StreamFake()
+
     class _CudaFake:
+        Stream = _StreamFake
+
         @staticmethod
         def is_available() -> bool:
-            return False
+            return True
+
+        @staticmethod
+        def current_stream() -> _StreamFake:
+            return stream_principal
+
+        @staticmethod
+        def stream(_stream: _StreamFake) -> Any:
+            return contextlib.nullcontext()
 
         @staticmethod
         def Event() -> _EventoFake:
@@ -2036,22 +2056,23 @@ def test_a9_ckpt_prompt_usa_evento_sem_sync_global_e_ignora_micro_continuacao() 
         def __getattr__(self, nome: str) -> Any:
             return getattr(torch, nome)
 
-    class _TensorFakeCuda:
-        """Simula um tensor com `is_cuda=True` na CPU para exercitar o ramo assíncrono de `_capturar_ckpt_prompt_slot`."""
+    class _TensorFakeCuda(torch.Tensor):
+        """Tensor na CPU que se diz da placa, para exercitar o ramo assíncrono de `_capturar_ckpt_prompt_slot`."""
 
-        def __init__(self, base: torch.Tensor) -> None:
-            self._base = base
-            self.shape = base.shape
-            self.dtype = base.dtype
-            self.is_cuda = True
-
-        def detach(self) -> torch.Tensor:
-            return self._base
+        is_cuda = True
 
     motor = motor_vazio(MotorQwen4MI300)
     motor.torch = _TorchFake()
     motor._tem_mtp = False
     motor.estados_gpu = {"model.layers.1.ple.ple_conv_state": torch.zeros((2, 4, 9), dtype=torch.bfloat16)}
+    motor._cache_ram = CachePrefixoTier2RAM(orcamento_bytes=1024 * 1024, torch_mod=motor.torch)
+    nome_conv = "model.layers.1.ple.ple_conv_state"
+    motor._staging_estados_tier2_gpu = [
+        {"estados": {nome_conv: torch.zeros((4, 9), dtype=torch.bfloat16).as_subclass(_TensorFakeCuda)}, "evento_d2h": None}
+    ]
+    motor._alocar_dict_ckpt_prompt_pinned = lambda fontes, *, usar_pinned: {
+        nome: torch.empty(tuple(src.shape), dtype=src.dtype) for nome, src in fontes.items()
+    }
     st = EstadoSlotQwen4(slot_id=0)
 
     motor._capturar_ckpt_prompt_slot(
@@ -2061,7 +2082,7 @@ def test_a9_ckpt_prompt_usa_evento_sem_sync_global_e_ignora_micro_continuacao() 
         h_ckpt=torch.zeros((1, 8), dtype=torch.bfloat16),
         estados_gdn_S={},
         hists_gdn_conv={},
-        hist_ple_conv=_TensorFakeCuda(torch.ones((4, 9), dtype=torch.bfloat16)),
+        hist_ple_conv=torch.ones((4, 9), dtype=torch.bfloat16).as_subclass(_TensorFakeCuda),
         digest_midia=b"",
         mrope_delta=0,
     )
@@ -2069,6 +2090,8 @@ def test_a9_ckpt_prompt_usa_evento_sem_sync_global_e_ignora_micro_continuacao() 
     assert sync_global_chamadas == 0  # ZERO `cuda.synchronize()` global na captura!
     assert len(eventos_criados) == 1 and eventos_criados[0].recorded == 1 and eventos_criados[0].synced == 0
     assert st.ckpt_prompt_evento is eventos_criados[0]
+    assert eventos_criados[0].stream is motor._cache_ram._stream_copia is not None
+    assert bool((st.ckpt_prompt_estados[nome_conv] == 1).all())
 
     # Restaurar o checkpoint sincroniza o evento específico do slot (e limpa a referência).
     motor._restaurar_ckpt_prompt_slot(st)

@@ -4706,17 +4706,85 @@ __global__ __launch_bounds__(256, 4) void kernel_fn_qsa_norm_rope_scatter_pool_l
     }
 }
 
-// 4b. Indexer QSA scores batched multi-slot com reuso `T×` de `comp_cache` por requisição (`Grid = (1216/B, B)`,
-//     `Block = 256`, Occ=4, `0 LDS`, `0 ds_bpermute`): `swizzle_xcd8_linear` + partição contígua de páginas por CTA
-//     (100% coalescing em `pags_req` e `scores_out` sem false-sharing entre XCDs), 1 wave64 = 1 página lógica `p_log`
-//     (4 grupos contíguos), 1 sub-wave16 = 1 grupo lido em `uint4` (`NT_COMP=true` via `carregar_u4_nt` no target para
-//     não poluir L2/MALL; `NT_COMP=false` temporal no draft `rope_desl != 0` para reuso em MALL entre `draft_sync -> d2 -> d3`),
-//     `T_CAP in {1, 4, 8}`, pré-soma algébrica `q_sum = (q0+q1+q2+q3)*kInvSqrt128` e redução DPP sub-wave16.
-// @llmdoc Frente P2 QSA longo (`64k–135k`, `B=1..8`, `T=1/4/8`): saturação completa `Occ=4` (`1216` CTAs) com varredura
-//         contígua por CTA + `swizzle_xcd8_linear`, cacheamento MALL no draft (`NT_COMP=false` quando `rope_desl != 0`),
-//         especialização `T_CAP=1u` para `d2/d3`, preservando integralmente as guardas defensivas (`pos_ini_s < 0`,
-//         `g_lim_pag = pag_stride << 2`, `p_log >= pag_stride`, `g >= g_stride` e corte causal `g >= max_g_q -> -INFINITY`),
-//         `vgpr <= 128`, `0` spill, `0 private_seg` e `0 ds_bpermute`.
+// 4b. Escore dos grupos da QSA com `relu` por cabeça, como no `Qwen4ExpTextQSAIndexer`:
+//     `scores = relu(q[t, h] . k[g]).sum(h) / sqrt(128)`, com 4 cabeças e `D = 128`. O corte vem antes da soma das cabeças,
+//     então cada grupo precisa dos quatro produtos separados.
+//     Desenho: 8× `MFMA 16x16x16 BF16`. A matriz A tem 16 linhas `(token, cabeça)`, isto é, 4 tokens por bloco; a matriz B
+//     tem 16 grupos, isto é, 4 páginas de 4 grupos. O lane fica com as quatro cabeças do token `lane >> 4` no grupo
+//     `lane & 15`: o corte e a soma são locais, sem redução entre lanes.
+
+constexpr uint32_t kQsaEscorePagsLote = 4u;    // Páginas seguidas por lote da wave: 16 grupos por MFMA
+constexpr uint32_t kQsaEscorePassoLote = 16u;  // As 4 waves do CTA intercalam lotes de 4 páginas
+
+// @llmdoc 16 vetores BF16 de 128 dimensões repartidos na wave: `d[b]` tem as dimensões `b * 32 + (lane >> 4) * 8 .. + 7`
+//         do vetor `lane & 15`.
+struct QsaBloco16 {
+    uint4 d[4];
+};
+
+// @llmdoc `relu` que preserva `NaN`, como `torch.relu`. `-0.0` passa como está: a chave do radix trata `-0.0` e `+0.0` como iguais.
+__device__ __forceinline__ float qsa_relu(float x) {
+    return (x < 0.0f) ? 0.0f : x;
+}
+
+/**
+ * Lê 16 vetores BF16 de 128 dimensões, um por lane da linha, em 4 leituras de 128 bits.
+ *
+ * @tparam NT Leitura não temporal (`true`) ou comum (`false`).
+ * @param vetor Início do vetor do lane (`lane & 15`).
+ * @param grupo Quarto de 8 dimensões do lane (`lane >> 4`).
+ * @param ler `false` = lane sem vetor: não lê a memória e devolve zeros.
+ * @return Bloco pronto para a MFMA.
+ */
+template <bool NT>
+__device__ __forceinline__ QsaBloco16 qsa_ler_bloco(const uint16_t* vetor, uint32_t grupo, bool ler) {
+    QsaBloco16 r = {};
+    if (ler) {
+        const uint4* v4 = reinterpret_cast<const uint4*>(vetor) + grupo;
+        #pragma unroll
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            if constexpr (NT) {
+                r.d[b] = carregar_u4_nt(v4 + b * 4u);
+            } else {
+                r.d[b] = v4[b * 4u];
+            }
+        }
+    }
+    return r;
+}
+
+/**
+ * Escore do token `lane >> 4` do bloco `q` no grupo `lane & 15` do bloco `c`.
+ *
+ * @param q Consultas: linha `i` = token `i >> 2`, cabeça `i & 3`.
+ * @param c Chaves comprimidas dos 16 grupos.
+ * @return `((relu(r0) + relu(r1)) + (relu(r2) + relu(r3))) / sqrt(128)`.
+ * @llmdoc 8× `MFMA 16x16x16 BF16`: para cada `b = 0..3`, as 4 dimensões baixas e depois as 4 altas de `d[b]`. Todos os
+ *         caminhos usam esta função, então o escore de um par `(token, grupo)` é idêntico bit a bit em `B = 1` e em lote.
+ */
+__device__ __forceinline__ float qsa_escore_bloco(const QsaBloco16& q, const QsaBloco16& c) {
+    F32x4 r = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
+            __builtin_bit_cast(BF16x4, make_uint2(q.d[b].x, q.d[b].y)),
+            __builtin_bit_cast(BF16x4, make_uint2(c.d[b].x, c.d[b].y)), r, 0, 0, 0
+        );
+        r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
+            __builtin_bit_cast(BF16x4, make_uint2(q.d[b].z, q.d[b].w)),
+            __builtin_bit_cast(BF16x4, make_uint2(c.d[b].z, c.d[b].w)), r, 0, 0, 0
+        );
+    }
+    return ((qsa_relu(r[0]) + qsa_relu(r[1])) + (qsa_relu(r[2]) + qsa_relu(r[3]))) * kInvSqrt128;
+}
+
+// 4b-1. Indexer QSA scores batched multi-slot com reuso `T×` de `comp_cache` por requisição (`Grid = (1216/B, B)`,
+//     `Block = 256`, `0 LDS`, `0 ds_bpermute`): `swizzle_xcd8_linear` + partição contígua de páginas por CTA. Cada chave
+//     comprimida é lida uma única vez para até `T_CAP` tokens, com as consultas em registrador e o próximo lote de 16
+//     grupos já em leitura (`NT_COMP=true` via `carregar_u4_nt` no target para não poluir L2/MALL; `NT_COMP=false`
+//     temporal no draft `rope_desl != 0` para reuso em MALL entre `draft_sync -> d2 -> d3`), `T_CAP in {1, 4, 8}`.
+// @llmdoc Preserva as guardas defensivas (`pos_ini_s < 0`, `g_teto = min(g_stride, pag_stride << 2)`). O grupo ainda
+//         incompleto para o token (`g >= (pos + 1) >> 2`) recebe `-INFINITY` depois do corte, abaixo do piso zero dos escores.
 template <uint32_t T_CAP, bool NT_COMP = true>
 __global__ __launch_bounds__(256, 4) void kernel_fn_qsa_indexer_scores_batched(
     const uint16_t* __restrict__ iq_rope,
@@ -4754,215 +4822,70 @@ __global__ __launch_bounds__(256, 4) void kernel_fn_qsa_indexer_scores_batched(
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_s = uint32_t(__builtin_amdgcn_readfirstlane(int(tid >> 6)));  // 0..3 (SGPR!)
     const uint32_t lane = tid & 63u;
-    const uint32_t sub = lane >> 4;     // 0..3 -> 4 grupos contíguos dentro da página lógica
-    const uint32_t l16 = lane & 15u;    // 0..15 -> 8 dims contíguas (`uint4`)
-    const uint32_t d_base = l16 << 3;   // 0, 8, ..., 120
+    const uint32_t idx = lane & 15u;    // Linha da MFMA: token e cabeça na consulta, página e grupo na chave
+    const uint32_t grupo = lane >> 4;   // 0..3 -> 8 dims contíguas (`uint4`) na leitura, token no resultado
 
     // Partição contígua equilibrada de páginas por CTA (máxima localidade em `pags_req` e `scores_out`).
     const uint32_t base_p = n_pags / n_ctas_x;
     const uint32_t rem_p = n_pags - base_p * n_ctas_x;
     const uint32_t p_cta_ini = cta_x * base_p + ((cta_x < rem_p) ? cta_x : rem_p);
     const uint32_t p_cta_fim = p_cta_ini + base_p + ((cta_x < rem_p) ? 1u : 0u);
-    const uint32_t p_ini = p_cta_ini + wave_s;
-    constexpr uint32_t p_step = 4u;
+    constexpr uint32_t p_step = 4u;  // Páginas seguidas por wave em cada lote
+    static_assert(p_step == kQsaEscorePagsLote, "p_step must match the score batch layout");
+    const uint32_t p_ini = p_cta_ini + wave_s * p_step;
     if (p_ini >= p_cta_fim) return;
 
-    auto carregar_comp_u4 = [](const uint4* ptr) -> uint4 {
-        if constexpr (NT_COMP) {
-            return carregar_u4_nt(ptr);
-        } else {
-            return *ptr;
-        }
+    auto tem_grupo = [&](uint32_t p) -> bool {
+        const uint32_t p_lane = p + (idx >> 2);
+        return (p_lane < p_cta_fim) && ((p_lane << 2) + (idx & 3u) < G);
+    };
+    auto ler_chaves = [&](uint32_t p) -> QsaBloco16 {
+        const bool ok = tem_grupo(p);
+        const uint64_t pag = ok ? uint64_t(pags_req[p + (idx >> 2)]) : 0ull;
+        return qsa_ler_bloco<NT_COMP>(comp_cache + ((pag << 2) + (idx & 3u)) * 128u, grupo, ok);
     };
 
-    auto carregar_pag = [&](uint32_t p_log) -> uint4 {
-        if (p_log >= pag_stride) return make_uint4(0u, 0u, 0u, 0u);
-        const uint64_t p_fis = uint64_t(pags_req[p_log]);
-        const uint64_t c_slot = (p_fis << 2) + sub;
-        return carregar_comp_u4(reinterpret_cast<const uint4*>(comp_cache + c_slot * 128u + d_base));
-    };
-
-    const bool scores_alinhado16 =
-        ((reinterpret_cast<uintptr_t>(scores_out) & 15u) == 0u) && ((g_stride & 3u) == 0u);
-
+    constexpr uint32_t kBlocos = (T_CAP + 3u) >> 2;
+    #pragma unroll 1
     for (uint32_t t_ini = 0u; t_ini < T; t_ini += T_CAP) {
         const uint32_t t_cnt = (T - t_ini < T_CAP) ? (T - t_ini) : T_CAP;
-        float q_sum[T_CAP][8];
-        uint32_t max_g_q[T_CAP];
-        float* dst_j[T_CAP];
+        const uint32_t q_ini = req * T + t_ini;
 
+        QsaBloco16 q[kBlocos];
         #pragma unroll
-        for (uint32_t j = 0u; j < T_CAP; ++j) {
-            if (j < t_cnt) {
-                const uint32_t j_tok = t_ini + j;
-                const uint32_t q = req * T + j_tok;
-                const uint16_t* iq_q = iq_rope + uint64_t(q) * 512u + d_base;
-                const uint4 rq0 = *reinterpret_cast<const uint4*>(iq_q + 0u);
-                const uint4 rq1 = *reinterpret_cast<const uint4*>(iq_q + 128u);
-                const uint4 rq2 = *reinterpret_cast<const uint4*>(iq_q + 256u);
-                const uint4 rq3 = *reinterpret_cast<const uint4*>(iq_q + 384u);
-                const uint32_t a0[4] = {rq0.x, rq0.y, rq0.z, rq0.w};
-                const uint32_t a1[4] = {rq1.x, rq1.y, rq1.z, rq1.w};
-                const uint32_t a2[4] = {rq2.x, rq2.y, rq2.z, rq2.w};
-                const uint32_t a3[4] = {rq3.x, rq3.y, rq3.z, rq3.w};
-                #pragma unroll
-                for (uint32_t k = 0u; k < 4u; ++k) {
-                    const float s_lo =
-                        (bf16_para_f32(uint16_t(a0[k])) + bf16_para_f32(uint16_t(a1[k]))) +
-                        (bf16_para_f32(uint16_t(a2[k])) + bf16_para_f32(uint16_t(a3[k])));
-                    const float s_hi =
-                        (bf16_para_f32(uint16_t(a0[k] >> 16)) + bf16_para_f32(uint16_t(a1[k] >> 16))) +
-                        (bf16_para_f32(uint16_t(a2[k] >> 16)) + bf16_para_f32(uint16_t(a3[k] >> 16)));
-                    q_sum[j][2u * k + 0u] = s_lo * kInvSqrt128;
-                    q_sum[j][2u * k + 1u] = s_hi * kInvSqrt128;
-                }
-                max_g_q[j] = (pos_ini + j_tok + 1u) >> 2;
-                dst_j[j] = scores_out + uint64_t(q) * g_stride;
-            } else {
-                #pragma unroll
-                for (uint32_t d = 0u; d < 8u; ++d) q_sum[j][d] = 0.0f;
-                max_g_q[j] = 0u;
-                dst_j[j] = nullptr;
-            }
+        for (uint32_t m = 0u; m < kBlocos; ++m) {
+            const uint32_t j = m * 4u + (idx >> 2);
+            q[m] = qsa_ler_bloco<false>(iq_rope + (uint64_t(q_ini + j) * 4u + (idx & 3u)) * 128u, grupo, j < t_cnt);
         }
 
-        const uint32_t max_g_min = (pos_ini + t_ini + 1u) >> 2;
-        const uint32_t g_int = (G < max_g_min) ? G : max_g_min;
-        const uint32_t n_pags_int = scores_alinhado16 ? (g_int >> 2) : 0u;
-        const uint32_t p_int_fim = (p_cta_fim < n_pags_int) ? p_cta_fim : n_pags_int;
-
-        auto processar_pag_int = [&](uint32_t p_log, uint4 c_val) {
-            const uint32_t g_pag0 = p_log << 2;
-            const uint32_t ac[4] = {c_val.x, c_val.y, c_val.z, c_val.w};
-            float cf[8];
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                cf[2u * k + 0u] = bf16_para_f32(uint16_t(ac[k]));
-                cf[2u * k + 1u] = bf16_para_f32(uint16_t(ac[k] >> 16));
-            }
-            if (t_cnt == T_CAP) {
-                #pragma unroll
-                for (uint32_t j = 0u; j < T_CAP; ++j) {
-                    float acc = q_sum[j][0] * cf[0];
-                    #pragma unroll
-                    for (uint32_t d = 1u; d < 8u; ++d) {
-                        acc = fmaf(q_sum[j][d], cf[d], acc);
-                    }
-                    acc = reduzir_soma_subwave16(acc);
-                    const float s0 = ler_lane_f32(acc, 0);
-                    const float s1 = ler_lane_f32(acc, 16);
-                    const float s2 = ler_lane_f32(acc, 32);
-                    const float s3 = ler_lane_f32(acc, 48);
-                    if (lane == 0u) {
-                        *reinterpret_cast<float4*>(dst_j[j] + g_pag0) = make_float4(s0, s1, s2, s3);
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (uint32_t j = 0u; j < T_CAP; ++j) {
-                    if (j < t_cnt) {
-                        float acc = q_sum[j][0] * cf[0];
-                        #pragma unroll
-                        for (uint32_t d = 1u; d < 8u; ++d) {
-                            acc = fmaf(q_sum[j][d], cf[d], acc);
-                        }
-                        acc = reduzir_soma_subwave16(acc);
-                        const float s0 = ler_lane_f32(acc, 0);
-                        const float s1 = ler_lane_f32(acc, 16);
-                        const float s2 = ler_lane_f32(acc, 32);
-                        const float s3 = ler_lane_f32(acc, 48);
-                        if (lane == 0u) {
-                            *reinterpret_cast<float4*>(dst_j[j] + g_pag0) = make_float4(s0, s1, s2, s3);
-                        }
-                    }
-                }
-            }
-        };
-
-        // Laço principal interior contíguo (`p_log < p_int_fim`): 2 páginas contíguas em voo por iteração
-        // (coalescing máximo em `pags_req` e `scores_out`, 0 branch de alinhamento/cauda/causalidade).
-        uint32_t p_log = p_ini;
+        QsaBloco16 c = ler_chaves(p_ini);
         #pragma unroll 1
-        for (; p_log + p_step < p_int_fim; p_log += (p_step << 1)) {
-            const uint32_t p1 = p_log + p_step;
-            const uint64_t pf0 = uint64_t(pags_req[p_log]);
-            const uint64_t pf1 = uint64_t(pags_req[p1]);
-            const uint4 c0 = carregar_comp_u4(reinterpret_cast<const uint4*>(comp_cache + ((pf0 << 2) + sub) * 128u + d_base));
-            const uint4 c1 = carregar_comp_u4(reinterpret_cast<const uint4*>(comp_cache + ((pf1 << 2) + sub) * 128u + d_base));
-            processar_pag_int(p_log, c0);
-            processar_pag_int(p1, c1);
-        }
-        if (p_log < p_int_fim) {
-            const uint64_t pf0 = uint64_t(pags_req[p_log]);
-            const uint4 c0 = carregar_comp_u4(reinterpret_cast<const uint4*>(comp_cache + ((pf0 << 2) + sub) * 128u + d_base));
-            processar_pag_int(p_log, c0);
-            p_log += p_step;
-        }
+        for (uint32_t p = p_ini; p < p_cta_fim; p += kQsaEscorePassoLote) {
+            QsaBloco16 c_prox = c;
+            if (p + kQsaEscorePassoLote < p_cta_fim) c_prox = ler_chaves(p + kQsaEscorePassoLote);
 
-        if (p_log < p_cta_fim) {
-            uint4 c_cur = carregar_pag(p_log);
-            #pragma unroll 1
-            for (; p_log < p_cta_fim; p_log += p_step) {
-                const uint32_t p_nxt = p_log + p_step;
-                uint4 c_nxt = make_uint4(0u, 0u, 0u, 0u);
-                if (p_nxt < p_cta_fim) {
-                    c_nxt = carregar_pag(p_nxt);
+            const uint32_t g = (p << 2) + idx;
+            const bool g_ok = tem_grupo(p);
+            #pragma unroll
+            for (uint32_t m = 0u; m < kBlocos; ++m) {
+                const uint32_t j = m * 4u + grupo;
+                const float sc = qsa_escore_bloco(q[m], c);
+                if (g_ok && j < t_cnt) {
+                    scores_out[uint64_t(q_ini + j) * g_stride + g] =
+                        (g < ((pos_ini + t_ini + j + 1u) >> 2)) ? sc : -INFINITY;
                 }
-
-                const uint32_t g_pag0 = p_log << 2;
-                const uint32_t g = g_pag0 + sub;
-                const bool pag_cheia_vec = scores_alinhado16 && (g_pag0 + 3u < G) && (g_pag0 + 3u < g_stride);
-                if (g < G) {
-                    if (g >= g_stride) {
-                        c_cur = c_nxt;
-                        continue;
-                    }
-                    const bool pag_ok = (p_log < pag_stride);
-                    const uint32_t ac[4] = {c_cur.x, c_cur.y, c_cur.z, c_cur.w};
-                    float cf[8];
-                    #pragma unroll
-                    for (uint32_t k = 0u; k < 4u; ++k) {
-                        cf[2u * k + 0u] = bf16_para_f32(uint16_t(ac[k]));
-                        cf[2u * k + 1u] = bf16_para_f32(uint16_t(ac[k] >> 16));
-                    }
-
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < T_CAP; ++j) {
-                        if (j < t_cnt) {
-                            float acc = q_sum[j][0] * cf[0];
-                            #pragma unroll
-                            for (uint32_t d = 1u; d < 8u; ++d) {
-                                acc = fmaf(q_sum[j][d], cf[d], acc);
-                            }
-                            acc = reduzir_soma_subwave16(acc);
-                            if (pag_cheia_vec) {
-                                const float sc = (pag_ok && g < max_g_q[j]) ? acc : -INFINITY;
-                                const float s0 = ler_lane_f32(sc, 0);
-                                const float s1 = ler_lane_f32(sc, 16);
-                                const float s2 = ler_lane_f32(sc, 32);
-                                const float s3 = ler_lane_f32(sc, 48);
-                                if (lane == 0u) {
-                                    *reinterpret_cast<float4*>(dst_j[j] + g_pag0) = make_float4(s0, s1, s2, s3);
-                                }
-                            } else if (l16 == 0u) {
-                                dst_j[j][g] = (pag_ok && g < max_g_q[j]) ? acc : -INFINITY;
-                            }
-                        }
-                    }
-                }
-                c_cur = c_nxt;
             }
+            c = c_prox;
         }
     }
 }
 
 // 4b-2. QSA Indexer CoW-aware multi-slot (`B >= 2`, `T <= 4`, `L = B*T <= 32`, `Grid = (1216)`, `Block = 256`):
-//       Carrega a soma das 4 cabeças `iq_rope` de todas as `L` queries em `s_qsum[32][128]` (`16 KiB` exatos em LDS,
-//       `Occ=4`, `0 ds_bpermute`). Para cada página lógica `p_log`, testa se todas as requisições ativas apontam para a
-//       mesma página física `pf0` (Fork H2H CoW); nesse caso, lê `comp_cache` UMA ÚNICA VEZ da HBM3 para todas as
-//       `B * T` queries (até `8×` menos tráfego HBM3, `0-ULP` bit-exato frente a `kernel_fn_qsa_indexer_scores_batched`).
-// @llmdoc Onda 2A Flash-Next (`B=4..8` longo `64k–262k`): `16 KiB` LDS, `<= 64` VGPRs, `0` spill, `0 ds_bpermute`,
-//         `Occ=4`, `0-ULP` bit-idêntico a `kernel_fn_qsa_indexer_scores_batched`, 100% capturável em HIP Graph.
+//       Percorre as requisições com as consultas e as chaves da próxima já em leitura. Quando as páginas da próxima são as
+//       mesmas do lote atual (Fork H2H CoW), as chaves em registrador servem de novo: a HBM3 é lida UMA ÚNICA VEZ para
+//       todas as `B * T` queries.
+// @llmdoc `0` LDS, `0 ds_bpermute`, escores bit-idênticos a `kernel_fn_qsa_indexer_scores_batched` (mesma
+//         `qsa_escore_bloco`), 100% capturável em HIP Graph. O estado de cada requisição fica no lane `r` e é lido por `readlane`.
 __global__ __launch_bounds__(256, 4) void kernel_fn_qsa_indexer_scores_cow_lote_bf16(
     const uint16_t* __restrict__ iq_rope,
     const uint16_t* __restrict__ comp_cache,
@@ -4982,267 +4905,84 @@ __global__ __launch_bounds__(256, 4) void kernel_fn_qsa_indexer_scores_cow_lote_
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_s = uint32_t(__builtin_amdgcn_readfirstlane(int(tid >> 6)));
     const uint32_t lane = tid & 63u;
-    const uint32_t sub = lane >> 4;
-    const uint32_t l16 = lane & 15u;
-    const uint32_t d_base = l16 << 3;
+    const uint32_t idx = lane & 15u;
+    const uint32_t grupo = lane >> 4;
 
-    __shared__ float s_qsum[32][128];
-
-    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    // Lane `r < B`: posição, grupos completos e páginas da requisição `r` (0 grupos = vaga parada).
     const uint32_t g_lim_pag = pag_stride << 2;
     const uint32_t g_teto = (g_stride < g_lim_pag) ? g_stride : g_lim_pag;
-    const bool scores_alinhado16 =
-        ((reinterpret_cast<uintptr_t>(scores_out) & 15u) == 0u) && ((g_stride & 3u) == 0u);
-
-    const uint32_t total_qblk = L << 4;
-    for (uint32_t qb = tid; qb < total_qblk; qb += 256u) {
-        const uint32_t q = qb >> 4;
-        const uint32_t d0 = (qb & 15u) << 3;
-        const uint16_t* iq_q = iq_rope + uint64_t(q) * 512u + d0;
-        const uint4 rq0 = *reinterpret_cast<const uint4*>(iq_q + 0u);
-        const uint4 rq1 = *reinterpret_cast<const uint4*>(iq_q + 128u);
-        const uint4 rq2 = *reinterpret_cast<const uint4*>(iq_q + 256u);
-        const uint4 rq3 = *reinterpret_cast<const uint4*>(iq_q + 384u);
-        const uint32_t a0[4] = {rq0.x, rq0.y, rq0.z, rq0.w};
-        const uint32_t a1[4] = {rq1.x, rq1.y, rq1.z, rq1.w};
-        const uint32_t a2[4] = {rq2.x, rq2.y, rq2.z, rq2.w};
-        const uint32_t a3[4] = {rq3.x, rq3.y, rq3.z, rq3.w};
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            const float s_lo =
-                (bf16_para_f32(uint16_t(a0[k])) + bf16_para_f32(uint16_t(a1[k]))) +
-                (bf16_para_f32(uint16_t(a2[k])) + bf16_para_f32(uint16_t(a3[k])));
-            const float s_hi =
-                (bf16_para_f32(uint16_t(a0[k] >> 16)) + bf16_para_f32(uint16_t(a1[k] >> 16))) +
-                (bf16_para_f32(uint16_t(a2[k] >> 16)) + bf16_para_f32(uint16_t(a3[k] >> 16)));
-            s_qsum[q][d0 + 2u * k + 0u] = s_lo * INV_SQRT_128;
-            s_qsum[q][d0 + 2u * k + 1u] = s_hi * INV_SQRT_128;
-        }
-    }
-    __syncthreads();
+    const int32_t pos_l = (lane < B) ? pos_por_req[lane] : -1;
+    const uint32_t G_bruto_l = (pos_l < 0) ? 0u : ((uint32_t(pos_l) + T) >> 2);
+    const uint32_t G_l = (G_bruto_l < g_teto) ? G_bruto_l : g_teto;
+    const uint32_t np_l = (G_l + 3u) >> 2;
 
     uint32_t n_pags_max = 0u;
-    uint32_t n_pags_int_min = 0xffffffffu;
-    uint32_t ativo_mask = 0u;
-    uint32_t r_prim_ativo = 0u;
-    for (uint32_t r = 0u; r < B; ++r) {
-        const int32_t pos_s = pos_por_req[r];
-        if (pos_s < 0) continue;
-        const uint32_t pos_u = uint32_t(pos_s);
-        const uint32_t G_bruto = (pos_u + T) >> 2;
-        const uint32_t G_r = (G_bruto < g_teto) ? G_bruto : g_teto;
-        const uint32_t np = (G_r + 3u) >> 2;
-        if (np == 0u) continue;
-        if (ativo_mask == 0u) r_prim_ativo = r;
-        ativo_mask |= (1u << r);
+    #pragma unroll
+    for (uint32_t r = 0u; r < kMaxBLote; ++r) {
+        const uint32_t np = ler_lane_u32(np_l, int(r));
         if (np > n_pags_max) n_pags_max = np;
-        const uint32_t max_g_min = (pos_u + 1u) >> 2;
-        const uint32_t g_int = (G_r < max_g_min) ? G_r : max_g_min;
-        const uint32_t npi = scores_alinhado16 ? (g_int >> 2) : 0u;
-        if (npi < n_pags_int_min) n_pags_int_min = npi;
     }
-    if (n_pags_max == 0u || ativo_mask == 0u) return;
+    if (n_pags_max == 0u) return;
 
     const uint32_t base_p = n_pags_max / n_ctas;
     const uint32_t rem_p = n_pags_max - base_p * n_ctas;
     const uint32_t p_cta_ini = cta_x * base_p + ((cta_x < rem_p) ? cta_x : rem_p);
     const uint32_t p_cta_fim = p_cta_ini + base_p + ((cta_x < rem_p) ? 1u : 0u);
-    const uint32_t p_ini = p_cta_ini + wave_s;
-    if (p_ini >= p_cta_fim) return;
 
-    auto pontuar_q_int = [&](uint32_t q, uint32_t g_pag0, const float cf[8]) {
-        const float4 q0 = *reinterpret_cast<const float4*>(&s_qsum[q][d_base + 0u]);
-        const float4 q1 = *reinterpret_cast<const float4*>(&s_qsum[q][d_base + 4u]);
-        float acc = q0.x * cf[0];
-        acc = fmaf(q0.y, cf[1], acc);
-        acc = fmaf(q0.z, cf[2], acc);
-        acc = fmaf(q0.w, cf[3], acc);
-        acc = fmaf(q1.x, cf[4], acc);
-        acc = fmaf(q1.y, cf[5], acc);
-        acc = fmaf(q1.z, cf[6], acc);
-        acc = fmaf(q1.w, cf[7], acc);
-        acc = reduzir_soma_subwave16(acc);
-        const float s0 = ler_lane_f32(acc, 0);
-        const float s1 = ler_lane_f32(acc, 16);
-        const float s2 = ler_lane_f32(acc, 32);
-        const float s3 = ler_lane_f32(acc, 48);
-        if (lane == 0u) {
-            *reinterpret_cast<float4*>(scores_out + uint64_t(q) * g_stride + g_pag0) = make_float4(s0, s1, s2, s3);
-        }
+    auto ler_consultas = [&](uint32_t r) -> QsaBloco16 {
+        const uint32_t j = idx >> 2;
+        return qsa_ler_bloco<false>(iq_rope + (uint64_t(r * T + j) * 4u + (idx & 3u)) * 128u, grupo, j < T);
+    };
+    auto ler_chaves = [&](int64_t pag) -> QsaBloco16 {
+        return qsa_ler_bloco<false>(comp_cache + ((uint64_t(pag) << 2) + (idx & 3u)) * 128u, grupo, pag >= 0);
     };
 
-    auto desempacotar_cf = [](uint4 c_val, float cf[8]) {
-        const uint32_t ac[4] = {c_val.x, c_val.y, c_val.z, c_val.w};
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            cf[2u * k + 0u] = bf16_para_f32(uint16_t(ac[k]));
-            cf[2u * k + 1u] = bf16_para_f32(uint16_t(ac[k] >> 16));
-        }
-    };
-
-    const bool todos_ativos = (ativo_mask == ((1u << B) - 1u));
     #pragma unroll 1
-    for (uint32_t p_log = p_ini; p_log < p_cta_fim; p_log += 4u) {
-        const uint32_t g_pag0 = p_log << 2;
-        if (p_log < n_pags_int_min) {
-            const uint64_t pf0 = uint64_t(paginas_por_req[uint64_t(r_prim_ativo) * pag_stride + p_log]);
-            bool todas_iguais = true;
-            for (uint32_t r = r_prim_ativo + 1u; r < B; ++r) {
-                if (!todos_ativos && (((ativo_mask >> r) & 1u) == 0u)) continue;
-                if (uint64_t(paginas_por_req[uint64_t(r) * pag_stride + p_log]) != pf0) {
-                    todas_iguais = false;
-                    break;
-                }
-            }
-            if (todas_iguais) {
-                const uint4 c0 = *reinterpret_cast<const uint4*>(
-                    comp_cache + ((pf0 << 2) + sub) * 128u + d_base
-                );
-                uint4 c_pref = make_uint4(0u, 0u, 0u, 0u);
-                bool tem_pref = false;
-                uint32_t p_nxt = p_log + 4u;
-                if (p_nxt < p_cta_fim && p_nxt < n_pags_int_min) {
-                    const uint64_t pf_n = uint64_t(paginas_por_req[uint64_t(r_prim_ativo) * pag_stride + p_nxt]);
-                    bool ig_n = true;
-                    for (uint32_t r = r_prim_ativo + 1u; r < B; ++r) {
-                        if (!todos_ativos && (((ativo_mask >> r) & 1u) == 0u)) continue;
-                        if (uint64_t(paginas_por_req[uint64_t(r) * pag_stride + p_nxt]) != pf_n) {
-                            ig_n = false;
-                            break;
-                        }
-                    }
-                    if (ig_n) {
-                        c_pref = *reinterpret_cast<const uint4*>(
-                            comp_cache + ((pf_n << 2) + sub) * 128u + d_base
-                        );
-                        tem_pref = true;
-                    }
-                }
-                float cf[8];
-                desempacotar_cf(c0, cf);
-                if (todos_ativos) {
-                    for (uint32_t q = 0u; q < L; ++q) {
-                        pontuar_q_int(q, g_pag0, cf);
-                    }
-                } else {
-                    for (uint32_t r = r_prim_ativo; r < B; ++r) {
-                        if (((ativo_mask >> r) & 1u) == 0u) continue;
-                        const uint32_t q_base = r * T;
-                        for (uint32_t j = 0u; j < T; ++j) {
-                            pontuar_q_int(q_base + j, g_pag0, cf);
-                        }
-                    }
-                }
-                if (tem_pref) {
-                    desempacotar_cf(c_pref, cf);
-                    const uint32_t g_pag1 = p_nxt << 2;
-                    if (todos_ativos) {
-                        for (uint32_t q = 0u; q < L; ++q) {
-                            pontuar_q_int(q, g_pag1, cf);
-                        }
-                    } else {
-                        for (uint32_t r = r_prim_ativo; r < B; ++r) {
-                            if (((ativo_mask >> r) & 1u) == 0u) continue;
-                            const uint32_t q_base = r * T;
-                            for (uint32_t j = 0u; j < T; ++j) {
-                                pontuar_q_int(q_base + j, g_pag1, cf);
-                            }
-                        }
-                    }
-                    p_log = p_nxt;
-                }
-                continue;
-            }
-        }
+    for (uint32_t p = p_cta_ini + wave_s * kQsaEscorePagsLote; p < p_cta_fim; p += kQsaEscorePassoLote) {
+        // Requisições que têm ao menos a primeira página do lote: nunca vazio, pois `p < n_pags_max`.
+        uint32_t resta = uint32_t(__ballot(p < np_l));
+        const uint32_t p_lane = p + (idx >> 2);
+        const uint32_t g = (p << 2) + idx;
+        auto tem_grupo = [&](uint32_t req) -> bool {
+            const uint32_t G_r = ler_lane_u32(G_l, int(req));
+            return (p_lane < p_cta_fim) && (g < G_r);
+        };
 
-        if (todos_ativos && p_log < n_pags_int_min) {
-            uint64_t pf_cur = uint64_t(paginas_por_req[p_log]);
-            uint4 c_cur = *reinterpret_cast<const uint4*>(comp_cache + ((pf_cur << 2) + sub) * 128u + d_base);
-            for (uint32_t r = 0u; r < B; ++r) {
-                uint64_t pf_nxt = pf_cur;
-                uint4 c_nxt = c_cur;
-                if (r + 1u < B) {
-                    pf_nxt = uint64_t(paginas_por_req[uint64_t(r + 1u) * pag_stride + p_log]);
-                    if (pf_nxt != pf_cur) {
-                        c_nxt = *reinterpret_cast<const uint4*>(comp_cache + ((pf_nxt << 2) + sub) * 128u + d_base);
-                    }
-                }
-                float cf[8];
-                desempacotar_cf(c_cur, cf);
-                const uint32_t q_base = r * T;
-                for (uint32_t j = 0u; j < T; ++j) {
-                    pontuar_q_int(q_base + j, g_pag0, cf);
-                }
-                pf_cur = pf_nxt;
-                c_cur = c_nxt;
+        uint32_t r = uint32_t(__builtin_ctz(resta));
+        bool g_ok = tem_grupo(r);
+        // `-1` = lane ainda sem página lida; lane sem grupo na próxima requisição mantém a chave que já tem.
+        int64_t pag = g_ok ? paginas_por_req[uint64_t(r) * pag_stride + p_lane] : int64_t(-1);
+        QsaBloco16 q = ler_consultas(r);
+        QsaBloco16 c = ler_chaves(pag);
+        #pragma unroll 1
+        while (true) {
+            resta &= resta - 1u;
+            uint32_t r_prox = r;
+            bool g_ok_prox = g_ok;
+            int64_t pag_prox = pag;
+            QsaBloco16 q_prox = q;
+            QsaBloco16 c_prox = c;
+            if (resta != 0u) {
+                r_prox = uint32_t(__builtin_ctz(resta));
+                g_ok_prox = tem_grupo(r_prox);
+                q_prox = ler_consultas(r_prox);
+                if (g_ok_prox) pag_prox = paginas_por_req[uint64_t(r_prox) * pag_stride + p_lane];
+                if (__ballot(pag_prox != pag) != 0ull) c_prox = ler_chaves(pag_prox);
             }
-            continue;
-        }
 
-        uint64_t pf_prev = 0xffffffffffffffffull;
-        float cf[8];
-        for (uint32_t r = r_prim_ativo; r < B; ++r) {
-            if (((ativo_mask >> r) & 1u) == 0u) continue;
-            const uint32_t pos_u = uint32_t(pos_por_req[r]);
-            const uint32_t G_bruto = (pos_u + T) >> 2;
-            const uint32_t G_r = (G_bruto < g_teto) ? G_bruto : g_teto;
-            const uint32_t np_r = (G_r + 3u) >> 2;
-            if (p_log >= np_r) continue;
-            const bool pag_ok = (p_log < pag_stride);
-            const uint64_t pf_r = pag_ok ? uint64_t(paginas_por_req[uint64_t(r) * pag_stride + p_log]) : 0ull;
-            if (!pag_ok) {
-                #pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) cf[k] = 0.0f;
-                pf_prev = 0xffffffffffffffffull;
-            } else if (pf_r != pf_prev) {
-                const uint4 cr = *reinterpret_cast<const uint4*>(
-                    comp_cache + ((pf_r << 2) + sub) * 128u + d_base
-                );
-                desempacotar_cf(cr, cf);
-                pf_prev = pf_r;
+            const float sc = qsa_escore_bloco(q, c);
+            const uint32_t pos_r = ler_lane_u32(uint32_t(pos_l), int(r));
+            if (g_ok && grupo < T) {
+                scores_out[uint64_t(r * T + grupo) * g_stride + g] =
+                    (g < ((pos_r + grupo + 1u) >> 2)) ? sc : -INFINITY;
             }
-            const uint32_t max_g_min = (pos_u + 1u) >> 2;
-            const uint32_t g_int = (G_r < max_g_min) ? G_r : max_g_min;
-            const uint32_t npi_r = scores_alinhado16 ? (g_int >> 2) : 0u;
-            if (p_log < npi_r) {
-                const uint32_t q_base = r * T;
-                for (uint32_t j = 0u; j < T; ++j) {
-                    pontuar_q_int(q_base + j, g_pag0, cf);
-                }
-            } else {
-                const uint32_t g = g_pag0 + sub;
-                const bool pag_cheia_vec = scores_alinhado16 && (g_pag0 + 3u < G_r) && (g_pag0 + 3u < g_stride);
-                if (g < G_r && g < g_stride) {
-                    for (uint32_t j = 0u; j < T; ++j) {
-                        const uint32_t q = r * T + j;
-                        const uint32_t max_g_q = (pos_u + j + 1u) >> 2;
-                        const float4 q0 = *reinterpret_cast<const float4*>(&s_qsum[q][d_base + 0u]);
-                        const float4 q1 = *reinterpret_cast<const float4*>(&s_qsum[q][d_base + 4u]);
-                        float acc = q0.x * cf[0];
-                        acc = fmaf(q0.y, cf[1], acc);
-                        acc = fmaf(q0.z, cf[2], acc);
-                        acc = fmaf(q0.w, cf[3], acc);
-                        acc = fmaf(q1.x, cf[4], acc);
-                        acc = fmaf(q1.y, cf[5], acc);
-                        acc = fmaf(q1.z, cf[6], acc);
-                        acc = fmaf(q1.w, cf[7], acc);
-                        acc = reduzir_soma_subwave16(acc);
-                        const float sc = (pag_ok && g < max_g_q) ? acc : -INFINITY;
-                        if (pag_cheia_vec) {
-                            const float s0 = ler_lane_f32(sc, 0);
-                            const float s1 = ler_lane_f32(sc, 16);
-                            const float s2 = ler_lane_f32(sc, 32);
-                            const float s3 = ler_lane_f32(sc, 48);
-                            if (lane == 0u) {
-                                *reinterpret_cast<float4*>(scores_out + uint64_t(q) * g_stride + g_pag0) =
-                                    make_float4(s0, s1, s2, s3);
-                            }
-                        } else if (l16 == 0u) {
-                            scores_out[uint64_t(q) * g_stride + g] = sc;
-                        }
-                    }
-                }
-            }
+
+            if (resta == 0u) break;
+            r = r_prox;
+            g_ok = g_ok_prox;
+            pag = pag_prox;
+            q = q_prox;
+            c = c_prox;
         }
     }
 }
@@ -18213,7 +17953,7 @@ static int lancar_fn_qsa_batched_impl(
                     );
                 }
             } else {
-                // `T_CAP == 8u` (106 VGPRs -> máx 2 CTAs/CU = 608 CTAs/onda): 1 onda exata elimina -0,98 us de tail wave!
+                // `T_CAP == 8u` (100 VGPRs -> máx 2 CTAs/CU = 608 CTAs/onda): 1 onda exata elimina -0,98 us de tail wave!
                 const uint32_t gx_idx_t8 = 608u / uint32_t(B);
                 if (usar_nt_comp) {
                     hipLaunchKernelGGL(

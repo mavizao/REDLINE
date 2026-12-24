@@ -2,7 +2,7 @@
 
 Responsabilidades:
 - Carregar diretamente na HBM3E o checkpoint oficial MXFP4/BF16 (`NemoChonk-Flash-422B-A24B-Preview`,
-  ~237,4 GiB texto + MTP sem o codificador visual Pixtral), empilhando pesos contíguos (`wqkv_gate`,
+  ~237,4 GiB texto + MTP; os pesos da torre visual ficam em RAM, ver `mistral_vision.py`), empilhando pesos contíguos (`wqkv_gate`,
   `w_decay_beta`, `conv_w`, `wqkv`, `idx_wk_wp`, especialistas `[512, N, K/2]` + escalas E8M0 `[512, N, K/32]`)
   e construindo a sombra CABECA-PODA INT8 0-ULP de `output.weight` (`1,375 GiB`).
 - Executar os 52 blocos híbridos Wide-Residual (3 fluxos; 40 GDP Householder-3, 12 DSA Sparse MQA
@@ -23,6 +23,7 @@ Responsabilidades:
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import glob
 import json
 import math
@@ -36,18 +37,29 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from redline.engine.controle_saida import ControleSaida, VocabularioControle
+from redline.engine.fila_curta import LIMIAR_PREFILL_CURTO, MAX_CURTOS_POR_INTERVALO, retirar_curto
 from redline.engine.gpu_arch import carregar_biblioteca, limitar_alocador_torch
 from redline.engine.host_resources import (
     ESPERA_OCIOSO_S,
     CachePrefixoTier2RAM,
     PerfilRecursosHost,
+)
+from redline.engine.mistral_imagem import IDS_IMAGEM_TEKKEN
+from redline.engine.mistral_vision import (
+    PREFIXOS_PESOS_VISUAIS_M5,
+    ConfigVisaoMistral,
+    ImagemMistral,
+    ImagensPromptMistral,
+    PreparadorMidiasMistral,
+    TorreVisualMistral,
 )
 from redline.engine.tekken_tokenizer import (
     ID_ARGS_TEKKEN,
@@ -70,6 +82,10 @@ NUM_ESPECIALISTAS_M5 = 512
 # Até este número de tokens no tronco, o mixer é o ramo longo do dual-stream e entra primeiro no HIP Graph: o primeiro
 # ramo herda a fila de hardware da bifurcação, e o segundo paga a espera entre filas (MI350X: -2,2% em B=1 T=1, 16k).
 MIXER_PRIMEIRO_M_MAX_M5 = 4
+# Até este número de tokens no tronco, cada ramo do bloco MoE abre com a sua própria leitura (`mk_m5_wide_abrir_ramo_bf16`,
+# -0,47 ms/passo em B=1); acima disso (ex.: B=8, M=32), reler e gravar `[M, 3, 5632]` nos dois ramos custa +65 MB e 36
+# lançamentos extras de 512 threads, sendo mais rápido o caminho unificado de 2 leituras (`ler_mixer`).
+ABRIR_RAMO_DIVIDIDO_M_MAX_M5 = 8
 TOPK_MOE_M5 = 10
 GDP_CABECAS_M5 = 40
 GDP_DIM_K_M5 = 128
@@ -105,6 +121,18 @@ def _checar_rc(rc: int, nome: str) -> None:
     """
     if int(rc) != 0:
         raise RuntimeError(f"Native kernel {nome} failed with rc={rc}")
+
+
+def _simbolo_ctypes(lib: Any, nome: str) -> Any | None:
+    """Retorna o símbolo `ctypes` `nome` de `lib` apenas quando for função nativa configurada (`argtypes` presente).
+
+    @param lib Biblioteca `ctypes.CDLL` ou stub Python de teste.
+    @param nome Nome do símbolo `extern "C"`.
+    @return Ponteiro de função `ctypes` ou `None` quando ausente ou interceptado por stub genérico.
+    @llmdoc Evita despachar `lambda *args: 0` de stubs `__getattr__` parciais (ex.: `_LibStubIdxReal`) como kernel real.
+    """
+    fn = getattr(lib, nome, None)
+    return fn if (fn is not None and getattr(fn, "argtypes", None) is not None) else None
 
 
 def _proximo_alvo_checkpoint_radix(pos: int, chunk_lim: int) -> int:
@@ -407,14 +435,16 @@ class _IndiceSufixoM5:
             até `k_max` continuações exatas em < 10 us de CPU.
     """
 
-    def __init__(self, ids_iniciais: list[int]) -> None:
+    def __init__(self, ids_iniciais: list[int], vetados: tuple[int, ...] = ()) -> None:
         """Constrói o índice inicial a partir dos tokens do prompt.
 
         @param ids_iniciais Tokens do prompt.
+        @param vetados Tokens que nunca entram numa proposta (os de imagem, num pedido com imagem).
         @return None
         @llmdoc Complexidade linear O(N) uma única vez após o prefill.
         """
         self.seq: list[int] = list(ids_iniciais)
+        self._vetados = vetados
         self._tab4: dict[tuple[int, int, int, int], int] = {}
         self._tab3: dict[tuple[int, int, int], int] = {}
         self._indexar_faixa(0, len(self.seq))
@@ -464,7 +494,11 @@ class _IndiceSufixoM5:
         disp = min(k_max, n - pos)
         if disp < min_match:
             return []
-        return s[pos : pos + disp]
+        proposta = s[pos : pos + disp]
+        if self._vetados:
+            corte = next((i for i, t in enumerate(proposta) if t in self._vetados), disp)
+            return proposta[:corte] if corte >= min_match else []
+        return proposta
 
 
 class _AlocadorPaginasDSAM5:
@@ -634,6 +668,16 @@ class _TrabalhoM5:
     lookup_cooldown: int = 0
     prefill_finito: torch.Tensor | None = None
     concluido: bool = False
+    controle: ControleSaida | None = None
+    passo_unico: bool = False  # True quando todo token passa pelo controle; False com só o orçamento de raciocínio
+    tokens_observados: int = 0  # quantos de `gerados` o controle já conhece
+    passo_sozinho: bool = False  # pedido com semente: nada na conta dele pode depender das outras vagas
+    imagens: ImagensPromptMistral | None = None
+
+    @property
+    def ids_radix(self) -> list[int]:
+        """Tokens do prompt como chave do cache de prefixo: com imagem, cada `[IMG]` leva o conteúdo dela."""
+        return self.ids_entrada if self.imagens is None else self.imagens.ids_cache
 
 
 @dataclass
@@ -677,6 +721,10 @@ class MotorMistral5MI350:
             no decode, cache KV paginado FP8 + indexador DSA + CABECA-PODA INT8 0-ULP e contrato
             IPC de streaming para `worker_daemon.py`.
     """
+
+    _vocabulario_controle: VocabularioControle | None = None
+    _ha_controle: bool = False  # alguma vaga ativa tem controle de saída; só a thread do escalonador lê e escreve
+    _visao: TorreVisualMistral | None = None
 
     def __init__(
         self,
@@ -723,9 +771,17 @@ class MotorMistral5MI350:
         self.dsa_topk = int((self.params.get("dsa") or {}).get("topk", DSA_TOPK_M5))
 
         self.tokenizador = TokenizadorTekkenV15(self.pasta_modelo)
+        self._vocabulario_controle = VocabularioControle.de_tekken(self.tokenizador)
         self.lib = carregar_biblioteca("mistral5", self.pasta_core)
+        fn_add2_rn = getattr(self.lib, "mk_m5_add2_rmsnorm_bf16", None)
+        if fn_add2_rn is not None and getattr(fn_add2_rn, "argtypes", None) is None and hasattr(fn_add2_rn, "restype"):
+            _vp, _f32, _i32 = ctypes.c_void_p, ctypes.c_float, ctypes.c_int32
+            fn_add2_rn.argtypes = [_vp, _vp, _vp, _vp, _vp, _f32, _i32, _i32, _vp]
+            fn_add2_rn.restype = _i32
 
         self._ultimo_snap_gdp_vaga: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+        self._ultimo_snap_gdp_vaga_multi: dict[int, list[tuple[list[torch.Tensor], list[torch.Tensor]]]] = {}
+        self._slot_por_snap_S_id: dict[int, int] = {}
 
         self._prefill_chunk_max = PREFILL_CHUNK_MAX_PADRAO_M5
         self._batch_mtp3_max_b = 4
@@ -736,6 +792,8 @@ class MotorMistral5MI350:
 
         self._carregar_pesos_hbm3e()
         self._alocar_caches_e_scratch()
+        self._preparador_midias = PreparadorMidiasMistral(limite_tokens=self.contexto_maximo)
+        self._carregar_visao()
 
         self._grafos_decode: dict[tuple[Any, ...], tuple[torch.cuda.CUDAGraph, dict[str, torch.Tensor]]] = {}
         self._radix_prefixos: dict[tuple[int, bytes], dict[str, Any]] = {}
@@ -775,6 +833,7 @@ class MotorMistral5MI350:
             "radix_entradas": 0,
         }
         self._cache_tier2.reservar_estagio_restauracao()
+        self._construir_sombra_poda2_i4_se_couber()
 
         # Escalonador contínuo nativo + estado de overlap duplo-buffer Host-GPU
         self._fila_trabalhos: deque[_TrabalhoM5] = deque()
@@ -833,16 +892,118 @@ class MotorMistral5MI350:
 
         @return None
         @llmdoc Cobre o workspace do hipBLASLt, os snapshots GDP e a cabeça do MTP, com checkpoint
-                intra-chunk. Usa a vaga 0 e páginas temporárias; zera os estados ao final.
+                intra-chunk. Usa a vaga 0 e páginas temporárias; zera os estados ao final. A torre visual roda antes com a
+                maior imagem, uma faixa e uma de 1 token, para a memória da atenção também nascer aqui.
         """
+        if self._visao is not None:
+            lado = self._visao.cfg.patches_por_lado // self._visao.cfg.juncao
+            self._visao.codificar(
+                [
+                    ImagemMistral(h, w, torch.zeros((4 * h * w, 588), dtype=torch.bfloat16), b"")
+                    for h, w in ((lado, lado), (1, lado), (1, 1))
+                ],
+                self._mem_arena_prefill,
+            )
         n = self._prefill_chunk_max
         paginas = self._alocar_paginas_seq((n + self.tam_pagina - 1) // self.tam_pagina)
         h = self._prefill_chunk_vaga(0, [1] * n, paginas, 0, snap_gdp_em_offset=n - self.tam_pagina)
         self._prefill_mtp_chunk([1] * n, h, paginas, 0)
         torch.cuda.synchronize()
         self._ultimo_snap_gdp_vaga.clear()
+        self._ultimo_snap_gdp_vaga_multi.clear()
+        self._slot_por_snap_S_id.clear()
         self._zerar_estados_vaga(0)
         self._liberar_paginas_seq(paginas)
+
+    def _carregar_visao(self) -> None:
+        """Carrega a torre visual em RAM fixada e reserva ali os vetores das imagens do prefill em curso.
+
+        @return None
+        @throws RuntimeError Se a arena do prefill não comportar a maior passada da torre.
+        @llmdoc A torre não ocupa HBM própria: os pesos (3,16 GiB) ficam na RAM e sobem um bloco por vez para a arena do
+                prefill, que está livre entre dois chunks. Assim, vagas, contexto e páginas KV são os mesmos de antes em
+                todos os perfis. A maior passada tem um chunk de tokens `[IMG]`, o token seguinte (que o MTP lê) e o resto
+                das imagens cortadas nas duas pontas.
+        """
+        cfg = ConfigVisaoMistral.de_params(self.params)
+        if cfg is None:
+            return
+        t0 = time.perf_counter()
+        maior_imagem = (cfg.patches_por_lado // cfg.juncao) ** 2
+        max_tokens = self._prefill_chunk_max + 1 + 2 * (maior_imagem - 1)
+        self._visao = TorreVisualMistral(cfg, self.pasta_modelo, self.device)
+        precisa = self._visao.bytes_area(max_tokens)
+        if precisa > self._mem_arena_prefill.numel():
+            raise RuntimeError(f"Vision needs {precisa} bytes, prefill arena has {self._mem_arena_prefill.numel()}")
+        self._vetores_imagem = torch.empty((max_tokens, DIM_OCULTA_M5), dtype=torch.bfloat16, pin_memory=True)
+        # Prompt dono de `_vetores_imagem` e a faixa de linhas da tabela dele que está ali, a partir da linha 0.
+        self._vetores_imagem_faixa: tuple[ImagensPromptMistral | None, int, int] = (None, 0, 0)
+        print(
+            f"[mistral5] Vision tower loaded in {time.perf_counter() - t0:.1f}s "
+            f"({self._visao.bytes_pesos / 1024**3:.2f} GiB in host RAM, no HBM reserved)",
+            flush=True,
+        )
+
+    @torch.no_grad()
+    def _garantir_vetores_imagem(self, imagens: ImagensPromptMistral, ini: int, fim: int) -> None:
+        """Codifica as imagens que aparecem nas posições `[ini, fim)` do prompt e ainda não têm vetores prontos.
+
+        @param imagens Imagens do pedido.
+        @param ini Primeira posição que o prefill vai ler.
+        @param fim Fim exclusivo, já com o token seguinte ao chunk, que o MTP lê.
+        @return None
+        @llmdoc Usa a arena do prefill: chamar sempre antes do chunk, nunca no meio dele. Imagem que o cache de prefixo já
+                cobre não passa por aqui. A que atravessa dois chunks guarda os vetores na RAM e não é codificada de novo, mesmo
+                que um pedido curto com imagem seja lido entre os dois: os vetores dela esperam em `imagem_cortada`.
+        """
+        a, b = imagens.linhas(ini, fim)
+        if a == b:
+            return
+        imagens.linhas_lidas = imagens.linhas(ini, fim - 1)[1]
+        dono, tem_ini, tem_fim = self._vetores_imagem_faixa
+        if dono is not None and dono is not imagens and dono.linhas_lidas < int(dono.inicios[-1]):
+            corte = int(dono.inicios[dono.indices_imagens(tem_fim - 1, tem_fim)[0]])
+            torch.cuda.synchronize()
+            dono.imagem_cortada = (corte, tem_fim, self._vetores_imagem[corte - tem_ini : tem_fim - tem_ini].clone())
+        if dono is not imagens and imagens.imagem_cortada is not None:
+            tem_ini, tem_fim, vetores = imagens.imagem_cortada
+            torch.cuda.synchronize()
+            self._vetores_imagem[: tem_fim - tem_ini] = vetores
+            imagens.imagem_cortada = None
+            dono = imagens
+            self._vetores_imagem_faixa = (dono, tem_ini, tem_fim)
+        if dono is imagens and tem_ini <= a and b <= tem_fim:
+            return
+        i, j = imagens.indices_imagens(a, b)
+        novo_ini, novo_fim = int(imagens.inicios[i]), int(imagens.inicios[j])
+        guardadas = 0
+        if dono is imagens and tem_ini <= novo_ini < tem_fim:
+            guardadas = tem_fim - novo_ini
+            torch.cuda.synchronize()
+            self._vetores_imagem[:guardadas] = self._vetores_imagem[novo_ini - tem_ini : tem_fim - tem_ini].clone()
+            i = imagens.indices_imagens(tem_fim, novo_fim)[0]
+        self._vetores_imagem_faixa = (None, 0, 0)
+        vetores = self._visao.codificar(imagens.imagens[i:j], self._mem_arena_prefill)
+        self._vetores_imagem[guardadas : guardadas + vetores.shape[0]].copy_(vetores, non_blocking=True)
+        self._vetores_imagem_faixa = (imagens, novo_ini, novo_fim)
+
+    def _injetar_imagens(self, imagens: ImagensPromptMistral, pos_ini: int, entradas: torch.Tensor) -> None:
+        """Escreve os vetores das imagens por cima dos embeddings dos tokens `[IMG]`.
+
+        @param imagens Imagens do pedido, com os vetores garantidos para estas posições.
+        @param pos_ini Posição do prompt da primeira linha de `entradas`.
+        @param entradas Embeddings BF16 `[L, 5632]`, alterados no lugar.
+        @return None
+        @llmdoc Passa pelo `mixer_out` da arena, que não está em uso nem no começo do chunk nem no prefill do MTP.
+        """
+        a, b = imagens.linhas(pos_ini, pos_ini + entradas.shape[0])
+        if a == b:
+            return
+        base = self._vetores_imagem_faixa[1]
+        vetores = self._arena_prefill["mixer_out"][: b - a]
+        vetores.copy_(self._vetores_imagem[a - base : b - base], non_blocking=True)
+        alvo = torch.from_numpy(imagens.posicoes[a:b] - pos_ini).to(self.device)
+        entradas.index_copy_(0, alvo, vetores)
 
     def _stream_ptr(self) -> int:
         """Retorna o ponteiro bruto do stream HIP corrente.
@@ -856,7 +1017,7 @@ class MotorMistral5MI350:
         """Carrega os 13 shards safetensors diretamente em HBM3E e empilha projeções fundidas.
 
         @return None
-        @llmdoc Pula os 276 tensores visuais (`3,16 GiB`) e, opcionalmente, os pesos MTP (`6,07 GiB`),
+        @llmdoc Pula os 276 tensores visuais (`3,16 GiB`), que `_carregar_visao` põe na RAM, e, opcionalmente, os pesos MTP (`6,07 GiB`),
                 liberando ~50–56 GiB de HBM3E para KV paginado FP8, sombra CABECA-PODA e HIP Graphs.
         """
         t0 = time.perf_counter()
@@ -884,14 +1045,13 @@ class MotorMistral5MI350:
 
         brutos: dict[str, torch.Tensor] = {}
         contagem_exp: dict[str, set[tuple[int, str]]] = {k: set() for k in exp_map}
-        ignorar_vis = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
 
         def _carregar_shard(sp: str) -> tuple[dict[str, torch.Tensor], list[tuple[str, int, str]]]:
             loc: dict[str, torch.Tensor] = {}
             exp_vistos: list[tuple[str, int, str]] = []
             with safe_open(sp, framework="pt", device="cuda:0") as f:
                 for k in f.keys():
-                    if k.startswith(ignorar_vis):
+                    if k.startswith(PREFIXOS_PESOS_VISUAIS_M5):
                         continue
                     if ".experts." in k:
                         prefix, rest = k.split(".experts.", 1)
@@ -1113,10 +1273,13 @@ class MotorMistral5MI350:
                 dsa_wqkv_idx=mtp_dsa_wqkv_idx,
             )
 
-        # Constrói sombra CABECA-PODA INT8 0-ULP (1.375 GiB)
+        # Constrói sombra CABECA-PODA INT8 0-ULP (1.375 GiB); a sombra 4-bit do rascunho MTP nasce após o pool KV.
         self.poda_w_i8 = torch.empty((VOCAB_M5, DIM_OCULTA_M5), dtype=torch.int8, device=self.device)
         self.poda_scale = torch.empty((VOCAB_M5,), dtype=torch.float32, device=self.device)
         self.poda_err = torch.empty((VOCAB_M5,), dtype=torch.float32, device=self.device)
+        self.poda_w_i4: torch.Tensor | None = None
+        self.poda_scale_i4: torch.Tensor | None = None
+        self.poda_err_i4: torch.Tensor | None = None
         _checar_rc(
             self.lib.mk_m5_poda2_construir_sombra_i8(
                 self.output_weight.data_ptr(),
@@ -1132,6 +1295,40 @@ class MotorMistral5MI350:
 
         torch.cuda.empty_cache()
         print(f"[mistral5] Weights loaded & packed in {time.perf_counter() - t0:.1f}s (GDP={n_gdp}, DSA={n_dsa})", flush=True)
+
+    def _construir_sombra_poda2_i4_se_couber(self) -> None:
+        """Aloca e constrói a sombra FP4 E2M1 (`G=32`, `793 MiB`) do rascunho MTP após reservar 100% do pool KV.
+
+        @return None
+        @llmdoc Executado após `_alocar_caches_e_scratch` e `reservar_estagio_restauracao` apenas quando restam
+                ao menos `3.3 GiB` de HBM3E livres (preservando `>= 2.0 GiB` de folga pós-grafos para o ROCr na
+                MI350X com `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`). Recua para `poda_w_i8` caso contrário.
+        """
+        fn_build = _simbolo_ctypes(self.lib, "mk_m5_poda2_construir_sombra_i4")
+        fn_draft = _simbolo_ctypes(self.lib, "mk_m5_poda2_draft_argmax_2estagios_bf16")
+        if fn_build is None or fn_draft is None:
+            return
+        free_b, _ = torch.cuda.mem_get_info()
+        if free_b < int(3.3 * 1024**3):
+            return
+        w_i4 = torch.empty((VOCAB_M5, DIM_OCULTA_M5 // 2), dtype=torch.uint8, device=self.device)
+        sc_i4 = torch.empty((VOCAB_M5, DIM_OCULTA_M5 // 32), dtype=torch.bfloat16, device=self.device)
+        err_i4 = torch.empty((VOCAB_M5,), dtype=torch.float32, device=self.device)
+        _checar_rc(
+            fn_build(
+                self.output_weight.data_ptr(),
+                w_i4.data_ptr(),
+                sc_i4.data_ptr(),
+                err_i4.data_ptr(),
+                VOCAB_M5,
+                self._stream_ptr(),
+            ),
+            "mk_m5_poda2_construir_sombra_i4",
+        )
+        torch.cuda.synchronize()
+        self.poda_w_i4 = w_i4
+        self.poda_scale_i4 = sc_i4
+        self.poda_err_i4 = err_i4
 
     def _alocar_caches_e_scratch(self) -> None:
         """Aloca estados GDP, pool paginado DSA FP8 e buffers de trabalho pré-alocados (HIP Graph safe).
@@ -1260,6 +1457,10 @@ class MotorMistral5MI350:
         self._stream_moe_par = torch.cuda.Stream(device=self.device)
         self._ev_moe_fork = torch.cuda.Event()
         self._ev_moe_join = torch.cuda.Event()
+        # Segundo jogo de fluxos e saídas: um ramo ainda lê o do bloco anterior enquanto o outro grava o do atual
+        self._bufs_troca_ramos = tuple(
+            torch.empty_like(b) for b in (self._buf_streams, self._buf_mixer_out, self._buf_ffn_out, self._buf_sh_out)
+        )
         self._stream_captura = torch.cuda.Stream(device=self.device)
         self._buf_splitk_parc_par = torch.empty_like(self._buf_splitk_parc)
 
@@ -1333,8 +1534,9 @@ class MotorMistral5MI350:
         self._buf_idx_scores_cap = min(self.contexto_maximo, CONTEXTO_MAXIMO_MISTRAL5)
         self._buf_idx_scores = torch.empty((M_MAX, self._buf_idx_scores_cap), dtype=torch.float32, device=self.device)
         self._buf_idx_topk = torch.empty((M_MAX, self.dsa_topk), dtype=torch.int32, device=self.device)
-        self._buf_dec_topk_cand_chave = torch.empty((M_MAX, 16 * self.dsa_topk), dtype=torch.int32, device=self.device)
-        self._buf_dec_topk_cand_idx = torch.empty((M_MAX, 16 * self.dsa_topk), dtype=torch.int32, device=self.device)
+        self._buf_dec_topk_cand_chave = torch.empty((M_MAX, 32 * self.dsa_topk), dtype=torch.int32, device=self.device)
+        self._buf_dec_topk_cand_idx = torch.empty((M_MAX, 32 * self.dsa_topk), dtype=torch.int32, device=self.device)
+        self._seq_lens_topk_ptr: int = 0
 
         # Metadados estáticos por token/vaga para HIP Graph (M_MAX <= 32)
         self._buf_tok_in = torch.zeros((M_MAX,), dtype=torch.long, device=self.device)
@@ -1347,6 +1549,105 @@ class MotorMistral5MI350:
         # Scratch fixo do Counting Sort GPU (128 KiB)
         self._buf_csort_hist = torch.empty((64, NUM_ESPECIALISTAS_M5), dtype=torch.int32, device=self.device)
         self._buf_csort_err = torch.empty((64,), dtype=torch.int32, device=self.device)
+        self._tok_to_req_zerado = True
+
+        # Metadados estáticos + pinned host para prefill sem alocações nem copyBuffer/fillBuffer síncronos
+        L_pf = self._prefill_chunk_max
+        self._buf_pf_tids_gpu = torch.empty((L_pf,), dtype=torch.long, device=self.device)
+        self._buf_pf_slot_gpu = torch.empty((L_pf,), dtype=torch.int32, device=self.device)
+        self._buf_pf_seq_gpu = torch.empty((L_pf,), dtype=torch.int32, device=self.device)
+        self._buf_pf_t2r_zero = torch.zeros((L_pf,), dtype=torch.int32, device=self.device)
+        self._buf_pf_bt_gpu = torch.empty((1, self._max_pags_por_seq), dtype=torch.int32, device=self.device)
+        # O tronco e o MTP escrevem aqui antes de a placa ler o que o anterior escreveu: cada envio usa uma posição do anel, e o
+        # evento dela marca quando a placa terminou de copiá-la (`_enviar_metadados_prefill`).
+        self._anel_pf_host = [
+            {
+                nome: torch.empty((n,), dtype=tipo, pin_memory=True)
+                for nome, n, tipo in (
+                    ("tids", L_pf, torch.long), ("slot", L_pf, torch.int32), ("seq", L_pf, torch.int32),
+                    ("bt", self._max_pags_por_seq, torch.int32),
+                )
+            }
+            for _ in range(4)
+        ]
+        self._ev_pf_host = [torch.cuda.Event() for _ in self._anel_pf_host]
+        self._idx_pf_host: int = 0
+        self._np_pf_arange = np.arange(L_pf, dtype=np.int32)
+        self._buf_pf_vagas_i32 = [
+            torch.tensor([v], dtype=torch.int32, device=self.device) for v in range(self.vagas)
+        ]
+        self._buf_pf_h_last = torch.empty((self.vagas, 1, DIM_OCULTA_M5), dtype=torch.bfloat16, device=self.device)
+
+        # Anel triplo de staging GPU para snapshots GDP + h_last (elimina wait_event D2H entre chunks de prefill)
+        self._buf_tier2_snap_S = torch.empty(
+            (3, self.num_gdp, GDP_CABECAS_M5, GDP_DIM_V_M5, GDP_DIM_K_M5), dtype=torch.float32, device=self.device
+        )
+        self._buf_tier2_snap_conv = torch.empty(
+            (3, self.num_gdp, GDP_CONV_DIM_M5, 3), dtype=torch.bfloat16, device=self.device
+        )
+        self._buf_tier2_snap_h = torch.empty((3, 1, DIM_OCULTA_M5), dtype=torch.bfloat16, device=self.device)
+        self._ev_tier2_snap_d2h: list[Any] = [None, None, None]
+        self._idx_tier2_snap: int = 0
+        self._zero_mtp_kv_slot = torch.zeros((256,), dtype=torch.bfloat16, device=self.device)
+        self._zero_mtp_idx_slot = torch.zeros((DSA_IDX_LINHA_BYTES,), dtype=torch.uint8, device=self.device)
+
+    def _reservar_slot_snap_tier2(self) -> int:
+        """Reserva o próximo slot `[0..2]` do anel de staging GPU para snapshot GDP/Tier-2 sem bloquear a CPU.
+
+        @return Índice `s` em `{0, 1, 2}` pronto para escrita na stream HIP corrente.
+        @llmdoc Só aguarda eventual evento DMA D2H de 3 checkpoints atrás (normalmente já concluído há centenas de ms).
+        """
+        s = int(getattr(self, "_idx_tier2_snap", 0))
+        self._idx_tier2_snap = (s + 1) % 3
+        evs = getattr(self, "_ev_tier2_snap_d2h", None)
+        if evs is not None and evs[s] is not None:
+            torch.cuda.current_stream(self.device).wait_event(evs[s])
+            evs[s] = None
+        return s
+
+    def _enviar_metadados_prefill(
+        self, ids: list[int], paginas_seq: list[int], pos_ini: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Envia à placa os ids, a posição física, o comprimento causal e a tabela de páginas de um trecho do prefill.
+
+        @param ids Tokens do trecho.
+        @param paginas_seq Páginas físicas da sequência.
+        @param pos_ini Posição do primeiro token na sequência.
+        @return `(tids [L], slot_map [L], seq_lens [L], bt [1, n_pags])` na placa, válidos até o próximo envio na mesma stream.
+        @llmdoc As cópias entram na fila sem esperar. A CPU só volta a escrever numa posição do anel depois do evento gravado
+                logo atrás das cópias dela; os buffers da placa podem ser os mesmos, porque ali a ordem da stream já protege.
+        """
+        L, n_pags = len(ids), len(paginas_seq)
+        i = self._idx_pf_host
+        self._idx_pf_host = (i + 1) % len(self._anel_pf_host)
+        self._ev_pf_host[i].synchronize()
+        host = self._anel_pf_host[i]
+        tids, slot, seq, bt = (host[nome].numpy() for nome in ("tids", "slot", "seq", "bt"))
+        tids[:L] = ids
+        bt[:n_pags] = paginas_seq
+        pos_vec = self._np_pf_arange[:L] + pos_ini
+        np.add(bt[pos_vec // self.tam_pagina] * self.tam_pagina, pos_vec % self.tam_pagina, out=slot[:L])
+        np.add(pos_vec, 1, out=seq[:L])
+        self._buf_pf_tids_gpu[:L].copy_(host["tids"][:L], non_blocking=True)
+        self._buf_pf_slot_gpu[:L].copy_(host["slot"][:L], non_blocking=True)
+        self._buf_pf_seq_gpu[:L].copy_(host["seq"][:L], non_blocking=True)
+        self._buf_pf_bt_gpu[0, :n_pags].copy_(host["bt"][:n_pags], non_blocking=True)
+        self._ev_pf_host[i].record(torch.cuda.current_stream(self.device))
+        return (
+            self._buf_pf_tids_gpu[:L], self._buf_pf_slot_gpu[:L], self._buf_pf_seq_gpu[:L], self._buf_pf_bt_gpu[:, :n_pags],
+        )
+
+    def _garantir_tok_to_req_b1_zerado(self, n: int) -> None:
+        """Garante que `_buf_tok_to_req[:n]` contenha zeros em `B = 1` sem relançar `fillBuffer` a cada passo.
+
+        @param n Quantidade de posições ativas (`1.._m_max_scratch`).
+        @return None
+        @llmdoc Elimina lançamentos eager PyTorch (`zero_()`) antes do replay MTP em `B = 1` estacionário.
+        """
+        if not getattr(self, "_tok_to_req_zerado", False):
+            lim = max(int(n), int(getattr(self, "_m_max_scratch", n)))
+            self._buf_tok_to_req[:lim].zero_()
+            self._tok_to_req_zerado = True
 
     def _alocar_paginas_seq(self, n_pags: int) -> list[int]:
         """Reserva `n_pags` páginas físicas livres do pool DSA (via alocador CoW quando presente).
@@ -1439,17 +1740,18 @@ class MotorMistral5MI350:
         stream_ptr: int | None = None,
         splitk_buf: torch.Tensor | None = None,
     ) -> None:
-        """Despacha GEMM/GEMV BF16 otimizada para decode (`M <= 32`) com cargas NT.
+        """Despacha GEMM/GEMV BF16 otimizada para decode (`M <= 32`) com cargas NT de cacheline `128 B`.
 
         @param X Ativações `[M, K]` BF16.
         @param W Pesos `[N, K]` BF16.
         @param out Saída `[M, N]` BF16.
-        @param aplicar_relu2 `1` para aplicar `clamped_relu2(16.0)` na saída.
+        @param aplicar_relu2 `1` para aplicar `clamped_relu2(16.0)` na saída (inclusive fundida na Fase 2 do Split-K).
         @param stream_ptr Ponteiro opcional `hipStream_t` (usa o stream corrente quando `None`).
         @param splitk_buf Buffer parcial Split-K opcional isolado para execução dual-stream.
         @return None
-        @llmdoc `M == 1` usa `gemv`; `2 <= M <= 16` e `17 <= M <= 32` usam a MFMA de `BM=16` e `BM=32`. Com
-                `512 < N <= 5632` e `K >= 5632` o Split-K satura as 256 CUs e elimina a cauda de onda.
+        @llmdoc `M == 1` usa `mk_m5_gemv_bf16_nt`; `2 <= M <= 32` usa `mk_m5_gemm_bf16_fast_m{16,32}[_sk]_nt`
+                (sem `lds.w` cross-wave, `1` barreira por `K=256` e política `sk(N, K)` independente de `M` para
+                invariância `0-ULP` de lote entre `M=4` e `M=32`).
         """
         M, K = X.shape
         N = W.shape[0]
@@ -1462,20 +1764,43 @@ class MotorMistral5MI350:
                 "mk_m5_gemv_bf16_nt",
             )
             return
-        if 512 < N <= 5632 and K >= 5632 and not aplicar_relu2:
-            fn_sk = self.lib.mk_m5_gemm_bf16_mfma_m16_sk_nt if M <= 16 else self.lib.mk_m5_gemm_bf16_mfma_m32_sk_nt
-            sk_buf = self._buf_splitk_parc if splitk_buf is None else splitk_buf
-            sk = 4 if (N <= 1536 or K >= 16384) else 3
-            _checar_rc(
-                fn_sk(X.data_ptr(), W.data_ptr(), sk_buf[:M].data_ptr(), out.data_ptr(), M, N, K, sk, st),
-                "mk_m5_gemm_bf16_mfma_m16_sk_nt" if M <= 16 else "mk_m5_gemm_bf16_mfma_m32_sk_nt",
-            )
+
+        if N >= 16384 or K <= 2560:
+            sk = 1
+        elif N <= 2048:
+            sk = 8 if (K // 256) >= 8 else 4
+        elif N <= 5632:
+            if 8192 <= K <= 16384:
+                sk = 8 if (K // 256) >= 8 else 4
+            else:
+                sk = 5 if K > 16384 else 4
+        elif N == 8840 and K == 5632:
+            sk = 3
         else:
-            fn_nt = self.lib.mk_m5_gemm_bf16_mfma_m16_nt if M <= 16 else self.lib.mk_m5_gemm_bf16_mfma_m32_nt
+            sk = 1
+
+        nome_sk = "mk_m5_gemm_bf16_fast_m16_sk_nt" if M <= 16 else "mk_m5_gemm_bf16_fast_m32_sk_nt"
+        fn_sk = _simbolo_ctypes(self.lib, nome_sk)
+        if sk > 1 and fn_sk is not None and (K // 256) >= sk and sk * N <= 8 * 8704:
+            sk_buf = self._buf_splitk_parc if splitk_buf is None else splitk_buf
             _checar_rc(
-                fn_nt(X.data_ptr(), W.data_ptr(), out.data_ptr(), M, N, K, aplicar_relu2, self.clamp_scale, st),
-                "mk_m5_gemm_bf16_mfma_m16_nt" if M <= 16 else "mk_m5_gemm_bf16_mfma_m32_nt",
+                fn_sk(
+                    X.data_ptr(), W.data_ptr(), sk_buf[:M].data_ptr(), out.data_ptr(),
+                    M, N, K, sk, aplicar_relu2, self.clamp_scale, st,
+                ),
+                nome_sk,
             )
+            return
+
+        nome_nt = "mk_m5_gemm_bf16_fast_m16_nt" if M <= 16 else "mk_m5_gemm_bf16_fast_m32_nt"
+        fn_nt = _simbolo_ctypes(self.lib, nome_nt)
+        if fn_nt is None:
+            nome_nt = "mk_m5_gemm_bf16_mfma_m16_nt" if M <= 16 else "mk_m5_gemm_bf16_mfma_m32_nt"
+            fn_nt = getattr(self.lib, nome_nt)
+        _checar_rc(
+            fn_nt(X.data_ptr(), W.data_ptr(), out.data_ptr(), M, N, K, aplicar_relu2, self.clamp_scale, st),
+            nome_nt,
+        )
 
     def _elegivel_poda2_gpu_params(
         self,
@@ -1610,14 +1935,32 @@ class MotorMistral5MI350:
         return min(16, (largura + 32767) // 32768)
 
     def _dsa_topk_em_buffers(self, scores_idx: torch.Tensor, M: int, max_seq_len: int) -> int:
-        """Seleciona os `dsa_topk` (`2048`) maiores índices por token com `mk_m5_dsa_topk_f32`.
+        """Seleciona os `dsa_topk` (`2048`) maiores índices por token com `mk_m5_dsa_topk_seq_f32` (`1..32` fatias).
 
         @param scores_idx Tensor contíguo `[M, max_seq_len]` FP32 produzido pelo indexador DSA.
         @param M Número de tokens no passo (`1.._m_max_scratch`).
         @param max_seq_len Comprimento de contexto da janela (`> dsa_topk`).
         @return Endereço inteiro GPU de `self._buf_idx_topk[:M]`, com índices em ordem crescente.
+        @llmdoc Usa `mk_m5_dsa_topk_fatias_otimo` (`1..32` fatias limitadas à capacidade de `_buf_dec_topk_cand_*`)
+                e `_seq_lens_topk_ptr` na GPU para evitar varrer padding do bucket HIP Graph; recua para
+                `mk_m5_dsa_topk_f32` quando `self.lib` é um stub de teste em CPU.
         """
         saida = self._buf_idx_topk[:M].data_ptr()
+        fn_seq = _simbolo_ctypes(self.lib, "mk_m5_dsa_topk_seq_f32")
+        fn_otimo = _simbolo_ctypes(self.lib, "mk_m5_dsa_topk_fatias_otimo")
+        if fn_seq is not None and fn_otimo is not None:
+            teto_fatias = max(1, min(32, int(self._buf_dec_topk_cand_chave.shape[1]) // self.dsa_topk))
+            nf = int(fn_otimo(M, max_seq_len, self.dsa_topk, teto_fatias))
+            seq_ptr = int(getattr(self, "_seq_lens_topk_ptr", 0))
+            _checar_rc(
+                fn_seq(
+                    scores_idx.data_ptr(), seq_ptr,
+                    self._buf_dec_topk_cand_chave.data_ptr(), self._buf_dec_topk_cand_idx.data_ptr(),
+                    saida, M, max_seq_len, self.dsa_topk, nf, self._stream_ptr(),
+                ),
+                "mk_m5_dsa_topk_seq_f32",
+            )
+            return saida
         _checar_rc(
             self.lib.mk_m5_dsa_topk_f32(
                 scores_idx.data_ptr(), self._buf_dec_topk_cand_chave.data_ptr(), self._buf_dec_topk_cand_idx.data_ptr(),
@@ -1699,11 +2042,16 @@ class MotorMistral5MI350:
                 "mk_m5_moe_decode_w2_norm_mxfp4_bf16",
             )
         else:
+            fn_gd = _simbolo_ctypes(self.lib, "mk_m5_gemm_bf16_gate_down_fast_nt")
+            nome_gd = "mk_m5_gemm_bf16_gate_down_fast_nt"
+            if fn_gd is None:
+                fn_gd = self.lib.mk_m5_gemm_bf16_gate_down_sk_decode_nt
+                nome_gd = "mk_m5_gemm_bf16_gate_down_sk_decode_nt"
             _checar_rc(
-                self.lib.mk_m5_gemm_bf16_gate_down_sk_decode_nt(
+                fn_gd(
                     x_sc.data_ptr(), gate_down_w.data_ptr(), sk_buf.data_ptr(), gate, z, M, st,
                 ),
-                "mk_m5_gemm_bf16_gate_down_sk_decode_nt",
+                nome_gd,
             )
             uniq = (
                 self._buf_moe_uniq_eid.data_ptr(), self._buf_moe_uniq_cnt.data_ptr(),
@@ -1740,18 +2088,44 @@ class MotorMistral5MI350:
             return self._buf_idx_scores.view(-1)[: M * max_seq_len].view(M, max_seq_len)
         return torch.empty((M, max_seq_len), dtype=torch.float32, device=self.device)
 
-    def _lancar_moe_lateral(self, M: int, x_sc: torch.Tensor, bl: Any, ffn_out: torch.Tensor) -> None:
-        """Lança o MoE roteado do bloco em `_stream_moe_par`, a partir da bifurcação marcada em `_ev_moe_fork`.
+    def _pontuador_idx_decode(self) -> tuple[Any, str]:
+        """Escolhe o kernel de pontuação do indexador no decode.
+
+        @return Função nativa e o nome dela; as duas opções têm os mesmos argumentos.
+        @llmdoc `..._seq_...` não escreve depois do maior comprimento da requisição, e ali ficam pontuações velhas. Só pode andar com
+                o Top-K em sequência, que lê apenas `[0, seq_lens[m])`: por isso a condição é a mesma de `_dsa_topk_em_buffers`.
+        """
+        nome = "mk_m5_dsa_indexer_scores_decode_seq_mfma_fp8"
+        fns = [_simbolo_ctypes(self.lib, n) for n in (nome, "mk_m5_dsa_topk_seq_f32", "mk_m5_dsa_topk_fatias_otimo")]
+        if all(fn is not None for fn in fns):
+            return fns[0], nome
+        nome = "mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8"
+        return getattr(self.lib, nome), nome
+
+    def _lancar_moe_lateral(
+        self, M: int, x_sc: torch.Tensor, bl: Any, ffn_out: torch.Tensor, escrita: tuple[Any, ...] | None = None,
+    ) -> None:
+        """Lança em `_stream_moe_par` a leitura do atalho (quando `escrita` presente) e o MoE roteado do bloco.
 
         @param M Número de tokens no passo.
-        @param x_sc Entrada do atalho `[M, 5632]` BF16, lida antes do mixer.
+        @param x_sc Entrada do atalho `[M, 5632]` BF16, gravada na abertura dividida (`M <= 8`) ou por `ler_mixer` (`M > 8`).
         @param bl Bloco com os pesos do MoE.
         @param ffn_out Saída `[M, 5632]` BF16.
+        @param escrita Fluxos do bloco anterior e a escrita pendente neles (`M <= 8`), ou `None` quando `x_sc` já foi lido (`M > 8`).
         @return None
-        @llmdoc Depende só de `_ev_moe_fork`, então pode ser chamado antes ou depois do mixer sem mudar o cálculo; a ordem
-                decide qual ramo herda a fila de hardware da bifurcação (`MIXER_PRIMEIRO_M_MAX_M5`).
+        @llmdoc Depende só de `_ev_moe_fork` e do MoE anterior, então pode ser chamado antes ou depois do mixer sem mudar o
+                cálculo; a ordem decide qual ramo herda a fila de hardware da bifurcação (`MIXER_PRIMEIRO_M_MAX_M5`).
         """
         self._stream_moe_par.wait_event(self._ev_moe_fork)
+        if escrita is not None:
+            fluxos, *pendente = escrita
+            _checar_rc(
+                self.lib.mk_m5_wide_abrir_ramo_bf16(
+                    fluxos, 0, *pendente, bl.sc_r_logit.data_ptr(), bl.sc_norm_w.data_ptr(), x_sc.data_ptr(),
+                    self.eps, M, 0, 0, 0, 0.0, int(self._stream_moe_par.cuda_stream),
+                ),
+                "mk_m5_wide_abrir_ramo_bf16",
+            )
         self._gate_e_moe_decode_em_buffers(
             M, x_sc, bl.moe_gate_down_w, bl.moe_biases,
             bl.moe_w1_u8, bl.moe_s1_u8, bl.moe_w2_u8, bl.moe_s2_u8,
@@ -1780,7 +2154,9 @@ class MotorMistral5MI350:
         @param modo_spec_gdp Quando True (`T > 1`), preserva `S_pool`/`conv_state` e grava snapshots.
         @return None
         @llmdoc Zero alocações dinâmicas em `M = B * T <= 32`; usa Top-K nativo no DSA, `gate+down` fundido no MoE
-                e commit GDP unificado em 1 único lançamento GPU.
+                e commit GDP unificado em 1 único lançamento GPU. O MoE roteado corre em `_stream_moe_par`; o encontro
+                das filas é o da abertura do bloco seguinte, onde o ramo do mixer espera o fim do MoE e o ramo do MoE
+                espera o fim do mixer. Um buffer lido na abertura só volta a ser gravado depois do encontro seguinte.
         """
         st = self._stream_ptr()
         M = B * T
@@ -1821,27 +2197,82 @@ class MotorMistral5MI350:
                 rc = self.lib.mk_m5_wide_write_read_norm_bf16(*args, st)
             _checar_rc(rc, "mk_m5_wide_write_read_norm_bf16")
 
+        abrir_dividido = M <= ABRIR_RAMO_DIVIDIDO_M_MAX_M5
+        escrita_ramo: tuple[Any, ...] | None = None
+        livres: tuple[torch.Tensor, ...] | None = None
+
+        def abrir_bloco(prox: _BlocoPesosM5 | None, veio_de_moe: bool, *pendente: Any) -> None:
+            # Em `M <= 8` (`abrir_dividido`), cada ramo de um bloco MoE abre com sua própria leitura (`mk_m5_wide_abrir_ramo_bf16`);
+            # em `M > 8` (`M = 16, 32`), `ler_mixer` emite `x_mixer` e `x_sc` juntos em 1 único kernel sem duplicar `[M, 3, 5632]`.
+            nonlocal streams, mixer_out, ffn_out, sh_out, livres, escrita_ramo
+            st_principal = torch.cuda.current_stream(self.device)
+            abre_moe = prox is not None and prox.ffn == "moe"
+            if not abrir_dividido:
+                if veio_de_moe:
+                    st_principal.wait_event(self._ev_moe_join)
+                ler_mixer(
+                    prox,
+                    streams.data_ptr(), *pendente,
+                    prox.attn_r_logit.data_ptr() if prox is not None else self.wide_readout_logit.data_ptr(),
+                    prox.attn_norm_w.data_ptr() if prox is not None else self.norm_weight.data_ptr(),
+                    x_mixer.data_ptr() if prox is not None else h_final.data_ptr(),
+                    prox.sc_r_logit.data_ptr() if abre_moe else 0,
+                    prox.sc_norm_w.data_ptr() if abre_moe else 0,
+                    x_sc.data_ptr() if abre_moe else 0,
+                    self.eps, M,
+                )
+                if abre_moe:
+                    self._ev_moe_fork.record(st_principal)
+                return
+            if abre_moe:
+                self._ev_moe_fork.record(st_principal)
+            if veio_de_moe:
+                st_principal.wait_event(self._ev_moe_join)
+            if not abre_moe:
+                ler_mixer(
+                    prox,
+                    streams.data_ptr(), *pendente,
+                    prox.attn_r_logit.data_ptr() if prox is not None else self.wide_readout_logit.data_ptr(),
+                    prox.attn_norm_w.data_ptr() if prox is not None else self.norm_weight.data_ptr(),
+                    x_mixer.data_ptr() if prox is not None else h_final.data_ptr(),
+                    0, 0, 0, self.eps, M,
+                )
+                return
+            if livres is None:
+                livres = tuple(b[:M] for b in self._bufs_troca_ramos)
+            com_ln = prox.mixer == "dsa" and max_seq_len > self.dsa_topk
+            escrita_ramo = (streams.data_ptr(), *pendente)
+            _checar_rc(
+                self.lib.mk_m5_wide_abrir_ramo_bf16(
+                    streams.data_ptr(), livres[0].data_ptr(), *pendente,
+                    prox.attn_r_logit.data_ptr(), prox.attn_norm_w.data_ptr(), x_mixer.data_ptr(), self.eps, M,
+                    prox.idx_q_ln_w.data_ptr() if com_ln else 0, prox.idx_q_ln_b.data_ptr() if com_ln else 0,
+                    self._buf_idx_qln[:M].data_ptr() if com_ln else 0, self.idx_eps, st,
+                ),
+                "mk_m5_wide_abrir_ramo_bf16",
+            )
+            (streams, mixer_out, ffn_out, sh_out), livres = livres, (streams, mixer_out, ffn_out, sh_out)
+
         bl0 = self.blocos[0]
+        bl0_sc = bl0.ffn == "moe"
         ler_mixer(
             bl0,
             streams.data_ptr(), 0, 0, 0, 0, self.max_forget,
             bl0.attn_r_logit.data_ptr(), bl0.attn_norm_w.data_ptr(), x_mixer.data_ptr(),
-            bl0.sc_r_logit.data_ptr() if bl0.ffn == "moe" else 0,
-            bl0.sc_norm_w.data_ptr() if bl0.ffn == "moe" else 0,
-            x_sc.data_ptr() if bl0.ffn == "moe" else 0,
+            bl0.sc_r_logit.data_ptr() if bl0_sc else 0,
+            bl0.sc_norm_w.data_ptr() if bl0_sc else 0,
+            x_sc.data_ptr() if bl0_sc else 0,
             self.eps, M,
         )
+        if bl0_sc:
+            self._ev_moe_fork.record(torch.cuda.current_stream(self.device))
 
         n_blocos = len(self.blocos)
         for bi in range(n_blocos):
             bl = self.blocos[bi]
-            moe_em_paralelo = bl.ffn == "moe"
-            st_main_obj: torch.cuda.Stream | None = None
-            if moe_em_paralelo:
-                st_main_obj = torch.cuda.current_stream(self.device)
-                self._ev_moe_fork.record(st_main_obj)
-                if M > MIXER_PRIMEIRO_M_MAX_M5:
-                    self._lancar_moe_lateral(M, x_sc, bl, ffn_out)
+            if bl.ffn == "moe" and M > MIXER_PRIMEIRO_M_MAX_M5:
+                assert (not abrir_dividido) or (escrita_ramo is not None) or (bi == 0)
+                self._lancar_moe_lateral(M, x_sc, bl, ffn_out, escrita_ramo if (abrir_dividido and bi > 0) else None)
             if bl.mixer == "gdp":
                 qkv_gate_db = self._buf_qkv_gate_db[:M]
                 self._gemm_bf16_decode(x_mixer, bl.gdp_wqkv_gate_db, qkv_gate_db)
@@ -1887,17 +2318,18 @@ class MotorMistral5MI350:
                 qb = self._buf_idx_qb[:M]
                 qb_parc_ptr = 0
                 com_indexador = max_seq_len > self.dsa_topk
-                if com_indexador and M <= 16:
+                sk_parc = getattr(self, "_buf_splitk_parc", None)
+                if com_indexador and M <= 16 and sk_parc is not None:
                     # `qkv_idx` e `q_idx` são independentes e dividem a grade de um só lançamento.
                     _checar_rc(
                         self.lib.mk_m5_dsa_projetar_qkv_qb_bf16(
                             x_mixer.data_ptr(), bl.dsa_wqkv_idx.data_ptr(), qkv_idx.data_ptr(),
                             self._buf_idx_qln[:M].data_ptr(), bl.idx_wq_b.data_ptr(),
-                            self._buf_splitk_parc.data_ptr(), qb.data_ptr(), M, st,
+                            sk_parc.data_ptr(), qb.data_ptr(), M, st,
                         ),
                         "mk_m5_dsa_projetar_qkv_qb_bf16",
                     )
-                    qb_parc_ptr = self._buf_splitk_parc.data_ptr() if M > 1 else 0
+                    qb_parc_ptr = sk_parc.data_ptr() if M > 1 else 0
                 else:
                     self._gemm_bf16_decode(x_mixer, bl.dsa_wqkv_idx, qkv_idx)
                     if com_indexador:
@@ -1915,17 +2347,22 @@ class MotorMistral5MI350:
                 topk_ptr = 0
                 if com_indexador:
                     scores_idx = self._obter_scores_idx_contiguos(M, max_seq_len)
+                    fn_pontuar, nome_pontuar = self._pontuador_idx_decode()
                     _checar_rc(
-                        self.lib.mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8(
+                        fn_pontuar(
                             self._buf_idx_qb[:M].data_ptr(),
                             qkv_idx.data_ptr() + 8832 * 2,
                             self.dsa_idx_cache[bl.dsa_idx].data_ptr(),
                             bt_ptr, tok_to_req_ptr, seq_lens_ptr, scores_idx.data_ptr(),
                             B, T, max_seq_len, self._max_pags_por_seq, self.tam_pagina, 8840, st,
                         ),
-                        "mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8",
+                        nome_pontuar,
                     )
-                    topk_ptr = self._dsa_topk_em_buffers(scores_idx, M, max_seq_len)
+                    self._seq_lens_topk_ptr = seq_lens_ptr
+                    try:
+                        topk_ptr = self._dsa_topk_em_buffers(scores_idx, M, max_seq_len)
+                    finally:
+                        self._seq_lens_topk_ptr = 0
 
                 _checar_rc(
                     self.lib.mk_m5_dsa_attn_splitkv_strided_fp8(
@@ -1941,19 +2378,8 @@ class MotorMistral5MI350:
 
             prox = self.blocos[bi + 1] if (bi + 1 < n_blocos) else None
             if bl.ffn == "none":
-                r1 = prox.attn_r_logit.data_ptr() if prox is not None else self.wide_readout_logit.data_ptr()
-                nw1 = prox.attn_norm_w.data_ptr() if prox is not None else self.norm_weight.data_ptr()
-                o1 = x_mixer.data_ptr() if prox is not None else h_final.data_ptr()
-                has_sc2 = (prox is not None and prox.ffn == "moe")
-                ler_mixer(
-                    prox,
-                    streams.data_ptr(), mixer_out.data_ptr(), 0,
-                    bl.attn_w_logit.data_ptr(), bl.attn_ret_logit.data_ptr(), self.max_forget,
-                    r1, nw1, o1,
-                    prox.sc_r_logit.data_ptr() if has_sc2 else 0,
-                    prox.sc_norm_w.data_ptr() if has_sc2 else 0,
-                    x_sc.data_ptr() if has_sc2 else 0,
-                    self.eps, M,
+                abrir_bloco(
+                    prox, False, mixer_out.data_ptr(), 0, bl.attn_w_logit.data_ptr(), bl.attn_ret_logit.data_ptr(), self.max_forget,
                 )
                 continue
 
@@ -1974,32 +2400,14 @@ class MotorMistral5MI350:
             else:
                 self._gemm_bf16_decode(x_ffn, bl.moe_sh_w1, self._buf_sh_h[:M], aplicar_relu2=1)
                 self._gemm_bf16_decode(self._buf_sh_h[:M], bl.moe_sh_w2, sh_out)
-                if moe_em_paralelo:
-                    assert st_main_obj is not None
-                    if M <= MIXER_PRIMEIRO_M_MAX_M5:
-                        self._lancar_moe_lateral(M, x_sc, bl, ffn_out)
-                    st_main_obj.wait_event(self._ev_moe_join)
-                else:
-                    self._gate_e_moe_decode_em_buffers(
-                        M, x_sc, bl.moe_gate_down_w, bl.moe_biases,
-                        bl.moe_w1_u8, bl.moe_s1_u8, bl.moe_w2_u8, bl.moe_s2_u8,
-                        bl.moe_norm_w, bl.moe_up_w, ffn_out,
-                    )
+                if M <= MIXER_PRIMEIRO_M_MAX_M5:
+                    assert (not abrir_dividido) or (escrita_ramo is not None) or (bi == 0)
+                    self._lancar_moe_lateral(M, x_sc, bl, ffn_out, escrita_ramo if (abrir_dividido and bi > 0) else None)
                 extra_ptr = sh_out.data_ptr()
 
-            r1 = prox.attn_r_logit.data_ptr() if prox is not None else self.wide_readout_logit.data_ptr()
-            nw1 = prox.attn_norm_w.data_ptr() if prox is not None else self.norm_weight.data_ptr()
-            o1 = x_mixer.data_ptr() if prox is not None else h_final.data_ptr()
-            has_sc2 = (prox is not None and prox.ffn == "moe")
-            ler_mixer(
-                prox,
-                streams.data_ptr(), ffn_out.data_ptr(), extra_ptr,
+            abrir_bloco(
+                prox, bl.ffn == "moe", ffn_out.data_ptr(), extra_ptr,
                 bl.ffn_w_logit.data_ptr(), bl.ffn_ret_logit.data_ptr(), self.max_forget,
-                r1, nw1, o1,
-                prox.sc_r_logit.data_ptr() if has_sc2 else 0,
-                prox.sc_norm_w.data_ptr() if has_sc2 else 0,
-                x_sc.data_ptr() if has_sc2 else 0,
-                self.eps, M,
             )
 
         if usar_poda2:
@@ -2035,16 +2443,37 @@ class MotorMistral5MI350:
                 self._commit_gdp_spec_all(B, T)
 
     def _chamar_poda2_draft_mtp(self, h_poda: torch.Tensor, m_poda: int, st: int) -> None:
-        """Executa a cabeça de rascunho PODA2 do MTP (argmax INT8 da Fase 1).
+        """Executa a cabeça de rascunho PODA2 do MTP (2-estágios `0-ULP` FP4/BF16 ou fallback Fase 1 INT8).
 
         @param h_poda Tensor oculto pós-norm do MTP `[m_poda, 5632]` BF16.
         @param m_poda Número de tokens (`1..vagas`) a projetar sobre o vocabulário.
         @param st Ponteiro `hipStream_t` ativo.
         @return None
-        @llmdoc Grava diretamente em `_buf_poda_tok[:m_poda]` e `_buf_poda_err[:m_poda]` (lidos por
-                `mk_m5_mtp_chain_prep` e `mk_m5_mtp_batch_chain_prep`). O Trunk permanece 100% na PODA2 exata
-                + verificação Leviathan `δ=0`, preservando geração final lossless.
+        @llmdoc Quando `poda_w_i4` está ativa, usa `mk_m5_poda2_draft_argmax_2estagios_bf16` (`1.26x` mais rápida
+                em `M=1` e `0-ULP` bit-exata contra `output.weight` BF16). Grava diretamente em `_buf_poda_tok[:m_poda]`
+                e `_buf_poda_err[:m_poda]`. O Trunk permanece 100% na PODA2 exata + verificação Leviathan `δ=0`.
         """
+        w_i4 = getattr(self, "poda_w_i4", None)
+        if w_i4 is not None:
+            _checar_rc(
+                self.lib.mk_m5_poda2_draft_argmax_2estagios_bf16(
+                    h_poda.data_ptr(),
+                    self.output_weight.data_ptr(),
+                    w_i4.data_ptr(),
+                    self.poda_scale_i4.data_ptr(),
+                    self.poda_err_i4.data_ptr(),
+                    self._buf_poda_hi[:m_poda].data_ptr(),
+                    self._buf_poda_draft_vals[:m_poda].data_ptr(),
+                    self._buf_poda_draft_ids[:m_poda].data_ptr(),
+                    self._buf_poda_tok[:m_poda].data_ptr(),
+                    self._buf_poda_err[:m_poda].data_ptr(),
+                    m_poda,
+                    VOCAB_M5,
+                    st,
+                ),
+                "mk_m5_poda2_draft_argmax_2estagios_bf16",
+            )
+            return
         _checar_rc(
             self.lib.mk_m5_poda2_draft_argmax_fase1_bf16(
                 h_poda.data_ptr(),
@@ -2142,28 +2571,80 @@ class MotorMistral5MI350:
             )
             self._gemm_bf16_decode(self._buf_idx_qln[:M], mtp.idx_wq_b, self._buf_idx_qb[:M])
             scores_idx = self._obter_scores_idx_contiguos(M, max_seq_len)
+            fn_pontuar, nome_pontuar = self._pontuador_idx_decode()
             _checar_rc(
-                self.lib.mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8(
+                fn_pontuar(
                     self._buf_idx_qb[:M].data_ptr(),
                     qkv_idx.data_ptr() + 8832 * 2,
                     self.mtp_idx_cache.data_ptr(), bt_ptr,
                     tok_to_req.data_ptr(), seq_lens.data_ptr(), scores_idx.data_ptr(),
                     B, T, max_seq_len, self._max_pags_por_seq, self.tam_pagina, 8840, st,
                 ),
-                "mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8",
+                nome_pontuar,
             )
-            topk_ptr = self._dsa_topk_em_buffers(scores_idx, M, max_seq_len)
+            self._seq_lens_topk_ptr = seq_lens.data_ptr()
+            try:
+                topk_ptr = self._dsa_topk_em_buffers(scores_idx, M, max_seq_len)
+            finally:
+                self._seq_lens_topk_ptr = 0
+        fn_attn_mtp = _simbolo_ctypes(self.lib, "mk_m5_dsa_attn_splitkv_mfma_bf16")
+        nome_attn_mtp = "mk_m5_dsa_attn_splitkv_mfma_bf16"
+        if fn_attn_mtp is None:
+            fn_attn_mtp = self.lib.mk_m5_dsa_attn_splitkv_bf16
+            nome_attn_mtp = "mk_m5_dsa_attn_splitkv_bf16"
         _checar_rc(
-            self.lib.mk_m5_dsa_attn_splitkv_bf16(
+            fn_attn_mtp(
                 qkv_idx.data_ptr(), self.mtp_k_cache.data_ptr(), self.mtp_v_cache.data_ptr(),
                 bt_ptr, tok_to_req.data_ptr(), seq_lens.data_ptr(), topk_ptr,
                 self._buf_dsa_pout[:M].data_ptr(), self._buf_dsa_plse[:M].data_ptr(),
                 self._buf_dsa_aout[:M].data_ptr(),
                 M, self._max_pags_por_seq, self.tam_pagina, self.dsa_topk, self._n_splits_dsa, 8840, st,
             ),
-            "mk_m5_dsa_attn_splitkv_bf16",
+            nome_attn_mtp,
         )
         self._gemm_bf16_decode(self._buf_dsa_aout[:M].view(M, 8192), mtp.dsa_wo, mixer_out)
+
+    def _rmsnorm_add2_mtp(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        res: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        M: int,
+        st: int,
+    ) -> None:
+        """Funde `residual += bf16(x1 + x2)` + `out = rmsnorm(residual, norm_w)` em 1 kernel HIP (`0-ULP`).
+
+        @param x1 Primeira parcela `[M, 5632]` BF16 (`ffn_out`).
+        @param x2 Segunda parcela `[M, 5632]` BF16 (`sh_out`).
+        @param res Residual `[M, 5632]` BF16 atualizado in-place.
+        @param norm_w Peso RMSNorm `[5632]` BF16 (`mtp.norm`).
+        @param out Saída normalizada `[M, 5632]` BF16.
+        @param M Número de tokens (`1..32`).
+        @param st Ponteiro `hipStream_t` ativo.
+        @return None
+        @llmdoc Elimina 100% de `at::native::vectorized_elementwise_kernel` na camada MTP (`B=1` e `B>1`).
+        """
+        fn_add2 = getattr(self.lib, "mk_m5_add2_rmsnorm_bf16", None)
+        if fn_add2 is not None:
+            _checar_rc(
+                fn_add2(
+                    x1.data_ptr(), x2.data_ptr(), res.data_ptr(),
+                    norm_w.data_ptr(), out.data_ptr(),
+                    self.eps, M, DIM_OCULTA_M5, st,
+                ),
+                "mk_m5_add2_rmsnorm_bf16",
+            )
+            return
+        x1.add_(x2)
+        _checar_rc(
+            self.lib.mk_m5_rmsnorm_bf16(
+                x1.data_ptr(), res.data_ptr(), norm_w.data_ptr(), out.data_ptr(),
+                self.eps, M, DIM_OCULTA_M5, st,
+            ),
+            "mk_m5_rmsnorm_bf16",
+        )
 
     def _mtp_passo_em_buffers(
         self,
@@ -2245,16 +2726,8 @@ class MotorMistral5MI350:
             mtp.moe_w1_u8, mtp.moe_s1_u8, mtp.moe_w2_u8, mtp.moe_s2_u8,
             mtp.moe_norm_w, mtp.moe_up_w, ffn_out,
         )
-        ffn_out.add_(sh_out)
-
-        # 5) residual += ffn_out; out_final = rmsnorm(residual, mtp_norm)
-        _checar_rc(
-            self.lib.mk_m5_rmsnorm_bf16(
-                ffn_out.data_ptr(), res.data_ptr(), mtp.norm.data_ptr(), out_final.data_ptr(),
-                self.eps, M, DIM_OCULTA_M5, st,
-            ),
-            "mk_m5_rmsnorm_bf16",
-        )
+        # 5) residual += bf16(ffn_out + sh_out); out_final = rmsnorm(residual, mtp_norm) — 1 kernel HIP 0-ULP!
+        self._rmsnorm_add2_mtp(ffn_out, sh_out, res, mtp.norm, out_final, M, st)
 
         if usar_poda2_greedy:
             if poda2_todos:
@@ -2272,6 +2745,7 @@ class MotorMistral5MI350:
         h_trunk: torch.Tensor,
         paginas_seq: list[int],
         pos_ini: int,
+        imagens: ImagensPromptMistral | None = None,
     ) -> None:
         """Popula o cache KV BF16 e o indexador FP8 do cabeçote MTP durante o prefill (`pos_ini..pos_ini+L-1`).
 
@@ -2279,6 +2753,7 @@ class MotorMistral5MI350:
         @param h_trunk Estados ocultos pós-norm do trunk `[L, 5632]` BF16.
         @param paginas_seq Páginas físicas da sequência.
         @param pos_ini Posição inicial de escrita no cache KV do MTP.
+        @param imagens Imagens do pedido, ou None. O MTP lê os mesmos vetores de imagem que o tronco, como no oficial.
         @return None
         @llmdoc Executa apenas a projeção QKV/indexer e escrita de cache do bloco `mtp_layers.0` (sem precisar
                 computar a FFN/MoE do MTP nos tokens intermediários do prompt, economizando > 85% do tempo!).
@@ -2288,12 +2763,25 @@ class MotorMistral5MI350:
         mtp = self._mtp
         st = self._stream_ptr()
         L = len(ids_next)
-        tids = torch.tensor(ids_next, dtype=torch.long, device=self.device)
         a = self._arena_prefill
-        eh, res, x_norm, qkv, ikw = (a[n][:L] for n in ("mtp_eh", "mtp_res", "mtp_x", "mtp_qkv", "mtp_ikw"))
+        eh, res, x_norm, qkv_idx = (a[n][:L] for n in ("mtp_eh", "mtp_res", "mtp_x", "mtp_qkv_idx"))
+        if getattr(self, "_buf_pf_tids_gpu", None) is not None and L <= self._buf_pf_tids_gpu.shape[0]:
+            tids, slot_map, _seq, _bt = self._enviar_metadados_prefill(ids_next, paginas_seq, pos_ini)
+        else:
+            tids = torch.tensor(ids_next, dtype=torch.long, device=self.device)
+            slot_map = torch.tensor(
+                [paginas_seq[(pos_ini + i) // self.tam_pagina] * self.tam_pagina + ((pos_ini + i) % self.tam_pagina) for i in range(L)],
+                dtype=torch.int32, device=self.device,
+            )
+        embeddings = self.tok_embeddings
+        if imagens is not None:
+            # O kernel busca a linha `tids[i]` de uma tabela: aqui a tabela são as próprias entradas, já com as imagens.
+            embeddings = torch.index_select(self.tok_embeddings, 0, tids, out=a["ffn_out"][:L])
+            self._injetar_imagens(imagens, pos_ini + 1, embeddings)
+            tids = torch.arange(L, dtype=torch.long, device=self.device)
         _checar_rc(
             self.lib.mk_m5_mtp_combinar_eh_bf16(
-                tids.data_ptr(), self.tok_embeddings.data_ptr(), h_trunk.data_ptr(),
+                tids.data_ptr(), embeddings.data_ptr(), h_trunk.data_ptr(),
                 mtp.norm_e.data_ptr(), mtp.norm_h.data_ptr(), eh.data_ptr(),
                 self.eps, L, st,
             ),
@@ -2304,13 +2792,8 @@ class MotorMistral5MI350:
             self.lib.mk_m5_rmsnorm_bf16(res.data_ptr(), 0, mtp.attn_norm.data_ptr(), x_norm.data_ptr(), self.eps, L, DIM_OCULTA_M5, st),
             "mk_m5_rmsnorm_bf16",
         )
-        torch.mm(x_norm, mtp.dsa_wqkv.t(), out=qkv)
-        slot_map = torch.tensor(
-            [paginas_seq[(pos_ini + i) // self.tam_pagina] * self.tam_pagina + ((pos_ini + i) % self.tam_pagina) for i in range(L)],
-            dtype=torch.int32, device=self.device,
-        )
-        torch.mm(x_norm, mtp.idx_wk_wp.t(), out=ikw)
-        self._gravar_kv_mtp(qkv, qkv.shape[1], ikw, ikw.shape[1], 0, slot_map, L, st)
+        torch.mm(x_norm, mtp.dsa_wqkv_idx.t(), out=qkv_idx)
+        self._gravar_kv_mtp(qkv_idx, 8840, qkv_idx, 8840, 8704, slot_map, L, st)
 
     def _bucket_ctx_grafo(self, seq_len: int) -> int:
         """Arredonda `seq_len` para o bucket de captura HIP Graph (`2048`, `4096`, ..., `24576`, ..., `1048576`).
@@ -2540,15 +3023,7 @@ class MotorMistral5MI350:
             mtp.moe_w1_u8, mtp.moe_s1_u8, mtp.moe_w2_u8, mtp.moe_s2_u8,
             mtp.moe_norm_w, mtp.moe_up_w, ffn_out_b,
         )
-        ffn_out_b.add_(sh_out_b)
-        _checar_rc(
-            self.lib.mk_m5_rmsnorm_bf16(
-                ffn_out_b.data_ptr(), res_b.data_ptr(), mtp.norm.data_ptr(),
-                self._buf_mtp_h_gather[:B].data_ptr(),
-                self.eps, B, DIM_OCULTA_M5, st,
-            ),
-            "mk_m5_rmsnorm_bf16",
-        )
+        self._rmsnorm_add2_mtp(ffn_out_b, sh_out_b, res_b, mtp.norm, self._buf_mtp_h_gather[:B], B, st)
         self._chamar_poda2_draft_mtp(self._buf_mtp_h_gather[:B], B, st)
         _checar_rc(
             self.lib.mk_m5_mtp_batch_chain_prep(
@@ -2821,6 +3296,7 @@ class MotorMistral5MI350:
             self._buf_seq_lens.fill_(1)
             self._buf_kv_slot_map.zero_()
             self._buf_tok_to_req.zero_()
+            self._tok_to_req_zerado = True
             torch.cuda.synchronize()
         dt_s = time.perf_counter() - t0
         free_depois, tot_depois = torch.cuda.mem_get_info()
@@ -2862,11 +3338,11 @@ class MotorMistral5MI350:
             "parcial": (f32, (L, TOPK_MOE_M5, LATENTE_MOE_M5)),
         }
         gdp = {
-            "qkv_gate": (bf, (L, 30720)), "decay_beta": (bf, (L, 160)), "qkv_c": (bf, (L, GDP_CONV_DIM_M5)),
+            "qkv_gate_db": (bf, (L, 30880)), "qkv_c": (bf, (L, GDP_CONV_DIM_M5)),
             "of32": (f32, (L, GDP_CABECAS_M5, GDP_DIM_V_M5)), "onorm": (bf, (L, 2560)), "wy_ws": (f32, (ws_floats,)),
         }
         dsa = {
-            "dsa_qkv": (bf, (L, 8704)), "dsa_ikw": (bf, (L, 136)), "a_out": (bf, (L, 8192)),
+            "dsa_qkv_idx": (bf, (L, 8840)), "a_out": (bf, (L, 8192)),
             "qln": (bf, (L, D)), "qb": (bf, (L, 1024)), "topk_idx": (i32, (L, self.dsa_topk)),
             "scores": (f32, (PREFILL_IDX_SCORES_BYTES_M5 // 4,)),  # pontuações do sub-lote e, atrás delas, as candidatas do Top-K
         }
@@ -2874,8 +3350,7 @@ class MotorMistral5MI350:
             "x_ffn": (bf, (L, D)), "sh_out": (bf, (L, D)), "sh_h": (bf, (L, OCULTO_MOE_M5)), "dense_h": (bf, (L, 22528)),
         }
         mtp = {
-            "mtp_eh": (bf, (L, 2 * D)), "mtp_res": (bf, (L, D)), "mtp_x": (bf, (L, D)), "mtp_qkv": (bf, (L, 8704)),
-            "mtp_ikw": (bf, (L, 136)),
+            "mtp_eh": (bf, (L, 2 * D)), "mtp_res": (bf, (L, D)), "mtp_x": (bf, (L, D)), "mtp_qkv_idx": (bf, (L, 8840)),
         }
 
         def fatiar(ini: int, *plantas: dict[str, tuple[torch.dtype, tuple[int, ...]]]) -> tuple[int, list[tuple[str, int, int]]]:
@@ -2974,12 +3449,13 @@ class MotorMistral5MI350:
         @llmdoc WY em chunks de 16 tokens para segmentos de 64 tokens ou mais; abaixo disso, a recorrência direta.
         """
         a, L = self._arena_prefill, fim - ini
-        qg, db, qkv_c = a["qkv_gate"][ini:fim], a["decay_beta"][ini:fim], a["qkv_c"][ini:fim]
+        qgdb, qkv_c = a["qkv_gate_db"][ini:fim], a["qkv_c"][ini:fim]
         of32, onorm = a["of32"][ini:fim], a["onorm"][ini:fim]
         S = self.gdp_S[bl.gdp_idx].data_ptr()
+        qgdb_ptr = qgdb.data_ptr()
         _checar_rc(
             self.lib.mk_m5_gdp_conv1d_silu_strided_bf16(
-                qg.data_ptr(), 30720, bl.gdp_conv_w.data_ptr(), self.gdp_conv[bl.gdp_idx].data_ptr(), qkv_c.data_ptr(),
+                qgdb_ptr, 30880, bl.gdp_conv_w.data_ptr(), self.gdp_conv[bl.gdp_idx].data_ptr(), qkv_c.data_ptr(),
                 vaga, L, st,
             ),
             "mk_m5_gdp_conv1d_silu_strided_bf16",
@@ -2987,21 +3463,24 @@ class MotorMistral5MI350:
         if L >= 64:
             _checar_rc(
                 self.lib.mk_m5_gdp_prefill_wy_strided_bf16(
-                    qkv_c.data_ptr(), qg.data_ptr() + GDP_CONV_DIM_M5 * 2, db.data_ptr(), db.data_ptr() + GDP_CABECAS_M5 * 2,
+                    qkv_c.data_ptr(), qgdb_ptr + GDP_CONV_DIM_M5 * 2,
+                    qgdb_ptr + 30720 * 2, qgdb_ptr + (30720 + GDP_CABECAS_M5) * 2,
                     bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(), S, vaga,
                     of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(), a["wy_ws"].data_ptr(),
-                    L, self.gdp_lower_bound, self.eps, 30720, 160, 160, st,
+                    L, self.gdp_lower_bound, self.eps, 30880, 30880, 30880, st,
                 ),
                 "mk_m5_gdp_prefill_wy_strided_bf16",
             )
             return
-        slot = torch.tensor([vaga], dtype=torch.int32, device=self.device)
+        vagas_i32 = getattr(self, "_buf_pf_vagas_i32", None)
+        slot = vagas_i32[vaga] if (vagas_i32 is not None and vaga < len(vagas_i32)) else torch.tensor([vaga], dtype=torch.int32, device=self.device)
         _checar_rc(
             self.lib.mk_m5_gdp_hh3_onorm_bf16(
-                qkv_c.data_ptr(), qg.data_ptr() + GDP_CONV_DIM_M5 * 2, db.data_ptr(), db.data_ptr() + GDP_CABECAS_M5 * 2,
+                qkv_c.data_ptr(), qgdb_ptr + GDP_CONV_DIM_M5 * 2,
+                qgdb_ptr + 30720 * 2, qgdb_ptr + (30720 + GDP_CABECAS_M5) * 2,
                 bl.gdp_a_log.data_ptr(), bl.gdp_dt_bias.data_ptr(), S, slot.data_ptr(),
                 of32.data_ptr(), bl.gdp_o_norm_w.data_ptr(), onorm.data_ptr(),
-                1, L, self.gdp_lower_bound, self.eps, 30720, 160, st,
+                1, L, self.gdp_lower_bound, self.eps, 30880, 30880, st,
             ),
             "mk_m5_gdp_hh3_onorm_bf16",
         )
@@ -3014,7 +3493,8 @@ class MotorMistral5MI350:
         paginas_seq: list[int],
         pos_ini: int,
         *,
-        snap_gdp_em_offset: int | None = None,
+        snap_gdp_em_offset: int | Sequence[int] | None = None,
+        imagens: ImagensPromptMistral | None = None,
     ) -> torch.Tensor:
         """Executa prefill matricial (em chunks de até `_prefill_chunk_max` tokens) de `token_ids` na `vaga` e devolve `h_final`.
 
@@ -3022,23 +3502,30 @@ class MotorMistral5MI350:
         @param token_ids Tokens do prompt/chunk a processar (`1.._prefill_chunk_max`).
         @param paginas_seq Lista de páginas físicas alocadas para esta sequência.
         @param pos_ini Posição inicial absoluta na sequência (`0` no 1º chunk).
-        @param snap_gdp_em_offset Offset intra-chunk opcional (`0 < cut < L`) onde capturar snapshot 0-ULP
-                                  dos 40 estados GDP (`gdp_S`, `gdp_conv`) em `self._ultimo_snap_gdp_vaga[vaga]`,
-                                  eliminando a passada extra das 52 camadas no último múltiplo de 64 tokens do prompt.
+        @param snap_gdp_em_offset Offset (ou sequência ordenada de offsets) intra-chunk opcional (`0 < cut < L`) onde
+                                  capturar snapshot 0-ULP dos 40 estados GDP (`gdp_S`, `gdp_conv`) sem passada extra.
+        @param imagens Imagens do pedido, com os vetores deste chunk já garantidos, ou None num pedido só de texto.
         @return Tensor `h_final` `[L, 5632]` BF16 de todos os tokens do chunk. É um buffer da arena: vale até o
                 próximo prefill; quem guardar linhas depois disso precisa cloná-las.
         @llmdoc Todos os tensores do laço saem de `self._arena_prefill`: nenhuma camada aloca ou devolve HBM. Projeções
-                grandes por GEMM BF16, GDP WY/Householder-3 com split exato em `snap_gdp_em_offset`, DSA FP8 e MoE
-                agrupado MXFP4. Tudo roda num stream só: a versão com o MoE em outro stream era 2,5% mais lenta.
+                fundidas (`gdp_wqkv_gate_db` `[30880, 5632]` e `dsa_wqkv_idx` `[8840, 5632]`), GDP WY/Householder-3 com
+                split exato em `snap_gdp_em_offset`, escrita fundida KV+Indexador FP8 e MoE agrupado MXFP4.
         """
         L = len(token_ids)
         if not 0 < L <= self._prefill_chunk_max:
             raise ValueError(f"Prefill chunk must have 1..{self._prefill_chunk_max} tokens, got {L}")
         a = self._arena_prefill
         st = self._stream_ptr()
-        cut_gdp = int(snap_gdp_em_offset) if (snap_gdp_em_offset is not None and 0 < int(snap_gdp_em_offset) < L) else 0
-        snap_S: list[torch.Tensor] = []
-        snap_conv: list[torch.Tensor] = []
+        modo_multi_snap = isinstance(snap_gdp_em_offset, Sequence)
+        if modo_multi_snap:
+            cuts_gdp = sorted({int(c) for c in snap_gdp_em_offset if 0 < int(c) < L})
+        elif snap_gdp_em_offset is not None and 0 < int(snap_gdp_em_offset) < L:
+            cuts_gdp = [int(snap_gdp_em_offset)]
+        else:
+            cuts_gdp = []
+        usar_anel_snap = getattr(self, "_buf_tier2_snap_S", None) is not None
+        slots_snap = [self._reservar_slot_snap_tier2() for _ in cuts_gdp] if (cuts_gdp and usar_anel_snap) else []
+        snaps_capturados: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = [([], []) for _ in cuts_gdp]
         pos_fim = pos_ini + L
         n_pags_total = len(paginas_seq)
         indexar = pos_fim > self.dsa_topk
@@ -3046,8 +3533,8 @@ class MotorMistral5MI350:
         streams, x_mixer, x_sc, h_final, mixer_out, ffn_buf = (
             a[n][:L] for n in ("streams", "x_mixer", "x_sc", "h_final", "mixer_out", "ffn_out")
         )
-        qkv_gate, decay_beta, onorm = a["qkv_gate"][:L], a["decay_beta"][:L], a["onorm"][:L]
-        qkv, ikw, a_out, qln, qb = (a[n][:L] for n in ("dsa_qkv", "dsa_ikw", "a_out", "qln", "qb"))
+        qkv_gate_db, onorm = a["qkv_gate_db"][:L], a["onorm"][:L]
+        qkv_idx, a_out, qln, qb = (a[n][:L] for n in ("dsa_qkv_idx", "a_out", "qln", "qb"))
         topk_idx = a["topk_idx"][:L]
         x_ffn, sh_out, sh_h, dense_h = (a[n][:L] for n in ("x_ffn", "sh_out", "sh_h", "dense_h"))
         # Sub-lote do Top-K: `[l, pos_fim]` pontuações e, com a linha em fatias, `[l, cols_cand]` chaves e `[l, cols_cand]` índices.
@@ -3058,17 +3545,31 @@ class MotorMistral5MI350:
         cand_chave_ptr = scores_ptr + 4 * l_max_idx * pos_fim
         cand_idx_ptr = cand_chave_ptr + 4 * l_max_idx * cols_cand
 
-        tids = torch.tensor(token_ids, dtype=torch.long, device=self.device)
-        slot_map = torch.tensor(
-            [paginas_seq[(pos_ini + i) // self.tam_pagina] * self.tam_pagina + ((pos_ini + i) % self.tam_pagina) for i in range(L)],
-            dtype=torch.int32,
-            device=self.device,
-        )
-        bt = torch.tensor(paginas_seq, dtype=torch.int32, device=self.device).unsqueeze(0)
-        t2r = torch.zeros((L,), dtype=torch.int32, device=self.device)
-        seq_lens_t = torch.arange(pos_ini + 1, pos_fim + 1, dtype=torch.int32, device=self.device)
-        torch.index_select(self.tok_embeddings, 0, tids, out=x_ffn)
-        streams.copy_(x_ffn.unsqueeze(1))
+        if getattr(self, "_buf_pf_tids_gpu", None) is not None and L <= self._buf_pf_tids_gpu.shape[0]:
+            tids, slot_map, seq_lens_t, bt = self._enviar_metadados_prefill(token_ids, paginas_seq, pos_ini)
+            t2r = self._buf_pf_t2r_zero[:L]
+        else:
+            tids = torch.tensor(token_ids, dtype=torch.long, device=self.device)
+            slot_map = torch.tensor(
+                [paginas_seq[(pos_ini + i) // self.tam_pagina] * self.tam_pagina + ((pos_ini + i) % self.tam_pagina) for i in range(L)],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            bt = torch.tensor(paginas_seq, dtype=torch.int32, device=self.device).unsqueeze(0)
+            t2r = torch.zeros((L,), dtype=torch.int32, device=self.device)
+            seq_lens_t = torch.arange(pos_ini + 1, pos_fim + 1, dtype=torch.int32, device=self.device)
+
+        if imagens is None:
+            _checar_rc(
+                self.lib.mk_m5_embed_wide_init_bf16(
+                    tids.data_ptr(), self.tok_embeddings.data_ptr(), streams.data_ptr(), L, st,
+                ),
+                "mk_m5_embed_wide_init_bf16",
+            )
+        else:
+            torch.index_select(self.tok_embeddings, 0, tids, out=x_ffn)
+            self._injetar_imagens(imagens, pos_ini, x_ffn)
+            streams.copy_(x_ffn.unsqueeze(1))
 
         # Leitura inicial do bloco 0
         bl0 = self.blocos[0]
@@ -3089,31 +3590,34 @@ class MotorMistral5MI350:
             bl = self.blocos[bi]
             # 1) Mixer
             if bl.mixer == "gdp":
-                torch.mm(x_mixer, bl.gdp_wqkv_gate.t(), out=qkv_gate)
-                torch.mm(x_mixer, bl.gdp_w_decay_beta.t(), out=decay_beta)
-                if cut_gdp > 0:
-                    self._gdp_segmento_prefill(bl, vaga, 0, cut_gdp, st)
-                    snap_S.append(self.gdp_S[bl.gdp_idx][vaga].clone())
-                    snap_conv.append(self.gdp_conv[bl.gdp_idx][vaga].clone())
-                self._gdp_segmento_prefill(bl, vaga, cut_gdp, L, st)
+                torch.mm(x_mixer, bl.gdp_wqkv_gate_db.t(), out=qkv_gate_db)
+                seg_ini = 0
+                for idx_c, cut_c in enumerate(cuts_gdp):
+                    self._gdp_segmento_prefill(bl, vaga, seg_ini, cut_c, st)
+                    if usar_anel_snap:
+                        s_slot = slots_snap[idx_c]
+                        dst_s = self._buf_tier2_snap_S[s_slot, bl.gdp_idx]
+                        dst_c = self._buf_tier2_snap_conv[s_slot, bl.gdp_idx]
+                        dst_s.copy_(self.gdp_S[bl.gdp_idx][vaga])
+                        dst_c.copy_(self.gdp_conv[bl.gdp_idx][vaga])
+                        snaps_capturados[idx_c][0].append(dst_s)
+                        snaps_capturados[idx_c][1].append(dst_c)
+                    else:
+                        snaps_capturados[idx_c][0].append(self.gdp_S[bl.gdp_idx][vaga].clone())
+                        snaps_capturados[idx_c][1].append(self.gdp_conv[bl.gdp_idx][vaga].clone())
+                    seg_ini = cut_c
+                self._gdp_segmento_prefill(bl, vaga, seg_ini, L, st)
                 torch.mm(onorm, bl.gdp_wo.t(), out=mixer_out)
             else:
-                torch.mm(x_mixer, bl.dsa_wqkv.t(), out=qkv)
-                torch.mm(x_mixer, bl.idx_wk_wp.t(), out=ikw)
+                torch.mm(x_mixer, bl.dsa_wqkv_idx.t(), out=qkv_idx)
                 _checar_rc(
-                    self.lib.mk_m5_dsa_kv_write_strided_fp8(
-                        qkv.data_ptr(), self.dsa_kv_cache[bl.dsa_idx].data_ptr(),
-                        slot_map.data_ptr(), L, self.tam_pagina, 8704, st,
-                    ),
-                    "mk_m5_dsa_kv_write_strided_fp8",
-                )
-                _checar_rc(
-                    self.lib.mk_m5_dsa_indexer_k_write_strided_fp8(
-                        ikw.data_ptr(), bl.idx_k_ln_w.data_ptr(), bl.idx_k_ln_b.data_ptr(),
+                    self.lib.mk_m5_dsa_gravar_kv_idx_fp8(
+                        qkv_idx.data_ptr(), self.dsa_kv_cache[bl.dsa_idx].data_ptr(),
+                        bl.idx_k_ln_w.data_ptr(), bl.idx_k_ln_b.data_ptr(),
                         self.dsa_idx_cache[bl.dsa_idx].data_ptr(), slot_map.data_ptr(),
-                        self.idx_eps, 1e-10, L, self.tam_pagina, 136, 0, st,
+                        0, 0, self.idx_eps, 1e-10, L, self.tam_pagina, st,
                     ),
-                    "mk_m5_dsa_indexer_k_write_strided_fp8",
+                    "mk_m5_dsa_gravar_kv_idx_fp8",
                 )
                 # Caminho unificado FP8 sobre o cache KV recém-escrito (A23: zero divergência frio vs pós-Radix)
                 if indexar:
@@ -3130,9 +3634,9 @@ class MotorMistral5MI350:
                         sub = slice(sub_ini, sub_ini + sub_l)
                         _checar_rc(
                             self.lib.mk_m5_dsa_indexer_scores_prefill_mfma_fp8(
-                                qb[sub].data_ptr(), ikw[sub].data_ptr() + 128 * 2, self.dsa_idx_cache[bl.dsa_idx].data_ptr(),
+                                qb[sub].data_ptr(), qkv_idx[sub].data_ptr() + 8832 * 2, self.dsa_idx_cache[bl.dsa_idx].data_ptr(),
                                 bt.data_ptr(), t2r[sub].data_ptr(), seq_lens_t[sub].data_ptr(), scores_ptr,
-                                sub_l, pos_fim, n_pags_total, self.tam_pagina, 136, st,
+                                sub_l, pos_fim, n_pags_total, self.tam_pagina, 8840, st,
                             ),
                             "mk_m5_dsa_indexer_scores_prefill_mfma_fp8",
                         )
@@ -3145,9 +3649,9 @@ class MotorMistral5MI350:
                         )
                 _checar_rc(
                     self.lib.mk_m5_dsa_attn_prefill_mfma_fp8(
-                        qkv.data_ptr(), self.dsa_kv_cache[bl.dsa_idx].data_ptr(), bt.data_ptr(),
+                        qkv_idx.data_ptr(), self.dsa_kv_cache[bl.dsa_idx].data_ptr(), bt.data_ptr(),
                         t2r.data_ptr(), seq_lens_t.data_ptr(), topk_idx.data_ptr() if indexar else 0, a_out.data_ptr(),
-                        L, n_pags_total, self.tam_pagina, self.dsa_topk, 8704, st,
+                        L, n_pags_total, self.tam_pagina, self.dsa_topk, 8840, st,
                     ),
                     "mk_m5_dsa_attn_prefill_mfma_fp8",
                 )
@@ -3201,10 +3705,22 @@ class MotorMistral5MI350:
                 "mk_m5_wide_write_read_norm_bf16",
             )
 
-        if cut_gdp > 0:
-            self._ultimo_snap_gdp_vaga[vaga] = (snap_S, snap_conv)
+        if cuts_gdp:
+            if usar_anel_snap:
+                mapa_slots = getattr(self, "_slot_por_snap_S_id", None)
+                if mapa_slots is None:
+                    mapa_slots = {}
+                    self._slot_por_snap_S_id = mapa_slots
+                for idx_c, (s_list, _c_list) in enumerate(snaps_capturados):
+                    mapa_slots[id(s_list)] = slots_snap[idx_c]
+            self._ultimo_snap_gdp_vaga[vaga] = snaps_capturados[0]
+            if modo_multi_snap:
+                self._ultimo_snap_gdp_vaga_multi[vaga] = snaps_capturados
+            else:
+                getattr(self, "_ultimo_snap_gdp_vaga_multi", {}).pop(vaga, None)
         else:
             self._ultimo_snap_gdp_vaga.pop(vaga, None)
+            getattr(self, "_ultimo_snap_gdp_vaga_multi", {}).pop(vaga, None)
         return h_final
 
     @staticmethod
@@ -3367,12 +3883,12 @@ class MotorMistral5MI350:
         q_probs_list: list[torch.Tensor] | None = ([] if eh_estocastico else None)
 
         # Passo 0: alimenta os k pares (toks_acc, h_trunk_acc) para manter o KV do MTP 100% exato e emitir d1
+        self._garantir_tok_to_req_b1_zerado(k)
         for i in range(k):
             p = pos_ini_mtp + i
             self._buf_mtp_tok_in[i] = toks_acc[i]
             self._buf_kv_slot_map[i] = paginas[p // self.tam_pagina] * self.tam_pagina + (p % self.tam_pagina)
             self._buf_seq_lens[i] = p + 1
-            self._buf_tok_to_req[i] = 0
         self._buf_mtp_h_in[:k].copy_(h_trunk_acc)
 
         cap0 = self._bucket_ctx_grafo(pos_ini_mtp + k)
@@ -3413,7 +3929,6 @@ class MotorMistral5MI350:
             self._buf_mtp_h_in[:1].copy_(h_prev_mtp)
             self._buf_kv_slot_map[0] = paginas[p // self.tam_pagina] * self.tam_pagina + (p % self.tam_pagina)
             self._buf_seq_lens[0] = p + 1
-            self._buf_tok_to_req[0] = 0
 
             cap_s = self._bucket_ctx_grafo(p + 1)
             if cap_s > 0:
@@ -3458,6 +3973,8 @@ class MotorMistral5MI350:
         tools: list[dict[str, Any]] | None = None,
         ferramentas: list[dict[str, Any]] | None = None,
         prefixo_forcado: str = "",
+        formato_resposta: dict[str, Any] | None = None,
+        grades_midias: list[list[tuple[int, int]]] | None = None,
     ) -> list[int]:
         """Formata mensagens de chat em IDs Tekken v15 segundo o protocolo Mistral 5.
 
@@ -3467,6 +3984,8 @@ class MotorMistral5MI350:
         @param tools Lista opcional de ferramentas (alias de `ferramentas`).
         @param ferramentas Lista opcional de ferramentas no contrato REDLINE.
         @param prefixo_forcado Prefixo opcional de saída forçada (desliga raciocínio e injeta tokens Tekken, A14).
+        @param formato_resposta Formato JSON pedido, que o Mistral recebe em `[MODEL_SETTINGS]`, ou None.
+        @param grades_midias Grades `(linhas, colunas)` das imagens de cada mídia, na ordem das mensagens, ou None.
         @return Lista de IDs de tokens pronta para o motor.
         @llmdoc Compatível com `worker_daemon.py`, `mi300_worker.py` e `qwen4_engine.py`.
         """
@@ -3490,6 +4009,118 @@ class MotorMistral5MI350:
             tools=ferr_ef,
             add_generation_prompt=True,
             prefixo_forcado=prefixo_forcado,
+            formato_resposta=formato_resposta,
+            grades_midias=grades_midias,
+        )
+
+    def _codificar_prompt_cru(self, prompt: Any, sufixo: Any) -> list[int]:
+        """Converte `prompt_cru` em IDs, sem o formato de conversa.
+
+        @param prompt Texto ou lista de IDs.
+        @param sufixo Texto depois do trecho a preencher, ou None.
+        @return IDs do prompt.
+        @throws ValueError Se o prompt ou o sufixo tiver tipo errado, ou algum ID estiver fora do vocabulário.
+        @llmdoc O texto não ganha `<s>`, como o contrato pede. Com sufixo, o prompt é o de preenchimento do meio da Mistral.
+        """
+        if sufixo is not None:
+            if not isinstance(prompt, str) or not isinstance(sufixo, str):
+                raise ValueError("suffix must be a string and needs a text prompt")
+            return self.tokenizador.codificar_preenchimento_meio(prompt, sufixo)
+        if isinstance(prompt, str):
+            return self.tokenizador.encode(prompt)
+        limite = self.tokenizador.vocab_size
+        if not isinstance(prompt, list) or any(type(t) is not int or not 0 <= t < limite for t in prompt):
+            raise ValueError(f"prompt must be a string or a list of token ids from 0 to {limite - 1}")
+        return list(prompt)
+
+    def _criar_controle_m5(
+        self, requisicao: dict[str, Any], ids_prompt: list[int], *, raciocinio_pode_abrir: bool
+    ) -> ControleSaida | None:
+        """Cria o controle de saída do pedido.
+
+        @param requisicao Pedido do worker.
+        @param ids_prompt IDs do prompt, para a `repetition_penalty`.
+        @param raciocinio_pode_abrir True quando o próprio modelo pode emitir `[THINK]` no começo da resposta.
+        @return O controle, ou None num pedido comum.
+        @throws ValueError Valor inválido, esquema não suportado ou `ignorar_eos` junto de formato JSON.
+        @llmdoc O prompt do Mistral nunca termina com o raciocínio aberto: quem emite `[THINK]` é o modelo.
+        """
+        if requisicao.get("ignorar_eos") and requisicao.get("formato_resposta") is not None:
+            # Terminado o JSON só o fim é permitido: ignorá-lo encheria a resposta de marcas de fim.
+            raise ValueError("ignore_eos cannot be combined with response_format")
+        controle = ControleSaida.do_pedido(
+            requisicao,
+            vocabulario=self._vocabulario_controle,
+            raciocinio_aberto=False,
+            raciocinio_pode_abrir=raciocinio_pode_abrir,
+        )
+        if controle is not None:
+            controle.iniciar_prompt(ids_prompt)
+        return controle
+
+    def _escolher_controlado_m5(self, trab: _TrabalhoM5, logits: torch.Tensor) -> int:
+        """Escolhe o próximo token de uma vaga com controle e publica os `logprobs` dele.
+
+        @param trab Trabalho com `controle`.
+        @param logits Linha `[V]` FP32 de logits exatos.
+        @return ID do token escolhido.
+        @throws RuntimeError Se a linha tiver NaN ou infinito positivo, ou se nenhum token puder sair.
+        @llmdoc O evento `logprobs` entra na fila antes do evento `tokens`, e por isso sai antes de qualquer texto do
+                token, inclusive o do token de fim.
+        """
+        assert trab.controle is not None
+        token = int(
+            trab.controle.escolher(
+                logits,
+                temperatura=trab.temperatura,
+                top_p=trab.top_p,
+                top_k=trab.top_k,
+                min_p=trab.min_p,
+                presence_penalty=trab.presence_penalty,
+            )
+        )
+        tokens_lp = trab.controle.drenar_logprobs()
+        if tokens_lp and not trab.cancelado.is_set():
+            trab.fila_saida.put_nowait({"tipo": "logprobs", "tokens": tokens_lp})
+        return token
+
+    @staticmethod
+    def _vagas_em_passo_unico_m5(ativos: list[_TrabalhoM5], margem: int) -> list[_TrabalhoM5]:
+        """Separa as vagas cujo próximo token tem de ser escolhido pelo controle de saída.
+
+        @param ativos Trabalhos ativos.
+        @param margem Quantos tokens o motor pode aceitar antes da próxima chamada, contando o passo em voo.
+        @return Vagas que precisam andar 1 token neste passo; as outras seguem pelo caminho de sempre.
+        @llmdoc A vaga que só tem orçamento de raciocínio usa MTP e Lookup longe do limite. Aqui o controle dela fica
+                sabendo dos tokens que esse caminho aceitou.
+        """
+        unicas: list[_TrabalhoM5] = []
+        for trab in ativos:
+            if trab.controle is None:
+                continue
+            if not trab.passo_unico and trab.tokens_observados < len(trab.gerados):
+                trab.controle.observar(trab.gerados[trab.tokens_observados :])
+                trab.tokens_observados = len(trab.gerados)
+            if trab.passo_unico or trab.controle.exige_passo_unico(margem):
+                unicas.append(trab)
+        return unicas
+
+    def _entrada_radix_serve(self, entrada: Any, n_paginas: int, usar_mtp: bool) -> bool:
+        """Diz se um pedido pode partir desta entrada do cache de prefixo.
+
+        @param entrada Entrada encontrada por `buscar_melhor_prefixo`.
+        @param n_paginas Páginas do pedido.
+        @param usar_mtp Se `True`, a entrada precisa trazer também o KV e o estado do MTP.
+        @return `True` se ela termina em fim de página, cabe nas páginas do pedido e tem tudo o que ele usa.
+        """
+        toks = len(entrada.tokens)
+        nb = toks // self.tam_pagina
+        if nb <= 0 or toks != nb * self.tam_pagina or nb > n_paginas:
+            return False
+        return not usar_mtp or (
+            entrada.num_accepted_prev == 1
+            and "draft::mtp_k" in entrada.kv_paginas
+            and entrada.h_alvo_ultimo is not None
         )
 
     def _buscar_prefixo_radix(
@@ -3501,7 +4132,7 @@ class MotorMistral5MI350:
     ) -> tuple[int, torch.Tensor | None]:
         """Restaura o maior prefixo alinhado a página (`64` tokens) já em cache Radix na `vaga` (100% bit-exato).
 
-        @param ids_entrada Tokens completos do prompt.
+        @param ids_entrada Tokens completos do prompt (`_TrabalhoM5.ids_radix`).
         @param vaga Índice da vaga (`0..vagas-1`).
         @param paginas Páginas físicas já alocadas para a sequência.
         @param usar_mtp Se True, exige que o snapshot contenha também o KV do MTP e `h_last` para recompor `pos-1`.
@@ -3523,19 +4154,7 @@ class MotorMistral5MI350:
             return 0, None
         toks_hit = len(ent_t2.tokens)
         nb = toks_hit // self.tam_pagina
-        if (
-            nb <= 0
-            or toks_hit != nb * self.tam_pagina
-            or nb > len(paginas)
-            or (
-                usar_mtp
-                and (
-                    ent_t2.num_accepted_prev != 1
-                    or "draft::mtp_k" not in ent_t2.kv_paginas
-                    or ent_t2.h_alvo_ultimo is None
-                )
-            )
-        ):
+        if not self._entrada_radix_serve(ent_t2, len(paginas), usar_mtp):
             self._metricas_radix["misses"] += 1
             return 0, None
 
@@ -3602,7 +4221,8 @@ class MotorMistral5MI350:
         @llmdoc Respeita `self._radix_max_bytes`;
                 recusa armazenar uma entrada individual que exceda o orçamento total de bytes (A20) e habilita
                 deduplicação global cross-slot em `salvar_slot_assincrono` exatamente até `pos_prefill_puro_max`.
-                A entrada nasce em conferência: outro pedido só a vê depois que o prefill termina com estado finito.
+                A entrada nasce em conferência, no nome da vaga: outro pedido só a vê depois que este prefill termina com
+                estado finito.
         """
         nb = len(ids_prefixo) // self.tam_pagina
         if nb <= 0 or len(ids_prefixo) != nb * self.tam_pagina:
@@ -3611,13 +4231,10 @@ class MotorMistral5MI350:
 
         cache_t2 = self._cache_tier2
         if cache_t2.tocar_se_existe(ids_prefixo, exigir_h_alvo=tem_mtp_ef):
+            if snap_gdp_override is not None:
+                getattr(self, "_slot_por_snap_S_id", {}).pop(id(snap_gdp_override[0]), None)
             return
-        if tem_mtp_ef:
-            # A28: zera o slot `len(ids_prefixo) - 1` antes do D2H para não vazar token fora da chave.
-            pag_ult = paginas[nb - 1]
-            self.mtp_k_cache[pag_ult, self.tam_pagina - 1].zero_()
-            self.mtp_v_cache[pag_ult, self.tam_pagina - 1].zero_()
-            self.mtp_idx_cache[pag_ult, self.tam_pagina - 1].zero_()
+
         kv_map: dict[str, torch.Tensor] = {}
         for di in range(self.num_dsa):
             kv_map[f"dsa_kv_{di}"] = self.dsa_kv_cache[di]
@@ -3626,16 +4243,58 @@ class MotorMistral5MI350:
             kv_map["draft::mtp_k"] = self.mtp_k_cache
             kv_map["draft::mtp_v"] = self.mtp_v_cache
             kv_map["draft::mtp_idx"] = self.mtp_idx_cache
+
+        usar_anel = getattr(self, "_buf_tier2_snap_S", None) is not None
+        slot_anel: int | None = None
         est_map: dict[str, torch.Tensor] = {}
-        if snap_gdp_override is not None:
-            snap_S_ov, snap_conv_ov = snap_gdp_override
-            for gi in range(self.num_gdp):
-                est_map[f"gdp_S_{gi}"] = snap_S_ov[gi]
-                est_map[f"gdp_conv_{gi}"] = snap_conv_ov[gi]
+        h_src_t2 = h_last if tem_mtp_ef else None
+        if usar_anel:
+            mapa_slots = getattr(self, "_slot_por_snap_S_id", {})
+            if snap_gdp_override is not None and id(snap_gdp_override[0]) in mapa_slots:
+                slot_anel = mapa_slots.pop(id(snap_gdp_override[0]))
+                snap_S_ov, snap_conv_ov = snap_gdp_override
+                for gi in range(self.num_gdp):
+                    est_map[f"gdp_S_{gi}"] = snap_S_ov[gi]
+                    est_map[f"gdp_conv_{gi}"] = snap_conv_ov[gi]
+            else:
+                slot_anel = self._reservar_slot_snap_tier2()
+                if snap_gdp_override is not None:
+                    snap_S_ov, snap_conv_ov = snap_gdp_override
+                    for gi in range(self.num_gdp):
+                        dst_s = self._buf_tier2_snap_S[slot_anel, gi]
+                        dst_c = self._buf_tier2_snap_conv[slot_anel, gi]
+                        dst_s.copy_(snap_S_ov[gi])
+                        dst_c.copy_(snap_conv_ov[gi])
+                        est_map[f"gdp_S_{gi}"] = dst_s
+                        est_map[f"gdp_conv_{gi}"] = dst_c
+                else:
+                    for gi in range(self.num_gdp):
+                        dst_s = self._buf_tier2_snap_S[slot_anel, gi]
+                        dst_c = self._buf_tier2_snap_conv[slot_anel, gi]
+                        dst_s.copy_(self.gdp_S[gi][vaga])
+                        dst_c.copy_(self.gdp_conv[gi][vaga])
+                        est_map[f"gdp_S_{gi}"] = dst_s
+                        est_map[f"gdp_conv_{gi}"] = dst_c
+            if tem_mtp_ef and h_last is not None:
+                dst_h = self._buf_tier2_snap_h[slot_anel]
+                dst_h.copy_(h_last)
+                h_src_t2 = dst_h
         else:
-            for gi in range(self.num_gdp):
-                est_map[f"gdp_S_{gi}"] = self.gdp_S[gi][vaga]
-                est_map[f"gdp_conv_{gi}"] = self.gdp_conv[gi][vaga]
+            if tem_mtp_ef:
+                pag_ult = paginas[nb - 1]
+                self.mtp_k_cache[pag_ult, self.tam_pagina - 1].zero_()
+                self.mtp_v_cache[pag_ult, self.tam_pagina - 1].zero_()
+                self.mtp_idx_cache[pag_ult, self.tam_pagina - 1].zero_()
+            if snap_gdp_override is not None:
+                snap_S_ov, snap_conv_ov = snap_gdp_override
+                for gi in range(self.num_gdp):
+                    est_map[f"gdp_S_{gi}"] = snap_S_ov[gi]
+                    est_map[f"gdp_conv_{gi}"] = snap_conv_ov[gi]
+            else:
+                for gi in range(self.num_gdp):
+                    est_map[f"gdp_S_{gi}"] = self.gdp_S[gi][vaga]
+                    est_map[f"gdp_conv_{gi}"] = self.gdp_conv[gi][vaga]
+
         chunk_max_canon = getattr(self, "_prefill_chunk_max", PREFILL_CHUNK_MAX_PADRAO_M5)
         pos_dedup_puro = min(len(ids_prefixo), max(0, int(pos_prefill_puro_max)))
         if pos_dedup_puro > 0 and not _eh_fronteira_canonica_radix(pos_dedup_puro, chunk_max_canon):
@@ -3644,35 +4303,62 @@ class MotorMistral5MI350:
             tokens=ids_prefixo,
             kv_paginas=kv_map,
             estados_gdn_ple=est_map,
-            h_alvo_ultimo=h_last if tem_mtp_ef else None,
+            h_alvo_ultimo=h_src_t2,
             num_accepted_prev=1 if tem_mtp_ef else 0,
             paginas_usadas=paginas[:nb],
             pos_prefill_puro=pos_dedup_puro,
             tag_caminho_dedup=f"m5_c{chunk_max_canon}_ck{PASSO_CHECKPOINT_RADIX_M5}_p{self.tam_pagina}",
             registrar_evento_estados=True,
-            em_conferencia=True,
+            em_conferencia=vaga + 1,
         )
         if ent_t2 is not None:
-            stream_t2 = getattr(cache_t2, "_stream_copia", None)
-            if snap_gdp_override is not None and stream_t2 is not None:
-                for t_ov in snap_gdp_override[0]:
-                    if t_ov.is_cuda:
-                        t_ov.record_stream(stream_t2)
-                for t_ov in snap_gdp_override[1]:
-                    if t_ov.is_cuda:
-                        t_ov.record_stream(stream_t2)
-            if tem_mtp_ef and h_last is not None and h_last.is_cuda and stream_t2 is not None:
-                h_last.record_stream(stream_t2)
             ev_est = getattr(ent_t2, "evento_estados_copia", None) or getattr(ent_t2, "evento_copia", None)
-            if ev_est is not None:
-                torch.cuda.current_stream().wait_event(ev_est)
             ev_kv = getattr(ent_t2, "evento_copia", None)
-            if ev_kv is not None:
-                self._ev_kv_tier2_por_vaga[vaga] = ev_kv
+            if usar_anel and slot_anel is not None:
+                self._ev_tier2_snap_d2h[slot_anel] = ev_est
                 if tem_mtp_ef:
-                    # A28: ordena na GPU a cópia D2H do slot `fim-1` zerado antes de o prefill seguinte
-                    # sobrescrever `mtp_k_cache[pag_ult, 63]` com `ids_in[fim]` em checkpoints intermediários.
-                    torch.cuda.current_stream().wait_event(ev_kv)
+                    # A28 sem stall GPU: o último bloco de `draft::mtp_*` é sempre privado em Tier-2 (`chave_dedup=None`);
+                    # zera o slot `len(ids_prefixo) - 1` diretamente na RAM na stream DMA sem destruir a página HBM3E!
+                    bloco_p = int(getattr(cache_t2, "bloco_paginas_kv", 16))
+                    idx_pag_loc = (nb - 1) % bloco_p
+                    pares_z: list[tuple[Any, Any]] = []
+                    for nome_m, z_gpu in (
+                        ("draft::mtp_k", self._zero_mtp_kv_slot),
+                        ("draft::mtp_v", self._zero_mtp_kv_slot),
+                        ("draft::mtp_idx", self._zero_mtp_idx_slot),
+                    ):
+                        pool_m = getattr(ent_t2, "kv_blocos_pool", {}).get(nome_m)
+                        if pool_m:
+                            dst_z = pool_m[-1][idx_pag_loc, self.tam_pagina - 1]
+                        else:
+                            dst_z = ent_t2.kv_paginas[nome_m][nb - 1, self.tam_pagina - 1]
+                        pares_z.append((dst_z, z_gpu))
+                    if ev_kv is not None and hasattr(cache_t2, "copiar_para_ram"):
+                        ev_z = cache_t2.copiar_para_ram(pares_z)
+                        ent_t2.evento_copia = ev_z
+                        ev_kv = ev_z
+                    else:
+                        for dst_z, _ in pares_z:
+                            dst_z.zero_()
+                if ev_kv is not None:
+                    self._ev_kv_tier2_por_vaga[vaga] = ev_kv
+            else:
+                stream_t2 = getattr(cache_t2, "_stream_copia", None)
+                if snap_gdp_override is not None and stream_t2 is not None:
+                    for t_ov in snap_gdp_override[0]:
+                        if t_ov.is_cuda:
+                            t_ov.record_stream(stream_t2)
+                    for t_ov in snap_gdp_override[1]:
+                        if t_ov.is_cuda:
+                            t_ov.record_stream(stream_t2)
+                if tem_mtp_ef and h_last is not None and h_last.is_cuda and stream_t2 is not None:
+                    h_last.record_stream(stream_t2)
+                if ev_est is not None:
+                    torch.cuda.current_stream().wait_event(ev_est)
+                if ev_kv is not None:
+                    self._ev_kv_tier2_por_vaga[vaga] = ev_kv
+                    if tem_mtp_ef:
+                        torch.cuda.current_stream().wait_event(ev_kv)
         return
 
 
@@ -3792,6 +4478,9 @@ class MotorMistral5MI350:
         modo_spec: str = "auto",
         mtp_profundidade: int = 3,
         usar_radix: bool = True,
+        controle: ControleSaida | None = None,
+        passo_sozinho: bool = False,
+        imagens: ImagensPromptMistral | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Submete uma requisição à fila do escalonador contínuo e consome seus eventos sem travar a GPU.
 
@@ -3807,7 +4496,12 @@ class MotorMistral5MI350:
         @param modo_spec `"auto"`, `"mtp3"`, `"mtp5"`, `"mtp7"`, `"mtp_auto"`, `"lookup"` ou `"none"`.
         @param mtp_profundidade Profundidade inicial MTP (`1..7`).
         @param usar_radix Habilita cache de prefixo Radix/Tier-2.
-        @return Iterador de eventos `tokens` a cada passo e um `resumo` no fim.
+        @param controle Controle de saída do pedido, ou None. Com ele a vaga anda 1 token por passo, sem rascunho; se o
+                        único recurso é o orçamento de raciocínio, isso só acontece perto do limite.
+        @param passo_sozinho True no pedido com semente: lê o prompt em pedaços de tamanho fixo e anda em passos só dele.
+        @param imagens Imagens de `ids_entrada`, ou None num pedido só de texto.
+        @return Iterador de eventos `tokens` a cada passo e um `resumo` no fim; com `logprobs` pedido, também os eventos
+                `logprobs`, cada um antes dos `tokens` a que se refere.
         @llmdoc Sinaliza `trabalho.cancelado` em `finally` quando o cliente interrompe (stop/desconexão).
         """
         n_in = len(ids_entrada)
@@ -3854,6 +4548,11 @@ class MotorMistral5MI350:
             prof_mtp = max(1, min(7, int(mtp_profundidade)))
             prof_max = max(prof_mtp, getattr(self, "_mtp_prof_max", 3))
             adapt = prof_max > 3
+        # Margem negativa: só é verdadeiro para quem precisa do controle em todo token, e não só perto do orçamento.
+        passo_unico = controle is not None and controle.exige_passo_unico(-1)
+        if passo_unico:
+            usar_lookup = False
+            modo_spec = "none"
         greedy_poda = (temperatura <= 0.0 and presence_penalty == 0.0)
 
         with self._cond_escalonador:
@@ -3888,6 +4587,10 @@ class MotorMistral5MI350:
                 prof_mtp_atual=prof_mtp,
                 prof_mtp_max=prof_max,
                 mtp_adaptativo=adapt,
+                controle=controle,
+                passo_unico=passo_unico,
+                passo_sozinho=passo_sozinho,
+                imagens=imagens,
             )
             self._fila_trabalhos.append(trab)
             self._cond_escalonador.notify_all()
@@ -4044,7 +4747,7 @@ class MotorMistral5MI350:
                 break
             if cand.usar_radix and len(cand.ids_entrada) >= self.tam_pagina + 1:
                 pos_ck = ((len(cand.ids_entrada) - 1) // self.tam_pagina) * self.tam_pagina
-                if pos_ck > 0 and cache_t2.tocar_se_existe(cand.ids_entrada[:pos_ck], exigir_h_alvo=cand.usar_mtp):
+                if pos_ck > 0 and cache_t2.tocar_se_existe(cand.ids_radix[:pos_ck], exigir_h_alvo=cand.usar_mtp):
                     idx_melhor = idx
                     break
         if idx_melhor > primeiro_el:
@@ -4069,13 +4772,19 @@ class MotorMistral5MI350:
                 self._buf_block_table[b, n_pags:].fill_(self._pagina_scratch_captura)
             self._buf_slot_ids[b] = trab.vaga
         self._lote_assinatura_ativa = sig
-        self._ultima_vaga_bt0 = ativos[0].vaga if len(ativos) == 1 else -1
+        if len(ativos) == 1:
+            self._garantir_tok_to_req_b1_zerado(self._m_max_scratch)
+            self._ultima_vaga_bt0 = ativos[0].vaga
+        else:
+            self._tok_to_req_zerado = False
+            self._ultima_vaga_bt0 = -1
         return True
 
-    def _concluir_conferencia_radix_m5(self, trab: _TrabalhoM5, erro: BaseException | None) -> None:
+    def _concluir_conferencia_radix_m5(self, trab: _TrabalhoM5, vaga: int, erro: BaseException | None) -> None:
         """Decide o destino do que `trab` gravou no cache de prefixo quando ele termina.
 
         @param trab Trabalho que está terminando.
+        @param vaga Vaga em que ele estava.
         @param erro Exceção que encerrou o trabalho, ou `None`.
         @return None
         @llmdoc Com erro, sai tudo que é prefixo do prompt, inclusive a entrada de onde o pedido partiu, para o mesmo
@@ -4086,9 +4795,9 @@ class MotorMistral5MI350:
             return
         finito, trab.prefill_finito = trab.prefill_finito, None
         if erro is not None or (finito is not None and not bool(finito)):
-            self._cache_tier2.descartar_prefixos(trab.ids_entrada)
+            self._cache_tier2.descartar_prefixos(trab.ids_radix)
         elif finito is not None:
-            self._cache_tier2.confirmar_conferencia()
+            self._cache_tier2.confirmar_conferencia(vaga + 1)
 
     def _finalizar_trabalho_m5(
         self,
@@ -4136,7 +4845,7 @@ class MotorMistral5MI350:
                         if erro_ef is None:
                             erro_ef = exc_kv
             try:
-                self._concluir_conferencia_radix_m5(trab, erro_ef)
+                self._concluir_conferencia_radix_m5(trab, vaga_lib, erro_ef)
             except Exception as exc_conf:
                 print(
                     f"[mistral5] Error settling prefix cache entries for req_id={trab.req_id}: "
@@ -4545,7 +5254,7 @@ class MotorMistral5MI350:
         self._buf_seq_lens[:k_m].copy_(self._buf_meta_sl_host[:k_m], non_blocking=True)
         self._buf_mtp_h_in[:k_m].copy_(h_acc_src)
         self._buf_tok_in[:1].copy_(self._buf_meta_tok_host[8:9], non_blocking=True)
-        self._buf_tok_to_req[: max(k_m, T_chain)].zero_()
+        self._garantir_tok_to_req_b1_zerado(max(k_m, T_chain))
 
         self._obter_ou_capturar_grafo_mtp3_chain(k_m, ctx_cap=cap_chain, prof=prof_eff).replay()
 
@@ -4597,6 +5306,7 @@ class MotorMistral5MI350:
         """
         B = len(ativos)
         M_spec = B * T_spec
+        self._tok_to_req_zerado = False
         self._preencher_params_lote_gpu_m5(ativos)
         cap_cur = self._bucket_ctx_grafo(max_p_passo + 2)
         if cap_cur > 0:
@@ -4800,16 +5510,18 @@ class MotorMistral5MI350:
             trab.bt_gpu = torch.tensor(paginas, dtype=torch.int32, device=self.device)
             self._ultima_vaga_bt0 = -1
             self._sincronizar_bt0_vaga(vaga, trab.bt_gpu)
-            self._buf_tok_to_req[: self._m_max_scratch].zero_()
+            self._garantir_tok_to_req_b1_zerado(self._m_max_scratch)
 
             if trab.usar_radix:
-                pos_radix, h_last_radix = self._buscar_prefixo_radix(trab.ids_entrada, vaga, paginas, trab.usar_mtp)
+                pos_radix, h_last_radix = self._buscar_prefixo_radix(trab.ids_radix, vaga, paginas, trab.usar_mtp)
             else:
                 pos_radix, h_last_radix = 0, None
             trab.pos_radix = pos_radix
             self._definir_pos_vaga(vaga, pos_radix)
             if trab.usar_mtp and pos_radix > 0 and h_last_radix is not None:
-                self._prefill_mtp_chunk([trab.ids_entrada[pos_radix]], h_last_radix, paginas, pos_radix - 1)
+                if trab.imagens is not None:
+                    self._garantir_vetores_imagem(trab.imagens, pos_radix, pos_radix + 1)
+                self._prefill_mtp_chunk([trab.ids_entrada[pos_radix]], h_last_radix, paginas, pos_radix - 1, trab.imagens)
 
             pos_ck_alvo = (
                 ((n_in - 1) // self.tam_pagina) * self.tam_pagina
@@ -4836,6 +5548,10 @@ class MotorMistral5MI350:
                 or (
                     pos_puro_radix == pos_radix
                     and _eh_fronteira_canonica_radix(pos_radix, chunk_max_adm)
+                    and not (
+                        chunk_max_adm >= 2 * PASSO_CHECKPOINT_RADIX_M5
+                        and pos_radix < 2 * PASSO_CHECKPOINT_RADIX_M5
+                    )
                 )
             )
             return "ok", _PrefillEmCursoM5(
@@ -4850,16 +5566,65 @@ class MotorMistral5MI350:
             self._finalizar_trabalho_m5(trab, ativos, erro=exc)
             return "descartar", None
 
+    def _leitura_curta_m5(self, trab: _TrabalhoM5) -> bool:
+        """Diz se `trab` tem no máximo `LIMIAR_PREFILL_CURTO` tokens fora do cache de prefixo.
+
+        @param trab Pedido da fila.
+        @return `True` se a leitura dele é curta.
+        @llmdoc Consulta só as entradas que deixariam até esse tanto de fora, então um prompt longo sem acerto não paga o hash
+                do prompt.
+        """
+        n = len(trab.ids_entrada)
+        if n <= LIMIAR_PREFILL_CURTO or not trab.usar_radix:
+            return n <= LIMIAR_PREFILL_CURTO
+        ent = self._cache_tier2.buscar_melhor_prefixo(
+            trab.ids_radix, min_tokens=n - LIMIAR_PREFILL_CURTO - 1, contar_miss=False, contar_hit=False
+        )
+        return ent is not None and self._entrada_radix_serve(ent, self._paginas_necessarias_trab(trab), trab.usar_mtp)
+
+    def _admitir_curtos_entre_chunks_m5(self, longo: _PrefillEmCursoM5, ativos: list[_TrabalhoM5]) -> None:
+        """Atende os pedidos curtos da fila enquanto a leitura de `longo` está parada entre dois pedaços.
+
+        @param longo Leitura parada. Se ela mesma é curta, ninguém passa na frente.
+        @param ativos Vagas gerando; recebe os pedidos que entrarem.
+        @return None
+        @llmdoc Chamar sob `self._lock`, sem passo em voo e com a placa sem trabalho pendente. A leitura longa mantém a vaga e
+                as páginas dela, que já saíram das listas livres. Entram no máximo `MAX_CURTOS_POR_INTERVALO`. Quem não cabe
+                nas vagas ou nas páginas livres continua na fila. Cada pedido curto é lido nos mesmos pedaços que teria
+                sozinho.
+        """
+        if len(longo.trabalho.ids_entrada) - longo.trabalho.pos_radix <= LIMIAR_PREFILL_CURTO:
+            return
+        for _ in range(MAX_CURTOS_POR_INTERVALO):
+            if not self._vagas_livres or self._fechado:
+                return
+            livres = len(self._paginas_livres)
+            with self._cond_escalonador:
+                achado = retirar_curto(
+                    self._fila_trabalhos,
+                    lambda t: self._paginas_necessarias_trab(t) <= livres and self._leitura_curta_m5(t),
+                )
+            if achado is None:
+                return
+            _, pf = self._iniciar_admissao_m5(achado[0], ativos)
+            if pf is not None:
+                while not self._avancar_prefill_chunk_m5(pf, ativos, preemptivo=False):
+                    pass
+
     def _avancar_prefill_chunk_m5(
         self,
         pf: _PrefillEmCursoM5,
         ativos: list[_TrabalhoM5],
+        *,
+        preemptivo: bool = True,
     ) -> bool:
         """Executa 1 chunk de prefill (`self._prefill_chunk_max` ocioso, padrão `8192`, ou `<= 2048` preemptivo com `ativos`) e promove para `ativos` ao concluir.
 
         @param pf Estado do prefill em andamento.
         @param ativos Lista de trabalhos em decode ativo.
-        @return `True` se o prefill concluiu (ou foi cancelado/falhou), `False` se ainda há chunks restantes.
+        @param preemptivo Se `False`, usa o chunk ocioso mesmo com `ativos`.
+        @return `True` se o prefill concluiu (ou foi cancelado/falhou), `False` se ainda há chunks restantes. Nos dois casos a
+                placa já terminou o chunk: só assim um pedido que chegou enquanto ela trabalhava entra antes do próximo.
         @llmdoc Salva checkpoints intermediários Radix/Tier-2 em `4096` e `8192` nos primeiros 8k tokens e depois em
                 múltiplos de `max(4096, chunk_lim)` (`8192` ocioso para manter `BM=128` em prefills longos; `4096` sob
                 preempção) e no fim (preservando A28), emite eventos `fase=lendo` para o dashboard e prepara `tok0` +
@@ -4872,73 +5637,177 @@ class MotorMistral5MI350:
 
         ids_in = trab.ids_entrada
         n_in = len(ids_in)
+        # O corte dos pedaços muda o arredondamento: com semente, é sempre o mesmo.
         chunk_lim = (
             min(PREFILL_CHUNK_PREEMPTIVO_M5, self._prefill_chunk_max)
-            if ativos
+            if (ativos and preemptivo) or trab.passo_sozinho
             else self._prefill_chunk_max
         )
         fim = min(pf.pos + chunk_lim, n_in)
         usar_ck_interm = bool(trab.usar_radix)
         prox_ck = _proximo_alvo_checkpoint_radix(pf.pos, chunk_lim) if usar_ck_interm else 0
-        if usar_ck_interm and pf.pos < prox_ck < fim and prox_ck < n_in:
-            fim = prox_ck
-        ck_intra_chunk = bool(
-            trab.usar_radix
-            and fim == n_in
-            and pf.pos < pf.pos_ck_alvo < fim
-            and pf.pos_ck_alvo > trab.pos_radix
-        )
-        if (not ck_intra_chunk) and pf.pos_ck_alvo > pf.pos and pf.pos_ck_alvo < fim:
-            fim = pf.pos_ck_alvo
-        eh_checkpoint = bool(
-            (not ck_intra_chunk)
-            and trab.usar_radix
-            and fim > trab.pos_radix
-            and fim < n_in
-            and (fim == pf.pos_ck_alvo or (usar_ck_interm and fim == prox_ck))
-        )
         chunk_max_canon = getattr(self, "_prefill_chunk_max", PREFILL_CHUNK_MAX_PADRAO_M5)
-        esperado_fim_canon = _proximo_fim_canonico_radix(pf.pos, chunk_max_canon, usar_ck_interm)
-        if pf.canonico_radix and (not ck_intra_chunk) and fim == esperado_fim_canon:
-            pf.pos_puro_radix = fim
+
+        # P6: quando ocioso nos primeiros 8.192 tokens (`pf.pos == 0`, `fim >= 8192`), processa `0 -> 8192` em 1 único
+        # chunk `BM=128` (-43 ms vs 2×4096 `BM=64`) capturando o snapshot Radix intermediário em `4096` intra-chunk!
+        ck_4k_8k_fundido = bool(
+            usar_ck_interm
+            and pf.pos == 0
+            and prox_ck == PASSO_CHECKPOINT_RADIX_M5
+            and fim >= 2 * PASSO_CHECKPOINT_RADIX_M5
+        )
+        if ck_4k_8k_fundido:
+            fim = 2 * PASSO_CHECKPOINT_RADIX_M5
+            ck_intra_chunk = bool(
+                fim == n_in
+                and PASSO_CHECKPOINT_RADIX_M5 < pf.pos_ck_alvo < fim
+                and pf.pos_ck_alvo > trab.pos_radix
+            )
+            eh_checkpoint = fim < n_in
+            pos_puro_4k = (
+                PASSO_CHECKPOINT_RADIX_M5
+                if (pf.canonico_radix and chunk_max_canon >= 2 * PASSO_CHECKPOINT_RADIX_M5)
+                else 0
+            )
+            if (
+                pf.canonico_radix
+                and (not ck_intra_chunk)
+                and eh_checkpoint
+                and chunk_max_canon >= 2 * PASSO_CHECKPOINT_RADIX_M5
+                and _eh_fronteira_canonica_radix(fim, chunk_max_canon)
+            ):
+                pf.pos_puro_radix = fim
+            else:
+                pf.pos_puro_radix = pos_puro_4k
+                pf.canonico_radix = False
         else:
-            pf.canonico_radix = False
+            pos_puro_4k = 0
+            if usar_ck_interm and pf.pos < prox_ck < fim and prox_ck < n_in:
+                fim = prox_ck
+            ck_intra_chunk = bool(
+                trab.usar_radix
+                and fim == n_in
+                and pf.pos < pf.pos_ck_alvo < fim
+                and pf.pos_ck_alvo > trab.pos_radix
+            )
+            if (not ck_intra_chunk) and pf.pos_ck_alvo > pf.pos and pf.pos_ck_alvo < fim:
+                fim = pf.pos_ck_alvo
+            eh_checkpoint = bool(
+                (not ck_intra_chunk)
+                and trab.usar_radix
+                and fim > trab.pos_radix
+                and fim < n_in
+                and (fim == pf.pos_ck_alvo or (usar_ck_interm and fim == prox_ck))
+            )
+            esperado_fim_canon = _proximo_fim_canonico_radix(pf.pos, chunk_max_canon, usar_ck_interm)
+            if (
+                pf.canonico_radix
+                and (not ck_intra_chunk)
+                and fim == esperado_fim_canon
+                and not (pf.pos == 0 and chunk_max_canon >= 2 * PASSO_CHECKPOINT_RADIX_M5 and fim < 2 * PASSO_CHECKPOINT_RADIX_M5)
+            ):
+                pf.pos_puro_radix = fim
+            else:
+                pf.canonico_radix = False
 
         try:
             assert trab.bt_gpu is not None
             self._ultima_vaga_bt0 = -1
             self._sincronizar_bt0_vaga(trab.vaga, trab.bt_gpu)
-            if ck_intra_chunk:
+            ids_ck = trab.ids_radix
+            if trab.imagens is not None:
+                self._garantir_vetores_imagem(trab.imagens, pf.pos, min(fim + 1, n_in))
+            if ck_4k_8k_fundido:
+                if ck_intra_chunk:
+                    # `n_in == 8192`: captura `4096` e `pos_ck_alvo` (`8128`) na mesma passada `BM=128`!
+                    h_chunk = self._prefill_chunk_vaga(
+                        trab.vaga, ids_in[:fim], trab.paginas, 0,
+                        snap_gdp_em_offset=(PASSO_CHECKPOINT_RADIX_M5, pf.pos_ck_alvo), imagens=trab.imagens,
+                    )
+                    snaps_m = getattr(self, "_ultimo_snap_gdp_vaga_multi", {}).pop(trab.vaga, [])
+                    getattr(self, "_ultimo_snap_gdp_vaga", {}).pop(trab.vaga, None)
+                    snap_4k = snaps_m[0] if len(snaps_m) > 0 else None
+                    snap_alvo = snaps_m[1] if len(snaps_m) > 1 else None
+                    if trab.usar_mtp:
+                        self._prefill_mtp_chunk(ids_in[1:fim], h_chunk[:-1], trab.paginas, 0, trab.imagens)
+                        if PASSO_CHECKPOINT_RADIX_M5 > trab.pos_radix:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:PASSO_CHECKPOINT_RADIX_M5], trab.vaga, trab.paginas,
+                                tem_mtp=True, h_last=h_chunk[PASSO_CHECKPOINT_RADIX_M5 - 1 : PASSO_CHECKPOINT_RADIX_M5],
+                                snap_gdp_override=snap_4k, pos_prefill_puro_max=pos_puro_4k,
+                            )
+                        self._salvar_prefixo_radix(
+                            ids_ck[: pf.pos_ck_alvo], trab.vaga, trab.paginas,
+                            tem_mtp=True, h_last=h_chunk[pf.pos_ck_alvo - 1 : pf.pos_ck_alvo],
+                            snap_gdp_override=snap_alvo, pos_prefill_puro_max=pf.pos_puro_radix,
+                        )
+                    else:
+                        if PASSO_CHECKPOINT_RADIX_M5 > trab.pos_radix:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:PASSO_CHECKPOINT_RADIX_M5], trab.vaga, trab.paginas,
+                                tem_mtp=False, snap_gdp_override=snap_4k, pos_prefill_puro_max=pos_puro_4k,
+                            )
+                        self._salvar_prefixo_radix(
+                            ids_ck[: pf.pos_ck_alvo], trab.vaga, trab.paginas,
+                            tem_mtp=False, snap_gdp_override=snap_alvo, pos_prefill_puro_max=pf.pos_puro_radix,
+                        )
+                else:
+                    # `n_in > 8192`: captura `4096` intra-chunk e `8192` no estado final do chunk `BM=128`!
+                    h_chunk = self._prefill_chunk_vaga(
+                        trab.vaga, ids_in[:fim], trab.paginas, 0,
+                        snap_gdp_em_offset=PASSO_CHECKPOINT_RADIX_M5, imagens=trab.imagens,
+                    )
+                    snap_4k = getattr(self, "_ultimo_snap_gdp_vaga", {}).pop(trab.vaga, None)
+                    if trab.usar_mtp:
+                        if fim < n_in:
+                            self._prefill_mtp_chunk(ids_in[1 : fim + 1], h_chunk, trab.paginas, 0, trab.imagens)
+                        else:
+                            self._prefill_mtp_chunk(ids_in[1:fim], h_chunk[:-1], trab.paginas, 0, trab.imagens)
+                        if PASSO_CHECKPOINT_RADIX_M5 > trab.pos_radix:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:PASSO_CHECKPOINT_RADIX_M5], trab.vaga, trab.paginas,
+                                tem_mtp=True, h_last=h_chunk[PASSO_CHECKPOINT_RADIX_M5 - 1 : PASSO_CHECKPOINT_RADIX_M5],
+                                snap_gdp_override=snap_4k, pos_prefill_puro_max=pos_puro_4k,
+                            )
+                        if eh_checkpoint:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:fim], trab.vaga, trab.paginas,
+                                tem_mtp=True, h_last=h_chunk[-1:],
+                                pos_prefill_puro_max=pf.pos_puro_radix,
+                            )
+                    else:
+                        if PASSO_CHECKPOINT_RADIX_M5 > trab.pos_radix:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:PASSO_CHECKPOINT_RADIX_M5], trab.vaga, trab.paginas,
+                                tem_mtp=False, snap_gdp_override=snap_4k, pos_prefill_puro_max=pos_puro_4k,
+                            )
+                        if eh_checkpoint:
+                            self._salvar_prefixo_radix(
+                                ids_ck[:fim], trab.vaga, trab.paginas,
+                                tem_mtp=False, pos_prefill_puro_max=pf.pos_puro_radix,
+                            )
+            elif ck_intra_chunk:
                 cut_ck = pf.pos_ck_alvo - pf.pos
                 h_chunk = self._prefill_chunk_vaga(
                     trab.vaga, ids_in[pf.pos : fim], trab.paginas, pf.pos,
-                    snap_gdp_em_offset=cut_ck,
+                    snap_gdp_em_offset=cut_ck, imagens=trab.imagens,
                 )
                 snap_gdp = getattr(self, "_ultimo_snap_gdp_vaga", {}).pop(trab.vaga, None)
                 if trab.usar_mtp:
-                    # A28: popula MTP até `pos_ck_alvo - 2` -> salva checkpoint com slot `pos_ck_alvo - 1`
-                    # zerado -> popula cauda `pos_ck_alvo - 1 .. n_in - 2` sem 2ª passada das 52 camadas!
-                    if cut_ck > 1:
-                        self._prefill_mtp_chunk(ids_in[pf.pos + 1 : pf.pos_ck_alvo], h_chunk[: cut_ck - 1], trab.paginas, pf.pos)
+                    if fim - pf.pos > 1:
+                        self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos, trab.imagens)
                     self._salvar_prefixo_radix(
-                        ids_in[: pf.pos_ck_alvo],
+                        ids_ck[: pf.pos_ck_alvo],
                         trab.vaga,
                         trab.paginas,
                         tem_mtp=True,
-                        h_last=h_chunk[cut_ck - 1 : cut_ck].clone(),
+                        h_last=h_chunk[cut_ck - 1 : cut_ck],
                         snap_gdp_override=snap_gdp,
                         pos_prefill_puro_max=pf.pos_puro_radix,
                     )
-                    if fim - pf.pos_ck_alvo > 0:
-                        self._prefill_mtp_chunk(
-                            ids_in[pf.pos_ck_alvo : fim],
-                            h_chunk[cut_ck - 1 : -1],
-                            trab.paginas,
-                            pf.pos_ck_alvo - 1,
-                        )
                 else:
                     self._salvar_prefixo_radix(
-                        ids_in[: pf.pos_ck_alvo],
+                        ids_ck[: pf.pos_ck_alvo],
                         trab.vaga,
                         trab.paginas,
                         tem_mtp=False,
@@ -4946,28 +5815,26 @@ class MotorMistral5MI350:
                         pos_prefill_puro_max=pf.pos_puro_radix,
                     )
             else:
-                h_chunk = self._prefill_chunk_vaga(trab.vaga, ids_in[pf.pos : fim], trab.paginas, pf.pos)
+                h_chunk = self._prefill_chunk_vaga(
+                    trab.vaga, ids_in[pf.pos : fim], trab.paginas, pf.pos, imagens=trab.imagens
+                )
                 if trab.usar_mtp:
+                    if fim < n_in:
+                        self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim + 1], h_chunk, trab.paginas, pf.pos, trab.imagens)
+                    elif fim - pf.pos > 1:
+                        self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos, trab.imagens)
                     if eh_checkpoint:
-                        if fim - pf.pos > 1:
-                            self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos)
                         self._salvar_prefixo_radix(
-                            ids_in[:fim],
+                            ids_ck[:fim],
                             trab.vaga,
                             trab.paginas,
                             tem_mtp=True,
-                            h_last=h_chunk[-1:].clone(),
+                            h_last=h_chunk[-1:],
                             pos_prefill_puro_max=pf.pos_puro_radix,
                         )
-                        self._prefill_mtp_chunk([ids_in[fim]], h_chunk[-1:], trab.paginas, fim - 1)
-                    else:
-                        if fim < n_in:
-                            self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim + 1], h_chunk, trab.paginas, pf.pos)
-                        elif fim - pf.pos > 1:
-                            self._prefill_mtp_chunk(ids_in[pf.pos + 1 : fim], h_chunk[:-1], trab.paginas, pf.pos)
                 elif eh_checkpoint:
                     self._salvar_prefixo_radix(
-                        ids_in[:fim],
+                        ids_ck[:fim],
                         trab.vaga,
                         trab.paginas,
                         tem_mtp=False,
@@ -4979,10 +5846,10 @@ class MotorMistral5MI350:
             finito = torch.isfinite(menor) & torch.isfinite(maior)
             trab.prefill_finito = finito if trab.prefill_finito is None else (trab.prefill_finito & finito)
 
-            pf.h_last = h_chunk[-1:].clone()
             pf.pos = fim
             self._definir_pos_vaga(trab.vaga, fim)
             if pf.pos < n_in:
+                torch.cuda.current_stream().synchronize()
                 if not trab.cancelado.is_set():
                     trab.fila_saida.put_nowait({
                         "tipo": "fase",
@@ -4994,24 +5861,35 @@ class MotorMistral5MI350:
                     })
                 return False
 
+            buf_hl = getattr(self, "_buf_pf_h_last", None)
+            if buf_hl is not None:
+                buf_hl[trab.vaga].copy_(h_chunk[-1:])
+                pf.h_last = buf_hl[trab.vaga]
+            else:
+                pf.h_last = h_chunk[-1:].clone()
+
             # Concluiu prefill: amostra `tok0`, emite 1º evento e insere em `ativos`
             assert pf.h_last is not None
             self._buf_prefill_finito_host.copy_(trab.prefill_finito, non_blocking=True)
-            tok0 = self._amostrar_de_hidden(
-                pf.h_last,
-                temperatura=trab.temperatura,
-                top_p=trab.top_p,
-                top_k=trab.top_k,
-                min_p=trab.min_p,
-                presence_penalty=trab.presence_penalty,
-                vistos=trab.vistos,
-            )
+            if trab.controle is not None and self._vagas_em_passo_unico_m5([trab], self._max_t_spec):
+                tok0 = self._escolher_controlado_m5(trab, F.linear(pf.h_last, self.output_weight).float()[0])
+                trab.tokens_observados = 1
+            else:
+                tok0 = self._amostrar_de_hidden(
+                    pf.h_last,
+                    temperatura=trab.temperatura,
+                    top_p=trab.top_p,
+                    top_k=trab.top_k,
+                    min_p=trab.min_p,
+                    presence_penalty=trab.presence_penalty,
+                    vistos=trab.vistos,
+                )
             torch.cuda.synchronize()
             if not bool(self._buf_prefill_finito_host):
                 raise RuntimeError("numerical fault: non-finite hidden state in prefill")
             trab.prefill_finito = None
             if trab.usar_radix:
-                self._cache_tier2.confirmar_conferencia()
+                self._cache_tier2.confirmar_conferencia(trab.vaga + 1)
             agora = time.perf_counter()
             trab.t_ttft_ms = (agora - trab.t_criacao) * 1000.0
             trab.t_dec0 = agora
@@ -5022,8 +5900,13 @@ class MotorMistral5MI350:
             trab.toks_acc_mtp = [tok0]
             trab.h_acc_mtp = pf.h_last.clone()
             trab.pos_mtp_ini = n_in - 1
+            if trab.passo_unico:
+                # O prefill preenche o KV do MTP para o cache de prefixo servir aos pedidos comuns. No decode desta vaga
+                # ninguém rascunha, então nada além do prompt precisa dele.
+                trab.usar_mtp = False
+                trab.toks_acc_mtp, trab.h_acc_mtp = [], None
             if trab.usar_lookup:
-                trab.indice_lookup = _IndiceSufixoM5(ids_in + [tok0])
+                trab.indice_lookup = _IndiceSufixoM5(ids_in + [tok0], IDS_IMAGEM_TEKKEN if trab.imagens is not None else ())
 
             if not trab.cancelado.is_set():
                 trab.fila_saida.put_nowait({
@@ -5045,6 +5928,8 @@ class MotorMistral5MI350:
                 return True
 
             ativos.append(trab)
+            if trab.controle is not None:
+                self._ha_controle = True
             self._lote_assinatura_ativa = ()
             self._lote_em_mtp = False
             return True
@@ -5130,7 +6015,7 @@ class MotorMistral5MI350:
             self._buf_tok_in[:1].copy_(self._buf_meta_tok_host[:1], non_blocking=True)
             self._buf_kv_slot_map[:1].copy_(self._buf_meta_kv_host[:1], non_blocking=True)
             self._buf_seq_lens[:1].copy_(self._buf_meta_sl_host[:1], non_blocking=True)
-            self._buf_tok_to_req[:1].zero_()
+            self._garantir_tok_to_req_b1_zerado(1)
             if elegivel_gpu:
                 self._preencher_params_lote_gpu_m5([trab])
 
@@ -5194,7 +6079,7 @@ class MotorMistral5MI350:
         self._buf_tok_in[:T_exec].copy_(self._buf_meta_tok_host[:T_exec], non_blocking=True)
         self._buf_kv_slot_map[:T_exec].copy_(self._buf_meta_kv_host[:T_exec], non_blocking=True)
         self._buf_seq_lens[:T_exec].copy_(self._buf_meta_sl_host[:T_exec], non_blocking=True)
-        self._buf_tok_to_req[:T_exec].zero_()
+        self._garantir_tok_to_req_b1_zerado(T_exec)
 
         usar_poda_blk = elegivel_gpu and (q_probs_draft is None)
         if usar_poda_blk:
@@ -5563,6 +6448,7 @@ class MotorMistral5MI350:
                 return
 
             # Batch MTP Estocástico Leviathan δ=0 (presence_penalty != 0 ou min_p == 0) sobre HIP Graphs!
+            self._tok_to_req_zerado = False
             cap_cur = self._bucket_ctx_grafo(max_p_passo + 2)
             if cap_cur > 0:
                 self._obter_ou_capturar_grafo_mtp_batch(B, T_spec, ctx_cap=cap_cur).replay()
@@ -5636,6 +6522,7 @@ class MotorMistral5MI350:
 
         # Caminho Batch T=1 (greedy, estocástico GPU PODA2 `T > 0 / min_p`, ou fallback exato `F.linear`)
         self._lote_em_mtp = False
+        self._tok_to_req_zerado = False
         todos_poda2_t1 = all(self._elegivel_poda2_gpu_m5(t) for t in ativos)
         for b, trab in enumerate(ativos):
             self._buf_tok_to_req[b] = b
@@ -5714,6 +6601,81 @@ class MotorMistral5MI350:
             self._finalizar_trabalho_m5(
                 trab_f, ativos, erro=RuntimeError("numerical fault: non-finite logits in continuous batch lm_head")
             )
+
+    def _executar_passo_com_controle_m5(self, ativos: list[_TrabalhoM5], unicas: list[_TrabalhoM5]) -> None:
+        """Executa 1 passo quando ao menos uma vaga tem de passar pelo controle de saída.
+
+        @param ativos Lista mutável de trabalhos ativos; os que terminarem saem dela.
+        @param unicas Vagas de `ativos` que andam 1 token, escolhido pelo controle.
+        @return None
+        @llmdoc As outras vagas andam primeiro, num lote só delas e pelo caminho de sempre (MTP, Lookup ou `T=1`). Assim
+                nenhuma vaga comum muda de caminho por causa de um pedido controlado. O passo delas é drenado aqui
+                mesmo, sem overlap, porque os dois lotes usam os mesmos buffers.
+                Pedido com semente anda em um passo só dele: o tamanho do lote muda o arredondamento da multiplicação que dá os
+                logits, e a posição da vaga mais longa escolhe o grafo de todas. As outras controladas andam juntas.
+        """
+        outras = [t for t in ativos if t not in unicas]
+        try:
+            if len(outras) == 1:
+                self._executar_passo_decode_b1_m5(outras[0], outras)
+            elif outras:
+                self._executar_passo_decode_lote_m5(outras)
+            for fin in self._drenar_voo_m5(outras):
+                self._finalizar_trabalho_m5(fin, outras)
+            for grupo in ([t] for t in unicas if t.passo_sozinho):
+                self._executar_passo_unico_m5(grupo)
+            if juntas := [t for t in unicas if not t.passo_sozinho]:
+                self._executar_passo_unico_m5(juntas)
+        finally:
+            ativos[:] = [t for t in ativos if not t.concluido]
+
+    def _executar_passo_unico_m5(self, unicas: list[_TrabalhoM5]) -> None:
+        """Anda 1 token em cada vaga de `unicas`, com a linha completa de logits exatos e sem rascunho.
+
+        @param unicas Lista mutável de `1..vagas` trabalhos com `controle`; os que terminarem saem dela.
+        @return None
+        @llmdoc Usa o grafo `T=1` gravado na carga, que inclui a CABECA-PODA; o token que ela escolhe é ignorado. O estado
+                do MTP e do Lookup fica como o de um passo `T=1` comum, para a vaga que volta ao caminho rápido depois
+                do raciocínio. A falha do controle encerra só o pedido dele.
+        """
+        B = len(unicas)
+        self._sincronizar_lote_gpu_m5(unicas)
+        self._lote_em_mtp = False
+        self._tok_to_req_zerado = False
+        for b, trab in enumerate(unicas):
+            p = trab.pos_cur
+            self._buf_tok_to_req[b] = b
+            self._buf_meta_tok_host[b] = trab.gerados[-1]
+            self._buf_meta_kv_host[b] = trab.paginas[p // self.tam_pagina] * self.tam_pagina + (p % self.tam_pagina)
+            self._buf_meta_sl_host[b] = p + 1
+        self._buf_tok_in[:B].copy_(self._buf_meta_tok_host[:B], non_blocking=True)
+        self._buf_kv_slot_map[:B].copy_(self._buf_meta_kv_host[:B], non_blocking=True)
+        self._buf_seq_lens[:B].copy_(self._buf_meta_sl_host[:B], non_blocking=True)
+        max_p = max(t.pos_cur for t in unicas) + 1
+        cap_cur = self._bucket_ctx_grafo(max_p)
+        if cap_cur > 0:
+            self._obter_ou_capturar_grafo_decode(B, True, ctx_cap=cap_cur).replay()
+        else:
+            self._passo_decode_em_buffers(B, True, max_seq_len=max_p)
+
+        logits = F.linear(self._buf_h_final[:B], self.output_weight).float()
+        for b, trab in enumerate(list(unicas)):
+            pos_prev = trab.pos_cur
+            try:
+                token = self._escolher_controlado_m5(trab, logits[b])
+            except Exception as exc:
+                self._finalizar_trabalho_m5(trab, unicas, erro=exc)
+                continue
+            if trab.usar_mtp:
+                if trab.toks_acc_mtp and trab.h_acc_mtp is not None:
+                    self._prefill_mtp_chunk(trab.toks_acc_mtp, trab.h_acc_mtp, trab.paginas, trab.pos_mtp_ini)
+                trab.toks_acc_mtp = [token]
+                trab.h_acc_mtp = self._buf_h_final[b : b + 1].clone()
+                trab.pos_mtp_ini = pos_prev
+            terminou = self._publicar_passo_trabalho_m5(trab, [token], "none")
+            trab.tokens_observados = len(trab.gerados)
+            if terminou:
+                self._finalizar_trabalho_m5(trab, unicas)
 
     @torch.no_grad()
     def _loop_escalonador_m5(self) -> None:
@@ -5809,7 +6771,15 @@ class MotorMistral5MI350:
                         try:
                             relancou, _ = self._tentar_overlap_passo_seguinte_m5(
                                 ativos,
-                                pode_continuar_lote=(not precisa_preempt and not self._fechado),
+                                # Relançar aceita até dois blocos antes da próxima conferência do orçamento de raciocínio
+                                pode_continuar_lote=(
+                                    not precisa_preempt
+                                    and not self._fechado
+                                    and not (
+                                        self._ha_controle
+                                        and self._vagas_em_passo_unico_m5(ativos, 2 * self._max_t_spec)
+                                    )
+                                ),
                             )
                         except Exception as exc:
                             self._voo_m5 = None
@@ -5884,7 +6854,9 @@ class MotorMistral5MI350:
                         break
 
                     # 5) Executa 1 chunk de prefill longo (8192 / _prefill_chunk_max ocioso; <= 2048 preemptivo quando há `ativos`)
+                    #    Antes dele entram os pedidos curtos que chegaram desde o chunk anterior.
                     if prefill_em_curso is not None and (not ativos or passos_desde_prefill >= PASSOS_DECODE_POR_CHUNK):
+                        self._admitir_curtos_entre_chunks_m5(prefill_em_curso, ativos)
                         concluiu_pf = self._avancar_prefill_chunk_m5(prefill_em_curso, ativos)
                         if concluiu_pf:
                             prefill_em_curso = None
@@ -5895,7 +6867,13 @@ class MotorMistral5MI350:
                     # 6) Executa 1 passo de decode (`B = 1` ou Continuous Batching `B = 2..vagas`)
                     if ativos:
                         try:
-                            if len(ativos) == 1:
+                            unicas: list[_TrabalhoM5] = []
+                            if self._ha_controle:
+                                self._ha_controle = any(t.controle is not None for t in ativos)
+                                unicas = self._vagas_em_passo_unico_m5(ativos, self._max_t_spec)
+                            if unicas:
+                                self._executar_passo_com_controle_m5(ativos, unicas)
+                            elif len(ativos) == 1:
                                 self._executar_passo_decode_b1_m5(ativos[0], ativos)
                             else:
                                 self._executar_passo_decode_lote_m5(ativos)
@@ -5986,18 +6964,20 @@ class MotorMistral5MI350:
         """Processa uma requisição NDJSON do `worker_daemon.py` emitindo deltas incrementais em tempo real.
 
         @param requisicao Dicionário IPC (`mensagens` ou `ids_entrada`, `sistema`, `prefixo_forcado`,
-               `max_tokens`, `temperatura`, `stop`/`parar`, `ferramentas`, etc.).
-        @param midias Lista opcional de mídias; recusada com `pedido_invalido=True` (modelo texto-puro, A26).
-        @return Iterador de eventos `{tipo: 'inicio'|'raciocinio'|'texto'|'chamada'|'fim'|'erro', ...}`.
+               `max_tokens`, `temperatura`, `stop`/`parar`, `ferramentas`, etc.). Também aceita `prompt_cru`, `sufixo`,
+               `ignorar_eos`, `usar_cache` e os campos de `ControleSaida.do_pedido`.
+        @param midias Lista opcional de imagens e PDFs, na ordem das partes `image` e `pdf` das mensagens. Vídeo, áudio e
+               mídia junto de prompt cru são recusados com `pedido_invalido=True`.
+        @return Iterador de eventos `{tipo: 'inicio'|'logprobs'|'raciocinio'|'texto'|'chamada'|'fim'|'erro', ...}`.
         @llmdoc Emite motivos exclusivamente no contrato `MOTIVOS_FIM` (`fim_turno`, `max_tokens`, `parada`, `chamada`),
                 decodifica UTF-8 com segurança via `_decodificar_seguro_utf8` (A17), parseia chamadas nativas
                 Tekken (`[TOOL_CALLS]`, `[CALL_ID]`, `[ARGS]`, A14) e preserva métricas reais em `parada` (A18).
         """
         midias_req = midias if midias is not None else (requisicao.get("midias") or None)
-        if midias_req:
+        if midias_req and self._visao is None:
             yield {
                 "tipo": "erro",
-                "mensagem": "Mistral5-Flash-422B does not support multimodal media inputs",
+                "mensagem": "Mistral5-Flash-422B was loaded without its vision encoder: media inputs are not supported",
                 "pedido_invalido": True,
             }
             return
@@ -6005,8 +6985,19 @@ class MotorMistral5MI350:
         sistema = str(requisicao.get("sistema") or "")
         prefixo_forcado = str(requisicao.get("prefixo_forcado") or "")
 
+        sufixo = requisicao.get("sufixo")
+        eh_cru = requisicao.get("prompt_cru") is not None or sufixo is not None
+
         try:
-            if "ids_entrada" in requisicao and requisicao["ids_entrada"]:
+            for campo, nome in (("ignorar_eos", "ignore_eos"), ("usar_cache", "cache_prompt")):
+                if not isinstance(requisicao.get(campo), (bool, type(None))):
+                    raise ValueError(f"{nome} must be a boolean")
+            if midias_req and (eh_cru or requisicao.get("ids_entrada")):
+                raise ValueError("Media inputs need chat messages, not a raw prompt")
+            midias_prontas = self._preparador_midias.preparar(midias_req) if midias_req else None
+            if eh_cru:
+                ids_in = self._codificar_prompt_cru(requisicao.get("prompt_cru"), sufixo)
+            elif "ids_entrada" in requisicao and requisicao["ids_entrada"]:
                 ids_in = [int(x) for x in requisicao["ids_entrada"]]
             else:
                 msgs = requisicao.get("mensagens") or []
@@ -6017,7 +7008,12 @@ class MotorMistral5MI350:
                     variaveis_template=vt,
                     ferramentas=requisicao.get("ferramentas"),
                     prefixo_forcado=prefixo_forcado,
+                    formato_resposta=requisicao.get("formato_resposta"),
+                    grades_midias=(
+                        [[(im.linhas, im.colunas) for im in m] for m in midias_prontas] if midias_prontas else None
+                    ),
                 )
+            imagens = ImagensPromptMistral(ids_in, [im for m in midias_prontas for im in m]) if midias_prontas else None
         except ValueError as exc:
             yield {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
             return
@@ -6056,6 +7052,18 @@ class MotorMistral5MI350:
         presence_penalty = float(requisicao.get("presence_penalty") or 0.0)
         stops = [str(s) for s in (requisicao.get("stop") or requisicao.get("parar") or []) if s]
         max_stop_len = max((len(s) for s in stops), default=0)
+        parar_em_eos = not requisicao.get("ignorar_eos")
+
+        id_fim_think = self.tokenizador._especial_por_str.get("[/THINK]", ID_FIM_PENSAR_TEKKEN)
+        try:
+            # Com o raciocínio desligado o prompt já traz `[THINK][/THINK]`, e o modelo não o abre de novo.
+            controle = self._criar_controle_m5(
+                requisicao, ids_in,
+                raciocinio_pode_abrir=not (eh_cru or prefixo_forcado or ids_in[-1] == id_fim_think),
+            )
+        except ValueError as exc:
+            yield {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
+            return
 
         if max_tokens == 0:
             yield {
@@ -6087,11 +7095,14 @@ class MotorMistral5MI350:
             return
 
         id_think = self.tokenizador._especial_por_str.get("[THINK]", ID_PENSAR_TEKKEN)
-        id_fim_think = self.tokenizador._especial_por_str.get("[/THINK]", ID_FIM_PENSAR_TEKKEN)
         id_tool_calls = self.tokenizador._especial_por_str.get("[TOOL_CALLS]", ID_CHAMADA_FERR_TEKKEN)
         id_call_id = self.tokenizador._especial_por_str.get("[CALL_ID]", ID_CALL_ID_TEKKEN)
         id_args = self.tokenizador._especial_por_str.get("[ARGS]", ID_ARGS_TEKKEN)
         id_eos = self.tokenizador.eos_token_id
+        if eh_cru:
+            # A saída do prompt cru é texto puro: nada dela vira raciocínio nem chamada de ferramenta. `[THINK]` e
+            # `[/THINK]` saem escritos, porque o `tekken.json` não os marca como tokens de controle.
+            id_think = id_fim_think = id_tool_calls = -1
 
         em_raciocinio = False
         buf_bytes = bytearray()
@@ -6189,7 +7200,9 @@ class MotorMistral5MI350:
         gen = self._submeter_trabalho_streaming(
             ids_in, max_tokens=max_tokens, temperatura=temperatura,
             top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
-            modo_spec=modo_spec_req,
+            parar_em_eos=parar_em_eos, modo_spec=modo_spec_req,
+            usar_radix=requisicao.get("usar_cache") is not False, controle=controle,
+            passo_sozinho=controle is not None and requisicao.get("semente") is not None, imagens=imagens,
         )
         emitiu_inicio_stream = False
         try:
@@ -6208,7 +7221,7 @@ class MotorMistral5MI350:
                         "tokens_reaproveitados": tokens_reaproveitados_acum,
                         "cache_radix": self._metricas_cache_radix(),
                     }
-                if ev["tipo"] == "fase":
+                if ev["tipo"] in ("fase", "logprobs"):
                     yield ev
                     continue
                 if ev["tipo"] == "resumo":
@@ -6241,7 +7254,8 @@ class MotorMistral5MI350:
                         ev_ch = _finalizar_chamada()
                         if ev_ch is not None:
                             yield ev_ch
-                        motivo = "fim_turno"
+                        if parar_em_eos:
+                            motivo = "fim_turno"
                         continue
                     if tid == id_tool_calls:
                         if buf_texto and not em_raciocinio:

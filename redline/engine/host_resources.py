@@ -165,6 +165,35 @@ def _ler_meminfo_bytes(caminho_meminfo: str | Path = "/proc/meminfo") -> tuple[i
     return total_kb * 1024, disp_kb * 1024
 
 
+def travar_ram_do_processo() -> str:
+    """Trava na RAM as páginas que o processo já usa e as que vier a usar.
+
+    @return Linha de log em inglês, com aviso quando a trava falha ou quando o kernel ainda pode mover as páginas.
+    @llmdoc O HIP não impede o kernel de mudar de lugar a memória fixada que a GPU lê. Quando ele move uma página para juntar
+            espaço livre, o driver `amdgpu` suspende todas as filas do processo até refazer o mapa. Página travada só fica
+            no lugar com `vm.compact_unevictable_allowed=0`. Chamar depois da carga: com os pesos ainda mapeados, os
+            arquivos inteiros ficariam presos. A trava some com o processo.
+    """
+    t0 = time.perf_counter()
+    # MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT: trava cada página quando ela é usada, sem ocupar o que só está reservado.
+    if ctypes.CDLL(None, use_errno=True).mlockall(1 | 2 | 4) != 0:
+        return (
+            f"WARNING: could not lock the host RAM of the worker ({os.strerror(ctypes.get_errno())}); raise the memlock limit, "
+            "or generation can stall when the kernel moves memory"
+        )
+    linha = f"Host RAM locked in {time.perf_counter() - t0:.1f} s"
+    try:
+        movel = Path("/proc/sys/vm/compact_unevictable_allowed").read_text(encoding="ascii").strip() != "0"
+    except OSError:
+        movel = False  # kernel sem compactação de memória
+    if movel:
+        linha += (
+            " | WARNING: the kernel can still move it and stall generation; "
+            "set vm.compact_unevictable_allowed=0 with sysctl (see DEPLOY.md)"
+        )
+    return linha
+
+
 @dataclass(frozen=True)
 class PerfilRecursosHost:
     """Perfil dinâmico de CPU e RAM do host para dimensionamento de pools e cache Tier 2.
@@ -431,7 +460,7 @@ class _BlocoKVCompartilhado:
     evento_leitura: Any | None = None
     pendente_liberar: bool = False
     tokens_bloco_raw: bytes = b""
-    em_conferencia: bool = False
+    em_conferencia: int = 0  # dono da gravação ainda não conferida; 0 = visível a todos
 
 
 def _tokens_bloco_iguais(
@@ -497,7 +526,7 @@ class EntradaPrefixoRAM:
     tag_caminho_dedup: str = ""
     leitores_ativos: int = 0
     expulsa: bool = False
-    em_conferencia: bool = False
+    em_conferencia: int = 0  # dono da gravação ainda não conferida; 0 = visível a todos
     mv_u32: memoryview | None = field(default=None, repr=False)
     slabs_emprestados: tuple[int, ...] = ()
 
@@ -867,6 +896,25 @@ class CachePrefixoTier2RAM:
             t = self._obter_torch()
             self._stream_copia = t.cuda.Stream()
         return self._stream_copia
+
+    def copiar_para_ram(self, pares: Sequence[tuple[Any, Any]]) -> Any:
+        """Copia tensores da GPU para memória fixada na stream de cópia, sem parar a stream corrente.
+
+        @param pares Pares `(destino na RAM, origem na GPU)`. A origem não pode mudar até o evento: quem chama passa um
+               buffer de staging, ou um tensor que ninguém mais escreve.
+        @return Evento que marca o fim das cópias.
+        @llmdoc As cópias começam depois do que já está na stream corrente e ficam em ordem entre si.
+        """
+        t = self._obter_torch()
+        stream = self._obter_stream_copia()
+        stream.wait_stream(t.cuda.current_stream())
+        with t.cuda.stream(stream):
+            for destino, origem in pares:
+                _registrar_stream_seguro(origem, stream)
+                destino.copy_(origem, non_blocking=True)
+        evento = t.cuda.Event()
+        evento.record(stream)
+        return evento
 
     def sincronizar_stream_copia(self) -> bool:
         """Sincroniza a stream dedicada de cópias Tier-2 se ela já tiver sido inicializada.
@@ -1549,7 +1597,7 @@ class CachePrefixoTier2RAM:
         tag_intra_slot: str = "",
         tag_cow_compartilhado: str = "",
         pos_cow_compartilhado: int = 0,
-        em_conferencia: bool = False,
+        em_conferencia: int = 0,
     ) -> EntradaPrefixoRAM | None:
         """Salva snapshot completo de um slot em RAM (Tier 2) com deduplicação KV por hash/refcount, LRU e DMA.
 
@@ -1582,8 +1630,9 @@ class CachePrefixoTier2RAM:
         @param pos_cow_compartilhado Limite em tokens do prefixo CoW fisicamente compartilhado sob
                                      `tag_cow_compartilhado`. Blocos cheios estritamente contidos nesse intervalo
                                      são deduplicados sob namespace isolado `"cow::" + tag_cow_compartilhado`.
-        @param em_conferencia Se `True`, a entrada e os blocos novos ficam fora das buscas e da deduplicação de outros
-                              pedidos até `confirmar_conferencia`. Só um pedido por vez pode gravar assim.
+        @param em_conferencia Número do dono, maior que zero, quando o prefill ainda não foi conferido: a entrada e os
+                              blocos novos ficam fora das buscas e da deduplicação dos outros até ele chamar
+                              `confirmar_conferencia`. Com `0`, valem para todos na hora.
         @return `EntradaPrefixoRAM` armazenada ou `None` quando o cache está desabilitado, sem tokens ou excede o
                 orçamento total.
         @llmdoc Invariante de grade canônica e escopo intra-slot: todo bloco KV cheio (`bloco_paginas_kv` páginas)
@@ -1875,7 +1924,7 @@ class CachePrefixoTier2RAM:
                             cand is not None
                             and cand.pinned == bool(usar_dma)
                             and cand.hash_prev == dig_prev
-                            and (em_conferencia or not cand.em_conferencia)
+                            and cand.em_conferencia in (0, em_conferencia)
                         ):
                             if isinstance(toks_loc, bytes) and cand.tokens_bloco_raw:
                                 if cand.tokens_bloco_raw is toks_loc or cand.tokens_bloco_raw == toks_loc:
@@ -2244,7 +2293,7 @@ class CachePrefixoTier2RAM:
                     existente_blk is not None
                     and existente_blk.pinned == bool(usar_dma)
                     and existente_blk.hash_prev == dig_prev
-                    and (em_conferencia or not existente_blk.em_conferencia)
+                    and existente_blk.em_conferencia in (0, em_conferencia)
                     and _tokens_bloco_iguais(existente_blk, toks_tup_n, toks_raw_n)
                 ):
                     # Outra thread registrou o mesmo bloco durante nossa cópia: reutiliza e devolve nosso buffer.
@@ -2346,21 +2395,27 @@ class CachePrefixoTier2RAM:
 
         return entrada
 
-    def confirmar_conferencia(self) -> None:
-        """Torna visíveis as entradas gravadas com `em_conferencia=True` e os blocos KV que elas criaram.
+    def confirmar_conferencia(self, dono: int) -> None:
+        """Torna visíveis as entradas que `dono` gravou com `em_conferencia` e os blocos KV que elas criaram.
 
+        @param dono O mesmo número passado em `em_conferencia` ao gravar.
         @return None
-        @llmdoc Chamada pelo motor depois de conferir que o prefill terminou com estado finito.
+        @llmdoc Chamada pelo motor depois de conferir que o prefill terminou com estado finito. O que outro prefill gravou, e
+                ainda está parado entre dois pedaços, continua em conferência.
         """
         with self._trava:
+            restantes: list[int] = []
             for eid in self._eids_em_conferencia:
                 entrada = self._lru.get(eid)
                 if entrada is None:
                     continue
-                entrada.em_conferencia = False
+                if entrada.em_conferencia != dono:
+                    restantes.append(eid)
+                    continue
+                entrada.em_conferencia = 0
                 for bloco in entrada.blocos_kv_compartilhados:
-                    bloco.em_conferencia = False
-            self._eids_em_conferencia.clear()
+                    bloco.em_conferencia = 0
+            self._eids_em_conferencia = restantes
 
     def descartar_prefixos(self, prompt_ids: Sequence[int]) -> int:
         """Remove toda entrada cujos tokens são prefixo de `prompt_ids`, inclusive as que estão em conferência.
@@ -2389,6 +2444,7 @@ class CachePrefixoTier2RAM:
         prompt_ids: Sequence[int],
         min_tokens: int = 0,
         contar_miss: bool = True,
+        contar_hit: bool = True,
     ) -> EntradaPrefixoRAM | None:
         """Busca a entrada em RAM com o maior prefixo comum exato em `(min_tokens, len(prompt_ids))`.
 
@@ -2397,6 +2453,7 @@ class CachePrefixoTier2RAM:
                           `min_tokens < len(entrada.tokens) < len(prompt_ids)` são consideradas.
         @param contar_miss Se `True` (padrão), contabiliza em `self._misses` quando não houver acerto;
                            passe `False` em sondagens oportunistas após acerto HBM3 para evitar misses espúrios.
+        @param contar_hit Passe `False` quando a busca só estima o tamanho da leitura e outra virá na admissão.
         @return `EntradaPrefixoRAM` com maior `min_tokens < len(entrada.tokens) < len(prompt_ids)` satisfazendo
                 `list(entrada.tokens) == list(prompt_ids[:len(entrada.tokens)])`, ou `None` em caso de miss.
         @llmdoc Curto-circuita em O(1) antes de converter `prompt_ids` quando o cache está vazio ou sem prefixos
@@ -2451,7 +2508,7 @@ class CachePrefixoTier2RAM:
                         continue
                     if len(entrada.tokens) == n and all(a == b for a, b in zip(entrada.tokens, buf_q)):
                         self._lru.move_to_end(eid)
-                        self._hits += 1
+                        self._hits += contar_hit
                         return entrada
 
             if contar_miss:

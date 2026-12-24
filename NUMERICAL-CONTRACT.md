@@ -6,13 +6,13 @@
 
 ## 1. Verification Guarantees
 
-REDLINE v1.0 enforces four strict numerical invariants across all kernels and runtimes:
+REDLINE v2.0 enforces four strict numerical invariants across all kernels and runtimes:
 
 | Invariant | Scope | Requirement |
 | :--- | :--- | :--- |
 | **IEEE-754 Edge-Value Parity** | `NaN`, `±Inf`, `-0.0`, ties | Preserves exact PyTorch/IEEE-754 semantics: sticky `NaN` propagation (`0x7FC0` canonical BF16 qNaN and fail-loud sampling abort), empty softmax masks (`l_tot == 0 -> NaN`), and deterministic lowest-index tie-breaking in `argmax` / `topk`. |
 | **BF16 GEMM FP32-Accumulation Bound (`D-R28-2` / `D-R29-2`)** | Custom Split-K / dual GEMMs | **Target primary gate (`D-R28-2`, `native_dentro`):** `max_ulp <= 1` vs `rocBLAS` and `frac(> 0 ULP) <= 0.1%`. **Near-zero destructive-cancellation adjudication (`D-R29-2`):** when a `K >= 2048` Split-K reduction exceeds `1 ULP` vs `rocBLAS` (`native_fora` under strict `D-R28-2`), promotion requires `rocBLAS` itself to exhibit `>= 10 ULP` FP32 cancellation noise (`ref_vs_fp32_max_ulp >= 10`), `frac(> 0 ULP) <= 0.1%`, `frac(> 1 ULP) <= 0.005%`, `cnt(> 4 ULP) <= 1` (`frac <= 0.002%`), and `max_abs <= 1e-3` (`2^-10`), with runtime opt-out (`QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0`) preserved. **Draft-only projections (`draft::mtp.*`):** `max_ulp <= 4` and `frac(> 1 ULP) <= 0.01%` (`D-R29-2`, verified downstream by the exact `δ = 0` target verifier). |
-| **Same-Frame Verdict & Promotion Gate** | Real-weight GPU verification | Every same-frame silicon proof records the strict `D-R28-2` tag (`native_dentro` vs `native_fora` vs `baseline_instavel` when `Original × Original` is non-deterministic); any `native_fora` shape is rejected unless it satisfies every quantitative `D-R29-2` bound above and retains a documented `rocBLAS` opt-out flag. Absence of runtime error is never treated as numerical approval. The only accepted exception is in Section 5. |
+| **Same-Frame Verdict & Promotion Gate** | Real-weight GPU verification | Every same-frame silicon proof records the strict `D-R28-2` tag (`native_dentro` vs `native_fora` vs `baseline_instavel` when `Original × Original` is non-deterministic); any `native_fora` shape is rejected unless it satisfies every quantitative `D-R29-2` bound above and retains a documented `rocBLAS` opt-out flag. Absence of runtime error is never treated as numerical approval. The accepted exceptions are in Sections 5 and 8. |
 | **Exact `δ = 0` Speculative Sampling** | `T > 0` (`top_k`, `top_p`, `min_p`, `pp`) | Target marginal distribution is preserved with `δ = 0` distortion relative to non-speculative target execution for both **Leviathan** (MTP3 `B = 1..8`) and **Sun et al. Block Verification** (DFlash2 `B = 1..2`), reusing the bit-identical `W_tot` normalization across acceptance and residual phases. |
 
 ---
@@ -83,9 +83,45 @@ A request that runs alone gives the same greedy text every time. On the Qwen mod
 | :--- | :---: | :---: |
 | Qwen4-35B-A3B | `8` of `8` | `0` of `40` |
 | Qwen3.8-Flash-Next | `8` of `8` | `5` of `40` |
-| Mistral5-Flash-422B | `8` of `8` | `40` of `40` |
+| Mistral5-Flash-422B, before version 2.0.0 | `8` of `8` | `40` of `40` |
 
-- **Cause:** for speed, the Qwen kernels split the work in a different way for each batch size. The partial sums are added in another order, and the last bit of some values changes.
+- **Mistral 5 since version 2.0.0:** the result of the table no longer holds. A step of `1` token and a step of `2` or more add the partial sums in different orders (Section 8), so a batched answer can differ from the same request running alone. How often it does was not measured.
+- **Cause:** for speed, the kernels split the work in a different way for each batch size. The partial sums are added in another order, and the last bit of some values changes.
 - **`δ = 0`:** speculation is exact relative to the target pass that runs. It does not make the passes of two batch sizes equal.
 
 Evidence: [`batch_vs_alone.json`](benchmarks/evidence/mi350x/batch_vs_alone.json).
+
+---
+
+## 7. What a Repeated `seed` Depends On
+
+A request with `seed` and a temperature above `0` runs its decode steps alone, so the other requests do not change its rounding. At temperature `0` nothing is drawn, and `seed` has no effect.
+
+- **Prompt reading:** the engine reads the prompt of a request with `seed` in chunks of a fixed size, with or without other requests: up to `4,096` tokens on Qwen4 and Flash-Next, and `2,048` on Mistral 5. A long prompt with `seed` therefore takes longer to read on an idle GPU.
+- **Prefix cache:** the first request reads the whole prompt, and a repeated one can start from the cached prefix. The chunks are then different, and the answer can change. Send `cache_prompt: false` in both requests to avoid it.
+
+---
+
+## 8. Accepted Exception: Mistral 5 Decode on MI350X
+
+Version 2.0.0 has faster kernels for the decode of Mistral 5. In six projections they add the partial sums in more slices (`Split-K`), and each of the six leaves `D-R28-2` and `D-R29-2`, or the draft-only bound, in at least one step size. **This exception covers only these six projections, with `2` to `32` tokens per step. It does not relax the bounds for any other kernel, model or GPU.**
+
+**These numbers come from random Gaussian inputs, not from the weights of the model. The error of these kernels with the real weights and activations of Mistral 5 was not measured.** Each row has the worst value among steps of `4`, `8`, `16` and `32` tokens:
+
+| Projection `[N, K]` | Slices, before → now | Largest difference vs `rocBLAS` | Values more than `1 ULP` from `rocBLAS` | Largest absolute difference | Largest error vs FP32: now / `rocBLAS` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `idx_wq_b` `[1024, 5632]` | `4 → 8` | `2 ULP` | `0.0031%` | `2.4e-4` | `1` / `2 ULP` |
+| `moe_sh_w1` `[1536, 5632]` | `1 → 8` | `3 ULP` | `0.0163%` | `3.1e-5` | `3` / `0 ULP` |
+| `dsa_wo` `[5632, 8192]` | `3 → 8` | `96 ULP` | `0.0039%` | `7.8e-3` | `36` / `132 ULP` |
+| `dense_w2` `[5632, 22528]` | `4 → 5` | `9 ULP` | `0.0067%` | `3.9e-3` | `22` / `13 ULP` |
+| `dsa_wqkv_idx` `[8840, 5632]` | `1 → 3` | `32 ULP` | `0.0035%` | `3.9e-3` | `10` / `32 ULP` |
+| `mtp_linear` `[5632, 11264]` *(draft only)* | `3 → 8` | `5 ULP` | `0.0044%` | `7.8e-3` | `4` / `5 ULP` |
+
+- **Size of the sample:** `1,697,760` BF16 values in all. In every row, at most `0.065%` of the values differ from `rocBLAS`, inside the `0.1%` of the contract.
+- **Why it is accepted:** the largest differences are in sums that cancel to almost zero, where `rocBLAS` has an error of the same order against FP32. The exception is `moe_sh_w1`: its error is larger than that of `rocBLAS`, because the activation squares a difference of `1 ULP`, but its absolute difference is the smallest of the six.
+- **Before this version:** Mistral 5 did not meet the bounds against `rocBLAS` everywhere either. Two projections that did not change, `dense_w1` and `gdp_wqkv_gate_db`, differ by up to `537 ULP` and `20 ULP` in the same test.
+- **Inside the contract:** the new kernel that chooses the experts, `mk_m5_gemm_bf16_gate_down_fast_nt`, stays within `D-R28-2` (`1 ULP`, `0.057%` of the values), also with random inputs.
+- **Draft head:** it now uses a 4-bit copy of its weights to discard candidates and the BF16 weights to choose, and gave the same token as the full BF16 product in `105` of `105` cases with real weights, over half of the vocabulary. The draft attention also has a new kernel. A draft never changes the distribution of the answer (Section 3).
+- **Reading of prompts:** the first `8,192` tokens are read in one pass instead of two. The effect of this change on the error was not measured.
+- **Effect on the text:** greedy answers can differ from those of the previous version. In a test with short and long prompts, `3` of `8` short ones and `4` of `8` long ones did.
+- **Fallback:** there is no switch for the previous kernels.

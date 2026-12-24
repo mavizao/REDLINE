@@ -264,7 +264,8 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
         assert MultiplexedQueue(m_nt, registro).capabilities.default_thinking is False
         assert MultiplexedQueue(m_th, registro).capabilities.default_thinking is True
 
-    # As três rotas respeitam o `raciocinio_padrao` do motor quando o pedido não fala de raciocínio.
+    # As rotas de conversa respeitam o `raciocinio_padrao` do motor quando o pedido não fala de raciocínio; o prompt cru de
+    # `/v1/completions` não tem raciocínio.
     troca = ControladorTrocaModelo(caminho_estado=tmp_path / "troca.json")
     for motor, esperado in ((m_nt, (0.7, 0.80, 20, 1.5)), (m_th, (1.0, 0.95, 20, 0.0))):
         for rota, corpo in (
@@ -273,6 +274,8 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
             (trad_openai.completions, {"prompt": "oi"}),
         ):
             recebidas.clear()
+            if rota is trad_openai.completions:
+                esperado = (0.7, 0.80, 20, 1.5)
             resposta = _chamar(rota, corpo, motor, troca)
             assert resposta["status"] == 200, resposta
             assert [_amostragem(enviada) for enviada in recebidas] == [esperado]

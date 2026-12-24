@@ -1,20 +1,18 @@
 """Torre visual standalone  e 3D M-RoPE para Qwen3.8-Flash-Next-FP8 e Qwen4-35B-A3B-FP8.
 
 Responsabilidades:
-- Carregar dinamicamente a configuração visual e de M-RoPE (`ConfigVisaoQwen.de_pasta_modelo`) diretamente
-  dos arquivos oficiais do checkpoint (`config.json`, `preprocessor_config.json`, `video_preprocessor_config.json`),
-  suportando tanto `out_hidden_size=2560` (`Qwen3.8-Flash-Next-FP8`) quanto `out_hidden_size=2048` (`Qwen4-35B-A3B-FP8`).
-- Pré-processar imagens (PNG/JPEG/WebP/GIF/BMP via `PIL.Image` com fallback `ffmpeg`), vídeos (extração limpa via
-  `ffmpeg` em `TemporaryDirectory`) e PDFs escaneados (`pdftoppm` / `pypdfium2` / `gs` com falha explícita) com
-  `redimensionar_inteligente`, normalização oficial Qwen e patchificação exata na ordem `spatial_merge_size=2`.
+- Pré-processar imagens (PNG/JPEG/WebP/GIF/BMP via `PIL.Image` com fallback `ffmpeg`), vídeos (`ffmpeg` em fluxo, só os
+  quadros amostrados) e PDFs escaneados (página por página, `paginas_pdf.py`), com os mesmos pixels do processador oficial e patchificação na ordem `spatial_merge_size=2`. A configuração (`ConfigVisaoQwen`), os tamanhos, a
+  amostragem e a contagem de tokens ficam em `contas_midia.py`, que o servidor HTTP também usa.
+- Tokenizar as marcas de tempo dos vídeos (`PreprocessadorMultimodalQwen.marcas_tempo_videos`).
 - Calcular hashes BLAKE2b de 16 bytes (`hash_midias_blake2b`) para isolar entradas multimodais no cache de prefixo
   HBM3 / Tier 2 RAM, impedindo colisão entre mídias distintas com a mesma contagem de tokens `<|image_pad|>`.
 - Expandir placeholders de mídia (`expandir_tokens_midia`), gerar coordenadas 3D `[T, H, W]` + `mrope_delta`
   (`calcular_posicoes_mrope_3d`) e montar tabelas `cos`/`sin` 3D intercaladas ou contíguas (`montar_cos_sin_mrope_3d`)
   com paridade exata contra os kernels nativos M-RoPE.
 - Executar a torre ViT completa (`TorreVisualQwenMI300`) em PyTorch/ROCm BF16 (`patch_embed`, interpolação bilinear 2D
-  de `pos_embed`, RoPE 2D, 27 blocos com `LayerNorm`, SDPA por segmento `cu_seqlens`, MLP `gelu_pytorch_tanh` e `merger`)
-  e injetar embeddings visuais nos slots correspondentes (`mesclar_embeddings_multimodais`).
+  de `pos_embed`, RoPE 2D, 27 blocos com `LayerNorm`, SDPA por segmento `cu_seqlens`, MLP `gelu_pytorch_tanh` e `merger`),
+  em blocos que o prefill pede um a um (`planejar_blocos_torre`, `codificar_bloco` e `midia_prefill.py`).
 
 @package redline.engine.vision_tower
 @llmdoc Implementação 100% standalone . Nomes exatos das 333 chaves `model.visual.*`
@@ -27,19 +25,49 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import re
 import shutil
 import subprocess
-import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from redline.engine.contas_midia import (
+    _MODOS_PIL_ALTA_PROFUNDIDADE,
+    FILTRO_ESCALA_MAXIMA_FFMPEG,
+    FORMAT_WHITELIST_IMAGEM,
+    FORMAT_WHITELIST_VIDEO,
+    FORMATOS_PIL_PERMITIDOS,
+    MAX_BYTES_STDOUT_PPM,
+    MAX_DIMENSAO_SAIDA_MIDIA,
+    MAX_PIXELS_DECODIFICACAO,
+    PROTOCOL_WHITELIST_FFMPEG,
+    TIMEOUT_DECODIFICACAO_VIDEO_S,
+    TIMEOUT_FFPROBE_S,
+    TIMEOUT_SUBPROCESSO_MIDIA_S,
+    ConfigVisaoQwen,
+    PlanoVideo,
+    _cabecalho_imagem_seguro,
+    _recusar_playlist_ou_manifesto,
+    contar_tokens_paginas_pdf,
+    numeros_paginas_pdf,
+    exigir_programas_video,
+    gravar_video,
+    limites_pixels,
+    medir_video,
+    passo_amostragem,
+    planejar_video,
+    redimensionar_inteligente,
+    texto_marca_tempo,
+)
+from redline.engine.paginas_pdf import ler_ppm_do_cano, parsear_cabecalho_ppm_p6, rasterizar_paginas_pdf
 
 try:  # pragma: no cover - import opcional conforme ambiente
     from PIL import Image, ImageOps
@@ -48,251 +76,27 @@ except Exception:  # pragma: no cover
     ImageOps = None  # type: ignore[assignment]
 
 
-# =================================================================================================
-# 1. Configuração dinâmica do checkpoint
-# =================================================================================================
-
-
-@dataclass(frozen=True)
-class ConfigVisaoQwen:
-    """Configuração estrutural da torre visual, pré-processamento e 3D M-RoPE dos checkpoints Qwen3.8/Qwen4.
-
-    @llmdoc Espelha exatamente `config.json["vision_config"]`, tokens especiais top-level,
-            `text_config["rope_parameters"]` e parâmetros opcionais de `preprocessor_config.json` /
-            `video_preprocessor_config.json`.
-    """
-
-    depth: int = 27
-    hidden_size: int = 1152
-    intermediate_size: int = 4304
-    num_heads: int = 16
-    patch_size: int = 16
-    spatial_merge_size: int = 2
-    temporal_patch_size: int = 2
-    in_channels: int = 3
-    num_position_embeddings: int = 2304
-    out_hidden_size: int = 2560
-    hidden_act: str = "gelu_pytorch_tanh"
-    norm_eps: float = 1e-6
-
-    vision_start_token_id: int = 248053
-    vision_end_token_id: int = 248054
-    image_token_id: int = 248056
-    video_token_id: int = 248057
-
-    mrope_section: tuple[int, int, int] = (11, 11, 10)
-    mrope_interleaved: bool = True
-    partial_rotary_factor: float = 0.25
-    rope_theta: float = 10_000_000.0
-
-    image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
-    image_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
-    min_pixels_imagem: int = 65_536
-    max_pixels_imagem: int = 16_777_216
-    min_pixels_video: int = 65_536
-    max_pixels_video: int = 16_777_216
-
-    def __post_init__(self) -> None:
-        if self.depth <= 0:
-            raise ValueError(f"depth must be positive, got {self.depth}")
-        if self.hidden_size <= 0 or self.num_heads <= 0 or self.hidden_size % self.num_heads != 0:
-            raise ValueError(
-                f"hidden_size ({self.hidden_size}) must be divisible by num_heads ({self.num_heads})"
-            )
-        if self.head_dim % 4 != 0:
-            raise ValueError(
-                f"head_dim ({self.head_dim}) must be a multiple of 4 for axial 2D RoPE"
-            )
-        if self.patch_size <= 0 or self.spatial_merge_size <= 0 or self.temporal_patch_size <= 0:
-            raise ValueError("patch_size, spatial_merge_size and temporal_patch_size must be positive")
-        if self.in_channels <= 0 or self.out_hidden_size <= 0:
-            raise ValueError("in_channels and out_hidden_size must be positive")
-        lado = math.isqrt(self.num_position_embeddings)
-        if lado * lado != self.num_position_embeddings or lado <= 0:
-            raise ValueError(
-                f"num_position_embeddings ({self.num_position_embeddings}) must be a positive perfect square"
-            )
-        if len(self.mrope_section) != 3 or any(s < 0 for s in self.mrope_section):
-            raise ValueError(f"invalid mrope_section: {self.mrope_section}")
-        if len(self.image_mean) != self.in_channels or len(self.image_std) != self.in_channels:
-            raise ValueError("image_mean and image_std must have length equal to in_channels")
-        if any(s <= 0.0 for s in self.image_std):
-            raise ValueError(f"image_std must contain only positive values: {self.image_std}")
-
-    @property
-    def fator_espacial(self) -> int:
-        """Múltiplo mínimo de altura e largura em pixels (`patch_size * spatial_merge_size`)."""
-        return self.patch_size * self.spatial_merge_size
-
-    @property
-    def head_dim(self) -> int:
-        """Dimensão por cabeça de atenção na torre visual."""
-        return self.hidden_size // self.num_heads
-
-    @property
-    def num_grid_per_side(self) -> int:
-        """Lado da grade quadrada de embeddings posicionais aprendidos (`sqrt(num_position_embeddings)`)."""
-        return math.isqrt(self.num_position_embeddings)
-
-    @property
-    def unidade_merge(self) -> int:
-        """Número de patches fundidos em cada token visual (`spatial_merge_size ** 2`)."""
-        return self.spatial_merge_size * self.spatial_merge_size
-
-    @property
-    def dim_patch_entrada(self) -> int:
-        """Dimensão de cada vetor de patch achatado (`C * T_p * P * P`)."""
-        return self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
-
-    @property
-    def dim_merger_intermediaria(self) -> int:
-        """Dimensão concatenada após agrupamento espacial (`hidden_size * spatial_merge_size ** 2`)."""
-        return self.hidden_size * self.unidade_merge
-
-    @classmethod
-    def de_pasta_modelo(cls, pasta_modelo: str | Path) -> "ConfigVisaoQwen":
-        """Constrói `ConfigVisaoQwen` lendo `config.json` e configs opcionais de pré-processamento.
-
-        @param pasta_modelo Caminho do diretório do checkpoint contendo `config.json`.
-        @return Instância validada de `ConfigVisaoQwen`.
-        @throws FileNotFoundError Se `config.json` não existir em `pasta_modelo`.
-        @throws ValueError Se `vision_config` estiver ausente ou malformado.
-        @llmdoc Lê `vision_config`, `text_config.rope_parameters`, tokens especiais top-level e, quando presentes,
-                `preprocessor_config.json` e `video_preprocessor_config.json` (suportando tanto `min_pixels`/
-                `max_pixels` quanto `size.shortest_edge`/`size.longest_edge`).
-        """
-        pasta = Path(pasta_modelo)
-        arq_cfg = pasta / "config.json"
-        if not arq_cfg.is_file():
-            raise FileNotFoundError(f"config.json not found in {pasta}")
-        bruto = json.loads(arq_cfg.read_text(encoding="utf-8"))
-
-        vcfg = bruto.get("vision_config")
-        if not isinstance(vcfg, dict):
-            raise ValueError(f"config.json in {pasta} has no 'vision_config' section")
-
-        tcfg = bruto.get("text_config") if isinstance(bruto.get("text_config"), dict) else bruto
-        rope_params = (
-            tcfg.get("rope_parameters")
-            if isinstance(tcfg.get("rope_parameters"), dict)
-            else tcfg.get("rope_scaling")
-            if isinstance(tcfg.get("rope_scaling"), dict)
-            else {}
-        )
-
-        secao_bruta = rope_params.get("mrope_section", (11, 11, 10))
-        mrope_section = (int(secao_bruta[0]), int(secao_bruta[1]), int(secao_bruta[2]))
-        mrope_interleaved = bool(rope_params.get("mrope_interleaved", True))
-        partial_rotary_factor = float(
-            rope_params.get("partial_rotary_factor", tcfg.get("partial_rotary_factor", 0.25))
-        )
-        rope_theta = float(rope_params.get("rope_theta", tcfg.get("rope_theta", 10_000_000.0)))
-        norm_eps = float(vcfg.get("norm_eps", tcfg.get("rms_norm_eps", 1e-6)))
-
-        image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
-        image_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
-        min_pixels_img = 65_536
-        max_pixels_img = 16_777_216
-        min_pixels_vid = 65_536
-        max_pixels_vid = 16_777_216
-
-        arq_pre = pasta / "preprocessor_config.json"
-        if arq_pre.is_file():
-            pre = json.loads(arq_pre.read_text(encoding="utf-8"))
-            if isinstance(pre.get("image_mean"), (list, tuple)) and len(pre["image_mean"]) == 3:
-                image_mean = tuple(float(v) for v in pre["image_mean"])  # type: ignore[assignment]
-            if isinstance(pre.get("image_std"), (list, tuple)) and len(pre["image_std"]) == 3:
-                image_std = tuple(float(v) for v in pre["image_std"])  # type: ignore[assignment]
-            size_cfg = pre.get("size") if isinstance(pre.get("size"), dict) else {}
-            min_pixels_img = int(pre.get("min_pixels", size_cfg.get("shortest_edge", min_pixels_img)))
-            max_pixels_img = int(pre.get("max_pixels", size_cfg.get("longest_edge", max_pixels_img)))
-
-        arq_vid = pasta / "video_preprocessor_config.json"
-        if arq_vid.is_file():
-            vpre = json.loads(arq_vid.read_text(encoding="utf-8"))
-            vsize = vpre.get("size") if isinstance(vpre.get("size"), dict) else {}
-            min_pixels_vid = int(vpre.get("min_pixels", vsize.get("shortest_edge", min_pixels_vid)))
-            max_pixels_vid = int(vpre.get("max_pixels", vsize.get("longest_edge", max_pixels_vid)))
-
-        return cls(
-            depth=int(vcfg.get("depth", 27)),
-            hidden_size=int(vcfg.get("hidden_size", 1152)),
-            intermediate_size=int(vcfg.get("intermediate_size", 4304)),
-            num_heads=int(vcfg.get("num_heads", 16)),
-            patch_size=int(vcfg.get("patch_size", 16)),
-            spatial_merge_size=int(vcfg.get("spatial_merge_size", 2)),
-            temporal_patch_size=int(vcfg.get("temporal_patch_size", 2)),
-            in_channels=int(vcfg.get("in_channels", 3)),
-            num_position_embeddings=int(vcfg.get("num_position_embeddings", 2304)),
-            out_hidden_size=int(vcfg.get("out_hidden_size", tcfg.get("hidden_size", 2560))),
-            hidden_act=str(vcfg.get("hidden_act", "gelu_pytorch_tanh")),
-            norm_eps=norm_eps,
-            vision_start_token_id=int(bruto.get("vision_start_token_id", 248053)),
-            vision_end_token_id=int(bruto.get("vision_end_token_id", 248054)),
-            image_token_id=int(bruto.get("image_token_id", 248056)),
-            video_token_id=int(bruto.get("video_token_id", 248057)),
-            mrope_section=mrope_section,
-            mrope_interleaved=mrope_interleaved,
-            partial_rotary_factor=partial_rotary_factor,
-            rope_theta=rope_theta,
-            image_mean=image_mean,
-            image_std=image_std,
-            min_pixels_imagem=min_pixels_img,
-            max_pixels_imagem=max_pixels_img,
-            min_pixels_video=min_pixels_vid,
-            max_pixels_video=max_pixels_vid,
-        )
+# Patches que a torre visual recebe por vez: o maior vídeo do limite padrão dos checkpoints (25.165.824 pixels).
+PATCHES_POR_BLOCO_TORRE: int = 98_304
+# Threads do `ffmpeg` por vídeo: um vídeo longo decodifica por minutos e não pode tomar a CPU dos pedidos em geração.
+THREADS_DECODIFICACAO_VIDEO: int = 4
 
 
 # =================================================================================================
-# 2. Pré-processador puro de Imagens, Vídeos, PDFs e Hash BLAKE2b
+# 1. Pré-processador puro de Imagens, Vídeos, PDFs e Hash BLAKE2b
 # =================================================================================================
-
-
-# Limites de segurança e robustez para decodificação de mídia em CPU
-MAX_PIXELS_DECODIFICACAO: int = 64_000_000
-MAX_DIMENSAO_SAIDA_MIDIA: int = 2048
-MAX_BYTES_STDOUT_PPM: int = MAX_DIMENSAO_SAIDA_MIDIA * MAX_DIMENSAO_SAIDA_MIDIA * 3 + 4096
-TIMEOUT_SUBPROCESSO_MIDIA_S: float = 30.0
-TIMEOUT_FFPROBE_S: float = 15.0
-MAX_DURACAO_VIDEO_SEGUNDOS: float = 86_400.0
-MIN_FPS_EFETIVO_VIDEO: float = 1e-4
-MAX_DPI_GS: int = 300
-FORMATOS_PIL_PERMITIDOS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
-_MODOS_PIL_ALTA_PROFUNDIDADE: tuple[str, ...] = ("I;16", "I;16B", "I;16L", "I;16N", "I", "F")
-PROTOCOL_WHITELIST_FFMPEG: str = "file,pipe"
-FORMAT_WHITELIST_VIDEO: str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
-FORMAT_WHITELIST_IMAGEM: str = "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif,bmp_pipe,image2,image2pipe"
-FILTRO_ESCALA_MAXIMA_FFMPEG: str = (
-    f"scale='min(iw,{MAX_DIMENSAO_SAIDA_MIDIA})':'min(ih,{MAX_DIMENSAO_SAIDA_MIDIA})'"
-    ":force_original_aspect_ratio=decrease"
-)
-_PREFIXOS_PLAYLIST_BLOQUEADOS: tuple[bytes, ...] = (
-    b"#extm3u",
-    b"#ext-x-",
-    b"ffconcat",
-    b"[playlist]",
-    b"<?xml",
-    b"<mpd",
-    b"<smil",
-    b"<asx",
-    b"http://",
-    b"https://",
-    b"rtsp://",
-    b"rtmp://",
-    b"file://",
-    b"concat:",
-    b"subfile:",
-)
 
 
 @dataclass(frozen=True)
 class MidiaProcessada:
     """Resultado imutável do pré-processamento de uma imagem ou vídeo pronto para a torre visual.
 
-    @llmdoc `pixel_values` está em float32 com shape `[N_patches, C * T_p * P * P]` na ordem exata de blocos
-            `spatial_merge_size x spatial_merge_size`; `grid_thw` é `(T_grid, H_grid, W_grid)` e `num_tokens_llm`
-            é `(T_grid * H_grid * W_grid) // (spatial_merge_size ** 2)`.
+    @llmdoc `pixel_values` tem shape `[N_patches, C * T_p * P * P]` na ordem exata de blocos
+            `spatial_merge_size x spatial_merge_size`. Numa imagem ou página, em que o quadro se repete `T_p` vezes, só o
+            primeiro fica guardado (`[N_patches, C * P * P]`) e a torre o repete no dispositivo. Em `uint8` a torre normaliza no dispositivo, em ponto flutuante já
+            chega normalizado. `grid_thw` é `(T_grid, H_grid, W_grid)` e `num_tokens_llm` é
+            `(T_grid * H_grid * W_grid) // (spatial_merge_size ** 2)`. `instantes` só existe em vídeo: segundos de cada
+            patch temporal, que viram as marcas de tempo do prompt.
     """
 
     tipo: str
@@ -300,76 +104,7 @@ class MidiaProcessada:
     grid_thw: tuple[int, int, int]
     num_tokens_llm: int
     digest_blake2b: bytes
-
-
-def _recusar_playlist_ou_manifesto(dados: bytes) -> None:
-    """Recusa payloads com cabeçalhos de playlist, manifesto ou indireção (`#EXTM3U`, `ffconcat`, URLs etc.)."""
-    amostra = dados[:256].lstrip(b" \t\r\n\x00\xef\xbb\xbf").lower()
-    for prefixo in _PREFIXOS_PLAYLIST_BLOQUEADOS:
-        if amostra.startswith(prefixo):
-            raise ValueError(
-                "Playlist header or media indirection not allowed "
-                f"({prefixo.decode('ascii', errors='replace')})"
-            )
-
-
-def _cabecalho_imagem_seguro(dados: bytes) -> bool:
-    """Verifica se os magic bytes correspondem a um formato de imagem seguro permitido (PNG/JPEG/WebP/GIF/BMP)."""
-    if dados.startswith(b"\x89PNG\r\n\x1a\n"):
-        return True
-    if dados.startswith(b"\xff\xd8\xff"):
-        return True
-    if dados.startswith((b"GIF87a", b"GIF89a")):
-        return True
-    if dados.startswith(b"BM"):
-        return True
-    if len(dados) >= 12 and dados[:4] == b"RIFF" and dados[8:12] == b"WEBP":
-        return True
-    return False
-
-
-def _cabecalho_video_seguro(dados: bytes) -> bool:
-    """Verifica se os magic bytes correspondem a um contêiner de vídeo seguro permitido."""
-    if len(dados) >= 8 and dados[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"):
-        return True
-    if dados.startswith(b"\x1a\x45\xdf\xa3"):
-        return True
-    if len(dados) >= 12 and dados[:4] == b"RIFF" and dados[8:12] in (b"AVI ", b"AVIX"):
-        return True
-    return False
-
-
-def _parsear_cabecalho_ppm_p6(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECODIFICACAO) -> tuple[int, int, int]:
-    """Valida cabeçalho PPM P6 e retorna `(altura, largura, offset_payload)`."""
-    n = len(dados)
-    pos = 0
-    tokens: list[bytes] = []
-    while len(tokens) < 4:
-        while pos < n and dados[pos] in (9, 10, 11, 12, 13, 32):
-            pos += 1
-        if pos >= n:
-            raise ValueError("Incomplete PPM P6 header")
-        if dados[pos] == 35:  # '#' comentário até fim de linha
-            while pos < n and dados[pos] != 10:
-                pos += 1
-            continue
-        ini = pos
-        while pos < n and dados[pos] not in (9, 10, 11, 12, 13, 32, 35):
-            pos += 1
-        tokens.append(dados[ini:pos])
-
-    if tokens[0] != b"P6":
-        raise ValueError(f"Expected PPM P6 header, got {tokens[0]!r}")
-    largura = int(tokens[1])
-    altura = int(tokens[2])
-    maxval = int(tokens[3])
-    if largura <= 0 or altura <= 0 or maxval != 255:
-        raise ValueError(f"Invalid PPM dimensions or maxval: {largura}x{altura}, maxval={maxval}")
-    if largura * altura > max_pixels:
-        raise ValueError("image exceeds maximum allowed pixel count")
-    if pos >= n or dados[pos] not in (9, 10, 11, 12, 13, 32):
-        raise ValueError("Missing separator after PPM P6 header")
-    return altura, largura, pos + 1
+    instantes: tuple[float, ...] = ()
 
 
 def _ler_ppm_p6_bytes(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECODIFICACAO) -> np.ndarray:
@@ -380,86 +115,13 @@ def _ler_ppm_p6_bytes(dados: bytes, *, max_pixels: int = MAX_PIXELS_DECODIFICACA
     @return Array RGB `uint8` contíguo `[H, W, 3]`.
     @throws ValueError Se o cabeçalho PPM não for P6 válido, exceder `max_pixels` ou o payload estiver truncado.
     """
-    altura, largura, offset = _parsear_cabecalho_ppm_p6(dados, max_pixels=max_pixels)
+    altura, largura, offset = parsear_cabecalho_ppm_p6(dados, max_pixels=max_pixels)
     esperado = altura * largura * 3
     restante = len(dados) - offset
     if restante < esperado:
         raise ValueError(f"Truncated PPM P6 payload: expected {esperado} bytes, got {restante}")
     arr = np.frombuffer(dados, dtype=np.uint8, count=esperado, offset=offset)
     return arr.reshape(altura, largura, 3).copy()
-
-
-def _ler_ppm_p6_arquivo(caminho: Path, *, max_pixels: int = MAX_PIXELS_DECODIFICACAO) -> np.ndarray:
-    """Valida cabeçalho PPM P6 em disco (dimensões/max_pixels) antes de carregar o payload inteiro em RAM."""
-    with caminho.open("rb") as f:
-        cabecalho = f.read(4096)
-        altura, largura, offset = _parsear_cabecalho_ppm_p6(cabecalho, max_pixels=max_pixels)
-        esperado = altura * largura * 3
-        f.seek(offset)
-        payload = f.read(esperado)
-    if len(payload) < esperado:
-        raise ValueError(
-            f"Truncated PPM P6 payload in {caminho.name}: expected {esperado} bytes, got {len(payload)}"
-        )
-    return np.frombuffer(payload, dtype=np.uint8, count=esperado).reshape(altura, largura, 3).copy()
-
-
-def _escrever_ppm_p6_arquivo(caminho: Path, imagem_rgb: np.ndarray) -> None:
-    """Grava array RGB `uint8` `[H, W, 3]` em formato PPM binário (`P6`) para IPC em disco."""
-    arr = np.ascontiguousarray(imagem_rgb, dtype=np.uint8)
-    if arr.ndim != 3 or arr.shape[2] != 3:
-        raise ValueError(f"Expected RGB image [H, W, 3] for PPM P6, got {arr.shape}")
-    altura, largura, _ = arr.shape
-    with caminho.open("wb") as f:
-        f.write(f"P6\n{largura} {altura}\n255\n".encode("ascii"))
-        f.write(arr.tobytes())
-
-
-def redimensionar_inteligente(
-    altura: int,
-    largura: int,
-    *,
-    fator: int = 32,
-    min_pixels: int = 65_536,
-    max_pixels: int = 16_777_216,
-    razao_maxima: float = 200.0,
-) -> tuple[int, int]:
-    """Calcula `(altura_alvo, largura_alvo)` múltiplos de `fator` dentro do orçamento `[min_pixels, max_pixels]`.
-
-    @param altura Altura original em pixels (`> 0`).
-    @param largura Largura original em pixels (`> 0`).
-    @param fator Múltiplo espacial obrigatório (`patch_size * spatial_merge_size`, padrão `32`).
-    @param min_pixels Área mínima total em pixels.
-    @param max_pixels Área máxima total em pixels.
-    @param razao_maxima Razão de aspecto máxima permitida (`max(h,w)/min(h,w)`).
-    @return Tupla `(h_bar, w_bar)` preservando a razão de aspecto e divisível por `fator`.
-    @throws ValueError Se dimensões, fator, limites ou razão de aspecto forem inválidos.
-    @llmdoc Implementa exatamente a fórmula `smart_resize` oficial dos processadores Qwen2-VL / Qwen3-VL / Qwen3.5.
-    """
-    if altura <= 0 or largura <= 0:
-        raise ValueError(f"Invalid dimensions for redimensionar_inteligente: {altura}x{largura}")
-    if fator <= 0:
-        raise ValueError(f"fator must be positive, got {fator}")
-    if min_pixels <= 0 or max_pixels < min_pixels:
-        raise ValueError(f"Invalid pixel range: [{min_pixels}, {max_pixels}]")
-    if max(altura, largura) / min(altura, largura) > razao_maxima:
-        raise ValueError(
-            f"Extreme aspect ratio ({altura}x{largura}) exceeds the limit {razao_maxima}"
-        )
-
-    h_bar = max(fator, round(altura / fator) * fator)
-    w_bar = max(fator, round(largura / fator) * fator)
-
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((altura * largura) / float(max_pixels))
-        h_bar = max(fator, math.floor(altura / beta / fator) * fator)
-        w_bar = max(fator, math.floor(largura / beta / fator) * fator)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(float(min_pixels) / (altura * largura))
-        h_bar = max(fator, math.ceil(altura * beta / fator) * fator)
-        w_bar = max(fator, math.ceil(largura * beta / fator) * fator)
-
-    return int(h_bar), int(w_bar)
 
 
 def _sondar_dimensoes_imagem_ffprobe(dados: bytes) -> tuple[int, int]:
@@ -551,10 +213,13 @@ def _converter_pil_alta_profundidade_para_rgb(img: Any) -> np.ndarray:
     return np.ascontiguousarray(np.stack([u8, u8, u8], axis=-1), dtype=np.uint8)
 
 
-def decodificar_imagem_bytes(dados: bytes) -> np.ndarray:
+def decodificar_imagem_bytes(
+    dados: bytes, *, fundo_transparente: tuple[int, int, int] | None = None
+) -> np.ndarray:
     """Decodifica PNG/JPEG/WebP/GIF/BMP em array RGB `uint8` `[H, W, 3]`.
 
     @param dados Bytes brutos do arquivo de imagem.
+    @param fundo_transparente Cor RGB pintada sob as áreas transparentes; None descarta a transparência.
     @return Array NumPy contíguo `[H, W, 3]` (`dtype=uint8`, canais RGB).
     @throws ValueError Se `dados` estiver vazio, exceder `MAX_PIXELS_DECODIFICACAO`, for playlist/inválido
             ou não puder ser decodificado.
@@ -586,6 +251,11 @@ def decodificar_imagem_bytes(dados: bytes) -> np.ndarray:
                     img = ImageOps.exif_transpose(img)
                 if getattr(img, "mode", None) in _MODOS_PIL_ALTA_PROFUNDIDADE:
                     return _converter_pil_alta_profundidade_para_rgb(img)
+                if fundo_transparente is not None and (img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info):
+                    img = img.convert("RGBA")
+                    fundo = Image.new("RGBA", img.size, (*fundo_transparente, 255))
+                    fundo.paste(img, (0, 0), img)
+                    img = fundo
                 img_rgb = img.convert("RGB")
                 return np.ascontiguousarray(np.asarray(img_rgb, dtype=np.uint8))
         except Exception as exc:
@@ -665,46 +335,40 @@ def redimensionar_imagem_rgb(imagem_rgb: np.ndarray, altura: int, largura: int) 
     @param largura Nova largura (`> 0`).
     @return Array `[altura, largura, 3]` contíguo `uint8`.
     @throws ValueError Se o array não tiver formato `[H, W, 3]` ou dimensões inválidas.
-    @llmdoc Usa `PIL.Image.BICUBIC` quando Pillow está presente (alinhado ao `Qwen2VLImageProcessor`), ou
-            fallback `torch.nn.functional.interpolate(..., mode='bicubic', antialias=True)`.
+    @llmdoc É a chamada que `torchvision.transforms.v2.functional.resize` faz para `uint8` no processador, usada pelos
+            processadores oficiais de imagem e de vídeo; o resultado é idêntico byte a byte.
     """
     if imagem_rgb.ndim != 3 or imagem_rgb.shape[2] != 3:
         raise ValueError(f"Expected RGB image [H, W, 3], got shape {imagem_rgb.shape}")
     if altura <= 0 or largura <= 0:
         raise ValueError(f"Invalid target dimensions: {altura}x{largura}")
+    imagem_rgb = np.ascontiguousarray(imagem_rgb, dtype=np.uint8)
     if imagem_rgb.shape[0] == altura and imagem_rgb.shape[1] == largura:
-        return np.ascontiguousarray(imagem_rgb, dtype=np.uint8)
-
-    if Image is not None:
-        img = Image.fromarray(np.ascontiguousarray(imagem_rgb, dtype=np.uint8), mode="RGB")
-        resample = getattr(Image, "Resampling", Image).BICUBIC
-        redim = img.resize((largura, altura), resample=resample)
-        return np.ascontiguousarray(np.asarray(redim, dtype=np.uint8))
-
-    tensor = torch.from_numpy(np.ascontiguousarray(imagem_rgb, dtype=np.float32))
-    tensor = tensor.permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W]
-    out = F.interpolate(tensor, size=(altura, largura), mode="bicubic", align_corners=False, antialias=True)
-    out_u8 = out.squeeze(0).permute(1, 2, 0).round().clamp(0, 255).to(torch.uint8).numpy()
-    return np.ascontiguousarray(out_u8)
+        return imagem_rgb
+    if not imagem_rgb.flags.writeable:
+        imagem_rgb = imagem_rgb.copy()
+    tensor = torch.from_numpy(imagem_rgb).permute(2, 0, 1).unsqueeze(0).contiguous()
+    saida = F.interpolate(tensor, size=(altura, largura), mode="bicubic", align_corners=False, antialias=True)
+    return np.ascontiguousarray(saida.squeeze(0).permute(1, 2, 0).numpy())
 
 
 def patchificar_frames_rgb(
     frames_rgb: np.ndarray,
     cfg: ConfigVisaoQwen,
 ) -> tuple[np.ndarray, tuple[int, int, int]]:
-    """Normaliza frames RGB e gera patches na ordem exata `spatial_merge_size` do ViT Qwen3/Qwen4.
+    """Corta frames RGB em patches na ordem exata `spatial_merge_size` do ViT Qwen3/Qwen4.
 
-    @param frames_rgb Array `[T, H, W, 3]` (ou `[H, W, 3]` para imagem única) em `uint8` ou float `[0, 255]`.
+    @param frames_rgb Array `[T, H, W, 3]` (ou `[H, W, 3]` para imagem única) em `uint8`.
     @param cfg Configuração visual `ConfigVisaoQwen`.
-    @return Tupla `(patches_f32, grid_thw)` onde `patches_f32` tem shape
-            `[grid_t * grid_h * grid_w, C * T_p * P * P]` em `float32` contíguo e
-            `grid_thw = (grid_t, grid_h, grid_w)`.
+    @return Tupla `(patches, grid_thw)` onde `patches` tem shape `[grid_t * grid_h * grid_w, C * T_p * P * P]` em
+            `uint8` contíguo e `grid_thw = (grid_t, grid_h, grid_w)`.
     @throws ValueError Se `H` ou `W` não forem múltiplos de `cfg.fator_espacial` ou canais != `cfg.in_channels`.
-    @llmdoc Duplica o último frame até que `T % temporal_patch_size == 0` (para imagem única `T=1 -> T=2`),
-            aplica `(x / 255.0 - mean) / std` e executa o reshape/transpose exato
-            `(0, 3, 6, 4, 7, 2, 1, 5, 8)` sobre `(grid_t, T_p, C, grid_h//M, M, P, grid_w//M, M, P)`.
+    @llmdoc Duplica o último frame até que `T % temporal_patch_size == 0` (para imagem única `T=1 -> T=2`) e executa o
+            reshape/transpose exato `(0, 3, 6, 4, 7, 2, 1, 5, 8)` sobre
+            `(grid_t, T_p, C, grid_h//M, M, P, grid_w//M, M, P)`. A normalização fica para `normalizar_patches`, no
+            dispositivo da torre: guardar `uint8` gasta um quarto da memória.
     """
-    arr = np.asarray(frames_rgb)
+    arr = np.asarray(frames_rgb, dtype=np.uint8)
     if arr.ndim == 3:
         arr = arr[None, ...]
     if arr.ndim != 4 or arr.shape[0] <= 0 or arr.shape[3] != cfg.in_channels:
@@ -725,530 +389,131 @@ def patchificar_frames_rgb(
         pad_frames = np.repeat(arr[-1:], faltam, axis=0)
         arr = np.concatenate([arr, pad_frames], axis=0)
 
-    t_total = arr.shape[0]
-    mean = np.asarray(cfg.image_mean, dtype=np.float32).reshape(1, canais, 1, 1)
-    std = np.asarray(cfg.image_std, dtype=np.float32).reshape(1, canais, 1, 1)
-
-    # [T, H, W, C] -> [T, C, H, W] normalizado
-    x = arr.astype(np.float32) * (1.0 / 255.0)
-    x = np.transpose(x, (0, 3, 1, 2))
-    x = (x - mean) / std
-
-    grid_t = t_total // cfg.temporal_patch_size
+    grid_t = arr.shape[0] // cfg.temporal_patch_size
     grid_h = h // cfg.patch_size
     grid_w = w // cfg.patch_size
     m = cfg.spatial_merge_size
     p = cfg.patch_size
-
-    patches = x.reshape(
-        grid_t,
-        cfg.temporal_patch_size,
-        canais,
-        grid_h // m,
-        m,
-        p,
-        grid_w // m,
-        m,
-        p,
+    patches = (
+        arr.transpose(0, 3, 1, 2)
+        .reshape(grid_t, cfg.temporal_patch_size, canais, grid_h // m, m, p, grid_w // m, m, p)
+        .transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        .reshape(grid_t * grid_h * grid_w, cfg.dim_patch_entrada)
     )
-    patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
-    patches_achatados = np.ascontiguousarray(
-        patches.reshape(grid_t * grid_h * grid_w, cfg.dim_patch_entrada),
-        dtype=np.float32,
-    )
-    return patches_achatados, (grid_t, grid_h, grid_w)
+    return np.ascontiguousarray(patches), (grid_t, grid_h, grid_w)
 
 
-def _sondar_duracao_video_ffprobe(caminho_video: Path) -> float | None:
-    """Sonda a duração real (em segundos) de um vídeo via `ffprobe` com whitelist segura e timeout."""
-    ffprobe_bin = shutil.which("ffprobe")
-    if ffprobe_bin is None:
-        return None
-    try:
-        proc = subprocess.run(
-            [
-                ffprobe_bin,
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                PROTOCOL_WHITELIST_FFMPEG,
-                "-format_whitelist",
-                FORMAT_WHITELIST_VIDEO,
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "format=duration:stream=duration",
-                "-of",
-                "json",
-                "-i",
-                str(caminho_video),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-            timeout=TIMEOUT_FFPROBE_S,
+def normalizar_patches(patches: torch.Tensor, cfg: ConfigVisaoQwen) -> torch.Tensor:
+    """Aplica média e desvio do checkpoint a patches `uint8`, no dispositivo em que eles estão.
+
+    @param patches Tensor `uint8` `[N_patches, C * T_p * P * P]`.
+    @param cfg Configuração visual com `image_mean` e `image_std`.
+    @return Tensor `float32` de mesma forma.
+    @llmdoc Média e desvio multiplicados por 255 antes da conta, como `rescale_and_normalize` do processador oficial, para
+            dar os mesmos bits em `float32`.
+    """
+    media = (torch.tensor(cfg.image_mean, device=patches.device) * 255.0).view(1, -1, 1)
+    desvio = (torch.tensor(cfg.image_std, device=patches.device) * 255.0).view(1, -1, 1)
+    canais = patches.to(torch.float32).view(patches.shape[0], cfg.in_channels, -1)
+    return canais.sub_(media).div_(desvio).view(patches.shape)
+
+
+def extrair_quadros_video(caminho: Path, plano: PlanoVideo) -> Iterator[np.ndarray]:
+    """Decodifica o vídeo em fluxo e entrega só os quadros do plano, um por vez.
+
+    @param caminho Arquivo gravado por `gravar_video`.
+    @param plano Resultado de `planejar_video`.
+    @return Iterador de arrays RGB `uint8` `[H, W, 3]` na resolução original, na ordem de `plano.indices`.
+    @throws ValueError Nenhum quadro decodificado, tempo acima de `TIMEOUT_DECODIFICACAO_VIDEO_S` ou falta de mais de 10% dos
+            quadros do plano (um quadro sempre é tolerado).
+    @throws RuntimeError Se `ffmpeg` não estiver instalado.
+    @llmdoc O plano conta pacotes, e alguns não geram imagem (quadro invisível do VP8, pacote danificado). Os que faltam no fim
+            repetem o último entregue, para os tokens continuarem iguais aos contados pelo servidor HTTP.
+            O filtro `select` refaz a conta de `indices_quadros` com os mesmos `double` e o mesmo arredondamento ao par, e só
+            os quadros escolhidos são convertidos para RGB. A saída vai por um cano, sem arquivo intermediário, então a
+            memória não cresce com a duração.
+    """
+    ffmpeg, _ = exigir_programas_video()
+    n = len(plano.indices)
+    total = plano.medidas.quadros
+    if n == total:
+        filtro = "null"
+    elif n == 1:
+        filtro = "select='eq(n,0)'"
+    else:
+        passo = f"{passo_amostragem(total, n):.17g}"
+        filtro = (
+            f"select='st(0,round(n/{passo})*{passo});st(1,floor(ld(0)));st(2,ld(0)-ld(1));"
+            "eq(n,if(gt(ld(2),0.5),ld(1)+1,if(lt(ld(2),0.5),ld(1),ld(1)+mod(ld(1),2))))'"
         )
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"ffprobe exceeded the {TIMEOUT_FFPROBE_S:g}s timeout while probing video") from exc
+    comando = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        str(THREADS_DECODIFICACAO_VIDEO),
+        "-protocol_whitelist",
+        PROTOCOL_WHITELIST_FFMPEG,
+        "-format_whitelist",
+        FORMAT_WHITELIST_VIDEO,
+        "-i",
+        str(caminho),
+        "-map",
+        "0:v:0",
+        "-vf",
+        f"{filtro},scale=flags=bicubic,format=rgb24",
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        str(n),
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "ppm",
+        "pipe:1",
+    ]
+    estourou = threading.Event()
+    with tempfile.TemporaryFile() as erros:
+        proc = subprocess.Popen(comando, stdout=subprocess.PIPE, stderr=erros)
 
-    if proc.returncode != 0:
-        detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"Failed to probe video via ffprobe (rc={proc.returncode}): {detalhe}")
-    if not proc.stdout:
-        return None
-    try:
-        meta = json.loads(proc.stdout.decode("utf-8", errors="replace"))
-    except Exception:
-        return None
+        def _encerrar() -> None:
+            estourou.set()
+            proc.kill()
 
-    candidatos: list[Any] = []
-    fmt = meta.get("format")
-    if isinstance(fmt, dict):
-        candidatos.append(fmt.get("duration"))
-    streams = meta.get("streams")
-    if isinstance(streams, list) and streams and isinstance(streams[0], dict):
-        candidatos.append(streams[0].get("duration"))
-
-    for cand in candidatos:
-        if cand is None or cand == "N/A":
-            continue
+        prazo = threading.Timer(TIMEOUT_DECODIFICACAO_VIDEO_S, _encerrar)
+        prazo.daemon = True
+        prazo.start()
+        entregues = 0
         try:
-            dur = float(cand)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(dur) and 0.0 < dur <= MAX_DURACAO_VIDEO_SEGUNDOS:
-            return dur
-    return None
-
-
-def decodificar_video_bytes(
-    dados: bytes,
-    *,
-    fps_alvo: float = 2.0,
-    max_frames: int = 32,
-    temporal_patch_size: int = 2,
-) -> np.ndarray:
-    """Extrai frames RGB de um vídeo via `ffmpeg` em diretório temporário isolado, garantindo contagem par.
-
-    @param dados Bytes brutos do arquivo de vídeo (MP4/WebM/MKV/MOV/AVI etc.).
-    @param fps_alvo Taxa de amostragem alvo em frames por segundo (`> 0`).
-    @param max_frames Limite máximo de frames extraídos (`> 0`).
-    @param temporal_patch_size Múltiplo temporal exigido (padrão `2`, duplicando o último frame se necessário).
-    @return Array NumPy contíguo `[T, H, W, 3]` (`dtype=uint8`), com `T % temporal_patch_size == 0`.
-    @throws ValueError Se `dados` estiver vazio, for playlist/inválido, parâmetros forem inválidos ou o `ffmpeg` falhar.
-    @throws RuntimeError Se `/usr/bin/ffmpeg` (ou `ffmpeg` no PATH) não estiver instalado.
-    @llmdoc Usa `tempfile.TemporaryDirectory()` (zero lixo persistente), validação anti-SSRF/playlist,
-            sondagem de duração via `ffprobe` para amostragem uniforme em vídeos longos (`fps_efetivo =
-            max_frames / duracao_s`), escala máxima 2048px, `-pix_fmt rgb24` e timeout em todos os subprocessos.
-    """
-    if not dados:
-        raise ValueError("Empty video bytes")
-    if fps_alvo <= 0.0:
-        raise ValueError(f"fps_alvo must be positive, got {fps_alvo}")
-    if max_frames <= 0:
-        raise ValueError(f"max_frames must be positive, got {max_frames}")
-    if temporal_patch_size <= 0:
-        raise ValueError(f"temporal_patch_size must be positive, got {temporal_patch_size}")
-
-    _recusar_playlist_ou_manifesto(dados)
-    if not _cabecalho_video_seguro(dados):
-        raise ValueError("Invalid video header or format not allowed")
-
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin is None:
-        raise RuntimeError("'ffmpeg' binary not found in PATH for video decoding")
-
-    with tempfile.TemporaryDirectory(prefix="qwen_vid_") as tmpdir:
-        tmp = Path(tmpdir)
-        arq_in = tmp / "entrada_video.bin"
-        arq_in.write_bytes(dados)
-        padrao_out = str(tmp / "frame_%06d.ppm")
-
-        duracao_s = _sondar_duracao_video_ffprobe(arq_in)
-        fps_efetivo = float(fps_alvo)
-        if (
-            duracao_s is not None
-            and math.isfinite(duracao_s)
-            and 0.0 < duracao_s <= MAX_DURACAO_VIDEO_SEGUNDOS
-            and duracao_s * fps_efetivo > float(max_frames)
-        ):
-            fps_efetivo = float(max_frames) / duracao_s
-        fps_efetivo = max(fps_efetivo, MIN_FPS_EFETIVO_VIDEO)
-        fps_str = f"{fps_efetivo:.10f}".rstrip("0").rstrip(".")
-
-        cmd = [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            PROTOCOL_WHITELIST_FFMPEG,
-            "-format_whitelist",
-            FORMAT_WHITELIST_VIDEO,
-            "-i",
-            str(arq_in),
-            "-vf",
-            f"fps={fps_str},{FILTRO_ESCALA_MAXIMA_FFMPEG}",
-            "-frames:v",
-            str(int(max_frames)),
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "image2",
-            "-vcodec",
-            "ppm",
-            padrao_out,
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=TIMEOUT_SUBPROCESSO_MIDIA_S,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(
-                f"ffmpeg exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while extracting video frames"
-            ) from exc
-        if proc.returncode != 0:
-            detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise ValueError(f"Failed to extract video frames via ffmpeg (rc={proc.returncode}): {detalhe}")
-
-        arquivos = sorted(tmp.glob("frame_*.ppm"))
-        if not arquivos:
-            # Vídeo mais curto que 1/fps_efetivo: extrai ao menos o primeiro frame.
-            cmd_fallback = [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                PROTOCOL_WHITELIST_FFMPEG,
-                "-format_whitelist",
-                FORMAT_WHITELIST_VIDEO,
-                "-i",
-                str(arq_in),
-                "-vf",
-                FILTRO_ESCALA_MAXIMA_FFMPEG,
-                "-frames:v",
-                "1",
-                "-pix_fmt",
-                "rgb24",
-                "-f",
-                "image2",
-                "-vcodec",
-                "ppm",
-                padrao_out,
-            ]
-            try:
-                proc_fb = subprocess.run(
-                    cmd_fallback,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=TIMEOUT_SUBPROCESSO_MIDIA_S,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError(
-                    f"ffmpeg exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout in the 1-frame fallback"
-                ) from exc
-            if proc_fb.returncode != 0:
-                detalhe = proc_fb.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"1-frame fallback via ffmpeg failed: {detalhe}")
-            arquivos = sorted(tmp.glob("frame_*.ppm"))
-
-        if not arquivos:
-            raise ValueError("No video frame could be extracted from the provided payload")
-
-        frames = [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_frames]]
-
-    while len(frames) % temporal_patch_size != 0:
-        frames.append(frames[-1].copy())
-
-    return np.ascontiguousarray(np.stack(frames, axis=0), dtype=np.uint8)
-
-
-def _rasterizar_pdf_pypdfium2_em_processo(
-    dados: bytes,
-    *,
-    max_paginas: int,
-    dpi: int,
-) -> list[np.ndarray]:
-    """Executa a rasterização de PDF via `pypdfium2` no processo atual, convertendo erros em `ValueError`.
-
-    @param dados Bytes brutos do arquivo PDF.
-    @param max_paginas Número máximo de páginas a rasterizar (`>= 1`).
-    @param dpi Resolução em pontos por polegada (`>= 36`).
-    @return Lista de arrays RGB `uint8` `[H, W, 3]`, um por página.
-    @throws ValueError Se o PDF estiver corrompido, vazio, exceder `MAX_PIXELS_DECODIFICACAO` ou o PDFium falhar.
-    """
-    try:
-        import pypdfium2 as pdfium  # type: ignore[import-not-found]
-    except Exception as exc:
-        raise RuntimeError("'pypdfium2' library not available in the rasterization process") from exc
-
-    try:
-        doc = pdfium.PdfDocument(dados)
-    except Exception as exc:
-        raise ValueError(f"pypdfium2 failed to open PDF: {exc}") from exc
-
-    try:
-        total = min(len(doc), max_paginas)
-        if total == 0:
-            raise ValueError("PDF contains no pages")
-        escala_base = float(dpi) / 72.0
-        paginas: list[np.ndarray] = []
-        for idx in range(total):
-            pagina = doc[idx]
-            bitmap = None
-            try:
-                escala = escala_base
-                if hasattr(pagina, "get_size"):
-                    try:
-                        w_pt, h_pt = pagina.get_size()
-                        maior_pt = max(float(w_pt), float(h_pt))
-                        if maior_pt > 0.0 and maior_pt * escala > float(MAX_DIMENSAO_SAIDA_MIDIA):
-                            escala = float(MAX_DIMENSAO_SAIDA_MIDIA) / maior_pt
-                    except Exception:
-                        pass
-                # `rev_byteorder=True` instrui PDFium a entregar RGB/RGBA em vez do BGR/BGRA nativo.
-                bitmap = pagina.render(scale=escala, rev_byteorder=True)
-                arr = np.asarray(bitmap.to_numpy(), dtype=np.uint8)
-                modo = str(getattr(bitmap, "mode", "") or "").upper()
-                if arr.ndim == 3 and arr.shape[2] == 3:
-                    if modo == "BGR":
-                        arr_rgb = arr[:, :, ::-1].copy()
-                    else:
-                        arr_rgb = arr
-                elif arr.ndim == 3 and arr.shape[2] == 4:
-                    if modo in ("BGRA", "BGRX"):
-                        arr_rgb = arr[:, :, 2::-1].copy()
-                    elif modo in ("RGBA", "RGBX"):
-                        arr_rgb = arr[:, :, :3].copy()
-                    elif hasattr(bitmap, "to_pil"):
-                        arr_rgb = np.asarray(bitmap.to_pil().convert("RGB"), dtype=np.uint8)
-                    else:
-                        arr_rgb = arr[:, :, :3].copy()
-                elif arr.ndim == 2:
-                    arr_rgb = np.repeat(arr[:, :, None], 3, axis=2)
-                else:
-                    arr_rgb = np.asarray(bitmap.to_pil().convert("RGB"), dtype=np.uint8)
-                if arr_rgb.shape[0] * arr_rgb.shape[1] > MAX_PIXELS_DECODIFICACAO:
-                    raise ValueError("image exceeds maximum allowed pixel count")
-                paginas.append(np.ascontiguousarray(arr_rgb, dtype=np.uint8))
-            finally:
-                if bitmap is not None:
-                    bitmap.close()
-                pagina.close()
-        return paginas
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError(f"pypdfium2 failed to rasterize PDF: {exc}") from exc
-    finally:
-        doc.close()
-
-
-def _rasterizar_pdf_pypdfium2_subprocesso(
-    dados: bytes,
-    *,
-    max_paginas: int,
-    dpi: int,
-) -> list[np.ndarray]:
-    """Isola a execução do backend `pypdfium2` em subprocesso com timeout rígido e conversão fail-loud para `ValueError`.
-
-    @param dados Bytes brutos do arquivo PDF.
-    @param max_paginas Número máximo de páginas a rasterizar (`>= 1`).
-    @param dpi Resolução em pontos por polegada (`>= 36`).
-    @return Lista de arrays RGB `uint8` `[H, W, 3]`, lidos via `_ler_ppm_p6_arquivo`.
-    @throws ValueError Em caso de timeout, crash/segfault (`returncode != 0`) ou `PdfiumError`.
-    @llmdoc Protege o worker residente contra travamento infinito ou segfault em C++ do PDFium executando
-            este próprio módulo em modo `--worker-pypdfium2` dentro de `tempfile.TemporaryDirectory()`.
-    """
-    with tempfile.TemporaryDirectory(prefix="qwen_pdf_pdfium_") as tmpdir:
-        tmp = Path(tmpdir)
-        arq_pdf = tmp / "entrada.pdf"
-        arq_pdf.write_bytes(dados)
-        cmd = [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--worker-pypdfium2",
-            str(arq_pdf),
-            str(tmp),
-            str(int(max_paginas)),
-            str(int(dpi)),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=TIMEOUT_SUBPROCESSO_MIDIA_S,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(
-                f"pypdfium2 exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
-            ) from exc
-        if proc.returncode != 0:
-            detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise ValueError(f"pypdfium2 failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
-        arquivos = sorted(tmp.glob("pagina_*.ppm"))
-        if not arquivos:
-            raise ValueError("pypdfium2 produced no pages from the PDF")
-        return [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_paginas]]
-
-
-def _cli_worker_pypdfium2(argv: Sequence[str]) -> int:
-    """Ponto de entrada interno de subprocesso isolado para rasterização segura de PDF via `pypdfium2`."""
-    if len(argv) != 5 or argv[0] != "--worker-pypdfium2":
-        sys.stderr.write("Internal usage: --worker-pypdfium2 <entrada.pdf> <dir_saida> <max_paginas> <dpi>\n")
-        return 2
-    arq_pdf = Path(argv[1])
-    dir_saida = Path(argv[2])
-    try:
-        max_paginas = int(argv[3])
-        dpi = int(argv[4])
-        dados = arq_pdf.read_bytes()
-        paginas = _rasterizar_pdf_pypdfium2_em_processo(dados, max_paginas=max_paginas, dpi=dpi)
-        for idx, arr_rgb in enumerate(paginas, start=1):
-            _escrever_ppm_p6_arquivo(dir_saida / f"pagina_{idx:04d}.ppm", arr_rgb)
-        return 0
-    except Exception as exc:
-        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
-        return 1
-
-
-def rasterizar_pdf_bytes(
-    dados: bytes,
-    *,
-    max_paginas: int = 16,
-    dpi: int = 150,
-) -> list[np.ndarray]:
-    """Rasteriza páginas de um PDF escaneado em imagens RGB `uint8` `[H, W, 3]`.
-
-    @param dados Bytes brutos do arquivo PDF.
-    @param max_paginas Número máximo de páginas a rasterizar (`>= 1`).
-    @param dpi Resolução em pontos por polegada (`>= 36`).
-    @return Lista de arrays RGB `uint8` `[H, W, 3]`, um por página rasterizada.
-    @throws ValueError Se `dados` estiver vazio, parâmetros forem inválidos, houver timeout ou o PDF estiver corrompido.
-    @throws RuntimeError Se nenhum backend (`pdftoppm`, `pypdfium2` ou `gs`) estiver disponível.
-    @llmdoc Ordem de prioridade: `pdftoppm` (PPM nativo, `-scale-to 2048`), `pypdfium2` isolado em subprocesso
-            com timeout rígido e Ghostscript `gs` (`ppmraw` preservando proporção real + redimensionamento
-            proporcional para lado máximo `MAX_DIMENSAO_SAIDA_MIDIA = 2048`). Falha explicitamente (`RuntimeError`)
-            se nenhuma ferramenta existir.
-    """
-    if not dados:
-        raise ValueError("Empty PDF bytes")
-    if max_paginas <= 0:
-        raise ValueError(f"max_paginas must be positive, got {max_paginas}")
-    if dpi < 36:
-        raise ValueError(f"invalid dpi (minimum 36): {dpi}")
-
-    pdftoppm_bin = shutil.which("pdftoppm")
-    if pdftoppm_bin is not None:
-        with tempfile.TemporaryDirectory(prefix="qwen_pdf_") as tmpdir:
-            tmp = Path(tmpdir)
-            arq_pdf = tmp / "entrada.pdf"
-            arq_pdf.write_bytes(dados)
-            prefixo = str(tmp / "pagina")
-            try:
-                proc = subprocess.run(
-                    [
-                        pdftoppm_bin,
-                        "-r",
-                        str(int(dpi)),
-                        "-scale-to",
-                        str(MAX_DIMENSAO_SAIDA_MIDIA),
-                        "-f",
-                        "1",
-                        "-l",
-                        str(int(max_paginas)),
-                        str(arq_pdf),
-                        prefixo,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=TIMEOUT_SUBPROCESSO_MIDIA_S,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError(
-                    f"pdftoppm exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
-                ) from exc
-            if proc.returncode != 0:
-                detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"pdftoppm failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
-            arquivos = sorted(tmp.glob("pagina-*.ppm"))
-            if not arquivos:
-                raise ValueError("pdftoppm produced no pages from the PDF")
-            return [_ler_ppm_p6_arquivo(arq) for arq in arquivos[:max_paginas]]
-
-    try:
-        import pypdfium2 as pdfium  # type: ignore[import-not-found]
-    except Exception:
-        pdfium = None
-
-    if pdfium is not None:
-        return _rasterizar_pdf_pypdfium2_subprocesso(dados, max_paginas=max_paginas, dpi=dpi)
-
-    gs_bin = shutil.which("gs")
-    if gs_bin is not None:
-        with tempfile.TemporaryDirectory(prefix="qwen_pdf_gs_") as tmpdir:
-            tmp = Path(tmpdir)
-            arq_pdf = tmp / "entrada.pdf"
-            arq_pdf.write_bytes(dados)
-            padrao_out = str(tmp / "pagina_%04d.ppm")
-            dpi_efetivo = min(int(dpi), MAX_DPI_GS)
-            try:
-                proc = subprocess.run(
-                    [
-                        gs_bin,
-                        "-dNOPAUSE",
-                        "-dBATCH",
-                        "-dSAFER",
-                        "-q",
-                        "-sDEVICE=ppmraw",
-                        f"-r{dpi_efetivo}",
-                        "-dMaxBitmap=64000000",
-                        "-dFirstPage=1",
-                        f"-dLastPage={int(max_paginas)}",
-                        f"-sOutputFile={padrao_out}",
-                        str(arq_pdf),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=TIMEOUT_SUBPROCESSO_MIDIA_S,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError(
-                    f"Ghostscript (gs) exceeded the {TIMEOUT_SUBPROCESSO_MIDIA_S:g}s timeout while rasterizing PDF"
-                ) from exc
-            if proc.returncode != 0:
-                detalhe = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise ValueError(f"Ghostscript (gs) failed to rasterize PDF (rc={proc.returncode}): {detalhe}")
-            arquivos = sorted(tmp.glob("pagina_*.ppm"))
-            if not arquivos:
-                raise ValueError("Ghostscript (gs) produced no pages from the PDF")
-            paginas_gs: list[np.ndarray] = []
-            for arq in arquivos[:max_paginas]:
-                img = _ler_ppm_p6_arquivo(arq)
-                h_pg, w_pg = int(img.shape[0]), int(img.shape[1])
-                maior = max(h_pg, w_pg)
-                if maior > MAX_DIMENSAO_SAIDA_MIDIA:
-                    escala = float(MAX_DIMENSAO_SAIDA_MIDIA) / float(maior)
-                    h_novo = max(1, int(round(h_pg * escala)))
-                    w_novo = max(1, int(round(w_pg * escala)))
-                    img = redimensionar_imagem_rgb(img, h_novo, w_novo)
-                paginas_gs.append(img)
-            return paginas_gs
-
-    raise RuntimeError(
-        "No PDF rasterization tool available: install 'pdftoppm' (poppler-utils), "
-        "'pypdfium2' or Ghostscript ('gs')."
-    )
+            assert proc.stdout is not None
+            while entregues < n:
+                quadro = ler_ppm_do_cano(proc.stdout)
+                if quadro is None:
+                    break
+                entregues += 1
+                ultimo = quadro
+                yield quadro
+            if entregues < n:
+                proc.wait()
+                if estourou.is_set():
+                    raise ValueError(
+                        f"decoding the video took more than {TIMEOUT_DECODIFICACAO_VIDEO_S:g}s; send a shorter video or one "
+                        "with a lower resolution"
+                    )
+                if entregues == 0 or n - entregues > max(1, n // 10):
+                    erros.seek(0)
+                    detalhe = erros.read(2000).decode("utf-8", errors="replace").replace(str(caminho), "video").strip()
+                    raise ValueError(f"only {entregues} of the {n} sampled video frames could be decoded: {detalhe}")
+                for _ in range(n - entregues):
+                    yield ultimo
+        finally:
+            prazo.cancel()
+            proc.kill()
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 def hash_midias_blake2b(
@@ -1306,39 +571,52 @@ class PreprocessadorMultimodalQwen:
             cache de prefixo.
     """
 
-    def __init__(self, cfg: ConfigVisaoQwen) -> None:
+    def __init__(self, cfg: ConfigVisaoQwen, *, tokenizador: Any = None, limite_tokens: int | None = None) -> None:
+        """Guarda a configuração visual e o que o vídeo precisa para montar o prompt.
+
+        @param cfg Configuração visual do checkpoint.
+        @param tokenizador Tokenizador do motor, usado nas marcas de tempo. Sem ele, vídeo é recusado.
+        @param limite_tokens Contexto máximo da vaga; um vídeo que não cabe nele é recusado antes de ser decodificado.
+        """
         self.cfg = cfg
+        self.tokenizador = tokenizador
+        self.limite_tokens = limite_tokens
+        especiais = getattr(tokenizador, "added_tokens_decoder", None) or {}
+        self._ids_especiais = frozenset(int(tid) for tid in especiais)
 
     def processar_imagem_rgb(
         self,
         imagem_rgb: np.ndarray,
         *,
-        min_pixels: int | None = None,
-        max_pixels: int | None = None,
+        opcoes: Mapping[str, Any] | None = None,
         bytes_origem: bytes | None = None,
     ) -> MidiaProcessada:
-        """Redimensiona, normaliza e patchifica uma imagem RGB `[H, W, 3]`.
+        """Redimensiona e patchifica uma imagem RGB `[H, W, 3]`.
 
         @param imagem_rgb Array RGB `uint8` `[H, W, 3]`.
-        @param min_pixels Sobrescrita opcional de `cfg.min_pixels_imagem`.
-        @param max_pixels Sobrescrita opcional de `cfg.max_pixels_imagem`.
+        @param opcoes `min_pixels` e `max_pixels` do pedido (`normalizar_opcoes_midia`).
         @param bytes_origem Bytes brutos originais (usados no digest BLAKE2b quando fornecidos).
         @return `MidiaProcessada` com `tipo="imagem"` e `grid_thw=(1, H//patch, W//patch)`.
+        @throws ValueError Imagem fora do formato ou limites de pixels acima do que o checkpoint aceita.
+        @llmdoc As opções não entram no digest porque só mudam o tamanho final, e `grid_thw` já faz parte do registro da
+                mídia no cache de prefixo.
         """
         if imagem_rgb.ndim != 3 or imagem_rgb.shape[2] != self.cfg.in_channels:
             raise ValueError(
                 f"Expected RGB image [H, W, {self.cfg.in_channels}], got {imagem_rgb.shape}"
             )
-        h_orig, w_orig = int(imagem_rgb.shape[0]), int(imagem_rgb.shape[1])
+        minimo, maximo = limites_pixels("imagem", opcoes or {}, self.cfg)
         h_novo, w_novo = redimensionar_inteligente(
-            h_orig,
-            w_orig,
+            int(imagem_rgb.shape[0]),
+            int(imagem_rgb.shape[1]),
             fator=self.cfg.fator_espacial,
-            min_pixels=self.cfg.min_pixels_imagem if min_pixels is None else min_pixels,
-            max_pixels=self.cfg.max_pixels_imagem if max_pixels is None else max_pixels,
+            min_pixels=minimo,
+            max_pixels=maximo,
         )
         img_redim = redimensionar_imagem_rgb(imagem_rgb, h_novo, w_novo)
         patches, grid_thw = patchificar_frames_rgb(img_redim[None, ...], self.cfg)
+        por_quadro = (len(patches), self.cfg.in_channels, self.cfg.temporal_patch_size, -1)
+        patches = np.ascontiguousarray(patches.reshape(por_quadro)[:, :, 0].reshape(len(patches), -1))
         num_tokens = (grid_thw[0] * grid_thw[1] * grid_thw[2]) // self.cfg.unidade_merge
         h_digest = hashlib.blake2b(digest_size=16)
         h_digest.update(b"img|")
@@ -1358,144 +636,155 @@ class PreprocessadorMultimodalQwen:
             digest_blake2b=digest,
         )
 
-    def processar_imagem_bytes(
-        self,
-        dados: bytes,
-        *,
-        min_pixels: int | None = None,
-        max_pixels: int | None = None,
-    ) -> MidiaProcessada:
+    def processar_imagem_bytes(self, dados: bytes, *, opcoes: Mapping[str, Any] | None = None) -> MidiaProcessada:
         """Decodifica e pré-processa uma imagem a partir de bytes brutos (PNG/JPEG/WebP/GIF/BMP)."""
-        img_rgb = decodificar_imagem_bytes(dados)
-        return self.processar_imagem_rgb(
-            img_rgb,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-            bytes_origem=dados,
-        )
-
-    def processar_video_frames(
-        self,
-        frames_rgb: np.ndarray,
-        *,
-        min_pixels_video: int | None = None,
-        max_pixels_video: int | None = None,
-        bytes_origem: bytes | None = None,
-        fps_alvo: float | None = None,
-        max_frames: int | None = None,
-    ) -> MidiaProcessada:
-        """Redimensiona sob orçamento de vídeo, normaliza e patchifica frames RGB `[T, H, W, 3]`.
-
-        @param frames_rgb Array `[T, H, W, 3]` em `uint8`.
-        @param min_pixels_video Orçamento mínimo total de pixels ao longo do vídeo (dividido pelos frames).
-        @param max_pixels_video Orçamento máximo total de pixels ao longo do vídeo (dividido pelos frames).
-        @param bytes_origem Bytes brutos originais do vídeo (quando disponíveis).
-        @param fps_alvo Taxa de amostragem usada na extração (incluída no `digest_blake2b` para evitar colisão).
-        @param max_frames Limite máximo de frames usado na extração (incluído no `digest_blake2b`).
-        @return `MidiaProcessada` com `tipo="video"` e `grid_thw=(T_par//T_p, H//P, W//P)`.
-        @llmdoc Garante contagem de frames múltipla de `temporal_patch_size` duplicando o último frame quando
-                ímpar, e aplica `redimensionar_inteligente` respeitando o orçamento de pixels por frame.
-        """
-        arr = np.asarray(frames_rgb)
-        if arr.ndim != 4 or arr.shape[0] <= 0 or arr.shape[3] != self.cfg.in_channels:
-            raise ValueError(
-                f"Expected video frames_rgb [T, H, W, {self.cfg.in_channels}], got {arr.shape}"
-            )
-        t_orig, h_orig, w_orig, _ = arr.shape
-        resto = t_orig % self.cfg.temporal_patch_size
-        if resto != 0:
-            faltam = self.cfg.temporal_patch_size - resto
-            arr = np.concatenate([arr, np.repeat(arr[-1:], faltam, axis=0)], axis=0)
-        t_par = int(arr.shape[0])
-
-        min_tot = self.cfg.min_pixels_video if min_pixels_video is None else min_pixels_video
-        max_tot = self.cfg.max_pixels_video if max_pixels_video is None else max_pixels_video
-        fator = self.cfg.fator_espacial
-        area_min_fator = fator * fator
-        max_frame = max(area_min_fator, max_tot // t_par)
-        min_frame = min(max_frame, max(area_min_fator, min_tot // t_par))
-
-        h_novo, w_novo = redimensionar_inteligente(
-            h_orig,
-            w_orig,
-            fator=fator,
-            min_pixels=min_frame,
-            max_pixels=max_frame,
-        )
-        redim = np.stack([redimensionar_imagem_rgb(arr[i], h_novo, w_novo) for i in range(t_par)], axis=0)
-        patches, grid_thw = patchificar_frames_rgb(redim, self.cfg)
-        num_tokens = (grid_thw[0] * grid_thw[1] * grid_thw[2]) // self.cfg.unidade_merge
-        h_digest = hashlib.blake2b(digest_size=16)
-        h_digest.update(b"vid|")
-        fps_tag = "none" if fps_alvo is None else f"{float(fps_alvo):.12g}"
-        max_f_tag = "none" if max_frames is None else str(int(max_frames))
-        h_digest.update(f"fps={fps_tag}|max_frames={max_f_tag}|".encode("ascii"))
-        if bytes_origem is not None:
-            h_digest.update(b"bytes|")
-            h_digest.update(bytes_origem)
-        else:
-            arr_hash = np.ascontiguousarray(arr)
-            h_digest.update(f"arr|shape={arr_hash.shape}|dtype={arr_hash.dtype}|".encode("ascii"))
-            h_digest.update(arr_hash.tobytes())
-        digest = h_digest.digest()
-        return MidiaProcessada(
-            tipo="video",
-            pixel_values=patches,
-            grid_thw=grid_thw,
-            num_tokens_llm=num_tokens,
-            digest_blake2b=digest,
-        )
+        return self.processar_imagem_rgb(decodificar_imagem_bytes(dados), opcoes=opcoes, bytes_origem=dados)
 
     def processar_video_bytes(
         self,
         dados: bytes,
         *,
-        fps_alvo: float = 2.0,
-        max_frames: int = 32,
-        min_pixels_video: int | None = None,
-        max_pixels_video: int | None = None,
+        opcoes: Mapping[str, Any] | None = None,
+        limite_tokens: int | None = None,
     ) -> MidiaProcessada:
-        """Extrai frames via `ffmpeg` e pré-processa um vídeo a partir de bytes brutos."""
-        frames = decodificar_video_bytes(
-            dados,
-            fps_alvo=fps_alvo,
-            max_frames=max_frames,
-            temporal_patch_size=self.cfg.temporal_patch_size,
-        )
-        return self.processar_video_frames(
-            frames,
-            min_pixels_video=min_pixels_video,
-            max_pixels_video=max_pixels_video,
-            bytes_origem=dados,
-            fps_alvo=fps_alvo,
-            max_frames=max_frames,
+        """Amostra, decodifica e patchifica um vídeo como `Qwen3VLVideoProcessor`.
+
+        @param dados Bytes do arquivo de vídeo.
+        @param opcoes Opções do pedido (`normalizar_opcoes_midia`).
+        @param limite_tokens Tokens livres no contexto; `None` não limita.
+        @return `MidiaProcessada` com `tipo="video"`, `grid_thw=(T//T_p, H//P, W//P)` e os instantes de cada par.
+        @throws ValueError Vídeo ilegível, opção inválida, tempo esgotado ou tokens acima de `limite_tokens`.
+        @throws RuntimeError Se `ffmpeg` ou `ffprobe` não estiverem instalados.
+        @llmdoc O limite é conferido antes de decodificar. Depois, cada par de quadros é redimensionado e patchificado assim
+                que sai do `ffmpeg`, e só os patches finais ficam na memória.
+        """
+        cfg = self.cfg
+        with tempfile.TemporaryDirectory(prefix="qwen_vid_") as pasta:
+            caminho = gravar_video(dados, pasta)
+            plano = planejar_video(medir_video(caminho), opcoes or {}, cfg)
+            if limite_tokens is not None and plano.tokens > limite_tokens:
+                raise ValueError(
+                    f"the video needs {plano.tokens} tokens ({len(plano.indices)} frames of {plano.largura}x{plano.altura}) "
+                    f"and only {max(0, limite_tokens)} fit in the context; lower fps, max_frames or max_pixels"
+                )
+            grid = (len(plano.instantes), plano.altura // cfg.patch_size, plano.largura // cfg.patch_size)
+            por_par = grid[1] * grid[2]
+            patches = np.empty((grid[0] * por_par, cfg.dim_patch_entrada), dtype=np.uint8)
+            par: list[np.ndarray] = []
+            prontos = 0
+            for quadro in extrair_quadros_video(caminho, plano):
+                par.append(redimensionar_imagem_rgb(quadro, plano.altura, plano.largura))
+                if len(par) == cfg.temporal_patch_size:
+                    patches[prontos : prontos + por_par] = patchificar_frames_rgb(np.stack(par), cfg)[0]
+                    prontos += por_par
+                    par.clear()
+            if par:
+                patches[prontos:] = patchificar_frames_rgb(np.stack(par), cfg)[0]
+
+        h_digest = hashlib.blake2b(digest_size=16)
+        h_digest.update(f"vid|quadros={plano.indices}|fps={plano.medidas.fps!r}|".encode("ascii"))
+        h_digest.update(dados)
+        return MidiaProcessada(
+            tipo="video",
+            pixel_values=patches,
+            grid_thw=grid,
+            num_tokens_llm=grid[0] * por_par // cfg.unidade_merge,
+            digest_blake2b=h_digest.digest(),
+            instantes=plano.instantes,
         )
 
     def processar_pdf_bytes(
         self,
         dados: bytes,
         *,
-        max_paginas: int = 16,
-        dpi: int = 150,
-        min_pixels: int | None = None,
-        max_pixels: int | None = None,
+        opcoes: Mapping[str, Any] | None = None,
+        limite_tokens: int | None = None,
     ) -> list[MidiaProcessada]:
-        """Rasteriza páginas de um PDF escaneado e retorna cada página como `MidiaProcessada` de imagem."""
-        paginas = rasterizar_pdf_bytes(dados, max_paginas=max_paginas, dpi=dpi)
-        saida: list[MidiaProcessada] = []
-        for idx, img_rgb in enumerate(paginas):
-            midia = self.processar_imagem_rgb(
-                img_rgb,
-                min_pixels=min_pixels,
-                max_pixels=max_pixels,
-                bytes_origem=hashlib.blake2b(dados + f"|pag:{idx}|dpi:{dpi}".encode("ascii"), digest_size=32).digest(),
+        """Converte as páginas de um PDF digitalizado, cada uma como `MidiaProcessada` de imagem.
+
+        @param dados Bytes do PDF.
+        @param opcoes Opções do pedido (`normalizar_opcoes_midia`); sem `paginas`, entram todas.
+        @param limite_tokens Tokens livres no contexto; `None` não limita.
+        @return Uma mídia por página.
+        @throws ValueError PDF ilegível, conversão acima do prazo ou tokens acima de `limite_tokens`.
+        @throws RuntimeError Se nenhum conversor de PDF estiver instalado.
+        @llmdoc O limite é conferido antes de converter. Cada página vira patches assim que sai do conversor, e só os patches
+                ficam na memória.
+        """
+        opcoes = opcoes or {}
+        tokens = contar_tokens_paginas_pdf(dados, opcoes, self.cfg)
+        if limite_tokens is not None and sum(tokens) > limite_tokens:
+            raise ValueError(
+                f"the PDF needs {sum(tokens)} tokens ({len(tokens)} pages) and only {max(0, limite_tokens)} fit in the context; "
+                "send fewer pages"
             )
-            saida.append(midia)
+        arquivo = hashlib.blake2b(dados, digest_size=32)
+        saida: list[MidiaProcessada] = []
+        numeros = numeros_paginas_pdf(opcoes.get("paginas", len(tokens)))
+        for numero, pagina in zip(numeros, rasterizar_paginas_pdf(dados, paginas=numeros)):
+            identidade = arquivo.copy()
+            identidade.update(f"|pag:{numero - 1}".encode("ascii"))
+            saida.append(self.processar_imagem_rgb(pagina, opcoes=opcoes, bytes_origem=identidade.digest()))
         return saida
+
+    def marcas_tempo_videos(
+        self,
+        input_ids: Sequence[int],
+        midias_videos: Sequence[MidiaProcessada],
+    ) -> tuple[list[int], list[list[list[int]]]]:
+        """Tokeniza as marcas de tempo de cada vídeo do prompt.
+
+        @param input_ids Prompt com um marcador por mídia.
+        @param midias_videos Vídeos na ordem dos marcadores.
+        @return Tupla `(ids, marcas)`: `marcas[v][q]` são os tokens escritos antes do par de quadros `q` do vídeo `v`, e
+                `ids` é o prompt sem os tokens de texto que passaram para dentro da primeira marca.
+        @throws RuntimeError Se o preprocessador foi criado sem tokenizador.
+        @llmdoc No Flash, o processador oficial troca o marcador inteiro antes de tokenizar, então a primeira marca encosta no
+                texto anterior e o `<` pode se juntar ao fim dele (`Video 1: <0.3 seconds>` tem o token ` <`). Só espaços e
+                pontuação se juntam a `<`; o trecho é refeito quando a tokenização isolada dele reproduz os tokens do
+                prompt. No Qwen4 a marca vem depois de `<|vision_start|>` e nada se junta.
+        """
+        ids = [int(tid) for tid in input_ids]
+        if not midias_videos:
+            return ids, []
+        if self.tokenizador is None:
+            raise RuntimeError("video input needs the model tokenizer to write the frame timestamps")
+
+        def _codificar(texto: str) -> list[int]:
+            return [int(tid) for tid in self.tokenizador.encode(texto, add_special_tokens=False)]
+
+        def _decodificar(trecho: list[int]) -> str:
+            return self.tokenizador.decode(trecho, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+        marcas = [[_codificar(texto_marca_tempo(t)) for t in midia.instantes] for midia in midias_videos]
+        if self.cfg.delimitador_externo_video:
+            return ids, marcas
+
+        saida: list[int] = []
+        cursor = 0
+        posicoes = [pos for pos, tid in enumerate(ids) if tid == self.cfg.video_token_id]
+        for midia, marcas_video, pos in zip(midias_videos, marcas, posicoes):
+            fim_texto = pos - 1
+            inicio = fim_texto
+            while (
+                inicio > cursor
+                and ids[inicio - 1] not in self._ids_especiais
+                and re.search(r"[^\W_]", _decodificar([ids[inicio - 1]])) is None
+            ):
+                inicio -= 1
+            trecho = ids[inicio:fim_texto]
+            if trecho:
+                texto = _decodificar(trecho)
+                if _codificar(texto) == trecho:
+                    marcas_video[0] = _codificar(texto + texto_marca_tempo(midia.instantes[0]))
+                    saida.extend(ids[cursor:inicio])
+                    cursor = fim_texto
+        saida.extend(ids[cursor:])
+        return saida, marcas
 
 
 # =================================================================================================
-# 3. Expansão de placeholders e 3D M-RoPE
+# 2. Expansão de placeholders e 3D M-RoPE
 # =================================================================================================
 
 
@@ -1513,11 +802,29 @@ def _validar_grid_thw(grid: tuple[int, int, int], merge: int, rotulo: str) -> tu
     return t, h, w
 
 
+def video_troca_marcador(ids: Sequence[int], pos: int, cfg: ConfigVisaoQwen) -> bool:
+    """Diz se os blocos por quadro substituem o marcador de vídeo inteiro, delimitadores incluídos.
+
+    @param ids Prompt com um marcador por mídia.
+    @param pos Posição do `video_token_id`.
+    @param cfg Configuração visual `ConfigVisaoQwen`.
+    @return Verdadeiro no Flash quando o marcador está entre `<|vision_start|>` e `<|vision_end|>`.
+    """
+    return (
+        not cfg.delimitador_externo_video
+        and 0 < pos < len(ids) - 1
+        and ids[pos - 1] == cfg.vision_start_token_id
+        and ids[pos + 1] == cfg.vision_end_token_id
+    )
+
+
 def expandir_tokens_midia(
     input_ids: Sequence[int],
     grids_imagem: Sequence[tuple[int, int, int]],
     grids_video: Sequence[tuple[int, int, int]],
     cfg: ConfigVisaoQwen,
+    *,
+    marcas_video: Sequence[Sequence[Sequence[int]]] | None = None,
 ) -> list[int]:
     """Substitui cada placeholder `image_token_id` / `video_token_id` pela contagem comprimida de tokens visuais.
 
@@ -1525,11 +832,15 @@ def expandir_tokens_midia(
     @param grids_imagem Lista de `(t, h, w)` na ordem em que os placeholders de imagem aparecem.
     @param grids_video Lista de `(t, h, w)` na ordem em que os placeholders de vídeo aparecem.
     @param cfg Configuração visual `ConfigVisaoQwen`.
+    @param marcas_video Tokens da marca de tempo de cada patch temporal de cada vídeo
+           (`PreprocessadorMultimodalQwen.marcas_tempo_videos`); sem elas, o vídeo vira um bloco único.
     @return Nova lista `list[int]` expandida pronta para embedding de texto + injeção visual.
     @throws ValueError Se o número de placeholders em `input_ids` divergir do número de grids fornecidos
             ou se qualquer grid não for divisível por `spatial_merge_size`.
     @llmdoc Cada ocorrência de `image_token_id` (248056) ou `video_token_id` (248057) vira exatamente
-            `(t * h * w) // (spatial_merge_size ** 2)` tokens consecutivos do mesmo ID.
+            `(t * h * w) // (spatial_merge_size ** 2)` tokens consecutivos do mesmo ID. Com `marcas_video`, cada patch
+            temporal vira a marca de tempo seguida de `<|vision_start|>`, os tokens do quadro e `<|vision_end|>`; o par de
+            delimitadores do marcador some, a não ser que `cfg.delimitador_externo_video` mande mantê-lo.
     """
     merge = cfg.spatial_merge_size
     unidade = cfg.unidade_merge
@@ -1557,9 +868,11 @@ def expandir_tokens_midia(
     expandidos: list[int] = []
 
     for pos_np in pos_vis.tolist():
-        if pos_np > cursor:
-            expandidos.extend(ids_lista[cursor:pos_np])
         tid = ids_lista[pos_np]
+        troca_marcador = tid == vid_id and marcas_video is not None and video_troca_marcador(ids_lista, pos_np, cfg)
+        inicio = pos_np - 1 if troca_marcador else pos_np
+        if inicio > cursor:
+            expandidos.extend(ids_lista[cursor:inicio])
         if tid == img_id:
             if idx_img >= len(grids_imagem):
                 raise ValueError(
@@ -1575,10 +888,18 @@ def expandir_tokens_midia(
                     f"More video placeholders in input_ids than grids_video ({len(grids_video)})"
                 )
             t, h, w = _validar_grid_thw(grids_video[idx_vid], merge, f"grids_video[{idx_vid}]")
+            if marcas_video is None:
+                expandidos.extend([vid_id] * ((t * h * w) // unidade))
+            else:
+                marcas = marcas_video[idx_vid]
+                if len(marcas) != t:
+                    raise ValueError(f"grids_video[{idx_vid}] has {t} temporal patches, but {len(marcas)} timestamps")
+                quadro = [int(cfg.vision_start_token_id), *([vid_id] * ((h * w) // unidade)), int(cfg.vision_end_token_id)]
+                for marca in marcas:
+                    expandidos.extend(marca)
+                    expandidos.extend(quadro)
             idx_vid += 1
-            n_toks = (t * h * w) // unidade
-            expandidos.extend([vid_id] * n_toks)
-        cursor = pos_np + 1
+        cursor = pos_np + (2 if troca_marcador else 1)
 
     if cursor < n_ids:
         expandidos.extend(ids_lista[cursor:])
@@ -1837,7 +1158,7 @@ def montar_cos_sin_mrope_3d(
 
 
 # =================================================================================================
-# 4. Torre Visual PyTorch/ROCm standalone 
+# 3. Torre Visual PyTorch/ROCm standalone 
 # =================================================================================================
 
 
@@ -2345,7 +1666,8 @@ class TorreVisualQwenMI300(nn.Module):
     ) -> torch.Tensor:
         """Executa o forward completo da torre visual produzindo embeddings no espaço do LLM.
 
-        @param pixel_values Patches `[N_patches, C * T_p * P * P]` (NumPy float32 ou Tensor).
+        @param pixel_values Patches `[N_patches, C * T_p * P * P]` (ou `[N_patches, C * P * P]` em imagens), NumPy ou Tensor: `uint8` é normalizado aqui, ponto
+               flutuante já chega normalizado.
         @param grid_thw Metadados `[M, 3]` contendo `(t, h, w)` de cada imagem/vídeo empacotado em `pixel_values`.
         @return Tensor `[N_patches // (spatial_merge_size ** 2), out_hidden_size]` no `dtype` da torre (BF16).
         @throws ValueError Se `grid_thw` for inválido ou o número de patches em `pixel_values` divergir de `grid_thw`.
@@ -2367,11 +1689,11 @@ class TorreVisualQwenMI300(nn.Module):
             area = h * w
             seqlens.extend([area] * t)
 
-        if isinstance(pixel_values, torch.Tensor):
-            px = pixel_values.to(device=device, dtype=dtype)
-        else:
-            px = torch.as_tensor(pixel_values, dtype=torch.float32, device=device).to(dtype=dtype)
-
+        px = torch.as_tensor(pixel_values).to(device=device)
+        if px.ndim == 2 and px.shape[1] * self.cfg.temporal_patch_size == self.cfg.dim_patch_entrada:
+            # Imagem: um quadro só, repetido na dimensão do tempo.
+            px = px.view(px.shape[0], self.cfg.in_channels, 1, -1).expand(-1, -1, self.cfg.temporal_patch_size, -1)
+            px = px.reshape(px.shape[0], -1)
         if px.ndim != 2 or px.shape[1] != self.cfg.dim_patch_entrada:
             raise ValueError(
                 f"pixel_values must have shape [N_patches, {self.cfg.dim_patch_entrada}], got {tuple(px.shape)}"
@@ -2380,6 +1702,9 @@ class TorreVisualQwenMI300(nn.Module):
             raise ValueError(
                 f"pixel_values has {px.shape[0]} patches, but grid_thw requires {total_patches_esperado}"
             )
+        if px.dtype == torch.uint8:
+            px = normalizar_patches(px, self.cfg)
+        px = px.to(dtype=dtype)
 
         # 1. Patch embedding (matematicamente equivalente a Conv3d kernel=stride=(T_p, P, P))
         w_patch_2d = self.patch_proj_weight.reshape(self.cfg.hidden_size, self.cfg.dim_patch_entrada)
@@ -2426,96 +1751,47 @@ class TorreVisualQwenMI300(nn.Module):
         return x
 
     @torch.inference_mode()
-    def codificar_midias(self, midias: Sequence[MidiaProcessada]) -> torch.Tensor:
-        """Empacota uma sequência de `MidiaProcessada` e executa `forward` em lote único.
+    def codificar_bloco(self, midias: Sequence[MidiaProcessada], bloco: Sequence[tuple[int, int, int]]) -> torch.Tensor:
+        """Codifica um bloco de `planejar_blocos_torre` num lote só.
 
-        @param midias Lista de mídias já pré-processadas (todas de imagem ou todas de vídeo).
-        @return Tensor `[sum(m.num_tokens_llm), out_hidden_size]` no dtype e dispositivo da torre.
+        @param midias A mesma sequência que gerou o plano.
+        @param bloco Partes `(índice da mídia, primeiro patch temporal, fim exclusivo)`.
+        @return Tensor `[tokens do bloco, out_hidden_size]` no dtype e dispositivo da torre.
         """
-        if not midias:
-            return torch.empty(
-                (0, self.cfg.out_hidden_size),
-                dtype=self.patch_proj_weight.dtype,
-                device=self.patch_proj_weight.device,
-            )
-        pixels = np.concatenate([m.pixel_values for m in midias], axis=0)
-        grids = [m.grid_thw for m in midias]
-        return self.forward(pixels, grids)
+        pixels: list[np.ndarray] = []
+        grids: list[tuple[int, int, int]] = []
+        for indice, t0, t1 in bloco:
+            _, h, w = midias[indice].grid_thw
+            pixels.append(midias[indice].pixel_values[t0 * h * w : t1 * h * w])
+            grids.append((t1 - t0, h, w))
+        return self.forward(pixels[0] if len(pixels) == 1 else np.concatenate(pixels, axis=0), grids)
 
 
-def mesclar_embeddings_multimodais(
-    emb_texto: torch.Tensor,
-    input_ids: torch.Tensor | Sequence[int] | np.ndarray,
-    emb_imagens: torch.Tensor | None,
-    emb_videos: torch.Tensor | None,
-    cfg: ConfigVisaoQwen,
-    *,
-    in_place: bool = False,
-) -> torch.Tensor:
-    """Injeta embeddings visuais de imagens e vídeos nos slots correspondentes de `emb_texto`.
+def planejar_blocos_torre(midias: Sequence[MidiaProcessada]) -> list[list[tuple[int, int, int]]]:
+    """Divide as mídias nos blocos de até `PATCHES_POR_BLOCO_TORRE` patches que a torre roda por vez.
 
-    @param emb_texto Tensor `[L, H]` de embeddings de texto produzidos por `embed_tokens(input_ids)`.
-    @param input_ids IDs de token expandidos `[L]` contendo placeholders `image_token_id`/`video_token_id`.
-    @param emb_imagens Tensor `[N_img, H]` produzido por `TorreVisualQwenMI300` para imagens (ou `None`).
-    @param emb_videos Tensor `[N_vid, H]` produzido por `TorreVisualQwenMI300` para vídeos (ou `None`).
-    @param cfg Configuração visual `ConfigVisaoQwen`.
-    @param in_place Se `True`, modifica `emb_texto` no lugar; padrão `False` retorna um clone seguro.
-    @return Tensor `[L, H]` mesclado no mesmo `dtype` e `device` de `emb_texto`.
-    @throws ValueError Se houver qualquer divergência entre quantidade de slots em `input_ids` e linhas de
-            `emb_imagens` / `emb_videos` ou na dimensão oculta `H`.
-    @llmdoc Validação fail-loud estrita separada para imagens e vídeos, impedindo erros silenciosos de
-            broadcast ou chunking indevido de prefill multimodal.
+    @param midias Mídias na ordem do prompt (todas de imagem ou todas de vídeo).
+    @return Um bloco por item, com as partes `(índice da mídia, primeiro patch temporal, fim exclusivo)`.
+    @llmdoc O corte cai sempre entre patches temporais, que a atenção da torre não cruza. Um quadro maior que o limite vai
+            sozinho num bloco.
     """
-    if emb_texto.ndim != 2:
-        raise ValueError(f"emb_texto must have shape [L, H], got {tuple(emb_texto.shape)}")
-    comp, hidden = int(emb_texto.shape[0]), int(emb_texto.shape[1])
-
-    if isinstance(input_ids, torch.Tensor):
-        ids_t = input_ids.to(device=emb_texto.device, dtype=torch.long).reshape(-1)
-    else:
-        ids_t = torch.as_tensor(input_ids, dtype=torch.long, device=emb_texto.device).reshape(-1)
-    if int(ids_t.shape[0]) != comp:
-        raise ValueError(
-            f"Length of input_ids ({ids_t.shape[0]}) differs from emb_texto ({comp})"
-        )
-
-    mask_img = ids_t == cfg.image_token_id
-    mask_vid = ids_t == cfg.video_token_id
-    slots_img = int(mask_img.sum().item())
-    slots_vid = int(mask_vid.sum().item())
-
-    n_img = 0 if emb_imagens is None else int(emb_imagens.shape[0])
-    n_vid = 0 if emb_videos is None else int(emb_videos.shape[0])
-
-    if slots_img != n_img:
-        raise ValueError(
-            f"Image embedding count ({n_img}) differs from the {slots_img} "
-            f"image_token_id ({cfg.image_token_id}) slots in input_ids (L={comp})"
-        )
-    if slots_vid != n_vid:
-        raise ValueError(
-            f"Video embedding count ({n_vid}) differs from the {slots_vid} "
-            f"video_token_id ({cfg.video_token_id}) slots in input_ids (L={comp})"
-        )
-
-    if emb_imagens is not None and n_img > 0:
-        if emb_imagens.ndim != 2 or int(emb_imagens.shape[1]) != hidden:
-            raise ValueError(
-                f"emb_imagens must have shape [{slots_img}, {hidden}], got {tuple(emb_imagens.shape)}"
-            )
-    if emb_videos is not None and n_vid > 0:
-        if emb_videos.ndim != 2 or int(emb_videos.shape[1]) != hidden:
-            raise ValueError(
-                f"emb_videos must have shape [{slots_vid}, {hidden}], got {tuple(emb_videos.shape)}"
-            )
-
-    saida = emb_texto if in_place else emb_texto.clone()
-    if slots_img > 0 and emb_imagens is not None:
-        saida[mask_img] = emb_imagens.to(device=saida.device, dtype=saida.dtype)
-    if slots_vid > 0 and emb_videos is not None:
-        saida[mask_vid] = emb_videos.to(device=saida.device, dtype=saida.dtype)
-    return saida
-
-
-if __name__ == "__main__":  # pragma: no cover - acionado via subprocesso isolado de pypdfium2
-    sys.exit(_cli_worker_pypdfium2(sys.argv[1:]))
+    blocos: list[list[tuple[int, int, int]]] = []
+    atual: list[tuple[int, int, int]] = []
+    no_bloco = 0
+    for indice, midia in enumerate(midias):
+        t, h, w = midia.grid_thw
+        area = h * w
+        feitos = 0
+        while feitos < t:
+            cabem = max(0, PATCHES_POR_BLOCO_TORRE - no_bloco) // area
+            if cabem == 0 and no_bloco > 0:
+                blocos.append(atual)
+                atual, no_bloco = [], 0
+                continue
+            n = min(t - feitos, max(1, cabem))
+            atual.append((indice, feitos, feitos + n))
+            no_bloco += n * area
+            feitos += n
+    if atual:
+        blocos.append(atual)
+    return blocos

@@ -34,24 +34,29 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
+from redline.engine.controle_saida import ControleSaida, VocabularioControle
 from redline.engine.flash_next_engine import (
+    MARCADORES_FIM_PREENCHIMENTO_QWEN,
     _DecodificadorIncremental,
     _construir_tabela_rope,
     _decompor_runs_copia_paginas,
     _deintercalar_q_gate_bf16,
-    _formatar_prompt_ids_sanitizado,
     _shuffle_fp8_16x16,
     _validar_parametros_amostragem,
+    codificar_prompt_cru,
+    criar_controle_saida,
+    tem_folga_paginas_entre_chunks,
 )
+from redline.engine.formato_qwen import CodificadorQwen4, ordenar_midias_qwen4
 from redline.engine.prefill import (
     EntradaMultimodalPreparada,
     _gemma_rmsnorm,
     carregar_lib_prefill,
     carregar_torre_visual_opcional,
     construir_lut_ple_fp8_bf16,
+    corte_dentro_do_bloco,
     digest_midias_ate,
     preparar_entrada_multimodal,
-    selecionar_midias_cauda_prefill,
 )
 from redline.engine.gpu_arch import (
     bytes_fp8_da_placa,
@@ -60,7 +65,8 @@ from redline.engine.gpu_arch import (
     pasta_core_padrao_gpu,
     placa_ativa,
 )
-from redline.engine.vision_tower import mesclar_embeddings_multimodais, montar_cos_sin_mrope_3d
+from redline.engine.midia_prefill import EmbeddingsPrompt
+from redline.engine.vision_tower import montar_cos_sin_mrope_3d
 from redline.engine.host_resources import (
     ESPERA_OCIOSO_S,
     CachePrefixoTier2RAM,
@@ -177,6 +183,9 @@ LIMIAR_STAGING_SHARD_BYTES = 512 * 1024 * 1024
 LIMITE_DRAFT_PENDENTE_TOKENS = 256
 LOOKUP_MIN_NGRAM = 5
 LOOKUP_MAX_NGRAM = 16
+# Tokens que o caminho rápido pode aceitar antes de o escalonador perguntar de novo ao controle: o passo de agora e o antecipado,
+# cada um com o maior bloco (lookup e DFlash2, `T = 8`).
+MARGEM_PASSO_UNICO_QWEN4 = 2 * T_PASSO_LOOKUP_T8
 
 
 DFLASH2_AL_MIN_QWEN4_PADRAO = 0.0
@@ -1244,6 +1253,10 @@ class _TrabalhoQwen4:
     dflash2_bloco_ids: list[int] = field(default_factory=list)
     passos_dflash2: int = 0
     tokens_dflash2: int = 0
+    controle: ControleSaida | None = None
+    tokens_observados: int = 0  # quantos de `gerados` o controle já contou
+    descartar_cache: bool = False
+    leitura_fixa: bool = False  # pedido com semente: lê o prompt sempre em pedaços do mesmo tamanho
 
 
 @dataclass
@@ -1265,8 +1278,7 @@ class _PrefillEmCursoQwen4:
     estados_gdn_S: dict[int, Any]
     hists_gdn_conv: dict[int, Any]
     pos_mrope_t: Any = None
-    inputs_embeds: Any = None
-    inputs_embeds_offset: int = 0
+    inputs_embeds: EmbeddingsPrompt | None = None
     mrope_delta: int = 0
     mrope_section: tuple[int, int, int] = (11, 11, 10)
     mrope_interleaved: bool = True
@@ -2599,6 +2611,8 @@ class MotorQwen4MI300:
             aceitos (`mk_q4_gdn_passo_fundido_replay_bf16`) e pool paginado dinâmico QSA até `1.048.576` tokens.
     """
 
+    _vocabulario_controle: VocabularioControle | None = None
+
     def __init__(
         self,
         *,
@@ -2711,10 +2725,11 @@ class MotorQwen4MI300:
         pasta_tok = self.pasta_modelo / "tokenizer-compat"
         origem_tok = pasta_tok if (pasta_tok / "tokenizer.json").is_file() else self.pasta_modelo
         self.tokenizador = AutoTokenizer.from_pretrained(str(origem_tok), local_files_only=True)
-        arq_template = origem_tok / "chat_template.jinja"
-        if not getattr(self.tokenizador, "chat_template", None) and arq_template.is_file():
-            self.tokenizador.chat_template = arq_template.read_text(encoding="utf-8")
+        self._formato_conversa = CodificadorQwen4(self.pasta_modelo)
         self.eos_ids = self._extrair_eos_ids()
+        self._vocabulario_controle = VocabularioControle.de_tokenizador_hf(
+            self.tokenizador, tamanho_logits=VOCAB_QWEN4, ids_fim=self.eos_ids
+        )
 
         # Carrega pesos target + MTP + tabela PLE (19,07 GiB) em paralelo multi-thread direto para HBM3.
         carregador = CarregadorPesosQwen4MI300(
@@ -2758,6 +2773,8 @@ class MotorQwen4MI300:
             device="cuda:0",
             dtype=torch.bfloat16,
             log=self._log,
+            tokenizador=self.tokenizador,
+            limite_tokens=self.contexto_max,
         )
 
         self._lut_ple_bf16 = construir_lut_ple_fp8_bf16(
@@ -4786,6 +4803,26 @@ class MotorQwen4MI300:
             h_staged = stg["h_alvo"].view(h_salvar.shape).copy_(h_salvar.detach(), non_blocking=True)
         return mapa_staged, h_staged, stg
 
+    def _copiar_estados_para_ram(self, fontes: Mapping[str, Any], destinos: Mapping[str, Any]) -> Any:
+        """Copia os estados de um checkpoint para a RAM sem parar a stream principal.
+
+        @param fontes Mapa `{nome: tensor}` dos estados na GPU (ou já na CPU).
+        @param destinos Mapa `{nome: tensor fixado}` do checkpoint, sem cópia pendente.
+        @return Evento que marca o fim da cópia.
+        @llmdoc A stream principal só copia para o staging na HBM; a transferência PCIe corre na stream de cópia.
+        """
+        estagio, _h, descritor = self._estagiar_estados_gpu_para_tier2(dict(fontes), None)
+        pares = []
+        for nome, origem in estagio.items():
+            if bool(getattr(origem, "is_cuda", False)):
+                pares.append((destinos[nome], origem))
+            else:
+                destinos[nome].copy_(origem)
+        evento = self._cache_ram.copiar_para_ram(pares)
+        if descritor is not None:
+            descritor["evento_d2h"] = evento
+        return evento
+
     def _salvar_slot_em_ram_se_elegivel(self, estado: EstadoSlotQwen4) -> Any | None:
         """Salva snapshot compacto do slot no Cache Tier 2 na RAM antes de despejá-lo quando elegível.
 
@@ -5721,15 +5758,15 @@ class MotorQwen4MI300:
         @param pos_ckpt_alvo Posição opcional de captura do checkpoint pré-sufixo (`ckpt_prompt`).
         @param posicoes_ckpt_extra Coleção opcional de fronteiras periódicas `16k` a cortar exatamente.
         @return Lista ordenada de intervalos `(pos0, pos1)` contíguos cobrindo `[inicio_pos, total_prompt)`.
-        @llmdoc Se qualquer fronteira (`pos_ckpt_alvo` ou múltipla de `16k`) cair estritamente dentro de um chunk,
-                subdivide o intervalo nos pontos exatos para capturar GDN+PLE sem recomputar nenhum token.
+        @llmdoc Fronteira periódica dentro de um chunk divide o intervalo. `pos_ckpt_alvo` só divide quando a recorrência
+                não passa por ela (`corte_dentro_do_bloco`): no caso comum o estado sai do meio do bloco.
         """
-        cortes_set: set[int] = set()
+        cortes_set: set[int] = {int(p_ext) for p_ext in (posicoes_ckpt_extra or ())}
         if pos_ckpt_alvo is not None:
-            cortes_set.add(int(pos_ckpt_alvo))
-        if posicoes_ckpt_extra:
-            for p_ext in posicoes_ckpt_extra:
-                cortes_set.add(int(p_ext))
+            pos0_ckpt = max([c for c in cortes_set if inicio_pos < c <= pos_ckpt_alvo], default=inicio_pos)
+            pos0_ckpt = max(pos0_ckpt, pos_ckpt_alvo - (pos_ckpt_alvo - inicio_pos) % CHUNK_PREFILL_QWEN4)
+            if not corte_dentro_do_bloco(pos0_ckpt, int(pos_ckpt_alvo), total_prompt):
+                cortes_set.add(int(pos_ckpt_alvo))
         cortes_ord = sorted(c for c in cortes_set if inicio_pos < c < total_prompt)
 
         limites: list[tuple[int, int]] = []
@@ -5878,14 +5915,11 @@ class MotorQwen4MI300:
 
         ev_ckpt: Any = None
         with t.inference_mode(False):
-            for nome_est, src_est in fontes.items():
-                bufs_cpu[nome_est].copy_(src_est.detach(), non_blocking=usar_pinned)
-            if tem_cuda_src and cuda_mod is not None:
-                if callable(getattr(cuda_mod, "Event", None)):
-                    ev_ckpt = cuda_mod.Event()
-                    ev_ckpt.record()
-                elif callable(getattr(cuda_mod, "synchronize", None)):
-                    cuda_mod.synchronize()
+            if usar_pinned:
+                ev_ckpt = self._copiar_estados_para_ram(fontes, bufs_cpu)
+            else:
+                for nome_est, src_est in fontes.items():
+                    bufs_cpu[nome_est].copy_(src_est.detach())
             h_copia = h_ckpt.detach().clone() if h_ckpt is not None else None
 
         pos_puro_ckpt = (
@@ -6308,15 +6342,11 @@ class MotorQwen4MI300:
                     return
 
             assert estado.ckpt_prompt_estados is not None
-            for nome_est, src_est in fontes.items():
-                estado.ckpt_prompt_estados[nome_est].copy_(src_est.detach(), non_blocking=usar_pinned)
-            if tem_cuda_src and cuda_mod is not None:
-                if callable(getattr(cuda_mod, "Event", None)):
-                    ev_ckpt = cuda_mod.Event()
-                    ev_ckpt.record()
-                    estado.ckpt_prompt_evento = ev_ckpt
-                elif callable(getattr(cuda_mod, "synchronize", None)):
-                    cuda_mod.synchronize()
+            if usar_pinned:
+                estado.ckpt_prompt_evento = self._copiar_estados_para_ram(fontes, estado.ckpt_prompt_estados)
+            else:
+                for nome_est, src_est in fontes.items():
+                    estado.ckpt_prompt_estados[nome_est].copy_(src_est.detach())
 
             estado.definir_ckpt_prompt_tokens(prompt_ids[:pos_salva], mv_origem=mv_origem)
             estado.ckpt_prompt_h_alvo = h_ckpt.detach().clone() if h_ckpt is not None else None
@@ -7121,6 +7151,8 @@ class MotorQwen4MI300:
         camada: int,
         estado_S: Any,
         hist_conv: Any,
+        corte: int | None = None,
+        S_no_corte: dict[int, Any] | None = None,
     ) -> tuple[Any, Any, Any, Any]:
         """Executa uma camada GDN Qwen4 (`HV=32, HK=16, D=128, C=8192`) no prefill.
 
@@ -7128,6 +7160,8 @@ class MotorQwen4MI300:
         @param camada Índice da camada GDN (`0..39` fora de `CAMADAS_QSA_QWEN4`).
         @param estado_S Tensor `[32, 128, 128]`, atualizado in-place se já for FP32 contíguo.
         @param hist_conv Histórico conv1d `[8192, 3]` BF16.
+        @param corte Posição no bloco, múltipla de `64`, em que o estado deve ser guardado em `S_no_corte[camada]`.
+        @param S_no_corte Mapa que recebe a cópia do estado no corte.
         @return Tupla `(saida [L, 2048] BF16, novo_S [32, 128, 128] F32, novo_hist_conv [8192, 3] BF16, qkv_bruto [L, 8192])`.
         @llmdoc Para `L <= 8` dispara `mk_gdn_passo_t8_bf16_q4` (fusão completa com RMSNorm+gate);
                 para `L > 8` dispara o pipeline WY chunkwise 64 BF16 MFMA (`*_q4` + `mk_gdn_wy_interchunk_bf16_mfma`).
@@ -7344,25 +7378,32 @@ class MotorQwen4MI300:
             if sc_pre is not None
             else t.empty((L, GDN_HV_QWEN4, GDN_D_QWEN4), dtype=t.bfloat16, device=dev)
         )
-        if (
-            lib.mk_gdn_wy_interchunk_bf16_mfma(
-                w_bf.data_ptr(),
-                u_bf.data_ptr(),
-                q_dec_bf.data_ptr(),
-                k_dec_bf.data_ptr(),
-                att_bf.data_ptr(),
-                decay_fim.data_ptr(),
-                novo_S.data_ptr(),
-                core_bf.data_ptr(),
-                num_chunks,
-                GDN_HV_QWEN4,
-                CS,
-                L,
-                stream,
-            )
-            != 0
-        ):
-            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
+        # Com corte, a recorrência roda em duas partes e o estado passa de uma para a outra em FP32: mesma conta.
+        c_corte = 0 if corte is None else corte // CS
+        for c_ini, c_fim in ((0, num_chunks),) if corte is None else ((0, c_corte), (c_corte, num_chunks)):
+            m_ini = c_ini * GDN_HV_QWEN4
+            t_ini = c_ini * CS
+            if (
+                lib.mk_gdn_wy_interchunk_bf16_mfma(
+                    w_bf[m_ini:].data_ptr(),
+                    u_bf[m_ini:].data_ptr(),
+                    q_dec_bf[m_ini:].data_ptr(),
+                    k_dec_bf[m_ini:].data_ptr(),
+                    att_bf[m_ini:].data_ptr(),
+                    decay_fim[c_ini:].data_ptr(),
+                    novo_S.data_ptr(),
+                    core_bf[t_ini:].data_ptr(),
+                    c_fim - c_ini,
+                    GDN_HV_QWEN4,
+                    CS,
+                    min(L, c_fim * CS) - t_ini,
+                    stream,
+                )
+                != 0
+            ):
+                raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
+            if corte is not None and c_fim == c_corte:
+                S_no_corte[camada] = novo_S.clone()
 
         gated = (
             sc_pre["gdn_gated"][:L]
@@ -10993,8 +11034,7 @@ class MotorQwen4MI300:
         callback_progresso: Any = None,
         *,
         conversa_uid: str | None = None,
-        inputs_embeds: Any = None,
-        inputs_embeds_offset: int = 0,
+        inputs_embeds: EmbeddingsPrompt | None = None,
         posicoes_mrope_3d: Any = None,
         mrope_delta: int = 0,
         mrope_section: tuple[int, int, int] = (11, 11, 10),
@@ -11011,7 +11051,7 @@ class MotorQwen4MI300:
         @param inicio_pos Quantidade de tokens reaproveitados do cache do slot.
         @param callback_progresso Callback opcional `fn(fracao)` reportando progresso entre chunks.
         @param conversa_uid Identificador único da conversa para lookup compartilhado.
-        @param inputs_embeds Tensor opcional `[len(prompt_ids), 2048]` BF16 já mesclado com embeddings visuais.
+        @param inputs_embeds Embeddings sob demanda quando há mídia nova, ou `None` em texto puro.
         @param posicoes_mrope_3d Array ou Tensor opcional `[3, len(prompt_ids)]` (`int64`) para 3D M-RoPE.
         @param mrope_delta Deslocamento M-RoPE acumulado ao final do prompt (`0` em texto puro).
         @param mrope_section Seções `(t, h, w)` do M-RoPE somando `32`.
@@ -11020,7 +11060,7 @@ class MotorQwen4MI300:
         @param digest_midia Digest BLAKE2b de 16 bytes das mídias (`b""` em texto puro).
         @param trab Referência opcional ao `_TrabalhoQwen4` para emissão de progresso `fase=lendo` entre chunks.
         @return Instância `_PrefillEmCursoQwen4` pronta para `_executar_um_chunk_prefill_slot`.
-        @throws ValueError Se `posicoes_mrope_3d` ou `inputs_embeds` tiverem forma incompatível com `prompt_ids`.
+        @throws ValueError Se `posicoes_mrope_3d` tiver forma incompatível com `prompt_ids`.
         @llmdoc Calcula `pos_ckpt_alvo` (Frente F) e particiona os chunks de até `CHUNK_PREFILL_QWEN4` (`16.384`)
                 inserindo corte exato em `pos_ckpt_alvo`, além de clonar estados recorrentes iniciais do slot.
         """
@@ -11040,22 +11080,6 @@ class MotorQwen4MI300:
             if pos_mrope_t.ndim != 2 or int(pos_mrope_t.shape[0]) != 3 or int(pos_mrope_t.shape[1]) != total_prompt:
                 raise ValueError(
                     f"posicoes_mrope_3d must have shape [3, {total_prompt}], got {tuple(pos_mrope_t.shape)}"
-                )
-        emb_offset = int(inputs_embeds_offset)
-        if inputs_embeds is not None:
-            if emb_offset < 0 or emb_offset > inicio_pos:
-                raise ValueError(
-                    f"invalid inputs_embeds_offset ({emb_offset}) for inicio_pos={inicio_pos}"
-                )
-            comp_emb_esp = total_prompt - emb_offset
-            if (
-                inputs_embeds.ndim != 2
-                or int(inputs_embeds.shape[0]) != comp_emb_esp
-                or int(inputs_embeds.shape[1]) != OCULTO_QWEN4
-            ):
-                raise ValueError(
-                    f"inputs_embeds must have shape [{comp_emb_esp}, {OCULTO_QWEN4}] "
-                    f"(offset={emb_offset}), got {tuple(inputs_embeds.shape)}"
                 )
 
         pos_cow_prefill: int | None = None
@@ -11238,7 +11262,6 @@ class MotorQwen4MI300:
             hists_gdn_conv=hists_gdn_conv,
             pos_mrope_t=pos_mrope_t,
             inputs_embeds=inputs_embeds,
-            inputs_embeds_offset=emb_offset,
             mrope_delta=int(mrope_delta),
             mrope_section=mrope_section,
             mrope_interleaved=mrope_interleaved,
@@ -11270,7 +11293,8 @@ class MotorQwen4MI300:
         @throws RuntimeError Se o motor estiver em encerramento ou fechado.
         @llmdoc Permite prefill chunked preemptivo no escalonador contínuo (Frente G), intercalando passos de decode
                 entre chunks de até `16.384` tokens, e captura `ckpt_prompt` (Frente F) na fronteira exata
-                `pos_ckpt_alvo` imediatamente após concluir o sub-chunk correspondente.
+                `pos_ckpt_alvo` imediatamente após concluir o sub-chunk correspondente. Com mídia, enquanto faltar bloco da
+                torre visual para o chunk, cada chamada roda só um bloco e devolve `True`.
         """
         if self._encerrando or self._fechado:
             raise RuntimeError("MotorQwen4MI300 shutting down")
@@ -11286,7 +11310,8 @@ class MotorQwen4MI300:
         pos_cur = int(ctx.pos_atual_chunk)
         pos0 = pos_cur if pos0_lim <= pos_cur < pos1_lim else pos0_lim
         pos1 = pos1_lim
-        if bool(getattr(ctx, "modo_preemptivo", False)):
+        # O corte dos pedaços muda o arredondamento: com semente, é sempre o mesmo, haja ou não outra vaga gerando.
+        if ctx.modo_preemptivo or (ctx.trab is not None and ctx.trab.leitura_fixa):
             chunk_preemp = int(
                 getattr(
                     self,
@@ -11296,8 +11321,23 @@ class MotorQwen4MI300:
             )
             if chunk_preemp > 0 and (pos1 - pos0) > chunk_preemp:
                 pos1 = pos0 + chunk_preemp
+        if ctx.inputs_embeds is not None and ctx.inputs_embeds.codificar_um_bloco(pos0, pos1):
+            # Um bloco da torre visual ocupa esta vez; o pedaço espera a próxima. Com outras vagas gerando, o tempo real do
+            # bloco define quantos passos elas andam antes do próximo.
+            if ctx.modo_preemptivo:
+                self._sincronizar_gpu_defensivo()
+            return True
         L = pos1 - pos0
         eh_ultimo = pos1 == total_prompt
+        corte = (
+            int(ctx.pos_ckpt_alvo) - pos0
+            if not ctx.ckpt_salvo and corte_dentro_do_bloco(pos0, ctx.pos_ckpt_alvo, pos1)
+            else None
+        )
+        S_no_corte: dict[int, Any] = {}
+        hist_gdn_no_corte: dict[int, Any] = {}
+        hist_ple_no_corte: Any = None
+        puro_antes = (ctx.pos_prefill_puro_atual, ctx.tag_prefill_puro_atual)
 
         embed_w = self.pesos_gpu["model.embed_tokens.weight"]
         cos_ref = getattr(self, "_cos_cache", None)
@@ -11305,9 +11345,7 @@ class MotorQwen4MI300:
 
         with t.inference_mode():
             if ctx.inputs_embeds is not None:
-                emb0 = ctx.inputs_embeds[pos0 - ctx.inputs_embeds_offset : pos1 - ctx.inputs_embeds_offset].to(
-                    device=dispositivo, dtype=t.bfloat16
-                )
+                emb0 = ctx.inputs_embeds.trecho(pos0, pos1).to(device=dispositivo, dtype=t.bfloat16)
             else:
                 ids_t = self._copiar_ids_prefill_gpu(prompt_ids[pos0:pos1], embed_w.device)
                 emb0 = embed_w[ids_t]
@@ -11326,6 +11364,8 @@ class MotorQwen4MI300:
                         hist_conv_entrada=ctx.hist_ple_conv,
                     )
                     ctx.hist_ple_conv = ent_ple[:, -9:].contiguous()
+                    if corte is not None:
+                        hist_ple_no_corte = ent_ple[:, corte : corte + 9].contiguous()
                     normed_attn = None
 
                 pa = f"model.layers.{camada}.attn_hyper_connection"
@@ -11371,12 +11411,16 @@ class MotorQwen4MI300:
                         slot=ctx.estado.slot_id,
                     )
                 else:
-                    out_a, ctx.estados_gdn_S[camada], ctx.hists_gdn_conv[camada], _ = self._aplicar_bloco_gdn_q4(
+                    out_a, ctx.estados_gdn_S[camada], ctx.hists_gdn_conv[camada], qkv_bruto = self._aplicar_bloco_gdn_q4(
                         mixed_a,
                         camada=camada,
                         estado_S=ctx.estados_gdn_S[camada],
                         hist_conv=ctx.hists_gdn_conv[camada],
+                        corte=corte,
+                        S_no_corte=S_no_corte,
                     )
+                    if corte is not None:
+                        hist_gdn_no_corte[camada] = qkv_bruto[corte - 3 : corte].transpose(0, 1).contiguous()
 
                 pm = f"model.layers.{camada}.mlp_hyper_connection"
                 x, normed_mlp = self._hc_injetar_e_norm_q4(
@@ -11410,7 +11454,8 @@ class MotorQwen4MI300:
                     x = self._hc_injetar_q4(x, out_m, raw_m)
                     normed_attn = None
 
-            ctx.partes_x_final.append(x)
+            # O rascunho também precisa do seu estado exato no corte: recebe as duas partes.
+            ctx.partes_x_final.extend((x,) if corte is None else (x[:corte], x[corte:]))
             # Um valor não finito em qualquer camada chega ao estado oculto final do mesmo token.
             menor, maior = t.aminmax(x)
             finito = t.isfinite(menor) & t.isfinite(maior)
@@ -11473,6 +11518,26 @@ class MotorQwen4MI300:
                         tag_prefill_puro=ctx.tag_prefill_puro_atual,
                         mv_origem=mv_prompt_ctx[:pos1] if mv_prompt_ctx is not None else None,
                     )
+
+            if corte is not None:
+                pos_corte = pos0 + corte
+                dig_corte = digest_midias_ate(getattr(ctx, "faixas_midias", ()), pos_corte, ctx.digest_midia)
+                if dig_corte is not None:
+                    self._capturar_ckpt_prompt_slot(
+                        ctx.estado,
+                        prompt_ids,
+                        pos_corte,
+                        x[corte - 1 : corte],
+                        S_no_corte,
+                        hist_gdn_no_corte,
+                        hist_ple_no_corte,
+                        dig_corte,
+                        ctx.mrope_delta,
+                        pos_prefill_puro=puro_antes[0],
+                        tag_prefill_puro=puro_antes[1],
+                        mv_origem=mv_prompt_ctx[:pos_corte] if mv_prompt_ctx is not None else None,
+                    )
+                    ctx.ckpt_salvo = True
 
             if ctx.pos_ckpt_alvo is not None and pos1 == ctx.pos_ckpt_alvo and not ctx.ckpt_salvo:
                 dig_cp_pos = dig_ate_pos1
@@ -11611,7 +11676,7 @@ class MotorQwen4MI300:
                 )
                 ids_prev = t.tensor([prompt_ids[inicio_pos]], dtype=t.long, device=dispositivo)
                 emb_prev = (
-                    inputs_embeds[inicio_pos - ctx.inputs_embeds_offset : inicio_pos - ctx.inputs_embeds_offset + 1]
+                    inputs_embeds.trecho(inicio_pos, inicio_pos + 1)
                     if inputs_embeds is not None
                     else None
                 )
@@ -11636,15 +11701,15 @@ class MotorQwen4MI300:
                 ids_p = self._copiar_ids_prefill_gpu(ids_shift_todos[off_rel : off_rel + tam_p], dispositivo)
                 emb_p: Any = None
                 if inputs_embeds is not None:
-                    ini_e = pos_d + 1 - ctx.inputs_embeds_offset
-                    fim_e = min(pos_d + tam_p + 1, total_prompt) - ctx.inputs_embeds_offset
+                    ini_e = pos_d + 1
+                    fim_e = min(pos_d + tam_p + 1, total_prompt)
                     if fim_e - ini_e == tam_p:
-                        emb_p = inputs_embeds[ini_e:fim_e]
+                        emb_p = inputs_embeds.trecho(ini_e, fim_e)
                     else:
                         emb_greedy = self.pesos_gpu["model.embed_tokens.weight"][ids_p[-1:]]
                         if fim_e > ini_e:
                             emb_p = t.cat(
-                                [inputs_embeds[ini_e:fim_e].to(device=emb_greedy.device, dtype=t.bfloat16), emb_greedy],
+                                [inputs_embeds.trecho(ini_e, fim_e).to(device=emb_greedy.device, dtype=t.bfloat16), emb_greedy],
                                 dim=0,
                             )
                         else:
@@ -11673,13 +11738,7 @@ class MotorQwen4MI300:
                         with ctx_inf_dr:
                             fatia_dr = src_dr[s].detach()
                             eh_cuda_dr = bool(getattr(fatia_dr, "is_cuda", False))
-                            cuda_m = getattr(t, "cuda", None)
-                            usar_nb_dr = bool(
-                                eh_cuda_dr
-                                and cuda_m is not None
-                                and callable(getattr(cuda_m, "is_available", None))
-                                and cuda_m.is_available()
-                            )
+                            destinos_dr: list[Any] = []
                             atualizou_cp = False
                             if (
                                 ctx.pos_ckpt_alvo is not None
@@ -11688,27 +11747,24 @@ class MotorQwen4MI300:
                                 and len(estado.ckpt_prompt_tokens) == pos_d
                                 and chave_dr in estado.ckpt_prompt_estados
                             ):
-                                self._sincronizar_evento_ckpt_prompt(estado)
-                                estado.ckpt_prompt_estados[chave_dr].copy_(fatia_dr, non_blocking=usar_nb_dr)
+                                destinos_dr.append(estado.ckpt_prompt_estados[chave_dr])
                                 atualizou_cp = True
                             ckpt_m_dr = estado.ckpts_prefixo.get(pos_d)
                             atualizou_cm = False
                             if ckpt_m_dr is not None and not ckpt_m_dr.invalidado and chave_dr in ckpt_m_dr.estados_cpu:
-                                if ckpt_m_dr.evento_copia is not None:
-                                    ckpt_m_dr.evento_copia.synchronize()
-                                    ckpt_m_dr.evento_copia = None
-                                ckpt_m_dr.estados_cpu[chave_dr].copy_(fatia_dr, non_blocking=usar_nb_dr)
+                                destinos_dr.append(ckpt_m_dr.estados_cpu[chave_dr])
                                 atualizou_cm = True
-                            if eh_cuda_dr and cuda_m is not None and (atualizou_cp or atualizou_cm):
-                                if callable(getattr(cuda_m, "Event", None)):
-                                    ev_dr = cuda_m.Event()
-                                    ev_dr.record()
-                                    if atualizou_cp:
-                                        estado.ckpt_prompt_evento = ev_dr
-                                    if atualizou_cm and ckpt_m_dr is not None:
-                                        ckpt_m_dr.evento_copia = ev_dr
-                                elif callable(getattr(cuda_m, "synchronize", None)):
-                                    cuda_m.synchronize()
+                            if destinos_dr and eh_cuda_dr:
+                                # Na stream de cópia, depois da captura: o evento novo cobre as duas.
+                                copia_dr = fatia_dr.clone()
+                                ev_dr = self._cache_ram.copiar_para_ram([(d, copia_dr) for d in destinos_dr])
+                                if atualizou_cp:
+                                    estado.ckpt_prompt_evento = ev_dr
+                                if atualizou_cm:
+                                    ckpt_m_dr.evento_copia = ev_dr
+                            else:
+                                for destino in destinos_dr:
+                                    destino.copy_(fatia_dr)
             estado.draft_pos_sinc = total_prompt
 
             # ABI v4 suporta `rope_desl` assinado + `rope_delta_ptr` na GPU: HIP Graph funciona tanto em texto
@@ -11846,8 +11902,7 @@ class MotorQwen4MI300:
         callback_progresso: Any = None,
         *,
         conversa_uid: str | None = None,
-        inputs_embeds: Any = None,
-        inputs_embeds_offset: int = 0,
+        inputs_embeds: EmbeddingsPrompt | None = None,
         posicoes_mrope_3d: Any = None,
         mrope_delta: int = 0,
         mrope_section: tuple[int, int, int] = (11, 11, 10),
@@ -11863,7 +11918,7 @@ class MotorQwen4MI300:
         @param inicio_pos Quantidade de tokens reaproveitados do cache do slot.
         @param callback_progresso Callback opcional `fn(fracao)` reportando progresso entre chunks.
         @param conversa_uid Identificador único da conversa para lookup compartilhado.
-        @param inputs_embeds Tensor opcional `[len(prompt_ids), 2048]` BF16 já mesclado com embeddings visuais.
+        @param inputs_embeds Embeddings sob demanda quando há mídia nova, ou `None` em texto puro.
         @param posicoes_mrope_3d Array ou Tensor opcional `[3, len(prompt_ids)]` (`int64`) para 3D M-RoPE.
         @param mrope_delta Deslocamento M-RoPE acumulado ao final do prompt (`0` em texto puro).
         @param mrope_section Seções `(t, h, w)` do M-RoPE somando `32`.
@@ -11882,7 +11937,6 @@ class MotorQwen4MI300:
             callback_progresso=callback_progresso,
             conversa_uid=conversa_uid,
             inputs_embeds=inputs_embeds,
-            inputs_embeds_offset=inputs_embeds_offset,
             posicoes_mrope_3d=posicoes_mrope_3d,
             mrope_delta=mrope_delta,
             mrope_section=mrope_section,
@@ -12267,6 +12321,96 @@ class MotorQwen4MI300:
 
 
         return novos_toks, prox_drafts, aceitos
+
+    def _executar_passo_controlado(
+        self,
+        estado: EstadoSlotQwen4,
+        controle: ControleSaida,
+        *,
+        tok_atual: int,
+        pos_atual: int,
+        temperatura: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        presence_penalty: float,
+        buf_lookup_comp: list[int],
+        sobrep_lookup_comp: list[int],
+    ) -> int:
+        """Executa 1 passo `T = 1` com a linha completa de logits e deixa `controle` escolher o próximo token.
+
+        @param estado Slot ativo sob `_trava_gpu`.
+        @param controle Controle de saída do pedido.
+        @param tok_atual Token âncora na posição `pos_atual`.
+        @param pos_atual Posição lógica de `tok_atual` na sequência.
+        @param temperatura Temperatura (`0.0` = maior logit depois do controle).
+        @param top_p Nucleus sampling em `[0.0, 1.0]`.
+        @param top_k Limite inteiro `>= 0` de tokens mais prováveis (`0` = desabilitado).
+        @param min_p Piso relativo finito em `[0.0, 1.0)` (`0.0` = desabilitado).
+        @param presence_penalty Penalidade aditiva em `[-2.0, 2.0]`, contada pelo próprio controle.
+        @param buf_lookup_comp Acumulador do pedido para o índice de lookup compartilhado.
+        @param sobrep_lookup_comp Sobreposição já presente em `buf_lookup_comp`.
+        @return ID do token escolhido.
+        @throws RuntimeError Se a linha de logits tiver NaN ou infinito, ou se nenhum token permitido sobrar.
+        @llmdoc Usa o grafo `(L=1, logits)`, pré-capturado no startup, sem rascunho. O que o caminho especulativo espera
+                encontrar na vaga continua em dia: os taps entram na fila do DFlash2, os tokens entram nos índices de
+                lookup e na marca de presença da placa, e o KV do rascunho MTP fica em `draft_pendente_*`, como no lookup
+                `T=8`. Quem chama descarta os rascunhos já propostos, que eram para a posição anterior.
+        """
+        self._materializar_estado_b1_se_pendente()
+        s = estado.slot_id
+        self._garantir_paginas_slot(estado, min(pos_atual + 1, self.contexto_max), pos_escrita_inicio=pos_atual)
+        with self.torch.inference_mode():
+            self._sincronizar_buf_paginas_slot(estado)
+            cache_toks = estado.tokens_em_cache
+            self._enviar_inputs_target_b1(
+                pos_atual=pos_atual,
+                mrope_delta=int(estado.mrope_delta),
+                tok_m2=cache_toks[-2] if len(cache_toks) >= 2 else EOS_PLE,
+                tok_m1=cache_toks[-1] if len(cache_toks) >= 1 else EOS_PLE,
+                entrada_ids=[int(tok_atual)],
+            )
+            self._executar_target_decode_rapido(s, 1, (pos_atual + 1) > LIMIAR_QSA_FLASH_CAUSAL, True)
+            try:
+                novo = controle.escolher(
+                    self._buf_logits_t1[0],
+                    temperatura=temperatura,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    presence_penalty=presence_penalty,
+                )
+            except RuntimeError:
+                # Pode ser logit não finito: como em `_erro_decode_nao_finito`, o prefixo do pedido sai do cache de RAM.
+                self._cache_ram.descartar_prefixos(estado.tokens_em_cache)
+                raise
+
+            self._commit_rollback_gdn_ple_rapido(s, 1, 1)
+            if presence_penalty != 0.0:
+                self._marcar_presenca_tokens_host(s, (novo,))
+            if self._dflash2_rehabilitar_ativo():
+                self._registrar_taps_mtp3_estados((estado,), 1, 1, (1,), (pos_atual,))
+            elif estado.dflash2_valido:
+                self._invalidar_dflash2_slot(estado)
+
+            comprometidos = [int(tok_atual)]
+            estado.estender_tokens_em_cache(comprometidos)
+            dst_h = self._buf_h_alvo_por_slot[s]
+            dst_h.copy_(self._buf_x_target_final[:1], non_blocking=True)
+            estado.h_alvo_ultimo = dst_h
+            self._lookup_adicionar(estado, comprometidos)
+            self._acumular_lookup_compartilhado_req(buf_lookup_comp, sobrep_lookup_comp, comprometidos)
+
+            if int(estado.draft_pos_sinc) + len(estado.draft_pendente_ids) != pos_atual:
+                # Os passos do DFlash2 não gravam o KV do rascunho MTP: recomeça daqui, como o passo MTP3 depois deles.
+                estado.draft_pendente_x.clear()
+                estado.draft_pendente_ids.clear()
+                estado.draft_pos_sinc = pos_atual
+            estado.draft_pendente_x.append(self._buf_x_target_final[:1].clone())
+            estado.draft_pendente_ids.append(novo)
+            if len(estado.draft_pendente_ids) >= LIMITE_DRAFT_PENDENTE_TOKENS:
+                self._sincronizar_draft_pendente(estado)
+        return novo
 
     def _amostrar_especulativo_lookup_nativo_gpu(
         self,
@@ -12865,7 +13009,7 @@ class MotorQwen4MI300:
             pass
         st = trab.estado
         if st is not None:
-            if resetar_slot and not self._fechado:
+            if (resetar_slot or trab.descartar_cache) and not self._fechado:
                 try:
                     self._resetar_estado_slot(st, salvar_em_ram=False)
                 except Exception:
@@ -12938,7 +13082,9 @@ class MotorQwen4MI300:
                 if resto or toks_pend > 0:
                     trab.fila_saida.put({"tipo": "texto", "delta": resto, "tokens": int(toks_pend)})
 
-            if st is not None and not self._fechado:
+            if st is not None and not self._fechado and trab.descartar_cache:
+                self._resetar_estado_slot(st, salvar_em_ram=False)
+            elif st is not None and not self._fechado:
                 self._materializar_estado_b1_se_pendente(st)
                 self._sincronizar_ple_ngram_slot(st)
                 if bool(getattr(st, "dflash2_valido", False)) and int(getattr(st, "dflash2_taps_pend_n", 0)) > 0:
@@ -13098,50 +13244,15 @@ class MotorQwen4MI300:
                 }
             )
 
-            inputs_embeds_mm: Any = None
-            inputs_embeds_offset_mm: int = 0
-            if (
-                (trab.midias_imagens or trab.midias_videos)
-                and getattr(self, "_torre_visual", None) is not None
-                and getattr(self, "_cfg_visao", None) is not None
-            ):
-                cfg_v = self._cfg_visao
-                trecho_novo = trab.prompt_ids[reaproveitados:]
-                tem_vis_novo = any(
-                    tid == cfg_v.image_token_id or tid == cfg_v.video_token_id for tid in trecho_novo
-                )
-                if tem_vis_novo:
-                    imgs_cauda, vids_cauda = selecionar_midias_cauda_prefill(
-                        trab.prompt_ids,
-                        reaproveitados,
-                        trab.midias_imagens,
-                        trab.midias_videos,
-                        cfg_v,
-                    )
-                    with self.torch.inference_mode():
-                        emb_imgs = (
-                            self._torre_visual.codificar_midias(imgs_cauda)
-                            if imgs_cauda
-                            else None
-                        )
-                        emb_vids = (
-                            self._torre_visual.codificar_midias(vids_cauda)
-                            if vids_cauda
-                            else None
-                        )
-                        ids_cauda_gpu = self.torch.tensor(
-                            trecho_novo, dtype=self.torch.long, device="cuda:0"
-                        )
-                        emb_texto = self.pesos_gpu["model.embed_tokens.weight"][ids_cauda_gpu]
-                        inputs_embeds_mm = mesclar_embeddings_multimodais(
-                            emb_texto,
-                            ids_cauda_gpu,
-                            emb_imgs,
-                            emb_vids,
-                            cfg_v,
-                            in_place=True,
-                        )
-                        inputs_embeds_offset_mm = int(reaproveitados)
+            embeddings_mm = EmbeddingsPrompt.da_parte_nova(
+                getattr(self, "_torre_visual", None),
+                getattr(self, "_cfg_visao", None),
+                self.pesos_gpu["model.embed_tokens.weight"],
+                trab.prompt_ids,
+                reaproveitados,
+                trab.midias_imagens,
+                trab.midias_videos,
+            )
 
             cfg_mrope = getattr(self, "_cfg_visao", None)
             mrope_sec = cfg_mrope.mrope_section if cfg_mrope is not None else (11, 11, 10)
@@ -13152,8 +13263,7 @@ class MotorQwen4MI300:
                 trab.prompt_ids,
                 reaproveitados,
                 conversa_uid=trab.conversa_uid,
-                inputs_embeds=inputs_embeds_mm,
-                inputs_embeds_offset=inputs_embeds_offset_mm,
+                inputs_embeds=embeddings_mm,
                 posicoes_mrope_3d=trab.pos_mrope_3d,
                 mrope_delta=trab.mrope_delta,
                 mrope_section=mrope_sec,
@@ -13204,17 +13314,28 @@ class MotorQwen4MI300:
                 cuda_mod.synchronize()
 
         greedy_tok_pre = int(res_pre["greedy_token"])
-        tok_atual = (
-            greedy_tok_pre
-            if trab.temperatura <= 0.0
-            else self._amostrar_logits(
+        controle = getattr(trab, "controle", None) if trab.max_tokens > 0 else None
+        if controle is not None:
+            tok_atual = controle.escolher(
                 res_pre["logits_ultimo"][0],
-                trab.temperatura,
-                trab.top_p,
-                top_k=int(getattr(trab, "top_k", 0)),
-                min_p=float(getattr(trab, "min_p", 0.0)),
+                temperatura=trab.temperatura,
+                top_p=trab.top_p,
+                top_k=trab.top_k,
+                min_p=trab.min_p,
+                presence_penalty=trab.presence_penalty,
             )
-        )
+        else:
+            tok_atual = (
+                greedy_tok_pre
+                if trab.temperatura <= 0.0
+                else self._amostrar_logits(
+                    res_pre["logits_ultimo"][0],
+                    trab.temperatura,
+                    trab.top_p,
+                    top_k=int(getattr(trab, "top_k", 0)),
+                    min_p=float(getattr(trab, "min_p", 0.0)),
+                )
+            )
         trab.tok_atual = tok_atual
         trab.pos_atual = n_entrada
         self._inicializar_presenca_slot_gpu(
@@ -13226,9 +13347,9 @@ class MotorQwen4MI300:
         trab.mixed_d1_raiz = res_pre.get("mixed_d_ultimo")
         drafts_base = [int(d) for d in (res_pre.get("draft_tokens") or [])]
         drafts_lk = self._consultar_lookup(estado, tok_atual)
-        if trab.temperatura > 0.0 and tok_atual != greedy_tok_pre:
-            # A13: o prefill gravou a última posição do KV do draft com `greedy_tok_pre`; quando `temperatura > 0`
-            # amostra outro token, descarta os drafts MTP condicionados ao greedy e agenda a regravação de `n_entrada-1`.
+        if tok_atual != greedy_tok_pre:
+            # A13: o prefill gravou a última posição do KV do draft com `greedy_tok_pre`; quando a amostragem ou o
+            # controle de saída escolhe outro token, descarta os drafts MTP condicionados ao greedy e agenda a regravação de `n_entrada-1`.
             # Drafts de Lookup (se houver hit) permanecem válidos via verificação Leviathan `δ = 0`.
             trab.drafts = drafts_lk if drafts_lk is not None else []
             if estado.h_alvo_ultimo is not None and n_entrada > 0:
@@ -13259,10 +13380,13 @@ class MotorQwen4MI300:
             self._finalizar_trabalho(trab)
             return False
 
+        if controle is not None:
+            self._publicar_logprobs(trab)
         if self._consumir_tokens_trabalho(trab, [tok_atual]):
             self._finalizar_trabalho(trab)
             return False
 
+        trab.tokens_observados = len(trab.gerados)  # o primeiro token saiu de `escolher`
         return True
 
     def _abortar_prefill_em_curso(
@@ -17674,6 +17798,88 @@ class MotorQwen4MI300:
                 else:
                     trab.drafts = []
 
+    @staticmethod
+    def _publicar_logprobs(trab: _TrabalhoQwen4) -> None:
+        """Põe na fila de saída as probabilidades que o controle registrou para os tokens recém-escolhidos.
+
+        @param trab Trabalho com `controle`.
+        @return None
+        @llmdoc Chamado antes de `_consumir_tokens_trabalho`: o evento precede o texto do token, mesmo quando o texto fica
+                retido por caractere incompleto ou sequência de parada, e inclui o token de fim, que não gera texto.
+        """
+        tokens = trab.controle.drenar_logprobs()
+        if tokens:
+            trab.fila_saida.put({"tipo": "logprobs", "tokens": tokens})
+
+    @staticmethod
+    def _exige_passo_unico(trab: _TrabalhoQwen4) -> bool:
+        """Conta ao controle os tokens que o caminho rápido aceitou e diz se a vaga tem de andar 1 token neste passo.
+
+        @param trab Trabalho ativo, com ou sem `controle`.
+        @return `False` para o pedido comum e para o que só tem orçamento de raciocínio longe do limite ou já cumprido.
+        """
+        if trab.controle is None:
+            return False
+        if len(trab.gerados) > trab.tokens_observados:
+            trab.controle.observar(trab.gerados[trab.tokens_observados :])
+            trab.tokens_observados = len(trab.gerados)
+        return trab.controle.exige_passo_unico(MARGEM_PASSO_UNICO_QWEN4)
+
+    def _executar_passo_com_controle(self, ativos: list[_TrabalhoQwen4]) -> None:
+        """Executa 1 passo de um lote em que ao menos uma vaga tem controle de saída.
+
+        @param ativos Trabalhos ativos em decode (sob `_trava_gpu`).
+        @return None
+        @llmdoc Quem não exige passo único anda primeiro, pelo mesmo caminho que seguiria sem as outras (`B = 1` ou lote). Depois
+                cada vaga que exige anda 1 token em `B = 1`. Nesse caso o passo antecipado fica desligado, porque ela reescreve
+                os buffers estáticos do `B = 1`. A falha de uma vaga em passo único encerra só o pedido dela.
+        """
+        unicos = [trab for trab in ativos if self._exige_passo_unico(trab)]
+        if unicos:
+            self._permitir_overlap_passo_atual = False
+            if self._voo_megagrafo_lote is not None or self._voo_megagrafo_b1 is not None:
+                # O passo em voo pode ser da própria vaga: os tokens dele contam antes de decidir de novo.
+                ativos = [trab for trab in self._drenar_voo_megagrafo(ativos) if not trab.concluido]
+                unicos = [trab for trab in ativos if self._exige_passo_unico(trab)]
+        ids_unicos = {id(trab) for trab in unicos}
+        rapidos = [trab for trab in ativos if id(trab) not in ids_unicos]
+        if len(rapidos) == 1:
+            self._executar_passo_b1_trabalho(rapidos[0])
+        elif rapidos:
+            self._executar_passo_lote_batched(rapidos)
+
+        for trab in unicos:
+            assert trab.controle is not None and trab.estado is not None
+            try:
+                novo = self._executar_passo_controlado(
+                    trab.estado,
+                    trab.controle,
+                    tok_atual=trab.tok_atual,
+                    pos_atual=trab.pos_atual,
+                    temperatura=trab.temperatura,
+                    top_p=trab.top_p,
+                    top_k=trab.top_k,
+                    min_p=trab.min_p,
+                    presence_penalty=trab.presence_penalty,
+                    buf_lookup_comp=trab.buf_lookup_comp,
+                    sobrep_lookup_comp=trab.sobrep_lookup_comp,
+                )
+            except Exception as exc:
+                self._sincronizar_gpu_defensivo()
+                self._falhar_trabalho(trab, f"{type(exc).__name__}: {exc}", resetar_slot=True)
+                continue
+            self._passos_por_bucket[1] = self._passos_por_bucket.get(1, 0) + 1
+            trab.passos_mtp += 1
+            trab.tokens_mtp += 1
+            trab.soma_lote_exec += 1
+            trab.pos_atual += 1
+            trab.tok_atual = novo
+            trab.drafts = []
+            trab.x_d_raiz = trab.mixed_d1_raiz = None
+            self._publicar_logprobs(trab)
+            self._consumir_tokens_trabalho(trab, [novo])
+            trab.tokens_observados = len(trab.gerados)
+
     def _estimar_novos_tokens_coalescencia(
         self,
         p_cand: _TrabalhoQwen4,
@@ -18023,48 +18229,15 @@ class MotorQwen4MI300:
         @return `True` quando o pool comporta integralmente o prompt + `max_tokens` de `p_cand`, o crescimento
                 restante (`max_tokens - len(gerados)`) de todos os `ativos` e o decode futuro (`max_tokens`) de
                 `prefill_em_curso.trab`; `False` para manter `p_cand` na fila.
-        @llmdoc Conta o prompt inteiro de `p_cand` (`len(prompt_ids)` + `max_tokens` + `T_PASSO_LOOKUP_T8`) no lado
-                da demanda e soma `aloc.paginas_livres` com páginas exclusivas de slots ociosos (excluindo páginas
-                CoW compartilhadas com slots ocupados) no lado da oferta: no caso de cache hit em slot ocioso, as
-                páginas do prefixo se cancelam exatamente dos dois lados (sem superestimar a folga) e toda a margem
-                de decode até `max_tokens` (de `p_cand`, de `ativos` e do próprio `prefill_em_curso`) fica garantida.
         """
-        aloc = self._alocador_qsa
-        livres_raw = getattr(aloc, "paginas_livres", None)
-        if not isinstance(livres_raw, int):
-            return True
-        ctx_max = max(1, int(getattr(self, "contexto_max", 262144)))
-        n_prompt_c = len(p_cand.prompt_ids)
-        saida_max_c = min(max(0, int(getattr(p_cand, "max_tokens", 0))), max(0, ctx_max - n_prompt_c))
-        pags_cand = (n_prompt_c + saida_max_c + T_PASSO_LOOKUP_T8 + PAGINA_QSA - 1) // PAGINA_QSA
-        pags_decode_ativos = 0
-        for tr_a in ativos:
-            pos_a = max(0, int(getattr(tr_a, "pos_atual", 0)))
-            rest_toks_a = min(
-                max(0, int(getattr(tr_a, "max_tokens", 0)) - len(getattr(tr_a, "gerados", ()))),
-                max(0, ctx_max - pos_a),
-            )
-            pags_decode_ativos += (rest_toks_a + T_PASSO_LOOKUP_T8 + PAGINA_QSA - 1) // PAGINA_QSA
-        if prefill_em_curso is not None and prefill_em_curso.trab is not None:
-            tr_p = prefill_em_curso.trab
-            n_prompt_p = len(prefill_em_curso.prompt_ids)
-            saida_max_p = min(max(0, int(getattr(tr_p, "max_tokens", 0))), max(0, ctx_max - n_prompt_p))
-            pags_decode_ativos += (saida_max_p + T_PASSO_LOOKUP_T8 + PAGINA_QSA - 1) // PAGINA_QSA
-        necessarias = pags_cand + pags_decode_ativos
-        if livres_raw >= necessarias:
-            return True
-        slots = getattr(self, "_slots", ())
-        pags_ocupados: set[int] = set()
-        for st in slots:
-            if st.ocupado:
-                pags_ocupados.update(st.paginas)
-        pags_recuperaveis: set[int] = set()
-        for st in slots:
-            if not st.ocupado:
-                for pag in st.paginas:
-                    if pag not in pags_ocupados:
-                        pags_recuperaveis.add(pag)
-        return (livres_raw + len(pags_recuperaveis)) >= necessarias
+        return tem_folga_paginas_entre_chunks(
+            self._alocador_qsa,
+            getattr(self, "_slots", ()),
+            max(1, int(getattr(self, "contexto_max", 262144))),
+            p_cand,
+            ativos,
+            prefill_em_curso.trab if prefill_em_curso is not None else None,
+        )
 
     def _admitir_curtos_entre_chunks(
         self,
@@ -18227,7 +18400,10 @@ class MotorQwen4MI300:
                                         trab.buf_lookup_comp, trab.sobrep_lookup_comp, [], forcar_flush=True
                                     )
                                     if trab.estado is not None and not self._fechado:
-                                        self._sincronizar_ple_ngram_slot(trab.estado)
+                                        if trab.descartar_cache:
+                                            self._resetar_estado_slot(trab.estado, salvar_em_ram=False)
+                                        else:
+                                            self._sincronizar_ple_ngram_slot(trab.estado)
                                 except Exception as exc_canc:
                                     self._log(
                                         f"[engine-q4] Warning while draining cancellation req={trab.id_req}: "
@@ -18601,7 +18777,9 @@ class MotorQwen4MI300:
                         )
                     try:
                         t0_dec_passo = time.perf_counter()
-                        if len(ativos) == 1:
+                        if any(trab.controle is not None for trab in ativos):
+                            self._executar_passo_com_controle(ativos)
+                        elif len(ativos) == 1:
                             self._executar_passo_b1_trabalho(ativos[0])
                         else:
                             self._executar_passo_lote_batched(ativos)
@@ -18702,21 +18880,20 @@ class MotorQwen4MI300:
         prefixo_forcado: str = "",
         midias: list[dict[str, Any]] | None = None,
     ) -> list[int]:
-        """Executa `apply_chat_template` e tokenização Qwen4 de forma síncrona (executado dentro de `_pool_prep`).
+        """Codifica a conversa no formato oficial do Qwen4 de forma síncrona (executado dentro de `_pool_prep`).
 
         @param mensagens Lista de mensagens `{papel, conteudo, ...}`.
         @param sistema Prompt de sistema opcional.
         @param ferramentas Lista opcional de ferramentas.
-        @param variaveis_template Opções de template (ex.: `enable_thinking`).
+        @param variaveis_template Opções do formato (`enable_thinking`, `reasoning_effort`, `preserve_thinking`).
         @param prefixo_forcado Prefixo de saída forçada quando aplicável.
-        @param midias Lista opcional de mídias reais cujos marcadores posicionais devem ser preservados intactos.
+        @param midias Lista opcional de mídias reais, na ordem das partes visuais das mensagens.
         @return Lista de IDs inteiros prontos para prefill.
-        @llmdoc Isolada fora de `_trava_gpu` no `PoolPreprocessamentoCPU` para não bloquear o escalonador GPU;
-                sanitiza tokens especiais `<|...|>` em campos não confiáveis antes de `apply_chat_template`
-                preservando apenas os marcadores visuais correspondentes a `midias`.
+        @throws ErroFormatoConversa Conversa ou opção que o formato oficial recusa.
+        @llmdoc Isolada fora de `_trava_gpu` no `PoolPreprocessamentoCPU` para não bloquear o escalonador GPU. O adaptador
+                HTTP conta tokens com o mesmo `CodificadorQwen4`.
         """
-        return _formatar_prompt_ids_sanitizado(
-            self.tokenizador,
+        return self._formato_conversa.formatar(
             mensagens,
             sistema=sistema,
             ferramentas=ferramentas,
@@ -18744,7 +18921,7 @@ class MotorQwen4MI300:
         @param prefixo_forcado Prefixo de saída forçada quando aplicável.
         @param midias Lista opcional de mídias reais cujos marcadores posicionais devem ser preservados intactos.
         @return Lista de IDs inteiros prontos para prefill.
-        @llmdoc Contrato idêntico ao de `MotorStandaloneMI300.formatar_prompt_ids`, executando a sanitização e
+        @llmdoc Contrato idêntico ao de `MotorStandaloneMI300.formatar_prompt_ids`, executando a formatação e
                 tokenização no pool dedicado de CPU (`self._pool_prep`) sem adquirir `_trava_gpu`.
         """
         if not self._fechado and not self._encerrando:
@@ -18786,6 +18963,9 @@ class MotorQwen4MI300:
         presence_penalty: float = 0.0,
         midias: list[dict[str, Any]] | None = None,
         midias_prep: EntradaMultimodalPreparada | None = None,
+        controle: ControleSaida | None = None,
+        descartar_cache: bool = False,
+        leitura_fixa: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Executa prefill + decode especulativo MTP3 em streaming adquirindo `_trava_gpu` apenas por passo GPU.
 
@@ -18799,7 +18979,10 @@ class MotorQwen4MI300:
         @param resetar_sempre Se True, ignora cache de prefixo (provas reprodutíveis).
         @param midias Lista opcional de mídias brutas (usada quando `midias_prep` não foi pré-processado antes).
         @param midias_prep Resultado opcional de `preparar_entrada_multimodal` já processado em CPU fora da trava GPU.
-        @return Iterador de eventos `inicio`/`fase`/`texto`/`fim`/`erro`.
+        @param controle Controle de saída do pedido; enquanto ele exigir, a vaga anda 1 token por passo, sem rascunho.
+        @param descartar_cache Se True, o slot é zerado ao fim e nada do pedido fica em cache de prefixo.
+        @param leitura_fixa True no pedido com semente: lê o prompt em pedaços do mesmo tamanho, com ou sem vizinhos.
+        @return Iterador de eventos `inicio`/`fase`/`logprobs`/`texto`/`fim`/`erro`.
         @llmdoc Nunca segura `_trava_gpu` através de `yield` (A15), impedindo que clientes lentos bloqueiem
                 outras requisições ou o `fechar()` em SIGTERM. Em caso de erro, reseta o slot antes de liberar.
         """
@@ -18853,6 +19036,9 @@ class MotorQwen4MI300:
                 mrope_delta=mrope_delta,
                 midias_imagens=midias_prep.midias_imagens if midias_prep is not None else (),
                 midias_videos=midias_prep.midias_videos if midias_prep is not None else (),
+                controle=controle,
+                descartar_cache=descartar_cache,
+                leitura_fixa=leitura_fixa,
             )
             try:
                 self._enfileirar_trabalho(trab)
@@ -18911,7 +19097,7 @@ class MotorQwen4MI300:
             with self._cond_slots:
                 if estado_liberado:
                     return
-                if resetar and not self._fechado:
+                if (resetar or descartar_cache) and not self._fechado:
                     try:
                         self._resetar_estado_slot(estado, salvar_em_ram=False)
                     except Exception:
@@ -18998,49 +19184,15 @@ class MotorQwen4MI300:
                     if entrada_ram is None and reaproveitados == 0:
                         self._resetar_estado_slot(estado, salvar_em_ram=True)
 
-                    inputs_embeds_mm: Any = None
-                    inputs_embeds_offset_mm: int = 0
-                    if (
-                        midias_prep is not None
-                        and (midias_prep.midias_imagens or midias_prep.midias_videos)
-                        and getattr(self, "_torre_visual", None) is not None
-                        and getattr(self, "_cfg_visao", None) is not None
-                    ):
-                        cfg_v = self._cfg_visao
-                        trecho_novo = prompt_ids[reaproveitados:]
-                        tem_vis_novo = any(
-                            tid == cfg_v.image_token_id or tid == cfg_v.video_token_id for tid in trecho_novo
-                        )
-                        if tem_vis_novo:
-                            imgs_cauda, vids_cauda = selecionar_midias_cauda_prefill(
-                                prompt_ids,
-                                reaproveitados,
-                                midias_prep.midias_imagens,
-                                midias_prep.midias_videos,
-                                cfg_v,
-                            )
-                            with self.torch.inference_mode():
-                                emb_imgs = (
-                                    self._torre_visual.codificar_midias(imgs_cauda)
-                                    if imgs_cauda
-                                    else None
-                                )
-                                emb_vids = (
-                                    self._torre_visual.codificar_midias(vids_cauda)
-                                    if vids_cauda
-                                    else None
-                                )
-                                ids_cauda_gpu = self.torch.tensor(trecho_novo, dtype=self.torch.long, device="cuda:0")
-                                emb_texto = self.pesos_gpu["model.embed_tokens.weight"][ids_cauda_gpu]
-                                inputs_embeds_mm = mesclar_embeddings_multimodais(
-                                    emb_texto,
-                                    ids_cauda_gpu,
-                                    emb_imgs,
-                                    emb_vids,
-                                    cfg_v,
-                                    in_place=True,
-                                )
-                                inputs_embeds_offset_mm = int(reaproveitados)
+                    embeddings_mm = EmbeddingsPrompt.da_parte_nova(
+                        getattr(self, "_torre_visual", None),
+                        getattr(self, "_cfg_visao", None),
+                        self.pesos_gpu["model.embed_tokens.weight"],
+                        prompt_ids,
+                        reaproveitados,
+                        midias_prep.midias_imagens if midias_prep is not None else (),
+                        midias_prep.midias_videos if midias_prep is not None else (),
+                    )
 
                     cfg_mrope = getattr(self, "_cfg_visao", None)
                     res_pre = self._executar_prefill_slot(
@@ -19048,8 +19200,7 @@ class MotorQwen4MI300:
                         prompt_ids,
                         reaproveitados,
                         conversa_uid=conversa_uid,
-                        inputs_embeds=inputs_embeds_mm,
-                        inputs_embeds_offset=inputs_embeds_offset_mm,
+                        inputs_embeds=embeddings_mm,
                         posicoes_mrope_3d=pos_mrope_3d,
                         mrope_delta=mrope_delta,
                         mrope_section=cfg_mrope.mrope_section if cfg_mrope is not None else (11, 11, 10),
@@ -19063,18 +19214,28 @@ class MotorQwen4MI300:
                     self.torch.cuda.synchronize()
 
                     greedy_tok_pre = int(res_pre["greedy_token"])
-                    tok_atual = (
-                        greedy_tok_pre
-                        if temperatura <= 0.0
-                        else self._amostrar_logits(
-                            res_pre["logits_ultimo"][0], temperatura, top_p, top_k=top_k, min_p=min_p
+                    if controle is not None and max_tokens > 0:
+                        tok_atual = controle.escolher(
+                            res_pre["logits_ultimo"][0],
+                            temperatura=temperatura,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            presence_penalty=presence_penalty,
                         )
-                    )
+                    else:
+                        tok_atual = (
+                            greedy_tok_pre
+                            if temperatura <= 0.0
+                            else self._amostrar_logits(
+                                res_pre["logits_ultimo"][0], temperatura, top_p, top_k=top_k, min_p=min_p
+                            )
+                        )
                     x_d_raiz = res_pre.get("x_d_ultimo")
                     mixed_d1_raiz = res_pre.get("mixed_d_ultimo")
                     drafts_base = [int(d) for d in (res_pre.get("draft_tokens") or [])]
                     drafts_lk = self._consultar_lookup(estado, tok_atual)
-                    if temperatura > 0.0 and tok_atual != greedy_tok_pre:
+                    if tok_atual != greedy_tok_pre:
                         drafts = drafts_lk if drafts_lk is not None else []
                         if estado.h_alvo_ultimo is not None and n_entrada > 0:
                             estado.draft_pos_sinc = n_entrada - 1
@@ -19119,6 +19280,8 @@ class MotorQwen4MI300:
             parou = max_tokens <= 0
 
             if not parou:
+                if controle is not None and (lp_tokens := controle.drenar_logprobs()):
+                    yield {"tipo": "logprobs", "tokens": lp_tokens}
                 if parar_em_eos and tok_atual in self.eos_ids:
                     motivo_fim = "fim_turno"
                     parou = True
@@ -19154,8 +19317,29 @@ class MotorQwen4MI300:
                         usou_caminho_especial = False
                         prox_drafts: list[int] = []
 
+                        passo_unico = controle is not None and controle.exige_passo_unico(MARGEM_PASSO_UNICO_QWEN4)
+                        if passo_unico:
+                            novos_toks = [
+                                self._executar_passo_controlado(
+                                    estado,
+                                    controle,
+                                    tok_atual=tok_atual,
+                                    pos_atual=pos_atual,
+                                    temperatura=temperatura,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    min_p=min_p,
+                                    presence_penalty=presence_penalty,
+                                    buf_lookup_comp=buf_lookup_comp,
+                                    sobrep_lookup_comp=sobrep_lookup_comp,
+                                )
+                            ]
+                            aceitos = 1
+                            x_d_raiz = mixed_d1_raiz = None
+                            usou_caminho_especial = True
+
                         # 3A. Prioridade 1: `T = 8` Prompt/Suffix Lookup O(1) (`K = 7`, 0 ms draft GPU — greedy ou Leviathan `δ = 0`).
-                        if (
+                        elif (
                             pos_atual + T_PASSO_LOOKUP_T8 <= self.contexto_max
                             and restantes >= LOOKUP_MIN_PROPS_T8
                         ):
@@ -19245,8 +19429,11 @@ class MotorQwen4MI300:
                             x_d_raiz = draft_ctx.get("x_d_ultimo")
                             mixed_d1_raiz = draft_ctx.get("mixed_d1")
 
-                        self._total_passos_mtp += 1
-                        self._total_tokens_aceitos_mtp += aceitos
+                        if not passo_unico:
+                            self._total_passos_mtp += 1
+                            self._total_tokens_aceitos_mtp += aceitos
+                            if controle is not None:
+                                controle.observar(novos_toks)
                         slot_corrompido = False
 
                 if encerrado:
@@ -19258,6 +19445,8 @@ class MotorQwen4MI300:
                 tokens_mtp += aceitos
                 pos_atual += aceitos
 
+                if controle is not None and (lp_tokens := controle.drenar_logprobs()):
+                    yield {"tipo": "logprobs", "tokens": lp_tokens}
                 for tk in novos_toks:
                     if parar_em_eos and tk in self.eos_ids:
                         motivo_fim = "fim_turno"
@@ -19444,10 +19633,14 @@ class MotorQwen4MI300:
 
         @param requisicao Dicionário recebido do socket Unix (`/run/redline/worker-mi300.sock`).
         @param midias Lista opcional de mídias (`imagem`/`video`/`pdf`); quando omitida usa `requisicao.get("midias")`.
-        @return Iterador de eventos `inicio`/`fase`/`texto`/`fim`/`erro`.
+        @return Iterador de eventos `inicio`/`fase`/`logprobs`/`texto`/`fim`/`erro`.
         @throws ValueError Se `max_tokens`, `temperatura` ou `top_p` forem inválidos (`NaN`, `Inf`, negativos ou fora da faixa).
         @llmdoc Valida parâmetros de amostragem antes de admitir na GPU (A14), pré-processa mídias em CPU fora da
                 trava GPU, respeita `max_tokens=0` e `top_p=0.0` e nunca segura `_trava_gpu` através de `yield` (A15).
+                Campos opcionais: `prompt_cru` (texto ou ids, no lugar das mensagens), `sufixo` (preencher o meio),
+                `ignorar_eos`, `usar_cache: false` e os de `ControleSaida.do_pedido`. Valor inválido em qualquer um deles
+                vira `erro` com `pedido_invalido` antes da fila da GPU. Sem os campos de controle, `controle` é `None` e o
+                pedido segue o decode especulativo de sempre; só com `orcamento_raciocinio`, sai dele apenas perto do limite.
         """
         id_req = str(requisicao.get("id") or "req_qwen4_mi300")
         mensagens = requisicao.get("mensagens") or []
@@ -19485,16 +19678,36 @@ class MotorQwen4MI300:
             else _validar_presence_penalty(pp_bruto)
         )
         parar = [str(p) for p in (requisicao.get("parar") or []) if p]
+        prompt_cru = requisicao.get("prompt_cru")
+        sufixo = requisicao.get("sufixo")
+        ignorar_eos = requisicao.get("ignorar_eos")
+        usar_cache = requisicao.get("usar_cache")
 
         def _iter_eventos() -> Iterator[dict[str, Any]]:
-            prompt_ids = self.formatar_prompt_ids(
-                mensagens,
-                sistema=sistema,
-                ferramentas=ferramentas,
-                variaveis_template=variaveis,
-                prefixo_forcado=prefixo_forcado,
-                midias=midias_req,
-            )
+            eh_cru = prompt_cru is not None or sufixo is not None
+            if not eh_cru:
+                prompt_ids = self.formatar_prompt_ids(
+                    mensagens,
+                    sistema=sistema,
+                    ferramentas=ferramentas,
+                    variaveis_template=variaveis,
+                    prefixo_forcado=prefixo_forcado,
+                    midias=midias_req,
+                )
+            try:
+                for nome, valor in (("ignore_eos", ignorar_eos), ("cache_prompt", usar_cache)):
+                    if valor is not None and not isinstance(valor, bool):
+                        raise ValueError(f"{nome} must be a boolean")
+                if eh_cru:
+                    if mensagens or sistema or ferramentas or prefixo_forcado or midias_req:
+                        raise ValueError("a raw prompt cannot be combined with messages, tools or media")
+                    prompt_ids = codificar_prompt_cru(self._formato_conversa, prompt_cru, sufixo, vocab=VOCAB_QWEN4)
+                    if sufixo is not None and not ignorar_eos:
+                        parar.extend(MARCADORES_FIM_PREENCHIMENTO_QWEN)
+                controle = criar_controle_saida(requisicao, prompt_ids, self._vocabulario_controle)
+            except ValueError as exc:
+                yield {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
+                return
 
             prep_mm: EntradaMultimodalPreparada | None = None
             if midias_req:
@@ -19510,7 +19723,7 @@ class MotorQwen4MI300:
                     prep_mm = pool_prep.tokenizar_async(
                         preparar_entrada_multimodal,
                         prompt_ids,
-                        midias_req,
+                        ordenar_midias_qwen4(mensagens, midias_req),
                         self._prep_visao,
                     ).result()
                     prompt_ids = prep_mm.prompt_ids
@@ -19533,6 +19746,8 @@ class MotorQwen4MI300:
                 }
                 return
             max_tok_efetivo = min(max_tokens, self.contexto_max - n_entrada)
+            if controle is not None:
+                controle.iniciar_prompt(prompt_ids)
 
             for ev in self._executar_geracao_interna(
                 id_req=id_req,
@@ -19544,9 +19759,12 @@ class MotorQwen4MI300:
                 min_p=min_p,
                 presence_penalty=presence_penalty,
                 parar=parar,
-                parar_em_eos=True,
-                resetar_sempre=False,
+                parar_em_eos=not ignorar_eos,
+                resetar_sempre=usar_cache is False,
                 midias_prep=prep_mm,
+                controle=controle,
+                descartar_cache=usar_cache is False,
+                leitura_fixa=controle is not None and requisicao.get("semente") is not None,
             ):
                 if ev.get("tipo") == "fim":
                     yield {k: v for k, v in ev.items() if k not in ("tokens_saida_ids", "latch")}

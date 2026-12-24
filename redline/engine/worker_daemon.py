@@ -4,7 +4,7 @@ Responsibilities:
 - Auto-detect the model architecture from `<model_dir>/config.json`:
   - `Qwen4-35B-A3B` (`model_type == "qwen4_moe"` or `hidden_size == 2048`): initializes `MotorQwen4MI300`.
   - `Qwen3.8-Flash-Next` (default): initializes `MotorStandaloneMI300` (HIP Graph Occ=4, PLE pinned RAM,
-    continuous batching B=1..8, up to 262k context, DFlash2 T=8 + MTP3 T=4).
+    continuous batching B=1..8, native 262k context and up to 1M with YaRN, DFlash2 T=8 + MTP3 T=4).
 - Bind and serve the UNIX domain socket (`/run/redline/worker-mi300.sock`, or `--socket` / `REDLINE_SOCKET_PATH`)
   speaking the exact NDJSON streaming protocol consumed by `redline.server.backend.mi300_worker`.
 - Clean shutdown on `SIGINT`/`SIGTERM`, unlinking the socket and releasing engine resources.
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import inspect
 import json
 import os
@@ -29,6 +30,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from redline import __version__
+from redline.engine.contas_midia import TIMEOUT_DECODIFICACAO_VIDEO_S, TIMEOUT_SUBPROCESSO_MIDIA_S
 from redline.engine.flash_next_engine import (
     CONTEXTO_MAXIMO_ABI,
     CONTEXTO_PADRAO_FLASH,
@@ -41,6 +44,8 @@ from redline.engine.gpu_arch import (
     pasta_core_padrao_gpu,
     placa_ativa,
 )
+from redline.engine.host_resources import travar_ram_do_processo
+from redline.engine.paginas_pdf import PRAZO_POR_PAGINA_S
 from redline.engine.placas.contadores_gfx950 import reservar_contadores
 from redline.engine.qwen4_engine import (
     CONTEXTO_MAXIMO_QWEN4,
@@ -53,6 +58,8 @@ from redline.engine.mistral5_engine import (
 
 SOCKET_PADRAO = Path(os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock"))
 CONTEXTO_PADRAO_DAEMON = CONTEXTO_PADRAO_FLASH
+INTERVALO_SINAL_PREPARO_S = 10.0
+"""Tempo entre dois eventos `preparando`, bem abaixo do menor prazo de leitura do servidor HTTP."""
 
 
 def _detectar_modelo_mistral5(pasta_modelo: Path) -> bool:
@@ -143,11 +150,112 @@ def _invocar_geracao_motor(
     return fn(requisicao)
 
 
-def _atender_conexao(conn: socket.socket, motor: Any) -> None:
+def _completar_arquivos(midias: list[Any] | None) -> None:
+    """Põe os dados e as opções do arquivo em cada item de `midias` que aponta para outro.
+
+    @param midias Campo `midias` do pedido, alterado no lugar. Um item com `arquivo` usa os dados e as opções do item daquela
+           posição.
+    @return None
+    @throws ValueError Posição sem dados.
+    @llmdoc Cada página digitalizada de um PDF com texto é um item, e o arquivo só viaja no primeiro. A posição vale na ordem do
+            pedido; depois daqui os itens são independentes, e o motor pode mudar a ordem deles.
+    """
+    for item in midias or ():
+        if not isinstance(item, dict) or "arquivo" not in item:
+            continue
+        posicao = item["arquivo"]
+        origem = midias[posicao] if type(posicao) is int and 0 <= posicao < len(midias) else None
+        if not isinstance(origem, dict) or "arquivo" in origem or not origem.get("dados_b64"):
+            raise ValueError(f"midias item points to a file that is not in the request: {posicao!r}")
+        item["dados_b64"] = origem["dados_b64"]
+        item["opcoes"] = origem.get("opcoes")
+
+
+def _prazo_preparo_midias(midias: list[Any] | None) -> float:
+    """Soma o tempo que a conversão das mídias de um pedido pode levar.
+
+    @param midias Campo `midias` do pedido.
+    @return Segundos; zero sem PDF nem vídeo.
+    @llmdoc São os mesmos prazos que a conversão aplica. Imagem não entra: decodificar uma leva milissegundos. As páginas de um
+            PDF com texto são convertidas de uma vez, e só o item que traz o arquivo conta.
+    """
+    prazo = 0.0
+    for item in midias or ():
+        tipo = item.get("tipo") if isinstance(item, dict) else None
+        if tipo == "video":
+            prazo += TIMEOUT_DECODIFICACAO_VIDEO_S
+        elif tipo == "pdf" and "arquivo" not in item:
+            paginas = (item.get("opcoes") or {}).get("paginas") or 0
+            paginas = len(paginas) if isinstance(paginas, list) else paginas
+            prazo += TIMEOUT_SUBPROCESSO_MIDIA_S + PRAZO_POR_PAGINA_S * paginas
+    return prazo
+
+
+class _SinalPreparo:
+    """Avisa o servidor HTTP de que o worker está vivo enquanto converte mídias.
+
+    @llmdoc Um PDF de centenas de páginas leva mais de um minuto, sem nenhum evento do motor, e o servidor desiste de um worker
+            calado. O sinal acaba no primeiro evento do motor ou no prazo da conversão: depois dele, um motor travado volta a
+            ser percebido.
+    """
+
+    def __init__(self, escritor: Any, prazo_s: float) -> None:
+        """Começa a avisar, se houver o que converter.
+
+        @param escritor Saída da conexão.
+        @param prazo_s Tempo máximo de aviso; zero não cria nada.
+        """
+        self._escritor = escritor
+        self._fim = threading.Event()
+        self._thread: threading.Thread | None = None
+        if prazo_s > 0:
+            self._thread = threading.Thread(target=self._avisar, args=(time.monotonic() + prazo_s,), daemon=True)
+            self._thread.start()
+
+    def _avisar(self, ate: float) -> None:
+        """Escreve `preparando` a cada intervalo.
+
+        @param ate Instante de `time.monotonic` em que o aviso desiste.
+        @return None
+        """
+        while time.monotonic() < ate and not self._fim.wait(INTERVALO_SINAL_PREPARO_S):
+            try:
+                self._escritor.write(b'{"tipo": "preparando"}\n')
+                self._escritor.flush()
+            except (OSError, ValueError):
+                return
+
+    def parar(self) -> None:
+        """Encerra o aviso e espera a última escrita, para ela não se misturar com um evento do motor."""
+        if self._thread is not None:
+            self._fim.set()
+            self._thread.join()
+            self._thread = None
+
+
+def versao_do_motor(pasta_core: Path) -> str:
+    """Identifica o código que este processo carregou.
+
+    @param pasta_core Pasta das bibliotecas nativas.
+    @return Versão do pacote e sete letras do resumo dos arquivos `.py` e `.so`, como `REDLINE 2.0.0 (3f9c1ab)`.
+    @llmdoc O resumo muda com qualquer alteração, também sem versão nova nem commit. Chamar na partida, antes que uma
+            atualização troque os arquivos em disco.
+    """
+    raiz = Path(__file__).resolve().parents[1]
+    resumo = hashlib.sha256()
+    for base, padrao in ((raiz, "**/*.py"), (Path(pasta_core), "*.so")):
+        for arquivo in sorted(base.glob(padrao)):
+            resumo.update(arquivo.relative_to(base).as_posix().encode("utf-8") + b"\0")
+            resumo.update(hashlib.sha256(arquivo.read_bytes()).digest())
+    return f"REDLINE {__version__} ({resumo.hexdigest()[:7]})"
+
+
+def _atender_conexao(conn: socket.socket, motor: Any, versao: str) -> None:
     """Processa uma conexão NDJSON do servidor HTTP 8080 e envia eventos de streaming em tempo real.
 
     @param conn Socket Unix aceito pelo servidor.
     @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300` ou `MotorMistral5MI350`.
+    @param versao Resultado de `versao_do_motor`, enviado na resposta de `estado`.
     @return None
     @llmdoc Preserva integralmente o campo `pedido_invalido` (e `recusa`) em eventos `{"tipo": "erro", ...}`
             emitidos pelo motor ou por validação de payload, evitando marcar o backend como `erro` em falhas 400.
@@ -157,6 +265,7 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
             conn.settimeout(300.0)
             leitor = conn.makefile("rb")
             escritor = conn.makefile("wb")
+            sinal: _SinalPreparo | None = None
             try:
                 linha_bruta = leitor.readline()
                 if not linha_bruta:
@@ -183,7 +292,7 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
                     return
 
                 if requisicao.get("acao") == "estado":
-                    resp = {"tipo": "estado", "ok": True, "cache_radix": motor._metricas_cache_radix()}
+                    resp = {"tipo": "estado", "ok": True, "versao": versao, "cache_radix": motor._metricas_cache_radix()}
                     escritor.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                     escritor.flush()
                     return
@@ -199,7 +308,17 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
                     escritor.flush()
                     return
 
+                try:
+                    _completar_arquivos(midias)
+                except ValueError as exc:
+                    err = {"tipo": "erro", "mensagem": str(exc), "pedido_invalido": True}
+                    escritor.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                    escritor.flush()
+                    return
+
+                sinal = _SinalPreparo(escritor, _prazo_preparo_midias(midias))
                 for evento in _invocar_geracao_motor(motor, requisicao, midias):
+                    sinal.parar()
                     if isinstance(evento, dict) and evento.get("tipo") == "erro":
                         evento_out = dict(evento)
                         if evento_out.get("pedido_invalido"):
@@ -214,6 +333,8 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
             except BrokenPipeError:
                 _log("[worker] Client closed the connection during streaming (BrokenPipe)")
             except Exception as exc:
+                if sinal is not None:
+                    sinal.parar()
                 eh_pedido_invalido = bool(getattr(exc, "pedido_invalido", False))
                 evento_fn = getattr(exc, "evento", None)
                 if callable(evento_fn):
@@ -237,6 +358,8 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
                 except OSError:
                     pass
             finally:
+                if sinal is not None:
+                    sinal.parar()
                 try:
                     leitor.close()
                 except OSError:
@@ -296,11 +419,12 @@ def _aliviar_coletor() -> None:
     gc.freeze()
 
 
-def executar_daemon(motor: Any, caminho_socket: Path) -> int:
+def executar_daemon(motor: Any, caminho_socket: Path, versao: str) -> int:
     """Abre o socket Unix e serve requisições NDJSON continuamente até `SIGINT`/`SIGTERM`.
 
     @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
     @param caminho_socket Caminho absoluto do arquivo de socket Unix.
+    @param versao Resultado de `versao_do_motor`.
     @return Código de saída (`0` em encerramento limpo).
     @llmdoc Cria o diretório pai, remove socket stale e aplica `chmod 660`.
     """
@@ -325,6 +449,7 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
 
     gc.collect()
     gc.freeze()
+    _log(f"[worker] {travar_ram_do_processo()}")
     atendentes: list[threading.Thread] = []
     proximo_alivio = 0.0
     _log(f"[worker] REDLINE daemon listening on unix://{caminho_socket}")
@@ -342,7 +467,7 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
                 if parar.is_set():
                     break
                 raise
-            t_req = threading.Thread(target=_atender_conexao, args=(conn, motor), daemon=True)
+            t_req = threading.Thread(target=_atender_conexao, args=(conn, motor, versao), daemon=True)
             t_req.start()
             atendentes.append(t_req)
     finally:
@@ -385,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="contexto_max",
         type=int,
         default=None,
-        help="Max context per slot in tokens (multiple of 16; default 262144; up to 524288 Flash-Next / 1048576 Qwen4 & Mistral5)",
+        help="Max context per slot in tokens (multiple of 16; default 262144; up to 1048576, with YaRN above 262144 on Flash-Next)",
     )
     parser.add_argument(
         "--vagas",
@@ -400,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.core is None:
         args.core = pasta_core_padrao_gpu()
+    versao = versao_do_motor(args.core)
+    _log(f"[worker] {versao}")
 
     alvo_gpu = detectar_alvo_gpu()
     # O ROCr só lê o ambiente ao carregar: corrigir aqui seria tarde. Sem estas variáveis a placa pode errar contas.
@@ -458,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             return executar_prova_fumaca(motor)
         finally:
             motor.fechar()
-    return executar_daemon(motor, args.socket)
+    return executar_daemon(motor, args.socket, versao)
 
 
 if __name__ == "__main__":

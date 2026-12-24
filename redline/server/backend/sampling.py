@@ -3,7 +3,7 @@
 Responsibilities:
 - Hold the official values, by thinking mode for Qwen, used for the fields a request leaves out.
 - Read the `presence_penalty` overrides of the operator from the environment.
-- Validate `presence_penalty` and `min_p`.
+- Validate the sampling parameters of a request: the penalties, `min_p`, `logit_bias` and the integers.
 
 @package redline.server.backend
 @llmdoc Used by `MotorMI300`. `REDLINE_PRESENCE_PENALTY_THINKING` and `REDLINE_PRESENCE_PENALTY_NON_THINKING` win over
@@ -57,6 +57,52 @@ def validar_presence_penalty(valor: Any) -> float:
 def validar_min_p(valor: Any) -> float:
     """Validate and normalize a `min_p`, as `_numero_no_intervalo` in [0, 1]."""
     return _numero_no_intervalo("min_p", valor, 0.0, 1.0)
+
+
+def validar_frequency_penalty(valor: Any) -> float:
+    """Validate and normalize a `frequency_penalty`, as `_numero_no_intervalo` in [-2, 2]."""
+    return _numero_no_intervalo("frequency_penalty", valor, -2.0, 2.0)
+
+
+def validar_repetition_penalty(valor: Any) -> float:
+    """Validate and normalize a `repetition_penalty`, as `_numero_no_intervalo` in [0.01, 2]; 1 turns it off."""
+    return _numero_no_intervalo("repetition_penalty", valor, 0.01, 2.0)
+
+
+def validar_inteiro(nome: str, valor: Any, minimo: int | None = None, maximo: int | None = None) -> int:
+    """Validate an integer.
+
+    @param nome Parameter, for the message.
+    @param valor Value to check; a boolean is not an integer here.
+    @param minimo Lowest accepted value, or None.
+    @param maximo Highest accepted value, or None.
+    @return The value itself.
+    @throws ValueError Not an integer, or outside the range.
+    """
+    if (isinstance(valor, bool) or not isinstance(valor, int) or (minimo is not None and valor < minimo)
+            or (maximo is not None and valor > maximo)):
+        faixa = "" if minimo is None else f" >= {minimo}" if maximo is None else f" in [{minimo}, {maximo}]"
+        raise ValueError(f"{nome} must be an integer{faixa}, got {valor!r}")
+    return valor
+
+
+def validar_logit_bias(valor: Any, vocabulario: int) -> dict[int, float]:
+    """Validate a `logit_bias` and drop the entries that change nothing.
+
+    @param valor Dictionary from token id to bias in [-100, 100].
+    @param vocabulario Number of token ids of the model.
+    @return Dictionary with the entries different from zero.
+    @throws ValueError Not a dictionary, an id outside the vocabulary or a bias outside the range.
+    """
+    if not isinstance(valor, dict):
+        raise ValueError("logit_bias must be an object from token id to bias")
+    vieses = {}
+    for token, vies in valor.items():
+        validar_inteiro("logit_bias token id", token, 0, vocabulario - 1)
+        numero = _numero_no_intervalo(f"logit_bias of token {token}", vies, -100.0, 100.0)
+        if numero:
+            vieses[token] = numero
+    return vieses
 
 
 def modelo_eh_mistral(modelo: str | None) -> bool:

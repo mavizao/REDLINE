@@ -1,7 +1,7 @@
 """MI300X model catalog and live model-switch controller for REDLINE.
 
 Responsibilities:
-- Expose the lossless MI300X model catalog (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`) and their
+- Expose the lossless model catalog (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, `Mistral5-Flash-422B`) and their
   validated `slots x context` production profiles for `/v1/models`, `/api/models`, `/api/state` and
   `/api/model/switch`.
 - Provide context-limit hints (`context_hint`) when a request exceeds the active slot context.
@@ -54,19 +54,23 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "owned_by": "qwen",
         "producao": "MI300X-FLASH-NEXT-FP8",
         "berco": "MI300X-GFX942",
-        "descricao": "48 layers · hidden 2560 · 512 experts top-10 · MI300X/MI350X · FP8 (BF16 head/embed)",
+        "descricao": "48 layers · hidden 2560 · 512 experts top-10 · MI300X/MI350X · FP8 (BF16 head/embed) · native 262k, YaRN up to 1M on MI350X",
         "camadas": 48,
         "oculto": 2560,
         "especialistas": 512,
         "top_k": 10,
-        "contexto_max": 262144,
+        "contexto_nativo": 262144,
         "vagas_padrao": 8,
         "alvos_suportados": ("gfx942", "gfx950"),
         "sos_obrigatorios": ("prefill.so", "flash_decode.so"),
         "arquivos_pesos_obrigatorios": ("config.json",),
         "multimodal": True,
         "precisao": None,
+        # 1.048.576 tokens por vaga ocupam 26,81 GiB: quatro vagas enchem o teto de 262.144 páginas da MI350X, o mesmo
+        # pool do `8x524288`. Oito não cabem na placa.
         "perfis": (
+            {"id": "4x1048576", "vagas": 4, "contexto": 1048576, "rotulo": "4 slots × 1,048,576 tokens", "producao": "MI350X-FLASH-NEXT-FP8-4X1M", "padrao": False, "alvos": ("gfx950",)},
+            {"id": "1x1048576", "vagas": 1, "contexto": 1048576, "rotulo": "1 slot × 1,048,576 tokens", "producao": "MI350X-FLASH-NEXT-FP8-1X1M", "padrao": False, "alvos": ("gfx950",)},
             {"id": "8x524288", "vagas": 8, "contexto": 524288, "rotulo": "8 slots × 524,288 tokens", "producao": "MI350X-FLASH-NEXT-FP8-8X512K", "padrao": False, "alvos": ("gfx950",)},
             {"id": "8x262144", "vagas": 8, "contexto": 262144, "rotulo": "8 slots × 262,144 tokens", "producao": "MI300X-FLASH-NEXT-FP8-8X262K", "padrao": True, "alvos": ("gfx942", "gfx950")},
             {"id": "4x262144", "vagas": 4, "contexto": 262144, "rotulo": "4 slots × 262,144 tokens", "producao": "MI300X-FLASH-NEXT-FP8-4X262K", "padrao": False, "alvos": ("gfx942", "gfx950")},
@@ -86,7 +90,7 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "oculto": 2048,
         "especialistas": 256,
         "top_k": 8,
-        "contexto_max": 262144,
+        "contexto_nativo": 1048576,
         "vagas_padrao": 8,
         "alvos_suportados": ("gfx942", "gfx950"),
         "sos_obrigatorios": ("prefill.so", "qwen4_decode.so"),
@@ -108,17 +112,17 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "owned_by": "mistralai",
         "producao": "MI350X-MISTRAL5-FLASH-422B-MXFP4",
         "berco": "MI350X-GFX950",
-        "descricao": "52 hybrid blocks (40 GDP + 12 DSA) · hidden 5632 · 512 MXFP4 experts top-10 · MI350X gfx950 · native MXFP4/BF16 · 288 GB HBM3E · native 1M",
+        "descricao": "52 hybrid blocks (40 GDP + 12 DSA) · hidden 5632 · 512 MXFP4 experts top-10 · MI350X gfx950 · native MXFP4/BF16 · 288 GB HBM3E · images and PDF · native 1M",
         "camadas": 52,
         "oculto": 5632,
         "especialistas": 512,
         "top_k": 10,
-        "contexto_max": 1048576,
+        "contexto_nativo": 1048576,
         "vagas_padrao": 8,
         "alvos_suportados": ("gfx950",),
         "sos_obrigatorios": ("mistral5.so",),
         "arquivos_pesos_obrigatorios": ("params.json", "tekken.json"),
-        "multimodal": False,
+        "multimodal": True,
         "precisao": "MXFP4",
         "alvo_padrao": "gfx950",
         "arquitetura_padrao": "CDNA4 MI350X",
@@ -153,6 +157,17 @@ def _perfil_padrao_modelo(meta: dict[str, Any]) -> dict[str, Any]:
         if pf.get("padrao"):
             return pf
     return perfis[0]
+
+
+def _perfis_da_placa(meta: dict[str, Any], alvo: str) -> list[dict[str, Any]]:
+    """Lista os perfis de um modelo que cabem numa placa.
+
+    @param meta Entrada do modelo em `MODELOS_CATALOGO`.
+    @param alvo Arquitetura da GPU (`gfx942` ou `gfx950`).
+    @return Perfis na ordem do catálogo; vazia quando o modelo não roda na placa.
+    @llmdoc Um perfil sem `alvos` vale para todas as placas do modelo.
+    """
+    return [pf for pf in meta["perfis"] if alvo in (pf.get("alvos") or meta["alvos_suportados"])]
 
 
 def _tem_binarios_modelo(pasta: Path, meta: dict[str, Any]) -> bool:
@@ -471,16 +486,26 @@ class ControladorTrocaModelo:
         @param state Engine state.
         @param tokens Total prompt + output tokens requested.
         @return English hint string suggesting a larger supported profile, or empty string.
-        @llmdoc Acrescentada pelo servidor à mensagem da recusa por contexto.
+        @llmdoc Acrescentada pelo servidor à mensagem da recusa por contexto. Sugere primeiro o próprio modelo carregado,
+                no menor contexto que resolve e com mais vagas.
         """
         if tokens <= state["max_context"]:
             return ""
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
+        meta = _MODELOS_POR_ID.get(state["model"])
+        servem = [] if meta is None else [
+            pf for pf in _perfis_da_placa(meta, detectar_alvo_gpu()) if pf["contexto"] >= tokens
+        ]
+        if servem:
+            perfil = min(servem, key=lambda pf: (pf["contexto"], -pf["vagas"]))
+            return f"Switch to {meta['id']} profile {perfil['id']} ({perfil['rotulo']})."
         if tokens <= 1048576:
             return (
                 "Switch to Qwen4-35B-A3B profile 4x1048576 or 1x1048576 "
-                "(up to 1,048,576 native context tokens on MI300X)."
+                "(up to 1,048,576 native context tokens)."
             )
-        return "Maximum supported native context on MI300X is 1,048,576 tokens (Qwen4-35B-A3B)."
+        return "The largest supported context is 1,048,576 tokens."
 
     def switch_state(self, state: State) -> dict[str, Any]:
         """Reconcile the persisted switch state against the live engine.
@@ -542,7 +567,8 @@ class ControladorTrocaModelo:
         @param state Engine state.
         @return Catalog models, each with its `profiles`.
         @llmdoc Preenche alvo, arquitetura, VRAM e precisão por modelo e calcula `available`/`switchable` pela GPU
-                detectada e pela existência dos `.so` obrigatórios.
+                detectada e pela existência dos `.so` obrigatórios. O contexto máximo de um modelo que não está no ar é o
+                do maior perfil dele nesta placa; `native_context` é o do checkpoint, sem extensão por YaRN.
         """
         from redline.engine.gpu_arch import info_gpu_alvo, pasta_core_padrao_gpu
 
@@ -558,7 +584,9 @@ class ControladorTrocaModelo:
             alvos_modelo = tuple(meta.get("alvos_suportados") or ("gfx942", "gfx950"))
             sos_presentes = _tem_binarios_modelo(pasta_core, meta)
             hw = _metadados_hardware_modelo(meta, gpu_info)
-            contexto = perfil_vivo["context"] if eh_ativo else meta["contexto_max"]
+            contexto = perfil_vivo["context"] if eh_ativo else max(
+                (pf["contexto"] for pf in _perfis_da_placa(meta, alvo_gpu)), default=meta["contexto_nativo"]
+            )
 
             perfis = []
             perfis_indisponiveis: list[str] = []
@@ -594,6 +622,7 @@ class ControladorTrocaModelo:
                 "top_k": meta["top_k"],
                 "max_context": contexto,
                 "maximum_context": contexto,
+                "native_context": meta["contexto_nativo"],
                 "slots": perfil_vivo["slots"] if eh_ativo else meta["vagas_padrao"],
                 "target": hw["target"],
                 "architecture": hw["architecture"],

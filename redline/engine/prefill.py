@@ -27,6 +27,12 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from redline.engine.contas_midia import (
+    TOKENS_MARCADOR_MIDIA,
+    normalizar_opcoes_midia,
+    posicao_pagina_pdf,
+    tokens_marca_tempo,
+)
 from redline.engine.gpu_arch import carregar_biblioteca, placa_ativa
 from redline.engine.vision_tower import (
     ConfigVisaoQwen,
@@ -37,6 +43,7 @@ from redline.engine.vision_tower import (
     expandir_tokens_midia,
     hash_midias_blake2b,
     montar_cos_sin_mrope_3d,
+    video_troca_marcador,
 )
 
 
@@ -84,6 +91,10 @@ _LOGGER = logging.getLogger(__name__)
 _CACHE_PESO_BF16_PEQUENO: dict[
     tuple[int, str],
     tuple[Any, int, Any, object, weakref.finalize],
+] = {}
+_CACHE_PESO_CAT_HC: dict[
+    tuple[int, int, str],
+    tuple[Any, Any, int, int, int, int, Any, object, weakref.finalize, weakref.finalize],
 ] = {}
 _ULTIMO_H_ALVO_POR_SLOT: dict[int, tuple[int, int, bytes, bytes, Any]] = {}
 
@@ -203,6 +214,33 @@ def preaquecer_roteamento_moe_prefill(
     return True
 
 
+def corte_dentro_do_bloco(pos0: int, corte: int | None, pos1: int) -> bool:
+    """Diz se o estado em `corte` pode sair do meio do bloco `[pos0, pos1)`, sem parar o bloco ali.
+
+    @param pos0 Início do bloco.
+    @param corte Posição do checkpoint pré-sufixo, ou `None`.
+    @param pos1 Fim do bloco.
+    @return `True` quando `corte` cai entre dois passos da recorrência GDN (`CHUNK_GDN_WY` a partir de `pos0`).
+    @llmdoc Um bloco só até o fim do prompt evita repetir as camadas todas para as últimas dezenas de tokens.
+    """
+    return corte is not None and pos0 < corte < pos1 and (corte - pos0) % CHUNK_GDN_WY == 0
+
+
+def fim_do_bloco(pos0: int, pos1: int, corte: int | None, posicoes_extra: Sequence[int]) -> int:
+    """Encurta o bloco `[pos0, pos1)` até a primeira fronteira de checkpoint que precisa dividi-lo.
+
+    @param pos0 Início do bloco.
+    @param pos1 Fim desejado.
+    @param corte Posição do checkpoint pré-sufixo, ou `None`.
+    @param posicoes_extra Fronteiras periódicas, em ordem crescente.
+    @return Fim do bloco a executar.
+    """
+    pos1 = next((int(p) for p in posicoes_extra if pos0 < int(p) < pos1), pos1)
+    if corte is not None and pos0 < corte < pos1 and not corte_dentro_do_bloco(pos0, corte, pos1):
+        return int(corte)
+    return pos1
+
+
 def _digest_tokens(tokens: list[int]) -> bytes:
     """Calcula digest determinístico de 16 bytes de uma sequência de IDs de token."""
     return hashlib.blake2b(np.asarray(tokens, dtype=np.int64).tobytes(), digest_size=16).digest()
@@ -276,6 +314,87 @@ def _obter_peso_bf16_pequeno_cache(torch: Any, tensor: Any) -> Any:
     return bf_conv
 
 
+def _evict_peso_cat_hc(chave: tuple[int, int, str], sentinela: object) -> None:
+    """Remove entrada de `_CACHE_PESO_CAT_HC` na coleta de `w_down` ou `w_inject`."""
+    atual = _CACHE_PESO_CAT_HC.get(chave)
+    if atual is not None and atual[7] is sentinela:
+        removida = _CACHE_PESO_CAT_HC.pop(chave, None)
+        if removida is not None:
+            removida[8].detach()
+            removida[9].detach()
+
+
+def _obter_peso_cat_hc_cache(torch: Any, w_down: Any, w_inject: Any) -> Any:
+    """Retorna `torch.cat([w_down, w_inject], dim=0)` pré-concatenado em cache 0-ULP sem vazar VRAM.
+
+    @param torch Módulo torch ativo.
+    @param w_down Peso `input_mix_weight_down.weight` `[320, 10240]` BF16.
+    @param w_inject Peso `block_inject_weight.weight` `[4, 10240]` BF16.
+    @return Tensor concatenado `[324, 10240]` contíguo no mesmo dispositivo e dtype.
+    @llmdoc Elimina ~576-762 lançamentos de `at::native::CatArrayBatchedCopy_vectoriz` por prefill 16k-60k
+            (96 sub-camadas HC por chunk + draft MTP), validando `data_ptr()` + `_version` de ambos os pesos e
+            liberando automaticamente a cópia concatenada via `weakref.finalize` quando qualquer tensor morre.
+    """
+    ver_d = _versao_tensor_segura(w_down)
+    ver_i = _versao_tensor_segura(w_inject)
+    if ver_d is None or ver_i is None:
+        return torch.cat([w_down, w_inject], dim=0)
+    try:
+        ptr_d = int(w_down.data_ptr())
+        ptr_i = int(w_inject.data_ptr())
+    except (AttributeError, RuntimeError, TypeError):
+        return torch.cat([w_down, w_inject], dim=0)
+
+    chave = (id(w_down), id(w_inject), str(w_down.device))
+    entrada = _CACHE_PESO_CAT_HC.get(chave)
+    if entrada is not None:
+        ref_d, ref_i, vd_c, vi_c, pd_c, pi_c, w_cat_c, _, fin_d, fin_i = entrada
+        if (
+            ref_d() is w_down
+            and ref_i() is w_inject
+            and vd_c == ver_d
+            and vi_c == ver_i
+            and pd_c == ptr_d
+            and pi_c == ptr_i
+        ):
+            return w_cat_c
+        fin_d.detach()
+        fin_i.detach()
+        _CACHE_PESO_CAT_HC.pop(chave, None)
+
+    inf_mode = getattr(torch, "inference_mode", None)
+    ctx_inf = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
+    det_d = w_down.detach() if hasattr(w_down, "detach") else w_down
+    det_i = w_inject.detach() if hasattr(w_inject, "detach") else w_inject
+    with ctx_inf, torch.no_grad():
+        w_cat = torch.cat([det_d, det_i], dim=0).contiguous()
+
+    sentinela = object()
+    fin_d_novo: weakref.finalize | None = None
+    try:
+        ref_d = weakref.ref(w_down)
+        ref_i = weakref.ref(w_inject)
+        fin_d_novo = weakref.finalize(w_down, _evict_peso_cat_hc, chave, sentinela)
+        fin_i_novo = weakref.finalize(w_inject, _evict_peso_cat_hc, chave, sentinela)
+    except TypeError:
+        if fin_d_novo is not None:
+            fin_d_novo.detach()
+        return w_cat
+    _CACHE_PESO_CAT_HC[chave] = (
+        ref_d,
+        ref_i,
+        ver_d,
+        ver_i,
+        ptr_d,
+        ptr_i,
+        w_cat,
+        sentinela,
+        fin_d_novo,
+        fin_i_novo,
+    )
+    return w_cat
+
+
 def _versao_tensor_segura(tensor: Any) -> int | None:
     """Obtém `tensor._version` de forma segura, retornando `None` para tensores sem versionamento.
 
@@ -342,6 +461,7 @@ def _calcular_faixas_midias_expandidas(
     midias_imagens: Sequence[MidiaProcessada],
     midias_videos: Sequence[MidiaProcessada],
     cfg: ConfigVisaoQwen,
+    marcas_video: Sequence[Sequence[Sequence[int]]] | None = None,
 ) -> tuple[tuple[int, int, bytes], ...]:
     """Mapeia cada mídia expandida em `prompt_ids_exp` para `(pos_inicio, pos_fim_exclusivo, registro_blake2b)`.
 
@@ -349,10 +469,12 @@ def _calcular_faixas_midias_expandidas(
     @param midias_imagens Sequência ordenada de `MidiaProcessada` de imagens/páginas de PDF.
     @param midias_videos Sequência ordenada de `MidiaProcessada` de vídeos.
     @param cfg Configuração visual `ConfigVisaoQwen`.
+    @param marcas_video As mesmas marcas de tempo passadas a `expandir_tokens_midia`.
     @return Tupla ordenada e disjunta de `(pos_inicio, pos_fim_exclusivo, registro_blake2b)` em coordenadas
             exatas de `prompt_ids_exp`.
     @llmdoc Espelha a expansão de `expandir_tokens_midia` para associar cada bloco de `<|image_pad|>` /
-            `<|video_pad|>` ao seu intervalo exato no prompt expandido.
+            `<|video_pad|>` ao seu intervalo exato no prompt expandido. Com marcas de tempo, a faixa vai do primeiro ao
+            último `<|video_pad|>` do vídeo e inclui as marcas do meio: um prefixo do cache nunca corta um vídeo.
     """
     unidade = cfg.unidade_merge
     img_id = int(cfg.image_token_id)
@@ -378,6 +500,16 @@ def _calcular_faixas_midias_expandidas(
             idx_vid += 1
         t_g, h_g, w_g = m.grid_thw
         n_toks = (int(t_g) * int(h_g) * int(w_g)) // unidade
+        if tid == vid_id and marcas_video is not None:
+            marcas = marcas_video[idx_vid - 1]
+            troca_marcador = video_troca_marcador(ids_arr, pos_np, cfg)
+            if troca_marcador:
+                cursor_out -= 1
+            fim_blocos = cursor_out + n_toks + sum(len(marca) + 2 for marca in marcas)
+            faixas.append((cursor_out + len(marcas[0]) + 1, fim_blocos - 1, _serializar_registro_midia_blake2b(m)))
+            cursor_out = fim_blocos
+            cursor_in = pos_np + (2 if troca_marcador else 1)
+            continue
         faixas.append((cursor_out, cursor_out + n_toks, _serializar_registro_midia_blake2b(m)))
         cursor_out += n_toks
         cursor_in = pos_np + 1
@@ -486,6 +618,8 @@ def carregar_torre_visual_opcional(
     device: str | Any = "cuda:0",
     dtype: Any = None,
     log: Callable[[str], None] | None = None,
+    tokenizador: Any = None,
+    limite_tokens: int | None = None,
 ) -> tuple[ConfigVisaoQwen | None, TorreVisualQwenMI300 | None, PreprocessadorMultimodalQwen | None]:
     """Carrega a torre visual standalone (`model.visual.*`) quando `config.json` contém `vision_config`.
 
@@ -493,6 +627,8 @@ def carregar_torre_visual_opcional(
     @param device Dispositivo destino (`"cuda:0"` ou `"cpu"`).
     @param dtype Dtype alvo (padrão `torch.bfloat16` quando `None`).
     @param log Callback opcional de log.
+    @param tokenizador Tokenizador do motor, para as marcas de tempo dos vídeos.
+    @param limite_tokens Contexto máximo por vaga, para recusar cedo um vídeo que não cabe.
     @return Tupla `(cfg_visao, torre_visual, preprocessador)` ou `(None, None, None)` para modelos texto-only.
     @throws FileNotFoundError|KeyError|RuntimeError Se `vision_config` existir mas os pesos `model.visual.*` estiverem ausentes/inválidos.
     @llmdoc Tolera ausência de `vision_config` em checkpoints texto-only sem falhar; em checkpoints multimodais
@@ -516,7 +652,7 @@ def carregar_torre_visual_opcional(
     dt_alvo = _torch.bfloat16 if dtype is None else dtype
     torre = TorreVisualQwenMI300.de_pasta_modelo(pasta, device=device, dtype=dt_alvo)
     cfg_v = torre.cfg
-    prep = PreprocessadorMultimodalQwen(cfg_v)
+    prep = PreprocessadorMultimodalQwen(cfg_v, tokenizador=tokenizador, limite_tokens=limite_tokens)
     if log is not None:
         nbytes = sum(p.numel() * p.element_size() for p in torre.parameters())
         log(
@@ -596,18 +732,43 @@ def expandir_marcadores_pdf_em_ids(
 
 
 CACHE_MIDIA_LRU_MAX_ENTRADAS = 64
+CACHE_MIDIA_LRU_MAX_BYTES = 4 * 1024**3
+
+
+def _guardar_midia_lru(cache: "OrderedDict[Any, Any]", chave: Any, valor: Any) -> None:
+    """Guarda uma mídia processada e tira as mais antigas até o cache caber nos limites.
+
+    @param cache Cache em ordem de uso; o chamador segura a trava.
+    @param chave Chave da mídia.
+    @param valor `MidiaProcessada` ou tupla de páginas.
+    @llmdoc O limite em bytes existe por causa do vídeo longo: um só pode ocupar mais de 1 GiB de patches.
+    """
+
+    def _bytes(item: Any) -> int:
+        return sum(int(m.pixel_values.nbytes) for m in (item if isinstance(item, tuple) else (item,)))
+
+    cache[chave] = valor
+    cache.move_to_end(chave)
+    total = sum(_bytes(item) for item in cache.values())
+    while cache and (len(cache) > CACHE_MIDIA_LRU_MAX_ENTRADAS or total > CACHE_MIDIA_LRU_MAX_BYTES):
+        _, antigo = cache.popitem(last=False)
+        total -= _bytes(antigo)
 
 
 def _obter_ou_processar_midia_lru(
     prep_visao: PreprocessadorMultimodalQwen,
     tipo: str,
     bruto: bytes,
+    opcoes: dict[str, Any] | None = None,
+    limite_tokens: int | None = None,
 ) -> Any:
     """Processa bytes de imagem/PDF/vídeo com cache LRU thread-safe por BLAKE2b na instância `prep_visao`.
 
     @param prep_visao Instância de `PreprocessadorMultimodalQwen`.
     @param tipo Tipo normalizado (`"imagem"`, `"pdf"` ou `"video"`).
     @param bruto Payload binário já decodificado do base64.
+    @param opcoes Resultado de `normalizar_opcoes_midia`; faz parte da chave.
+    @param limite_tokens Tokens livres no contexto, conferidos antes de decodificar um vídeo ou um PDF.
     @return `MidiaProcessada` (imagem/vídeo) ou `tuple[MidiaProcessada, ...]` (páginas de PDF).
     @throws ValueError Para tipo não suportado ou PDF sem páginas.
     @llmdoc Evita re-decodificar Pillow/PDF/patchify das mesmas mídias do histórico em turnos consecutivos
@@ -625,7 +786,8 @@ def _obter_ou_processar_midia_lru(
             trava = None
             cache = None
 
-    chave = (tipo, hashlib.blake2b(bruto, digest_size=16).digest(), len(bruto))
+    extras: dict[str, Any] = {"opcoes": opcoes} if opcoes else {}
+    chave = (tipo, hashlib.blake2b(bruto, digest_size=16).digest(), len(bruto), *sorted((opcoes or {}).items()))
     if trava is not None and cache is not None:
         with trava:
             hit = cache.get(chave)
@@ -634,23 +796,22 @@ def _obter_ou_processar_midia_lru(
                 return hit
 
     if tipo == "imagem":
-        valor: Any = prep_visao.processar_imagem_bytes(bruto)
+        valor: Any = prep_visao.processar_imagem_bytes(bruto, **extras)
     elif tipo == "pdf":
-        pags = prep_visao.processar_pdf_bytes(bruto)
+        if limite_tokens is not None:
+            extras["limite_tokens"] = limite_tokens
+        pags = prep_visao.processar_pdf_bytes(bruto, **extras)
         if not pags:
             raise ValueError("PDF produced no pages after rasterization")
         valor = tuple(pags)
     elif tipo == "video":
-        valor = prep_visao.processar_video_bytes(bruto)
+        valor = prep_visao.processar_video_bytes(bruto, limite_tokens=limite_tokens, **extras)
     else:
         raise ValueError(f"invalid tipo ({tipo!r}): expected 'imagem', 'video' or 'pdf'")
 
     if trava is not None and cache is not None:
         with trava:
-            cache[chave] = valor
-            cache.move_to_end(chave)
-            while len(cache) > CACHE_MIDIA_LRU_MAX_ENTRADAS:
-                cache.popitem(last=False)
+            _guardar_midia_lru(cache, chave, valor)
     return valor
 
 
@@ -662,11 +823,14 @@ def preparar_entrada_multimodal(
     """Pré-processa mídias em CPU, expande PDFs/imagens/vídeos em `prompt_ids` e calcula 3D M-RoPE + BLAKE2b.
 
     @param prompt_ids_brutos IDs brutos do chat template contendo 1 marcador por mídia na ordem exata de `midias`.
-    @param midias Lista de objetos `{"tipo": "imagem"|"video"|"pdf", "mime": str, "dados_b64": str, "nome"?: str}`
-           (aceitando também `"dados_bytes": bytes` para chamadas internas/testes).
+    @param midias Lista de objetos `{"tipo": "imagem"|"video"|"pdf", "mime": str, "dados_b64": str, "nome"?: str,
+           "opcoes"?: dict, "pagina"?: int}` (aceitando também `"dados_bytes": bytes` para chamadas internas/testes). Um item
+           com `pagina` mostra só aquela página do PDF (`posicao_pagina_pdf`).
     @param prep_visao Instância de `PreprocessadorMultimodalQwen`.
     @return `EntradaMultimodalPreparada` com IDs expandidos, `pos_mrope_3d [3, L]`, `mrope_delta` e `digest_midia`.
-    @throws ValueError Se alguma mídia for áudio, tiver tipo/base64 inválido ou não casar com os marcadores do prompt.
+    @throws ValueError Se alguma mídia for áudio, tiver tipo, opção ou base64 inválido, for um vídeo ou PDF que não cabe no
+            contexto ou não casar com os marcadores do prompt.
+    @throws RuntimeError Vídeo em servidor sem `ffmpeg` e `ffprobe`.
     @llmdoc Executa 100% em CPU (sem tocar GPU), podendo rodar no `PoolPreprocessamentoCPU` fora da trava GPU.
     """
     if not midias:
@@ -677,6 +841,10 @@ def preparar_entrada_multimodal(
     midias_videos: list[MidiaProcessada] = []
     todas_midias_proc: list[MidiaProcessada] = []
     paginas_por_marcador_img: list[int] = []
+    limite = getattr(prep_visao, "limite_tokens", None)
+    # As contas de cada mídia já trazem os delimitadores, então o marcador dela não conta como texto.
+    livres = None if limite is None else int(limite) - len(prompt_ids_brutos) + TOKENS_MARCADOR_MIDIA * len(midias)
+    pdfs_inteiros: dict[tuple[Any, ...], tuple[MidiaProcessada, ...]] = {}
 
     for idx, item in enumerate(midias):
         if not isinstance(item, dict):
@@ -691,13 +859,23 @@ def preparar_entrada_multimodal(
                 f"invalid midias[{idx}].tipo ({tipo!r}): expected 'imagem', 'video' or 'pdf'"
             )
 
+        try:
+            opcoes = normalizar_opcoes_midia(tipo, item.get("opcoes"))
+            posicao_pagina = posicao_pagina_pdf(item, opcoes)
+        except ValueError as exc:
+            raise ValueError(f"midias[{idx}]: {exc}") from exc
+
         valor_proc: Any = None
-        if isinstance(item.get("dados_bytes"), (bytes, bytearray, memoryview)):
+        chave_pdf = (id(item.get("dados_bytes") or item.get("dados_b64")), *sorted(opcoes.items()))
+        ja_contado = posicao_pagina is not None and chave_pdf in pdfs_inteiros
+        if ja_contado:
+            valor_proc = pdfs_inteiros[chave_pdf]
+        elif isinstance(item.get("dados_bytes"), (bytes, bytearray, memoryview)):
             bruto = bytes(item["dados_bytes"])
             if not bruto:
                 raise ValueError(f"midias[{idx}] decoded to an empty payload")
             try:
-                valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto)
+                valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto, opcoes, livres)
             except ValueError as exc:
                 raise ValueError(f"midias[{idx}] ({exc})") from exc
         else:
@@ -712,6 +890,7 @@ def preparar_entrada_multimodal(
                 tipo,
                 hashlib.blake2b(dados_b64.encode("ascii", errors="ignore"), digest_size=16).digest(),
                 len(dados_b64),
+                *sorted(opcoes.items()),
             )
             if trava_b64 is not None and cache_b64 is not None:
                 with trava_b64:
@@ -732,7 +911,7 @@ def preparar_entrada_multimodal(
                 if not bruto:
                     raise ValueError(f"midias[{idx}] decoded to an empty payload")
                 try:
-                    valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto)
+                    valor_proc = _obter_ou_processar_midia_lru(prep_visao, tipo, bruto, opcoes, livres)
                 except ValueError as exc:
                     raise ValueError(f"midias[{idx}] ({exc})") from exc
                 trava_b64 = getattr(prep_visao, "_trava_cache_midias_lru", None)
@@ -746,11 +925,16 @@ def preparar_entrada_multimodal(
                             except AttributeError:
                                 cache_b64 = None
                         if cache_b64 is not None:
-                            cache_b64[chave_b64] = valor_proc
-                            cache_b64.move_to_end(chave_b64)
-                            while len(cache_b64) > CACHE_MIDIA_LRU_MAX_ENTRADAS:
-                                cache_b64.popitem(last=False)
+                            _guardar_midia_lru(cache_b64, chave_b64, valor_proc)
 
+        if livres is not None and not ja_contado:
+            livres -= sum(m.num_tokens_llm + 2 for m in (valor_proc if tipo == "pdf" else (valor_proc,)))
+            if tipo == "video":
+                # Cada par de quadros tem a sua marca de tempo e os seus delimitadores.
+                livres -= sum(tokens_marca_tempo(instante) + 2 for instante in valor_proc.instantes or ())
+        if posicao_pagina is not None:
+            pdfs_inteiros[chave_pdf] = valor_proc
+            valor_proc = (valor_proc[posicao_pagina],)
         if tipo == "imagem":
             midias_imagens.append(valor_proc)
             todas_midias_proc.append(valor_proc)
@@ -766,8 +950,15 @@ def preparar_entrada_multimodal(
     ids_com_paginas = expandir_marcadores_pdf_em_ids(prompt_ids_brutos, paginas_por_marcador_img, cfg)
     grids_imagem = [m.grid_thw for m in midias_imagens]
     grids_video = [m.grid_thw for m in midias_videos]
-    prompt_ids_exp = expandir_tokens_midia(ids_com_paginas, grids_imagem, grids_video, cfg)
-    faixas_midias = _calcular_faixas_midias_expandidas(ids_com_paginas, midias_imagens, midias_videos, cfg)
+    marcas_video = None
+    if midias_videos:
+        ids_com_paginas, marcas_video = prep_visao.marcas_tempo_videos(ids_com_paginas, midias_videos)
+    prompt_ids_exp = expandir_tokens_midia(
+        ids_com_paginas, grids_imagem, grids_video, cfg, marcas_video=marcas_video
+    )
+    faixas_midias = _calcular_faixas_midias_expandidas(
+        ids_com_paginas, midias_imagens, midias_videos, cfg, marcas_video
+    )
     pos_3d, mrope_delta = calcular_posicoes_mrope_3d(prompt_ids_exp, grids_imagem, grids_video, cfg)
     digest_midia = digest_midias_ate(faixas_midias, len(prompt_ids_exp))
     if digest_midia is None:
@@ -873,9 +1064,8 @@ def _hc_misturar(
             raise RuntimeError("mk_hc_norm_bf16 failed")
     if fundir_down_inject:
         n_down = int(w_down.shape[0])
-        w_cat = torch.cat([w_down, w_inject], dim=0)
+        w_cat = _obter_peso_cat_hc_cache(torch, w_down, w_inject)
         down_inj = F.linear(normed_flat, w_cat)
-        del w_cat
         # Mantém `down` alinhado/contíguo (`[L, 320]`) para `silu_div4_inplace` e GEMM `w_up`,
         # e `raw_inject` contíguo (`[L, 4]`, 128 KiB em L=16k) pronto para `_hc_injetar`.
         down = _garantir_contiguo(down_inj[:, :n_down])
@@ -965,6 +1155,44 @@ def _hc_injetar_e_norm(
 
 
 
+def _gravar_pools_ple(
+    buffers_gpu: dict[str, Any], slot: int, prompt_ids: list[int], fim_pos: int, hist_conv: Any
+) -> None:
+    """Grava no `slot` o estado PLE do prefixo `[0, fim_pos)`.
+
+    @param buffers_gpu Buffers de estado residentes na HBM3.
+    @param slot Índice do slot de estado.
+    @param prompt_ids Lista completa de tokens do prompt.
+    @param fim_pos Fim exclusivo do prefixo.
+    @param hist_conv Histórico `[10240, 9]` BF16 da convolução em `fim_pos`.
+    @return None
+    """
+    pool_ng = buffers_gpu["model.layers.1.ple.ple_ngram_state"]
+    pool_ng[slot].zero_()
+    pool_ng[slot, 0] = int(prompt_ids[fim_pos - 2] if fim_pos >= 2 else EOS_PLE)
+    pool_ng[slot, 1] = int(prompt_ids[fim_pos - 1] if fim_pos >= 1 else EOS_PLE)
+    pool_cv = buffers_gpu["model.layers.1.ple.ple_conv_state"]
+    pool_cv[slot].zero_()
+    pool_cv[slot, :, :9].copy_(hist_conv)
+
+
+def _gravar_pools_gdn(buffers_gpu: dict[str, Any], camada: int, slot: int, estado_S: Any, hist_conv: Any) -> None:
+    """Grava no `slot` o estado recorrente de uma camada GDN.
+
+    @param buffers_gpu Buffers de estado residentes na HBM3.
+    @param camada Índice da camada GDN.
+    @param slot Índice do slot de estado.
+    @param estado_S Estado `[48, 128, 128]` FP32.
+    @param hist_conv Histórico `[10240, 3]` BF16 da convolução.
+    @return None
+    """
+    p = f"model.layers.{camada}.linear_attn"
+    pool_conv = buffers_gpu[f"{p}.conv_state"]
+    pool_conv[slot].zero_()
+    pool_conv[slot, :, :3].copy_(hist_conv)
+    buffers_gpu[f"{p}.replayssm.ckpt"][slot].copy_(estado_S)
+
+
 def _aplicar_ple_camada1(
     torch: Any,
     x: Any,
@@ -978,6 +1206,7 @@ def _aplicar_ple_camada1(
     ple: Any,
     hist_conv_entrada: Any | None,
     atualizar_pools: bool,
+    corte: int | None = None,
 ) -> tuple[Any, Any]:
     """Executa a camada 1 PLE (`X'' = X + gated + conv(norm_conv(gated))`) para o chunk `[inicio_pos, fim_pos)`.
 
@@ -992,6 +1221,7 @@ def _aplicar_ple_camada1(
     @param ple Tabela PLE da placa (`PleFlash`).
     @param hist_conv_entrada Histórico `[10240, 9]` BF16 na GPU vindo do chunk anterior ou do pool (None = zeros).
     @param atualizar_pools Se True, grava `ple_ngram_state` e `ple_conv_state` no `slot`.
+    @param corte Posição no bloco cujo estado vai para os pools, no lugar do estado final.
     @return Tupla `(x_saida [L, 10240] BF16, novo_hist_conv [10240, 9] BF16)`.
     @llmdoc Reproduz exatamente `emitir_ple_camada1` e `executar_conv_ple_pool` (`operacoes.h:1694-1715`: kernel=4,
             dilation=3, SiLU).
@@ -1026,12 +1256,16 @@ def _aplicar_ple_camada1(
         pesos_gpu[f"{p}.norm_conv.weight"].view(1, HC_RAMOS, OCULTO_QWEN38),
     ).view(L, HC_RAMOS * OCULTO_QWEN38)
 
-    normed_t = normed.transpose(0, 1).contiguous()  # [10240, L]
+    # Pré-aloca `entrada_conv [10240, 9 + L]` e transpõe `normed` direto para `[:, 9:]` em 1 passada
+    # (elimina `normed_t` de 320 MiB em L=16k e o `CatArrayBatchedCopy` de `torch.cat`, 0-ULP bit-exato).
+    entrada_conv = torch.empty(
+        (HC_RAMOS * OCULTO_QWEN38, 9 + L), dtype=torch.bfloat16, device=x.device
+    )
     if hist_conv_entrada is None:
-        hist = torch.zeros((HC_RAMOS * OCULTO_QWEN38, 9), dtype=torch.bfloat16, device=x.device)
+        entrada_conv[:, :9].zero_()
     else:
-        hist = hist_conv_entrada
-    entrada_conv = torch.cat([hist, normed_t], dim=1)  # [10240, 9 + L]
+        entrada_conv[:, :9].copy_(hist_conv_entrada)
+    entrada_conv[:, 9:].copy_(normed.transpose(0, 1))
     novo_hist_conv = entrada_conv[:, -9:].contiguous()
 
     w_conv = pesos_gpu[f"{p}.conv1d.weight"].view(HC_RAMOS * OCULTO_QWEN38, 1, 4)
@@ -1047,17 +1281,10 @@ def _aplicar_ple_camada1(
     x_saida = (x.float() + (gated.float() + conv_y.float())).to(dtype=torch.bfloat16)
 
     # 5. Atualiza pools de estado PLE do slot quando no fim do prompt.
-    if atualizar_pools:
-        pool_ng = buffers_gpu[f"{p}.ple_ngram_state"]
-        pool_ng[slot].zero_()
-        tok_m2 = prompt_ids[fim_pos - 2] if fim_pos >= 2 else EOS_PLE
-        tok_m1 = prompt_ids[fim_pos - 1] if fim_pos >= 1 else EOS_PLE
-        pool_ng[slot, 0] = int(tok_m2)
-        pool_ng[slot, 1] = int(tok_m1)
-
-        pool_cv = buffers_gpu[f"{p}.ple_conv_state"]
-        pool_cv[slot].zero_()
-        pool_cv[slot, :, :9].copy_(novo_hist_conv)
+    if corte is not None:
+        _gravar_pools_ple(buffers_gpu, slot, prompt_ids, inicio_pos + corte, entrada_conv[:, corte : corte + 9])
+    elif atualizar_pools:
+        _gravar_pools_ple(buffers_gpu, slot, prompt_ids, fim_pos, novo_hist_conv)
 
     return x_saida, novo_hist_conv
 
@@ -1104,6 +1331,7 @@ def _aplicar_bloco_gdn(
     estado_S: Any,
     hist_conv: Any,
     atualizar_pools: bool,
+    corte: int | None = None,
 ) -> tuple[Any, Any, Any]:
     """Executa uma camada GDN completa em lote (`L` tokens) e atualiza o estado recorrente.
 
@@ -1116,6 +1344,7 @@ def _aplicar_bloco_gdn(
     @param estado_S Estado recorrente `[48, 128, 128]` FP32 de entrada.
     @param hist_conv Histórico conv1d `[10240, 3]` BF16 de entrada.
     @param atualizar_pools Se True, grava `conv.pool` e `replayssm.ckpt` no `slot`.
+    @param corte Posição no bloco, múltipla de `64`, cujo estado vai para os pools no lugar do estado final.
     @return Tupla `(saida_bloco [L, 2560] BF16, novo_S [48, 128, 128] FP32, novo_hist_conv [10240, 3] BF16)`.
     @llmdoc Reproduz `in_proj_qkvzba` -> `conv1d+SiLU` -> `l2norm(Q)/sqrt(128), l2norm(K)` -> `g, beta`
             -> recorrência WY -> `rmsnorm(core, norm.weight) * sigmoid(z)` -> `out_proj`.
@@ -1249,25 +1478,32 @@ def _aplicar_bloco_gdn(
         else estado_S.to(dtype=torch.float32).contiguous()
     )
     core_bf = torch.empty((L, H_gdn, D_gdn), dtype=torch.bfloat16, device=dev)
-    if (
-        lib.mk_gdn_wy_interchunk_bf16_mfma(
-            w_bf.data_ptr(),
-            u_bf.data_ptr(),
-            q_dec_bf.data_ptr(),
-            k_dec_bf.data_ptr(),
-            att_bf.data_ptr(),
-            decay_fim.data_ptr(),
-            novo_S.data_ptr(),
-            core_bf.data_ptr(),
-            num_chunks,
-            H_gdn,
-            CS,
-            L,
-            stream,
-        )
-        != 0
-    ):
-        raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
+    # Com corte, a recorrência roda em duas partes e o estado passa de uma para a outra em FP32: mesma conta.
+    c_corte = 0 if corte is None else corte // CS
+    for c_ini, c_fim in ((0, num_chunks),) if corte is None else ((0, c_corte), (c_corte, num_chunks)):
+        m_ini = c_ini * H_gdn
+        t_ini = c_ini * CS
+        if (
+            lib.mk_gdn_wy_interchunk_bf16_mfma(
+                w_bf[m_ini:].data_ptr(),
+                u_bf[m_ini:].data_ptr(),
+                q_dec_bf[m_ini:].data_ptr(),
+                k_dec_bf[m_ini:].data_ptr(),
+                att_bf[m_ini:].data_ptr(),
+                decay_fim[c_ini:].data_ptr(),
+                novo_S.data_ptr(),
+                core_bf[t_ini:].data_ptr(),
+                c_fim - c_ini,
+                H_gdn,
+                CS,
+                min(L, c_fim * CS) - t_ini,
+                stream,
+            )
+            != 0
+        ):
+            raise RuntimeError("mk_gdn_wy_interchunk_bf16_mfma failed")
+        if corte is not None and c_fim == c_corte:
+            _gravar_pools_gdn(buffers_gpu, camada, slot, novo_S, qkvzba[corte - 3 : corte, :10240].transpose(0, 1))
     del w_bf, u_bf, q_dec_bf, k_dec_bf, att_bf, decay_fim
     core = core_bf
 
@@ -1289,11 +1525,8 @@ def _aplicar_bloco_gdn(
         raise RuntimeError("mk_gdn_gate_rmsnorm_bf16 failed")
     saida = F.linear(gated, pesos_gpu[f"{p}.out_proj.weight"])
 
-    if atualizar_pools:
-        pool_conv = buffers_gpu[f"{p}.conv_state"]
-        pool_conv[slot].zero_()
-        pool_conv[slot, :, :3].copy_(novo_hist_conv)
-        buffers_gpu[f"{p}.replayssm.ckpt"][slot].copy_(novo_S)
+    if atualizar_pools and corte is None:
+        _gravar_pools_gdn(buffers_gpu, camada, slot, novo_S, novo_hist_conv)
 
     return saida, novo_S, novo_hist_conv
 
@@ -1973,7 +2206,6 @@ class ContextoPrefillMatricial:
     capturar_taps_dflash2: Callable[[int, Any, int, int], None] | None = None
     camadas_taps_dflash2_set: frozenset[int] = field(default_factory=frozenset)
     janela_taps_dflash2: int = 2048
-    inputs_embeds_offset: int = 0
     callback_checkpoint_draft: Callable[[int], None] | None = None
     fn_argmax_draft: Callable[[Any], Any] | None = None
 
@@ -2001,7 +2233,6 @@ def preparar_prefill_matricial(
     callback_checkpoint_extra: Callable[[int, Any], None] | None = None,
     callback_checkpoint_draft: Callable[[int], None] | None = None,
     inputs_embeds: Any = None,
-    inputs_embeds_offset: int = 0,
     posicoes_mrope_3d: Any = None,
     mrope_section: tuple[int, int, int] = (11, 11, 10),
     mrope_interleaved: bool = True,
@@ -2031,7 +2262,7 @@ def preparar_prefill_matricial(
     @param h_alvo_anterior Hidden HC BF16 opcional `[1, 10240]` da posição `inicio_pos - 1` do target.
     @param pos_checkpoint Posição opcional (`inicio_pos < pos_checkpoint < total_prompt`) para corte e checkpoint.
     @param callback_checkpoint Callback opcional `fn(pos_checkpoint, h_alvo_ckpt)` invocado ao fechar `pos_checkpoint`.
-    @param inputs_embeds Tensor opcional `[total_prompt, 2560]` BF16 já mesclado com embeddings visuais.
+    @param inputs_embeds `EmbeddingsPrompt` opcional (`midia_prefill.py`), que codifica as mídias novas sob demanda.
     @param posicoes_mrope_3d Tensor ou array `int64` opcional `[3, total_prompt]` com posições 3D M-RoPE `[T, H, W]`.
     @param mrope_section Seções `(t, h, w)` do M-RoPE somando `32` (padrão `(11, 11, 10)`).
     @param mrope_interleaved Se `True`, usa intercalação `T, H, W, ...` canônica de 3D M-RoPE (`flash_decode.hip` / `qwen4_decode.hip`).
@@ -2048,19 +2279,6 @@ def preparar_prefill_matricial(
     sin_cache = pesos_gpu["model.layers.3.self_attn.rotary_emb.sin_cache"]
     device = cos_cache.device
     novos = total_prompt - inicio_pos
-
-    emb_offset = int(inputs_embeds_offset)
-    if inputs_embeds is not None:
-        if emb_offset < 0 or emb_offset > inicio_pos:
-            raise ValueError(
-                f"invalid inputs_embeds_offset ({emb_offset}) for inicio_pos={inicio_pos}"
-            )
-        comp_emb_esp = total_prompt - emb_offset
-        if inputs_embeds.ndim != 2 or int(inputs_embeds.shape[0]) != comp_emb_esp or int(inputs_embeds.shape[1]) != OCULTO_QWEN38:
-            raise ValueError(
-                f"inputs_embeds must have shape [{comp_emb_esp}, {OCULTO_QWEN38}] "
-                f"(offset={emb_offset}), got {tuple(inputs_embeds.shape)}"
-            )
 
     pos_mrope_t: Any = None
     mrope_delta_pre = 0
@@ -2161,7 +2379,6 @@ def preparar_prefill_matricial(
             else frozenset()
         ),
         janela_taps_dflash2=max(1, int(janela_taps_dflash2)),
-        inputs_embeds_offset=emb_offset,
         callback_checkpoint_draft=callback_checkpoint_draft,
         fn_argmax_draft=fn_argmax_draft,
     )
@@ -2174,7 +2391,10 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
     @return `True` se ainda restam blocos pendentes após este chunk; `False` quando o último bloco concluiu.
     @llmdoc Grava os pools recorrentes GDN/PLE somente ao fechar o bloco de `ckpt_alvo`, de alguma fronteira
             periódica em `posicoes_ckpt_extra` (`16k, 32k, ...`) ou o último bloco (`pos1 == total_prompt`),
-            mantendo 100% de paridade matemática e de checkpoint com o caminho monolítico.
+            mantendo 100% de paridade matemática e de checkpoint com o caminho monolítico. Com `ckpt_alvo` no meio do
+            bloco, os pools recebem primeiro o estado do corte, o checkpoint é capturado e só então vão os finais. Com mídia,
+            enquanto faltar bloco da torre visual para `[pos0, pos1)`, cada chamada roda só um bloco e devolve `True` sem
+            avançar `ctx.pos_atual`, para o escalonador intercalar o decode das outras vagas.
     """
     if ctx.concluido or ctx.pos_atual >= ctx.total_prompt:
         ctx.concluido = True
@@ -2182,14 +2402,10 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
 
     torch = ctx.torch
     pos0 = ctx.pos_atual
-    pos1 = min(ctx.total_prompt, pos0 + ctx.chunk_tamanho)
-    if ctx.ckpt_alvo is not None and pos0 < ctx.ckpt_alvo < pos1:
-        pos1 = ctx.ckpt_alvo
-    if ctx.posicoes_ckpt_extra:
-        for p_ext in ctx.posicoes_ckpt_extra:
-            if pos0 < p_ext < pos1:
-                pos1 = p_ext
-                break
+    pos1 = fim_do_bloco(pos0, min(ctx.total_prompt, pos0 + ctx.chunk_tamanho), ctx.ckpt_alvo, ctx.posicoes_ckpt_extra)
+    if ctx.inputs_embeds is not None and ctx.inputs_embeds.codificar_um_bloco(pos0, pos1):
+        return True
+    corte = ctx.ckpt_alvo - pos0 if corte_dentro_do_bloco(pos0, ctx.ckpt_alvo, pos1) else None
     eh_ultimo = pos1 == ctx.total_prompt
     eh_checkpoint = ctx.ckpt_alvo is not None and pos1 == ctx.ckpt_alvo
     eh_ckpt_extra = bool(ctx.callback_checkpoint_extra is not None and pos1 in ctx.posicoes_ckpt_extra)
@@ -2202,9 +2418,7 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
         # Embedding inicial replicado nos 4 ramos HC [L, 10240].
         # Em modo multimodal (`inputs_embeds is not None`), injeta embeddings visuais preservando PLE sobre `prompt_ids`.
         if ctx.inputs_embeds is not None:
-            emb0 = ctx.inputs_embeds[pos0 - ctx.inputs_embeds_offset : pos1 - ctx.inputs_embeds_offset]
-            if emb0.device != ctx.device or emb0.dtype != torch.bfloat16:
-                emb0 = emb0.to(device=ctx.device, dtype=torch.bfloat16)
+            emb0 = ctx.inputs_embeds.trecho(pos0, pos1).to(device=ctx.device, dtype=torch.bfloat16)
         else:
             ids_t = torch.tensor(ctx.prompt_ids[pos0:pos1], dtype=torch.long, device=ctx.device)
             emb0 = ctx.pesos_gpu["model.embed_tokens.weight"][ids_t]
@@ -2226,6 +2440,7 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
                     ple=ctx.ple,
                     hist_conv_entrada=ctx.hist_ple_conv,
                     atualizar_pools=gravar_pools,
+                    corte=corte,
                 )
 
             # Sub-bloco atenção (GDN ou QSA) com HC.
@@ -2279,6 +2494,7 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
                     estado_S=ctx.estados_gdn_S[camada],
                     hist_conv=ctx.hists_gdn_conv[camada],
                     atualizar_pools=gravar_pools,
+                    corte=corte,
                 )
 
             # Sub-bloco MoE com HC (funde injetar + hc_norm do MoE em 1 passada HBM3).
@@ -2326,7 +2542,8 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
                     ctx.capturar_taps_dflash2(camada, x[ini_loc:], pos0 + ini_loc, pos1)
 
         if ctx.incluir_draft_mtp:
-            ctx.partes_x_final.append(x)
+            # O rascunho também precisa do seu estado exato no corte: recebe as duas partes.
+            ctx.partes_x_final.extend((x,) if corte is None else (x[:corte], x[corte:]))
         # Um valor não finito em qualquer camada chega ao estado oculto final do mesmo token.
         menor, maior = torch.aminmax(x)
         finito = torch.isfinite(menor) & torch.isfinite(maior)
@@ -2349,6 +2566,17 @@ def executar_um_chunk_prefill_matricial(ctx: ContextoPrefillMatricial) -> bool:
                 ctx.pesos_gpu[f"{pf}.input_mix_weight_up.weight"],
                 None,
             )
+
+    if corte is not None:
+        inf_mode = getattr(torch, "inference_mode", None)
+        ctx_inf_false = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
+        with ctx_inf_false:
+            ctx.callback_checkpoint(ctx.ckpt_alvo, x[corte - 1 : corte].detach().clone())
+        if gravar_pools:
+            with torch.inference_mode():
+                _gravar_pools_ple(ctx.buffers_gpu, ctx.slot, ctx.prompt_ids, pos1, ctx.hist_ple_conv)
+                for cam in CAMADAS_GDN_QWEN38:
+                    _gravar_pools_gdn(ctx.buffers_gpu, cam, ctx.slot, ctx.estados_gdn_S[cam], ctx.hists_gdn_conv[cam])
 
     # Materializa clones persistentes e dispara `callback_checkpoint` / `callback_checkpoint_extra` explicitamente
     # fora de `inference_mode()`, impedindo que buffers reutilizados entre turnos (ex.: `ckpt_prompt_estados`)
@@ -2425,7 +2653,7 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                             ctx.faixas_midias,
                             ctx.inicio_pos,
                             ctx.total_prompt,
-                            inputs_embeds_offset=ctx.inputs_embeds_offset,
+                            inputs_embeds_offset=ctx.inicio_pos,
                         )
                         if (
                             motor_salvo == id(ctx.pesos_gpu)
@@ -2444,7 +2672,7 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                 h_prev_t = h_prev.to(device=ctx.device, dtype=torch.bfloat16).reshape(1, HC_RAMOS * OCULTO_QWEN38)
                 ids_prev = torch.tensor([ctx.prompt_ids[ctx.inicio_pos]], dtype=torch.long, device=ctx.device)
                 emb_prev = (
-                    ctx.inputs_embeds[ctx.inicio_pos - ctx.inputs_embeds_offset : ctx.inicio_pos - ctx.inputs_embeds_offset + 1]
+                    ctx.inputs_embeds.trecho(ctx.inicio_pos, ctx.inicio_pos + 1)
                     if ctx.inputs_embeds is not None
                     else None
                 )
@@ -2481,27 +2709,31 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                         ids_shift_host[off_rel:fim_rel], dtype=torch.long, device=ctx.device
                     )
                 elif off_rel < n_shift_host:
-                    ids_host_p = torch.tensor(
-                        ids_shift_host[off_rel:n_shift_host], dtype=torch.long, device=ctx.device
+                    n_host_p = n_shift_host - off_rel
+                    ids_p = torch.empty((n_host_p + 1,), dtype=torch.long, device=ctx.device)
+                    ids_p[:n_host_p].copy_(
+                        torch.tensor(ids_shift_host[off_rel:n_shift_host], dtype=torch.long)
                     )
-                    ids_p = torch.cat([ids_host_p, tok0_t], dim=0)
+                    ids_p[n_host_p:].copy_(tok0_t)
                 else:
                     ids_p = tok0_t
                 emb_p: Any = None
                 if ctx.inputs_embeds is not None:
-                    ini_e = pos_d + 1 - ctx.inputs_embeds_offset
-                    fim_e = min(pos_d + tam_p + 1, ctx.total_prompt) - ctx.inputs_embeds_offset
+                    ini_e = pos_d + 1
+                    fim_e = min(pos_d + tam_p + 1, ctx.total_prompt)
                     if fim_e - ini_e == tam_p:
-                        emb_p = ctx.inputs_embeds[ini_e:fim_e]
+                        emb_p = ctx.inputs_embeds.trecho(ini_e, fim_e)
                     else:
                         emb_greedy = torch.index_select(
                             ctx.pesos_gpu["model.embed_tokens.weight"], 0, ids_p[-1:]
                         )
                         if fim_e > ini_e:
-                            emb_p = torch.cat(
-                                [ctx.inputs_embeds[ini_e:fim_e].to(device=ctx.device, dtype=torch.bfloat16), emb_greedy],
-                                dim=0,
+                            n_emb_h = fim_e - ini_e
+                            emb_p = torch.empty(
+                                (n_emb_h + 1, OCULTO_QWEN38), dtype=torch.bfloat16, device=ctx.device
                             )
+                            emb_p[:n_emb_h].copy_(ctx.inputs_embeds.trecho(ini_e, fim_e))
+                            emb_p[n_emb_h:].copy_(emb_greedy)
                         else:
                             emb_p = emb_greedy
                 x_d_chunk, mixed_d_ultimo = _executar_camada_draft_mtp(
@@ -2586,7 +2818,7 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
                 ctx.faixas_midias,
                 ctx.total_prompt,
                 ctx.total_prompt,
-                inputs_embeds_offset=ctx.inputs_embeds_offset,
+                inputs_embeds_offset=ctx.inicio_pos,
             )
             if dig_midia_fim is not None:
                 _ULTIMO_H_ALVO_POR_SLOT[ctx.slot] = (
@@ -2599,6 +2831,7 @@ def finalizar_prefill_matricial(ctx: ContextoPrefillMatricial) -> dict[str, Any]
             else:
                 _ULTIMO_H_ALVO_POR_SLOT.pop(ctx.slot, None)
 
+    ctx.inputs_embeds = None
     return {
         "logits_ultimo": logits_ultimo,
         "greedy_token": greedy_tok,
@@ -2632,7 +2865,6 @@ def executar_prefill_matricial(
     callback_checkpoint_extra: Callable[[int, Any], None] | None = None,
     callback_checkpoint_draft: Callable[[int], None] | None = None,
     inputs_embeds: Any = None,
-    inputs_embeds_offset: int = 0,
     posicoes_mrope_3d: Any = None,
     mrope_section: tuple[int, int, int] = (11, 11, 10),
     mrope_interleaved: bool = True,
@@ -2668,7 +2900,7 @@ def executar_prefill_matricial(
            checkpoint limpo anterior ao sufixo de template (`<|im_start|>assistant\n<think>...`).
     @param callback_checkpoint Callback opcional `fn(pos_checkpoint, h_alvo_ckpt)` invocado exatamente ao concluir
            o bloco que termina em `pos_checkpoint`.
-    @param inputs_embeds Tensor opcional `[total_prompt, 2560]` BF16 já mesclado com embeddings da torre visual.
+    @param inputs_embeds `EmbeddingsPrompt` opcional (`midia_prefill.py`), que codifica as mídias novas sob demanda.
            Quando `None` (texto puro), usa `embed_tokens` diretamente com zero overhead.
     @param posicoes_mrope_3d Tensor ou array `int64` opcional `[3, total_prompt]` com posições 3D M-RoPE `[T, H, W]`.
            Quando `None` (texto puro), usa RoPE 1D direto com zero overhead.
@@ -2706,7 +2938,6 @@ def executar_prefill_matricial(
         callback_checkpoint_extra=callback_checkpoint_extra,
         callback_checkpoint_draft=callback_checkpoint_draft,
         inputs_embeds=inputs_embeds,
-        inputs_embeds_offset=inputs_embeds_offset,
         posicoes_mrope_3d=posicoes_mrope_3d,
         mrope_section=mrope_section,
         mrope_interleaved=mrope_interleaved,

@@ -3,7 +3,13 @@
 Este arquivo vale só para a `gfx950`. Nenhum valor daqui é lido pela outra placa. O esquema dos limites está em
 `redline.engine.placas.esquema`.
 
+Responsabilidades:
+- Declarar os limites de hardware, precisão FP8 E4M3FN e ambiente ROCr da MI350X (`gfx950`).
+- Registrar as assinaturas `ctypes` e versões de ABI de todas as bibliotecas `.so` nativas da placa.
+- Implementar os despachantes Python da rota do MoE no prefill e o registrador `PleFlash` em RAM do host.
+
 @package redline.engine.placas.gfx950
+@llmdoc Catálogo de símbolos `ctypes`, limites físicos e rotinas auxiliares exclusivas da placa CDNA4 MI350X (`gfx950`).
 """
 
 from __future__ import annotations
@@ -260,9 +266,23 @@ SIMBOLOS: dict[str, dict[str, tuple[Any, list[Any]]]] = {
         "mk_m5_poda2_draft_argmax_fase1_bf16": (i32, [vp] * 7 + [i32, i32, vp]),
         "mk_m5_gdp_prefill_wy_workspace_bytes": (i64, [i32]),
         "mk_m5_wide_write_read_norm_ln_bf16": (i32, [vp] * 5 + [f32] + [vp] * 6 + [f32, i32] + [vp] * 3 + [f32, vp]),
+        "mk_m5_wide_abrir_ramo_bf16": (i32, [vp] * 6 + [f32] + [vp] * 3 + [f32, i32] + [vp] * 3 + [f32, vp]),
         "mk_m5_dsa_projetar_qkv_qb_bf16": (i32, [vp] * 7 + [i32, vp]),
         "mk_m5_dsa_gravar_kv_idx_fp8": (i32, [vp] * 8 + [f32, f32, i32, i32, vp]),
         "mk_m5_dsa_topk_f32": (i32, [vp] * 4 + [i32] * 4 + [vp]),
+        "mk_m5_add2_rmsnorm_bf16": (i32, [vp] * 5 + [f32, i32, i32, vp]),
+        "mk_m5_gemm_bf16_fast_m16_nt": (i32, [vp] * 3 + [i32] * 4 + [f32, vp]),
+        "mk_m5_gemm_bf16_fast_m16_sk_nt": (i32, [vp] * 4 + [i32] * 5 + [f32, vp]),
+        "mk_m5_gemm_bf16_fast_m32_nt": (i32, [vp] * 3 + [i32] * 4 + [f32, vp]),
+        "mk_m5_gemm_bf16_fast_m32_sk_nt": (i32, [vp] * 4 + [i32] * 5 + [f32, vp]),
+        "mk_m5_gemm_bf16_gate_down_fast_nt": (i32, [vp] * 5 + [i32, vp]),
+        "mk_m5_dsa_attn_splitkv_mfma_bf16": (i32, [vp] * 10 + [i32] * 6 + [vp]),
+        "mk_m5_dsa_attn_splitkv_strided_mfma_bf16": (i32, [vp] * 10 + [i32] * 6 + [vp]),
+        "mk_m5_dsa_indexer_scores_decode_seq_mfma_fp8": (i32, [vp] * 7 + [i32] * 6 + [vp]),
+        "mk_m5_dsa_topk_seq_f32": (i32, [vp] * 5 + [i32] * 4 + [vp]),
+        "mk_m5_dsa_topk_fatias_otimo": (i32, [i32, i32, i32, i32]),
+        "mk_m5_poda2_construir_sombra_i4": (i32, [vp] * 4 + [i32, vp]),
+        "mk_m5_poda2_draft_argmax_2estagios_bf16": (i32, [vp] * 10 + [i32, i32, vp]),
     },
 }
 
@@ -275,6 +295,7 @@ def ponteiros_linhas_invalidas(*ponteiros: Any) -> tuple[Any, ...]:
 
     @param ponteiros Endereços do indicador, na ordem do kernel.
     @return Os próprios endereços: nesta placa os kernels gravam e leem o indicador.
+    @llmdoc Repassa sem alteração os ponteiros de erro numérico D-R32-1 suportados pelos kernels `gfx950`.
     """
     return ponteiros
 
@@ -287,6 +308,7 @@ def vagas_com_erro_dflash2(erro_verif: int, erro_topk: int, B: int, T: int) -> l
     @param B Vagas do bucket.
     @param T Largura do bloco.
     @return Lista `[B]`, verdadeira na vaga com valor não finito.
+    @llmdoc Combina os bits de falha numérica da verificação e do rascunho por vaga ativa.
     """
     linhas = (1 << (T - 1)) - 1
     return [bool((erro_verif >> b) & 1 or (erro_topk >> (b * (T - 1))) & linhas) for b in range(B)]
@@ -304,6 +326,7 @@ def buffers_moe_prefill(
     @param rotas Especialistas por token.
     @param especialistas Quantidade de especialistas do modelo.
     @return `parcial_f32`, uma linha FP32 por contribuição, sem conteúdo inicial exigido, e os buffers do roteador.
+    @llmdoc Pré-aloca em HBM3E os buffers de histograma, ordenação e acumulação parcial FP32 do MoE de prefill.
     """
     linhas = max_tokens * rotas
     return {
@@ -346,6 +369,7 @@ def saida_moe_prefill(
     @param stream Stream HIP.
     @return None
     @throws RuntimeError Se um kernel falhar.
+    @llmdoc Despacha `gate_up`, `down` e redução com o especialista compartilhado sobre `prefill.so`.
     """
     w13, s13, w2, s2 = pesos
     ordem_e, tok_ord, w_ord = ordem
@@ -384,6 +408,7 @@ def preaquecer_ordem_moe_prefill(
     @param rotas Especialistas por token.
     @param especialistas Quantidade de especialistas do modelo.
     @return None
+    @llmdoc Hook sem operação na `gfx950`, onde a ordenação por contagem já reside em `prefill.so`.
     """
 
 
@@ -400,6 +425,7 @@ def rotear_moe_prefill(
     @param stream Stream HIP.
     @return None
     @throws RuntimeError Se o kernel falhar.
+    @llmdoc Executa `mk_moe_prefill_topk_hist_fatias_bf16` populando top-k e contagens por fatia em GPU.
     """
     rc = lib.mk_moe_prefill_topk_hist_fatias_bf16(
         logits.data_ptr(), bufs["topk_ids_i32"].data_ptr(), bufs["topk_w_f32"].data_ptr(), bufs["cnts_i32"].data_ptr(),
@@ -422,6 +448,7 @@ def ordenar_moe_prefill(
     @param stream Stream HIP.
     @return `(permutação, token, peso)` de cada rota. A permutação vale token * rotas + posição do especialista.
     @throws RuntimeError Se o kernel falhar.
+    @llmdoc Executa `mk_moe_prefill_ordenar_tarefas` sem sincronização CPU-GPU.
     """
     linhas = tokens * rotas
     ordem, tok_ord, w_ord = (bufs[k][:linhas] for k in ("ordem_i64", "tok_ord_i64", "w_ord_f32"))
@@ -435,7 +462,10 @@ def ordenar_moe_prefill(
 
 
 class PleFlash:
-    """Tabela PLE do Flash nesta placa: inteira na RAM do host, registrada no HIP e lida pela GPU sem cópia."""
+    """Tabela PLE do Flash nesta placa: inteira na RAM do host, registrada no HIP e lida pela GPU sem cópia.
+
+    @llmdoc Mantém a tabela PLE FP8 registrada em memória de host acessível via PCIe pela MI350X.
+    """
 
     def __init__(self, torch: Any, tabela: Any, lut: Any, constantes: tuple[Any, Any, Any], log: Any) -> None:
         """Registra a tabela já carregada na RAM.
@@ -447,6 +477,7 @@ class PleFlash:
         @param log Função que recebe a mensagem de carga.
         @return None
         @throws RuntimeError Se o HIP recusar o registro.
+        @llmdoc Fixa as referências dos tensores auxiliares na GPU e obtém o ponteiro device da tabela em RAM.
         """
         inicio = time.monotonic()
         torch.cuda.synchronize()
@@ -466,6 +497,7 @@ class PleFlash:
         @param stream Stream HIP.
         @return None
         @throws RuntimeError Se o kernel falhar.
+        @llmdoc Aciona `mk_ple_hash_gather_dequant_bf16` no prefill do Flash-Next.
         """
         rc = lib.mk_ple_hash_gather_dequant_bf16(ids_ext.data_ptr(), *self._fixos, emb.data_ptr(), tokens, stream)
         if rc != 0:
@@ -482,6 +514,7 @@ class PleFlash:
         @param stream Stream HIP.
         @return None
         @throws RuntimeError Se o kernel falhar.
+        @llmdoc Aciona `mk_fn_ple_hash_gather_batched_bf16` dentro ou fora do HIP Graph.
         """
         rc = lib.mk_fn_ple_hash_gather_batched_bf16(
             ids_ext.data_ptr(), *self._fixos, emb.data_ptr(), lote, tokens, stream)
@@ -489,9 +522,17 @@ class PleFlash:
             raise RuntimeError(f"mk_fn_ple_hash_gather_batched_bf16 failed with HIP code {rc}")
 
     def resumo(self) -> str:
-        """Descreve onde a tabela está, para o log de início."""
+        """Descreve onde a tabela está, para o log de início.
+
+        @return Texto curto com a origem e o tamanho em GiB.
+        @llmdoc Formata o resumo exibido no boot do motor Flash-Next.
+        """
         return f"RAM({self._gib:.2f} GiB)"
 
     def estatisticas(self) -> dict[str, Any]:
-        """Devolve os campos da tabela PLE que entram nas estatísticas do motor."""
+        """Devolve os campos da tabela PLE que entram nas estatísticas do motor.
+
+        @return Dicionário com `ple_ram_gib`.
+        @llmdoc Expõe o consumo de RAM registrada da tabela PLE para telemetria.
+        """
         return {"ple_ram_gib": round(self._gib, 2)}

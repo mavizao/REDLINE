@@ -579,7 +579,7 @@ def test_p2_c2_gdn_conv1d_offsets_32bit_sem_overflow() -> None:
 @pytest.mark.parametrize("b_lote", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("n_paginas", [1, 3, 16, 75, 76, 151, 304, 512, 607, 608, 609, 1875, 4096])
 def test_p2_c2_qsa_indexer_tcap8_grid_608(b_lote: int, n_paginas: int) -> None:
-    """Modela a partição real `base_p/rem_p` + `p_step=4` + `swizzle_xcd8_linear` em B=1..8 (`gx=608//B`)."""
+    """Modela a partição real `base_p/rem_p` + lotes de 4 páginas por wave + `swizzle_xcd8_linear` em B=1..8 (`gx=608//B`)."""
     gx_t4 = 1216 // b_lote
     gx_t8 = 608 // b_lote
     total_ctas = gx_t8 * b_lote
@@ -600,10 +600,10 @@ def test_p2_c2_qsa_indexer_tcap8_grid_608(b_lote: int, n_paginas: int) -> None:
         )
         assert "const uint32_t base_p = n_pags / n_ctas_x;" in c_idx
         assert "const uint32_t rem_p = n_pags - base_p * n_ctas_x;" in c_idx
-        assert "constexpr uint32_t p_step = 4u;" in c_idx
+        assert "const uint32_t p_ini = p_cta_ini + wave_s * kQsaEscorePagsWave;" in c_idx
         assert "swizzle_xcd8_linear(wg_lin, total_ctas)" in c_idx
 
-    # Bijeção `swizzle_xcd8_linear` -> `(req, cta_x)` + partição real `base_p/rem_p` + 4 waves (`p_step=4`)
+    # Bijeção `swizzle_xcd8_linear` -> `(req, cta_x)` + partição real `base_p/rem_p` + 4 waves (4 páginas seguidas a cada 16)
     cobertas_por_req: Dict[int, List[int]] = {r: [] for r in range(b_lote)}
     pares_cta: set[Tuple[int, int]] = set()
     base_p = n_paginas // gx_t8
@@ -622,10 +622,10 @@ def test_p2_c2_qsa_indexer_tcap8_grid_608(b_lote: int, n_paginas: int) -> None:
             p_cta_fim = p_cta_ini + base_p + (1 if cta_x < rem_p else 0)
             pags_cta: List[int] = []
             for wave_s in range(4):
-                p = p_cta_ini + wave_s
+                p = p_cta_ini + wave_s * 4
                 while p < p_cta_fim:
-                    pags_cta.append(p)
-                    p += 4
+                    pags_cta.extend(range(p, min(p + 4, p_cta_fim)))
+                    p += 16
             assert sorted(pags_cta) == list(range(p_cta_ini, p_cta_fim))
             cobertas_por_req[req].extend(pags_cta)
 

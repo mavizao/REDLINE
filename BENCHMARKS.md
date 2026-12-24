@@ -190,13 +190,13 @@ Compiled with `-O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wn
 
 | Binary (`build/gfx950/`) | Size | Native Kernels | Max VGPR | Max AGPR | Max SGPR | Max LDS | VGPR / SGPR Spill | Private Seg | `ds_bpermute_b32` | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `flash_decode.so` | 870.4 KB | **98** | **128** *(Occ=4)* | **0** | 100 | **92.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `qwen4_decode.so` | 992.2 KB | **105** | **124** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `flash_decode.so` | 839.4 KB | **98** | **128** *(Occ=4)* | **0** | 100 | **96.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `qwen4_decode.so` | 950.4 KB | **105** | **124** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
 | `dflash2_draft.so` | 278.5 KB | **30** | **124** *(Occ=4)* | **0** | 102 | **64.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `mistral5.so` | 897.9 KB | **110** | **128** *(Occ=4)* | **0** | 84 | **69.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `prefill.so` | 528.9 KB | **69** | 232 | **0** | 98 | **50.1 KiB** | **0 / 0** | **0 B** | `4` | **PASS** |
+| `mistral5.so` | 1,227.7 KB | **138** | **128** *(Occ=4)* | **0** | 84 | **69.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `prefill.so` | 534.9 KB | **70** | 232 | **0** | 98 | **50.1 KiB** | **0 / 0** | **0 B** | `4` | **PASS** |
 | `speculative_tree.so` | 48.4 KB | **1** | 178 | **0** | 106 | **2.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| **Total Engine (All 6 `.so`)** | **3,616.3 KB** | **413** | **`<= 128` in decode** | **0** | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode, draft and Mistral 5)* | **PASS** |
+| **Total Engine (All 6 `.so`)** | **3,879.3 KB** | **442** | **`<= 128` in decode** | **0** | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode, draft and Mistral 5)* | **PASS** |
 
 ### 6.2 Mistral 5 Flash MXFP4 (`Mistral5-Flash-422B` / `NemoChonk-Flash-422B-A24B-Preview` · ~229–235 GiB HBM3E · up to `8 × 1,048,576`)
 

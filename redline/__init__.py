@@ -1,3 +1,3 @@
 """REDLINE — ROCm Engine for Direct, Lossless Inference and Native Execution."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"

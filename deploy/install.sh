@@ -136,6 +136,17 @@ if [[ "${SKIP_PIP}" -eq 0 ]]; then
   "${PIP_BIN}" install --no-deps --no-build-isolation -e "${REPO_ROOT}"
 fi
 
+# Video on the Qwen models needs ffmpeg and ffprobe. NEEDRESTART_SUSPEND keeps apt from restarting a running REDLINE.
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+  if [[ "${EUID}" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
+    echo "[REDLINE] Installing ffmpeg via apt-get..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+  else
+    echo "[REDLINE][WARNING] ffmpeg not found: requests with video will be refused. Install it with: sudo apt-get install --no-install-recommends ffmpeg" >&2
+  fi
+fi
+
 # 3. Compile the native libraries of the detected GPU + enforce ELF/ISA gate
 echo "[REDLINE] Compiling native ${GPU_ARCH} HIP kernels and running ELF/ISA gate..."
 HIPCC="${HIPCC_BIN}" REDLINE_BUILD_DIR="${BUILD_DIR}" PYTHON_BIN="${PYTHON_BIN}" \
@@ -179,6 +190,11 @@ if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
         -e "s|/srv/redline/models|${MODELS_DIR}|g" \
         "${REPO_ROOT}/deploy/systemd/${unit}" > "/etc/systemd/system/${unit}"
   done
+
+  # The worker locks its RAM. This keeps the kernel from moving the locked pages, which would stop the GPU queues meanwhile.
+  echo "vm.compact_unevictable_allowed = 0" > /etc/sysctl.d/60-redline.conf
+  sysctl -q -p /etc/sysctl.d/60-redline.conf ||
+    echo "[REDLINE][WARNING] could not set vm.compact_unevictable_allowed=0: generation can stall when the kernel moves memory." >&2
 
   systemctl daemon-reload
   systemctl enable redline-clock-gfx.service redline-worker.service redline-server.service

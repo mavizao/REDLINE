@@ -8,7 +8,8 @@ Responsabilidades:
   e decodificação incremental segura para streaming UTF-8.
 - Formatar prompts de conversa (`apply_chat_template` / `formatar_chat_ids`) segundo o protocolo
   Mistral v15 (`<s>`, `[SYSTEM_PROMPT]`, `[MODEL_SETTINGS]`, `[AVAILABLE_TOOLS]`, `[INST]`,
-  `[/INST]`, `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`, `</s>`).
+  `[/INST]`, `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`, `</s>`), com as imagens do usuário e dos resultados
+  de ferramenta em linhas de `[IMG]` separadas por `[IMG_BREAK]` e encerradas por `[IMG_END]`.
 
 @package redline.engine.tekken_tokenizer
 @llmdoc Implementação autocontida e determinística do tokenizador Tekken v15 (`n4-v6`) para
@@ -21,10 +22,13 @@ import base64
 import json
 import re
 import secrets
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 import tiktoken
+
+from redline.engine.mistral_imagem import tokens_imagem_mistral
 
 _RE_PREFIXO_TOOL_FUNC = re.compile(r"^<tool_call>\s*<function=([^>\n]+)>\s*$")
 _RE_MARCADORES_MISTRAL_TOOL = re.compile(r"(\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\])")
@@ -96,6 +100,8 @@ ID_RESULTADO_FERR_TEKKEN = 7
 ID_FIM_RESULTADO_FERR_TEKKEN = 8
 ID_CHAMADA_FERR_TEKKEN = 9
 ID_PAD_TEKKEN = 11
+ID_PREFIXO_TEKKEN = 14
+ID_SUFIXO_TEKKEN = 16
 ID_SISTEMA_TEKKEN = 17
 ID_FIM_SISTEMA_TEKKEN = 18
 ID_ARGS_TEKKEN = 32
@@ -104,6 +110,28 @@ ID_PENSAR_TEKKEN = 34
 ID_FIM_PENSAR_TEKKEN = 35
 ID_CONFIG_MODELO_TEKKEN = 36
 ID_FIM_CONFIG_MODELO_TEKKEN = 37
+
+# Esquema que o `mistral-common` escreve no prompt quando o pedido aceita qualquer JSON.
+ESQUEMA_JSON_LIVRE_TEKKEN: dict[str, Any] = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+
+
+def esquema_configuracao_modelo(formato_resposta: dict[str, Any]) -> dict[str, Any]:
+    """Converte `formato_resposta` do pedido no campo `json_schema` de `[MODEL_SETTINGS]`.
+
+    @param formato_resposta `{"tipo": "json_object"}` ou `{"tipo": "json_schema", "esquema": {...}}`.
+    @return Esquema JSON a serializar, com a ordem das propriedades como o cliente mandou.
+    @throws ValueError Se o tipo for desconhecido ou o esquema não for um objeto.
+    @llmdoc Segue `ResponseFormat.get_schema(model_settings)` do `mistral-common`.
+    """
+    tipo = formato_resposta.get("tipo") if isinstance(formato_resposta, dict) else None
+    if tipo == "json_object":
+        return ESQUEMA_JSON_LIVRE_TEKKEN
+    if tipo != "json_schema":
+        raise ValueError("response_format type must be json_object or json_schema")
+    esquema = formato_resposta.get("esquema")
+    if not isinstance(esquema, dict):
+        raise ValueError("response_format schema must be an object")
+    return esquema
 
 
 class TokenizadorTekkenV15:
@@ -302,6 +330,24 @@ class TokenizadorTekkenV15:
             return out
         return self.encode(prefixo_forcado, add_special_tokens=False)
 
+    def codificar_preenchimento_meio(self, prefixo: str, sufixo: str) -> list[int]:
+        """Monta o prompt de preenchimento do meio: `<s>[SUFFIX]` sufixo `[PREFIX]` prefixo.
+
+        @param prefixo Texto antes do trecho a preencher.
+        @param sufixo Texto depois do trecho a preencher.
+        @return IDs do prompt; o modelo continua a partir do fim de `prefixo`.
+        @llmdoc Igual a `encode_fim` do `mistral-common`, que não escreve `[MIDDLE]`. O caractere `☺` antes do sufixo
+                também é de lá: ele ocupa dois tokens, descartados em seguida, e muda como o começo do sufixo é dividido.
+        """
+        ids_sufixo = self.encode("☺" + sufixo)[2:] if sufixo else []
+        return [
+            self.bos_token_id,
+            self._especial_por_str.get("[SUFFIX]", ID_SUFIXO_TEKKEN),
+            *ids_sufixo,
+            self._especial_por_str.get("[PREFIX]", ID_PREFIXO_TEKKEN),
+            *self.encode(prefixo),
+        ]
+
     def formatar_chat_ids(
         self,
         mensagens: list[dict[str, Any]],
@@ -312,6 +358,8 @@ class TokenizadorTekkenV15:
         tools: list[dict[str, Any]] | None = None,
         add_generation_prompt: bool = True,
         prefixo_forcado: str = "",
+        formato_resposta: dict[str, Any] | None = None,
+        grades_midias: list[list[tuple[int, int]]] | None = None,
     ) -> list[int]:
         """Formata lista de mensagens de chat em IDs Tekken v15 prontos para o Mistral 5 Flash.
 
@@ -324,8 +372,14 @@ class TokenizadorTekkenV15:
         @param tools Lista opcional de definições de ferramentas no formato OpenAI.
         @param add_generation_prompt Quando True, encerra pronto para a resposta do assistente.
         @param prefixo_forcado Prefixo de resposta forçada (desliga raciocínio e injeta tokens de ferramenta/texto).
+        @param formato_resposta Formato JSON pedido (`{"tipo", "esquema"}`), escrito em `[MODEL_SETTINGS]`, ou None.
+        @param grades_midias Uma lista de grades `(linhas, colunas)` por mídia do pedido, na ordem das partes `image` e
+               `pdf` das mensagens: uma grade por imagem ou por página. None num pedido só de texto.
         @return Lista de IDs Tekken v15 iniciada por `<s>`.
-        @llmdoc Suporta papéis em português (`sistema`, `usuario`, `assistente`, `ferramenta`), inglês
+        @throws ValueError Se `reasoning_effort` ou `formato_resposta` for inválido, se houver mídia fora das mensagens do
+                usuário e dos resultados de ferramenta, ou se as partes de mídia não casarem com `grades_midias`.
+        @llmdoc O raciocínio das respostas anteriores (`raciocinio`) entra em todos os turnos, como no `mistral-common`.
+                Suporta papéis em português (`sistema`, `usuario`, `assistente`, `ferramenta`), inglês
                 (`system`, `developer`, `user`, `assistant`, `tool`) e o esquema IPC REDLINE (`chamadas`/`id_chamada`).
         """
         ids: list[int] = [self.bos_token_id]
@@ -341,6 +395,7 @@ class TokenizadorTekkenV15:
             sistema_partes.append(str(sistema))
         outras_msgs: list[dict[str, Any]] = []
         viu_nao_sistema = False
+        fila_grades = deque(grades_midias or ())
         for msg in mensagens:
             papel = str(msg.get("role") or msg.get("papel") or "").strip().lower()
             conteudo = msg.get("content")
@@ -353,6 +408,14 @@ class TokenizadorTekkenV15:
             else:
                 viu_nao_sistema = True
                 outras_msgs.append({"papel": papel, "texto": texto, "bruta": msg})
+            if self._tem_midia(conteudo):
+                if papel not in ("user", "usuario", "tool", "ferramenta"):
+                    raise ValueError(f"Images are only accepted in user messages and tool results, not in {papel!r} messages")
+                outras_msgs[-1]["ids"] = self._codificar_com_midias(
+                    conteudo, fila_grades, do_usuario=papel in ("user", "usuario")
+                )
+        if fila_grades:
+            raise ValueError("The request has more media items than image or pdf parts in its messages")
 
         id_sys = self._especial_por_str.get("[SYSTEM_PROMPT]", ID_SISTEMA_TEKKEN)
         id_fim_sys = self._especial_por_str.get("[/SYSTEM_PROMPT]", ID_FIM_SISTEMA_TEKKEN)
@@ -370,8 +433,17 @@ class TokenizadorTekkenV15:
             blocos_tools_settings.append(self._especial_por_str.get("[AVAILABLE_TOOLS]", ID_FERRAMENTAS_TEKKEN))
             blocos_tools_settings.extend(self.encode(ferr_json, add_special_tokens=False))
             blocos_tools_settings.append(self._especial_por_str.get("[/AVAILABLE_TOOLS]", ID_FIM_FERRAMENTAS_TEKKEN))
+        config_modelo: dict[str, Any] = {}  # chaves em ordem alfabética, como o oficial
+        if formato_resposta is not None and not prefixo_forcado:  # a chamada forçada não segue o formato da resposta
+            esquema = esquema_configuracao_modelo(formato_resposta)
+            if "json_schema" in self.config_modelo_padrao:
+                config_modelo["json_schema"] = esquema
+                if enable_thinking is None and reasoning_effort is None:
+                    esforco_efetivo = "high"  # padrão que o oficial escreve quando o pedido não diz o esforço
         if esforco_efetivo is not None:
-            config_json = json.dumps({"reasoning_effort": esforco_efetivo}, ensure_ascii=False)
+            config_modelo["reasoning_effort"] = esforco_efetivo
+        if config_modelo:
+            config_json = json.dumps(config_modelo, ensure_ascii=False)
             blocos_tools_settings.append(self._especial_por_str.get("[MODEL_SETTINGS]", ID_CONFIG_MODELO_TEKKEN))
             blocos_tools_settings.extend(self.encode(config_json, add_special_tokens=False))
             blocos_tools_settings.append(self._especial_por_str.get("[/MODEL_SETTINGS]", ID_FIM_CONFIG_MODELO_TEKKEN))
@@ -404,7 +476,9 @@ class TokenizadorTekkenV15:
                     ids.extend(blocos_tools_settings)
                     emitiu_tools_settings = True
                 ids.append(id_inst)
-                if texto:
+                if "ids" in item:
+                    ids.extend(item["ids"])
+                elif texto:
                     ids.extend(self.encode(texto, add_special_tokens=False))
                 ids.append(id_fim_inst)
             elif papel in ("assistant", "assistente"):
@@ -443,7 +517,9 @@ class TokenizadorTekkenV15:
             elif papel in ("tool", "ferramenta"):
                 # Protocolo oficial `InstructTokenizerV13`/`V15`: sem `[CALL_ID]` nem `[TOOL_CONTENT]`.
                 ids.append(id_tool_res)
-                if texto:
+                if "ids" in item:
+                    ids.extend(item["ids"])
+                elif texto:
                     ids.extend(self.encode(texto, add_special_tokens=False))
                 ids.append(id_fim_tool_res)
 
@@ -497,6 +573,55 @@ class TokenizadorTekkenV15:
         if tokenize:
             return ids
         return self.decode(ids, skip_special_tokens=False)
+
+    @staticmethod
+    def _tem_midia(conteudo: Any) -> bool:
+        """Diz se o conteúdo de uma mensagem tem parte de mídia.
+
+        @param conteudo Texto ou lista de partes.
+        @return True quando há parte `image`, `pdf` ou `video`.
+        """
+        return isinstance(conteudo, list) and any(
+            isinstance(p, dict) and p.get("type") in ("image", "pdf", "video") for p in conteudo
+        )
+
+    def _codificar_com_midias(
+        self, partes: list[Any], fila_grades: deque[list[tuple[int, int]]], *, do_usuario: bool
+    ) -> list[int]:
+        """Codifica uma mensagem com texto e imagens na sequência oficial do `mistral-common`.
+
+        @param partes Partes `{"type": "text", "text"}`, `{"type": "image"}` e `{"type": "pdf"}`.
+        @param fila_grades Grades das mídias do pedido; as desta mensagem saem da fila.
+        @param do_usuario True na mensagem do usuário, False no resultado de ferramenta.
+        @return IDs do conteúdo, sem os delimitadores da mensagem.
+        @throws ValueError Se a parte for vídeo ou não houver mídia para ela.
+        @llmdoc Textos vizinhos são juntados antes de codificar. Como no oficial (`_maybe_put_image_first`), numa mensagem do
+                usuário só com textos e uma imagem no fim, a imagem vai para o começo. Nos outros casos cada imagem fica
+                onde aparece.
+        """
+        trechos: list[tuple[str, list[int]]] = []
+        textos: list[str] = []
+
+        def fechar_texto() -> None:
+            if any(textos):
+                trechos.append(("text", self.encode("".join(textos))))
+            textos.clear()
+
+        for parte in partes:
+            tipo = parte.get("type") if isinstance(parte, dict) else "text"
+            if tipo not in ("image", "pdf", "video"):
+                textos.append(self._extrair_texto([parte]))
+                continue
+            if tipo == "video":
+                raise ValueError("Mistral5-Flash-422B does not support video input")
+            if not fila_grades:
+                raise ValueError("A message has an image or pdf part without the matching media item")
+            fechar_texto()
+            trechos.append((tipo, [t for grade in fila_grades.popleft() for t in tokens_imagem_mistral(*grade)]))
+        fechar_texto()
+        if do_usuario and [tipo for tipo, _ in trechos] == ["text", "image"]:
+            trechos.reverse()
+        return [t for _, ids in trechos for t in ids]
 
     @staticmethod
     def _extrair_texto(conteudo: Any) -> str:

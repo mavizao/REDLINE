@@ -26,21 +26,20 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import math
 import os
-import re
 import socket
-import struct
 import threading
 import time
+from collections import OrderedDict
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from llm_http_server.contract import (
+    MAX_OUTPUT,
     REFUSAL_CONTEXT_EXCEEDED,
     REFUSAL_ENGINE,
     REFUSAL_INVALID_CONTENT,
@@ -53,16 +52,31 @@ from llm_http_server.contract import (
     InvalidRequest,
     Media,
     MediaBudget,
+    MediaError,
     Request,
     State,
     media_refusal,
     output_budget,
     thinking_active,
 )
-from llm_http_server.reasoning import THINKING_EFFORTS, ThinkingSplitter
+from llm_http_server.reasoning import ThinkingSplitter
 from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
+from llm_http_server.translators.media import join_parts
 
-from .sampling import padroes_amostragem_modo, padrao_min_p, validar_min_p, validar_presence_penalty
+from redline.engine.contas_midia import TOKENS_MARCADOR_MIDIA
+from redline.engine.tokenizacao import aceita_partes, codificar_em_partes
+
+from .sampling import (
+    modelo_eh_mistral,
+    padrao_min_p,
+    padroes_amostragem_modo,
+    validar_frequency_penalty,
+    validar_inteiro,
+    validar_logit_bias,
+    validar_min_p,
+    validar_presence_penalty,
+    validar_repetition_penalty,
+)
 
 PRECISAO_CABECA_EMBED_MI300 = "BF16"
 PRAZO_TRANSPORTE_PADRAO_S = 120.0
@@ -71,16 +85,25 @@ CACHE_SONDA_ESTADO_S = 2.0
 PRAZO_SONDA_ESTADO_S = 0.5
 CACHE_CONTAGEM_TTL_S = 5.0
 CACHE_CONTAGEM_MAX_ENTRADAS = 8
-TOKENS_IMAGEM_FALLBACK = 256
-TOKENS_VIDEO_MINIMO = 2048
-TOKENS_PDF_POR_PAGINA = 2880
-MAX_PAGINAS_PDF_VISUAL = 16
-MAX_DIMENSAO_SAIDA_MIDIA = 2048
-MIN_PIXELS_SMART_RESIZE = 65_536
-MAX_PIXELS_SMART_RESIZE = 16_777_216
-FATOR_SMART_RESIZE = 32
-PARAMETROS_MI300 = frozenset({"top_p", "top_k", "min_p", "presence_penalty"})
+FRACAO_PDF = (9, 10)
+"""Parte dos tokens livres que as páginas de um PDF digitalizado podem ocupar."""
+AVISO_PDF_CORTADO = ("\n[Note: only the first {incluidas} of the {total} pages of this PDF were included, because the rest does "
+                     "not fit in the context window.]\n")
+"""Texto que o modelo lê logo depois de um PDF cortado."""
+CACHE_CORTES_PDF_MAX_ENTRADAS = 32
+PARAMETROS_MI300 = frozenset({
+    "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "seed",
+    "thinking_budget", "ignore_eos", "cache_prompt",
+})
 """Parâmetros opcionais do contrato que o worker usa; os demais são validados pelo servidor e ignorados."""
+FORMATOS_RESPOSTA = frozenset({"json_object", "json_schema"})
+"""Tipos de `response_format` que o worker garante."""
+MAX_LOGPROBS = 20
+"""Maior quantidade de alternativas por token no evento `logprobs`."""
+LOGPROB_MINIMO = -9999.0
+"""Valor informado no lugar de menos infinito, que o JSON não representa; é o que a API da OpenAI usa."""
+SAIDA_MAXIMA_QWEN = 262144 + 131072
+"""Recomendação oficial dos dois Qwen: 262.144 tokens de raciocínio mais 131.072 de resposta."""
 MARCADOR_IMAGEM = "<|vision_start|><|image_pad|><|vision_end|>"
 MARCADOR_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
 
@@ -110,8 +133,12 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "especialistas": 512,
         "top_k": 10,
         "contexto_maximo": 131072,
-        "suporta_multimodal": True,
+        "midias": ("image", "video", "pdf"),
         "precisao": None,
+        "esforcos": ("xhigh", "medium", "low"),
+        "opcoes_template": ("preserve_thinking", "add_vision_id"),
+        "vocabulario": 248320,
+        "saida_maxima": SAIDA_MAXIMA_QWEN,
     },
     "qwen4-35b-a3b": {
         "id": "Qwen4-35B-A3B",
@@ -122,8 +149,14 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "especialistas": 256,
         "top_k": 8,
         "contexto_maximo": 131072,
-        "suporta_multimodal": True,
+        "midias": ("image", "video", "pdf"),
         "precisao": None,
+        # Níveis oficiais do Qwen4; o quarto, `off`, é o raciocínio desligado (`enable_thinking` falso).
+        "esforcos": ("xhigh", "high", "low"),
+        # O codificador oficial do Qwen4 não numera imagens.
+        "opcoes_template": ("preserve_thinking",),
+        "vocabulario": 248320,
+        "saida_maxima": SAIDA_MAXIMA_QWEN,
     },
     "mistral5-flash-422b": {
         "id": "Mistral5-Flash-422B",
@@ -134,13 +167,18 @@ MODELOS_MI300_OFICIAIS: dict[str, dict[str, Any]] = {
         "especialistas": 512,
         "top_k": 10,
         "contexto_maximo": 262144,
-        "suporta_multimodal": False,
+        "midias": ("image", "pdf"),
         "precisao": "MXFP4",
         "alvo_padrao": "gfx950",
         "arquitetura_padrao": "CDNA4 MI350X",
         "vram_gb_padrao": 288,
         # Níveis do template Tekken V15.
         "esforcos": ("max", "high", "low"),
+        # O formato do Mistral sempre leva o raciocínio do histórico e não numera imagens.
+        "opcoes_template": (),
+        "vocabulario": 262144,
+        # O README oficial não limita a saída: vale o contexto.
+        "saida_maxima": None,
     },
 }
 
@@ -281,6 +319,7 @@ def carregar_configuracao_mi300(
         "raciocinio_padrao": bool(dados.get("raciocinio_padrao", False)),
         "cache_radix": dict(cache_radix) if isinstance(cache_radix, dict) else None,
         "caminho_tokenizador": caminho_tokenizador,
+        "caminho_modelo": str(dados.get("caminho_modelo") or "").strip() or None,
     }
 
 
@@ -289,6 +328,7 @@ def _serializar_prompt_mi300(
     sistema: str = "",
     ferramentas: list[Any] | None = None,
     prefixo: str = "",
+    preservar_raciocinio: bool = True,
 ) -> str:
     """Serializa o prompt do contrato em texto determinístico para estimativa de tokens.
 
@@ -296,7 +336,9 @@ def _serializar_prompt_mi300(
     @param sistema Texto de sistema opcional.
     @param ferramentas Lista de ferramentas do contrato ou None.
     @param prefixo Prefixo forçado de chamada de ferramenta, se houver.
-    @return Texto serializado contendo papéis, sistema, ferramentas e prefixo forçado.
+    @param preservar_raciocinio False conta só o raciocínio das respostas depois da última mensagem do usuário, como os
+           templates dos Qwen fazem com `preserve_thinking` falso.
+    @return Texto serializado contendo papéis, sistema, raciocínios, ferramentas e prefixo forçado.
     @llmdoc Usado quando não há tokenizador do checkpoint injetado; garante consistência entre
             `count_tokens`, `check_request` e `generate`.
     """
@@ -307,14 +349,20 @@ def _serializar_prompt_mi300(
         )
     if sistema:
         partes.append(f"<system>{sistema}\n")
-    for mensagem in mensagens:
+    ultimo_usuario = -1 if preservar_raciocinio else max(
+        (i for i, mensagem in enumerate(mensagens) if mensagem["role"] == "user"), default=-1
+    )
+    for i, mensagem in enumerate(mensagens):
+        raciocinio = mensagem.get("thinking") if i > ultimo_usuario else None
+        if raciocinio:
+            raciocinio = f"<think>\n{raciocinio}\n</think>\n\n"
         chamadas = "".join(
             "<tool_call>"
             + json.dumps({"nome": c["name"], "argumentos": c["arguments"]}, ensure_ascii=False)
             + "</tool_call>"
             for c in (mensagem.get("tool_calls") or [])
         )
-        partes.append(f"<{mensagem['role']}>{mensagem['content']}{chamadas}\n")
+        partes.append(f"<{mensagem['role']}>{raciocinio or ''}{mensagem['content']}{chamadas}\n")
     return "".join(partes) + prefixo
 
 
@@ -335,21 +383,20 @@ def _estimar_tokens_texto(texto: str) -> int:
 
 
 class _AdaptadorTokenizadorHF:
-    """Envolve um `tokenizers.Tokenizer` ou `TokenizadorTekkenV15` no protocolo `.codificar(texto)`.
+    """Envolve um `tokenizers.Tokenizer` no protocolo `.codificar(texto)`.
 
-    @llmdoc Usado apenas quando `caminho_tokenizador` está presente na configuração e a biblioteca está instalada.
+    @llmdoc Só para um `tokenizer.json` avulso, fora da pasta de um checkpoint conhecido.
     """
 
-    def __init__(self, backend: Any, usa_encode_ids: bool) -> None:
+    def __init__(self, backend: Any) -> None:
         """Guarda o objeto tokenizador carregado.
 
-        @param backend Instância de `tokenizers.Tokenizer` ou `TokenizadorTekkenV15`.
-        @param usa_encode_ids True para `tokenizers.Tokenizer` (retorna `.ids`), False para o Tekken.
+        @param backend Instância de `tokenizers.Tokenizer`.
         @return None
         @llmdoc Evita acoplamento direto no caminho principal de `count_tokens`.
         """
         self._backend = backend
-        self._usa_encode_ids = usa_encode_ids
+        self._em_partes = aceita_partes(backend)
 
     def codificar(self, texto: str) -> list[int]:
         """Codifica `texto` em IDs de tokens sem adicionar tokens especiais extras.
@@ -358,21 +405,86 @@ class _AdaptadorTokenizadorHF:
         @return Lista de IDs inteiros.
         @llmdoc Interface compatível com `MotorMI300.count_tokens`.
         """
-        if self._usa_encode_ids:
-            return list(self._backend.encode(texto, add_special_tokens=False).ids)
-        return list(self._backend.encode(texto, add_special_tokens=False))
+        if self._em_partes:
+            return codificar_em_partes(self._backend, texto)
+        return list(self._backend.encode(texto, add_special_tokens=False).ids)
+
+
+class _ContadorTekken:
+    """Conta os tokens do Mistral 5 com o formatador de conversa que o motor usa.
+
+    @llmdoc Mesma interface dos codificadores de `redline/engine/formato_qwen.py`, mais o formato da resposta, que só o
+            Mistral escreve no prompt.
+    """
+
+    def __init__(self, tokenizador: Any) -> None:
+        """Guarda o tokenizador.
+
+        @param tokenizador Instância de `TokenizadorTekkenV15`.
+        @return None
+        @llmdoc O arquivo já foi lido por quem chama.
+        """
+        self._tokenizador = tokenizador
+
+    def codificar(self, texto: str) -> list[int]:
+        """Codifica um texto sem formato de conversa.
+
+        @param texto Texto a tokenizar.
+        @return Lista de IDs inteiros.
+        @llmdoc Usado no prompt cru.
+        """
+        return self._tokenizador.encode(texto)
+
+    def contar_tokens(
+        self,
+        mensagens: list[dict[str, Any]],
+        sistema: str,
+        ferramentas: list[Any] | None,
+        escolha_ferramenta: dict[str, Any] | None,
+        variaveis_template: dict[str, Any],
+        formato_resposta: dict[str, Any] | None = None,
+    ) -> int:
+        """Conta os tokens de uma conversa, sem as imagens.
+
+        @param mensagens Mensagens do contrato.
+        @param sistema Prompt de sistema.
+        @param ferramentas Ferramentas do pedido.
+        @param escolha_ferramenta `tool_choice` do contrato, de onde sai o prefixo forçado.
+        @param variaveis_template Opções efetivas do template.
+        @param formato_resposta Formato de resposta no protocolo do worker, ou None.
+        @return Quantidade de tokens.
+        @throws ValueError Opção que o formato recusa.
+        @llmdoc Cada mídia entra como uma imagem de um token, que ocupa dois com o fim, e os dois são descontados: a conta
+                da própria mídia já traz todos os tokens dela. Assim o texto em volta é codificado em partes, como no motor.
+        """
+        midias = _midias_das_mensagens(mensagens)
+        prefixo = prepare_tools({"tools": ferramentas, "tool_choice": escolha_ferramenta}).prefix if escolha_ferramenta else ""
+        ids = self._tokenizador.formatar_chat_ids(
+            _mensagens_do_worker(mensagens, em_partes=bool(midias)),
+            sistema=sistema,
+            enable_thinking=variaveis_template["enable_thinking"],
+            reasoning_effort=variaveis_template.get("reasoning_effort"),
+            tools=ferramentas,
+            prefixo_forcado=prefixo,
+            formato_resposta=formato_resposta,
+            grades_midias=[[(1, 1)] for _ in midias] or None,
+        )
+        return len(ids) - 2 * len(midias)
 
 
 def _carregar_tokenizador_opcional(caminho: str | os.PathLike[str] | None) -> Any | None:
     """Carrega um tokenizador local quando `caminho_tokenizador` é configurado (fail-loud se inválido).
 
     @param caminho Caminho para `tokenizer.json` ou diretório de checkpoint, ou None quando não configurado.
-    @return Adaptador com `.codificar(texto)`, ou None exclusivamente quando `caminho` não foi informado.
+    @return Objeto com `.codificar(texto)` e, para os três modelos, `.contar_tokens(...)`; None exclusivamente quando
+            `caminho` não foi informado.
     @throws ErroConfiguracaoMI300 Se `caminho` foi informado mas não existe ou não pôde ser carregado.
     @llmdoc Fail-loud para configuração explícita: só cai em `_estimar_tokens_texto` quando `caminho` é omitido.
     """
     if not caminho:
         return None
+    from redline.engine.formato_qwen import abrir_codificador_qwen
+
     alvo = Path(caminho)
     if not alvo.exists():
         raise ErroConfiguracaoMI300(f"configured caminho_tokenizador does not exist: {alvo}")
@@ -383,12 +495,39 @@ def _carregar_tokenizador_opcional(caminho: str | os.PathLike[str] | None) -> An
         if arquivo.name == "tekken.json":
             from redline.engine.tekken_tokenizer import TokenizadorTekkenV15
 
-            return _AdaptadorTokenizadorHF(TokenizadorTekkenV15(arquivo), usa_encode_ids=False)
+            return _ContadorTekken(TokenizadorTekkenV15(arquivo))
+        codificador = abrir_codificador_qwen(alvo)
+        if codificador is not None:
+            return codificador
         from tokenizers import Tokenizer  # type: ignore[import-not-found]
 
-        return _AdaptadorTokenizadorHF(Tokenizer.from_file(str(arquivo)), usa_encode_ids=True)
+        return _AdaptadorTokenizadorHF(Tokenizer.from_file(str(arquivo)))
     except Exception as exc:
         raise ErroConfiguracaoMI300(f"Failed to load caminho_tokenizador={arquivo}: {exc}") from exc
+
+
+def _configuracao_visual_qwen(cfg: dict[str, Any]) -> Any:
+    """Lê a configuração visual do checkpoint Qwen, para contar os tokens das mídias como o motor.
+
+    @param cfg Configuração de `carregar_configuracao_mi300`.
+    @return `ConfigVisaoQwen` do checkpoint ou, sem a pasta dele, com os limites oficiais, iguais nos dois modelos.
+    @throws ErroConfiguracaoMI300 Se a configuração do checkpoint estiver malformada.
+    @llmdoc A pasta vem de `caminho_modelo`; sem ele, da pasta do tokenizador.
+    """
+    from redline.engine.contas_midia import ConfigVisaoQwen
+
+    pastas = [Path(cfg["caminho_modelo"])] if cfg["caminho_modelo"] else []
+    if cfg["caminho_tokenizador"]:
+        tokenizador = Path(cfg["caminho_tokenizador"])
+        pastas += [tokenizador, tokenizador.parent, tokenizador.parent.parent]
+    for pasta in pastas:
+        if (pasta / "config.json").is_file():
+            try:
+                return ConfigVisaoQwen.de_pasta_modelo(pasta)
+            except (OSError, ValueError) as erro:
+                raise ErroConfiguracaoMI300(f"invalid vision configuration in {pasta}: {erro}") from erro
+    return ConfigVisaoQwen(min_pixels_video=4096, max_pixels_video=25_165_824,
+                           delimitador_externo_video=cfg["modelo"] == "Qwen4-35B-A3B")
 
 
 def _inteiro_evento(valor: Any, campo: str) -> int:
@@ -444,6 +583,38 @@ def _objeto_evento(valor: Any, campo: str) -> dict[str, Any]:
             f"field {campo!r} of the MI300X backend event must be a JSON object, got: {type(valor).__name__}"
         )
     return dict(valor)
+
+
+def _logprob_evento(valor: Any) -> float:
+    """Converte um logaritmo de probabilidade do worker em número que o JSON representa.
+
+    @param valor Valor bruto do evento.
+    @return O próprio valor, ou `LOGPROB_MINIMO` para menos infinito.
+    @throws ErroMotorMI300 Se não for número, ou for NaN ou mais infinito.
+    @llmdoc Probabilidade zero é um valor legítimo da distribuição, e não um defeito do motor.
+    """
+    return LOGPROB_MINIMO if valor == -math.inf else _numero_evento(valor, "logprob")
+
+
+def _tokens_logprobs(bruto: dict[str, Any]) -> list[dict[str, Any]]:
+    """Converte os itens do evento `logprobs` do worker nos do contrato.
+
+    @param bruto Evento `logprobs` do worker.
+    @return Lista de `{"token", "logprob", "top": [(texto, valor), ...]}`.
+    @throws ErroMotorMI300 Se a lista ou algum item estiver malformado.
+    @llmdoc Os nomes dos campos são os mesmos nos dois lados; aqui só se conferem os tipos.
+    """
+    tokens = bruto.get("tokens")
+    if not isinstance(tokens, list):
+        raise ErroMotorMI300("field 'tokens' of the MI300X backend 'logprobs' event must be a list")
+    return [
+        {
+            "token": str(item["token"]),
+            "logprob": _logprob_evento(item["logprob"]),
+            "top": [(str(texto), _logprob_evento(valor)) for texto, valor in item["top"]],
+        }
+        for item in tokens
+    ]
 
 
 def _motivo_fim(bruto: dict[str, Any]) -> str:
@@ -739,7 +910,12 @@ class MidiaMI300:
     """Mídia pronta para o worker, guardada dentro das partes da mensagem.
 
     @llmdoc `tipo` é o do contrato (`image`, `video` ou `pdf`). `tokens` é a estimativa usada no orçamento de contexto.
-            Na rota de contagem `dados_b64` fica vazio.
+            Na rota de contagem `dados_b64` fica vazio. `paginas`, só num PDF, tem os tokens de cada página do arquivo; até
+            `_limitar_pdfs` escolher quantas entram, `tokens` conta todas.
+
+            Num PDF que mistura texto e páginas digitalizadas, `textos` tem o texto de cada página, `digitalizadas` tem os
+            tokens da imagem de cada página digitalizada pelo número dela, e `paginas` soma os dois. `_limitar_pdfs` troca esse
+            item pelos textos e por um item para cada página digitalizada que entra, com o número em `pagina`.
     """
 
     tipo: str
@@ -747,17 +923,68 @@ class MidiaMI300:
     dados_b64: str
     nome: str | None
     tokens: int
+    opcoes: dict[str, Any] = field(default_factory=dict)
+    paginas: tuple[int, ...] = ()
+    textos: tuple[str, ...] = ()
+    digitalizadas: dict[int, int] = field(default_factory=dict)
+    pagina: int | None = None
 
-    def para_worker(self) -> dict[str, Any]:
+    def com_paginas(self, quantidade: int) -> "MidiaMI300":
+        """Devolve o mesmo PDF só com as primeiras páginas.
+
+        @param quantidade Páginas que entram, desde a primeira.
+        @return Cópia com a opção `paginas` do protocolo do worker e os tokens que sobraram.
+        """
+        return replace(self, tokens=self.tokens - sum(self.paginas[quantidade:]), opcoes={**self.opcoes, "paginas": quantidade})
+
+    def partes_misto(self, quantidade: int) -> list["str | MidiaMI300"]:
+        """Abre as primeiras páginas de um PDF misto em textos e páginas digitalizadas.
+
+        @param quantidade Páginas que entram, desde a primeira, contando as em branco.
+        @return Textos e itens de uma página, na ordem do documento.
+        @llmdoc Todos os itens levam a lista inteira das páginas digitalizadas que entram, para o worker converter o arquivo uma
+                vez só e o cache dele distinguir uma escolha de outra.
+        """
+        entram = [numero for numero in self.digitalizadas if numero <= quantidade]
+        partes: list[str | MidiaMI300] = []
+        for numero, texto in enumerate(self.textos[:quantidade], start=1):
+            if texto:
+                partes.append(texto)
+            if numero in self.digitalizadas:
+                partes.append(replace(self, tokens=self.digitalizadas[numero], opcoes={**self.opcoes, "paginas": entram},
+                                      paginas=(), textos=(), digitalizadas={}, pagina=numero))
+        return partes
+
+    def para_worker(self, arquivo: int | None = None) -> dict[str, Any]:
         """Monta o item de `midias` do protocolo do worker.
 
-        @return Dicionário `{tipo, mime, dados_b64, nome?}`.
+        @param arquivo Posição do item que já leva o mesmo arquivo e as mesmas opções, ou None para mandar tudo neste.
+        @return Dicionário `{tipo, mime, dados_b64 | arquivo, nome?, opcoes?, pagina?}`.
         @llmdoc A ordem dos itens é a das partes nas mensagens.
         """
-        item = {"tipo": TIPOS_MIDIA_WORKER[self.tipo], "mime": self.mime, "dados_b64": self.dados_b64}
+        item: dict[str, Any] = {"tipo": TIPOS_MIDIA_WORKER[self.tipo], "mime": self.mime}
+        item.update({"dados_b64": self.dados_b64} if arquivo is None else {"arquivo": arquivo})
         if self.nome:
             item["nome"] = self.nome
+        if self.opcoes and arquivo is None:
+            item["opcoes"] = self.opcoes
+        if self.pagina is not None:
+            item["pagina"] = self.pagina
         return item
+
+
+def _midias_para_worker(midias: list[MidiaMI300]) -> list[dict[str, Any]]:
+    """Monta o campo `midias` do worker, com o arquivo de cada PDF misto só no primeiro item dele.
+
+    @param midias Mídias do pedido, na ordem das mensagens.
+    @return Itens do protocolo do worker.
+    """
+    itens = []
+    origens: dict[int, int] = {}
+    for posicao, midia in enumerate(midias):
+        arquivo = origens.setdefault(id(midia.dados_b64), posicao) if midia.pagina is not None else posicao
+        itens.append(midia.para_worker(None if arquivo == posicao else arquivo))
+    return itens
 
 
 def _midias_das_mensagens(mensagens: list[dict[str, Any]]) -> list[MidiaMI300]:
@@ -771,22 +998,32 @@ def _midias_das_mensagens(mensagens: list[dict[str, Any]]) -> list[MidiaMI300]:
             for parte in m["content"] if parte["type"] == "media"]
 
 
-def _mensagens_em_texto(mensagens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _mensagens_em_texto(mensagens: list[dict[str, Any]], numerar: bool = False) -> list[dict[str, Any]]:
     """Troca as partes de cada mensagem por um texto só, com o marcador visual no lugar de cada mídia.
 
     @param mensagens Lista de mensagens do contrato.
+    @param numerar True escreve `Picture N: ` ou `Video N: ` antes de cada mídia (`add_vision_id` dos Qwen).
     @return Lista de mensagens com `content` em texto; as que já são texto voltam iguais.
-    @llmdoc Usada só para contar tokens; os tokens da própria mídia são somados à parte.
+    @llmdoc Usada na assinatura da contagem e na estimativa sem o tokenizador do modelo; os tokens da própria mídia são
+            somados à parte.
     """
     saida = []
+    imagens = videos = 0
     for m in mensagens:
         if isinstance(m["content"], list):
-            texto = "".join(
-                parte["text"] if parte["type"] == "text"
-                else MARCADOR_VIDEO if parte["media"].tipo == "video" else MARCADOR_IMAGEM
-                for parte in m["content"]
-            )
-            m = dict(m, content=texto)
+            pedacos = []
+            for parte in m["content"]:
+                if parte["type"] == "text":
+                    pedacos.append(parte["text"])
+                    continue
+                if parte["media"].tipo == "video":
+                    videos += 1
+                    rotulo, marcador = f"Video {videos}: ", MARCADOR_VIDEO
+                else:
+                    imagens += 1
+                    rotulo, marcador = f"Picture {imagens}: ", MARCADOR_IMAGEM
+                pedacos.append(rotulo + marcador if numerar else marcador)
+            m = dict(m, content="".join(pedacos))
         saida.append(m)
     return saida
 
@@ -797,7 +1034,7 @@ def _mensagens_do_worker(mensagens: list[dict[str, Any]], em_partes: bool) -> li
     @param mensagens Lista de mensagens do contrato, já validadas.
     @param em_partes True num pedido com mídia: as mensagens `user` e `tool` levam `conteudo` em partes
            `{"type": "text", "text"}` e `{"type": "image|pdf|video"}`.
-    @return Mensagens com `papel`, `conteudo` e, quando houver, `chamadas` ou `id_chamada`.
+    @return Mensagens com `papel`, `conteudo` e, quando houver, `raciocinio`, `chamadas` ou `id_chamada`.
     @llmdoc O worker neutraliza os marcadores visuais dentro das partes de texto e só casa as partes de mídia com
             `midias`. Num texto solto, um marcador escrito pelo cliente tomaria o lugar da mídia real; por isso até as
             mensagens sem mídia vão em partes.
@@ -812,6 +1049,8 @@ def _mensagens_do_worker(mensagens: list[dict[str, Any]], em_partes: bool) -> li
                 for parte in partes
             ]
         mensagem = {"papel": m["role"], "conteudo": conteudo}
+        if m.get("thinking"):
+            mensagem["raciocinio"] = m["thinking"]
         if "tool_calls" in m:
             mensagem["chamadas"] = [
                 {"id": c["id"], "nome": c["name"], "argumentos": c["arguments"]} for c in m["tool_calls"]
@@ -822,125 +1061,19 @@ def _mensagens_do_worker(mensagens: list[dict[str, Any]], em_partes: bool) -> li
     return saida
 
 
-def _dimensoes_imagem_bytes(dados: bytes) -> tuple[int, int] | None:
-    """Extrai `(largura, altura)` do cabeçalho binário de PNG, GIF, WebP ou JPEG em Python stdlib pura.
+def _contar_tokens_imagem_mistral(dados: bytes) -> int:
+    """Conta os tokens de uma imagem no Mistral 5.
 
-    @param dados Bytes decodificados da imagem.
-    @return Tupla `(largura, altura)` positiva, ou None quando o cabeçalho é atípico ou incompleto.
-    @llmdoc Usado para estimar tokens visuais via `smart_resize` múltiplo de 32 sem depender de PIL.
+    @param dados Bytes do arquivo.
+    @return Tokens que a imagem ocupa no prompt, com as quebras de linha e o fim.
+    @throws ValueError Arquivo ilegível.
+    @llmdoc As medidas e a conta são as do motor: `contas_midia.py` e `mistral_imagem.py`, que não importam `torch`.
     """
-    n = len(dados)
-    if n >= 24 and dados[:8] == b"\x89PNG\r\n\x1a\n" and dados[12:16] == b"IHDR":
-        w, h = struct.unpack(">II", dados[16:24])
-        return (w, h) if w > 0 and h > 0 else None
-    if n >= 10 and dados[:6] in (b"GIF87a", b"GIF89a"):
-        w, h = struct.unpack("<HH", dados[6:10])
-        return (w, h) if w > 0 and h > 0 else None
-    if n >= 30 and dados[:4] == b"RIFF" and dados[8:12] == b"WEBP":
-        chunk = dados[12:16]
-        if chunk == b"VP8 " and dados[23:26] == b"\x9d\x01\x2a":
-            w, h = struct.unpack("<HH", dados[26:30])
-            w, h = w & 0x3FFF, h & 0x3FFF
-            return (w, h) if w > 0 and h > 0 else None
-        if chunk == b"VP8L" and dados[20] == 0x2F:
-            bits = struct.unpack("<I", dados[21:25])[0]
-            return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
-        if chunk == b"VP8X":
-            return (int.from_bytes(dados[24:27], "little") + 1, int.from_bytes(dados[27:30], "little") + 1)
-    if n >= 4 and dados[:2] == b"\xff\xd8":
-        i = 2
-        while i + 1 < n:
-            while i < n and dados[i] == 0xFF:
-                i += 1
-            if i >= n:
-                break
-            marcador = dados[i]
-            i += 1
-            if marcador in (0xD8, 0xD9, 0x01) or 0xD0 <= marcador <= 0xD7:
-                continue
-            if i + 2 > n:
-                break
-            tam = int.from_bytes(dados[i : i + 2], "big")
-            if marcador in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                if i + 7 <= n:
-                    h, w = struct.unpack(">HH", dados[i + 3 : i + 7])
-                    return (w, h) if w > 0 and h > 0 else None
-                break
-            if tam < 2:
-                break
-            i += tam
-    return None
+    from redline.engine.contas_midia import medir_imagem
+    from redline.engine.mistral_imagem import contar_tokens_imagem_mistral
 
-
-def _smart_resize_tokens_imagem(largura: int, altura: int) -> int:
-    """Estima os tokens visuais LLM de uma imagem usando downscale 2048px + `smart_resize` múltiplo de 32 (Qwen-VL).
-
-    @param largura Largura original em pixels.
-    @param altura Altura original em pixels.
-    @return Número estimado de tokens visuais `(h_r // 32) * (w_r // 32)` ou fallback conservador `256`.
-    @llmdoc Aplica antes do `smart_resize` o mesmo teto de lado máximo `MAX_DIMENSAO_SAIDA_MIDIA = 2048` do worker
-            (`visao_qwen_mi300.py`) e depois `redimensionar_inteligente` (`fator=32`, `[65536, 16777216]` pixels).
-    """
-    if largura <= 0 or altura <= 0 or max(largura, altura) / min(largura, altura) > 200.0:
-        return TOKENS_IMAGEM_FALLBACK
-    maior_lado = max(largura, altura)
-    if maior_lado > MAX_DIMENSAO_SAIDA_MIDIA:
-        escala = float(MAX_DIMENSAO_SAIDA_MIDIA) / float(maior_lado)
-        largura = max(1, int(round(largura * escala)))
-        altura = max(1, int(round(altura * escala)))
-    fator = FATOR_SMART_RESIZE
-    h_bar = max(fator, round(altura / fator) * fator)
-    w_bar = max(fator, round(largura / fator) * fator)
-    if h_bar * w_bar > MAX_PIXELS_SMART_RESIZE:
-        beta = math.sqrt((altura * largura) / float(MAX_PIXELS_SMART_RESIZE))
-        h_bar = max(fator, math.floor(altura / beta / fator) * fator)
-        w_bar = max(fator, math.floor(largura / beta / fator) * fator)
-    elif h_bar * w_bar < MIN_PIXELS_SMART_RESIZE:
-        beta = math.sqrt(float(MIN_PIXELS_SMART_RESIZE) / (altura * largura))
-        h_bar = max(fator, math.ceil(altura * beta / fator) * fator)
-        w_bar = max(fator, math.ceil(largura * beta / fator) * fator)
-    return max(1, (h_bar // fator) * (w_bar // fator))
-
-
-def _contar_paginas_pdf_bytes(bruto: bytes) -> int:
-    """Conta páginas de um PDF visual (inclusive PDF 1.5+ com `/ObjStm`), respeitando `MAX_PAGINAS_PDF_VISUAL`.
-
-    @param bruto Bytes decodificados do arquivo PDF.
-    @return Número inteiro de páginas entre `1` e `MAX_PAGINAS_PDF_VISUAL` (`16`, teto real do worker).
-    @llmdoc Usa `pypdf.PdfReader` quando disponível para enxergar páginas em `/ObjStm` comprimidos, com fallback
-            para regex `/Type\\s*/Page\\b` e mínimo 1.
-    """
-    paginas = 0
-    try:
-        import pypdf  # noqa: PLC0415
-
-        leitor = pypdf.PdfReader(io.BytesIO(bruto))
-        paginas = len(leitor.pages)
-    except Exception:
-        paginas = 0
-    if paginas <= 0:
-        paginas = len(re.findall(rb"/Type\s*/Page\b", bruto))
-    return min(MAX_PAGINAS_PDF_VISUAL, max(1, paginas))
-
-
-def _estimar_tokens_midia_bytes(tipo: str, bruto: bytes) -> int:
-    """Estima conservadoramente os tokens visuais de um item de mídia já decodificado em bytes.
-
-    @param tipo Tipo normalizado (`"image"`, `"video"` ou `"pdf"`).
-    @param bruto Bytes decodificados do payload.
-    @return Estimativa inteira positiva de tokens visuais consumidos no contexto do modelo.
-    @llmdoc Usa cabeçalho real + downscale 2048px + `smart_resize` para imagens (fallback 256), piso 2048/proporcional
-            para vídeo e `2880` tokens/página (A4 2048x1448 -> 64x45, teto `MAX_PAGINAS_PDF_VISUAL = 16`) para PDF visual.
-    """
-    if tipo == "image":
-        dims = _dimensoes_imagem_bytes(bruto)
-        return _smart_resize_tokens_imagem(dims[0], dims[1]) if dims is not None else TOKENS_IMAGEM_FALLBACK
-    if tipo == "video":
-        quadros_est = min(32, max(2, math.ceil(len(bruto) / (512 * 1024))))
-        return max(TOKENS_VIDEO_MINIMO, quadros_est * 256)
-    if tipo == "pdf":
-        return _contar_paginas_pdf_bytes(bruto) * TOKENS_PDF_POR_PAGINA
-    return TOKENS_IMAGEM_FALLBACK
+    altura, largura = medir_imagem(dados)
+    return contar_tokens_imagem_mistral(largura, altura)
 
 
 class MotorMI300(Engine):
@@ -949,8 +1082,8 @@ class MotorMI300(Engine):
     @llmdoc Comunica-se com o worker nativo (`worker_daemon.py`) via transporte IPC ou transporte injetado em
             testes. Sempre expõe IDs reais (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, `Mistral5-Flash-422B`),
             precisão por modelo/silício (`FP8 E4M3FNUZ` / `FP8 E4M3FN` / `MXFP4`) e `BF16` (cabeça/embed),
-            capacidades multimodais derivadas da telemetria viva ou do catálogo do modelo ativo (desabilitadas
-            em `Mistral5-Flash-422B`) e métricas Radix HBM3+RAM.
+            capacidades multimodais derivadas da telemetria viva ou do catálogo do modelo ativo e métricas Radix
+            HBM3+RAM.
     """
 
     def __init__(
@@ -991,6 +1124,7 @@ class MotorMI300(Engine):
         self._tokenizador = (
             tokenizador if tokenizador is not None else _carregar_tokenizador_opcional(cfg["caminho_tokenizador"])
         )
+        self._cfg_visao = None if modelo_eh_mistral(self.modelo) else _configuracao_visual_qwen(cfg)
         self._relogio = relogio
         self._trava_estado = threading.Lock()
         self._em_curso = 0
@@ -999,7 +1133,11 @@ class MotorMI300(Engine):
         self._cache_radix: dict[str, Any] | None = cfg["cache_radix"]
         self._geracao_cache_radix: int = 0
         self._ultima_sonda_estado_ts: float | None = None
+        # PID do worker sondado por último e a versão que ele informou; um worker anterior a este campo informa None.
+        self._versao_motor: tuple[int | None, str | None] = (None, None)
+        self._pid_do_erro: int | None = None
         self._cache_contagem_tokens: list[tuple[bytes, int, float]] = []
+        self._cache_cortes_pdf: OrderedDict[bytes, list[int]] = OrderedDict()
 
         if transporte is not None:
             self._transporte = transporte
@@ -1018,7 +1156,15 @@ class MotorMI300(Engine):
             media=self._midias_aceitas(),
             parameters=PARAMETROS_MI300,
             default_thinking=cfg["raciocinio_padrao"],
-            thinking_efforts=self._modelo_info.get("esforcos") or THINKING_EFFORTS,
+            thinking_efforts=self._modelo_info["esforcos"],
+            max_output_tokens=min(self._modelo_info["saida_maxima"] or cfg["contexto_maximo"], cfg["contexto_maximo"]),
+            raw_prompt=True,
+            max_logprobs=MAX_LOGPROBS,
+            thinking_history=True,
+            structured_output=FORMATOS_RESPOSTA,
+            # Os três vocabulários têm os marcadores: `[PREFIX]`, `[MIDDLE]` e `[SUFFIX]` no Mistral, `<|fim_prefix|>`,
+            # `<|fim_middle|>` e `<|fim_suffix|>` nos Qwen.
+            fill_in_middle=True,
         )
         try:
             for raciocinio in (True, False):
@@ -1032,14 +1178,14 @@ class MotorMI300(Engine):
         @param cache_radix Bloco `cache_radix` opcional já lido sob trava; se `None`, lê `self._cache_radix`.
         @return Dicionário com `active`, `images`, `videos`, `visual_pdf` e `audio` (todos booleanos).
         @llmdoc Prioridade: (1) telemetria viva `cache_radix["multimodal"]` do worker (se `ativo`/`active` for `False`,
-                todas as mídias ficam `False`); (2) catálogo do modelo ativo (`False` para `Mistral5-Flash-422B` sem
-                torre visual).
+                todas as mídias ficam `False`); (2) catálogo do modelo ativo. A telemetria nunca acrescenta um tipo que o
+                modelo não lê: o Mistral não tem vídeo.
         """
         cr = cache_radix
         if cr is None:
             with self._trava_estado:
                 cr = dict(self._cache_radix) if self._cache_radix is not None else None
-        suporta_modelo = bool(self._modelo_info.get("suporta_multimodal", False))
+        do_modelo = self._modelo_info.get("midias", ())
 
         if isinstance(cr, dict) and isinstance(cr.get("multimodal"), dict):
             mm = cr["multimodal"]
@@ -1062,17 +1208,17 @@ class MotorMI300(Engine):
                 }
             return {
                 "active": True,
-                "images": bool(mm.get("imagens", mm.get("images", True))),
-                "videos": bool(mm.get("videos", True)),
-                "visual_pdf": bool(mm.get("pdf_visual", mm.get("visual_pdf", True))),
+                "images": "image" in do_modelo and bool(mm.get("imagens", mm.get("images", True))),
+                "videos": "video" in do_modelo and bool(mm.get("videos", True)),
+                "visual_pdf": "pdf" in do_modelo and bool(mm.get("pdf_visual", mm.get("visual_pdf", True))),
                 "audio": bool(mm.get("audio", False)),
             }
 
         return {
-            "active": suporta_modelo,
-            "images": suporta_modelo,
-            "videos": suporta_modelo,
-            "visual_pdf": suporta_modelo,
+            "active": bool(do_modelo),
+            "images": "image" in do_modelo,
+            "videos": "video" in do_modelo,
+            "visual_pdf": "pdf" in do_modelo,
             "audio": False,
         }
 
@@ -1149,8 +1295,14 @@ class MotorMI300(Engine):
                 self._ultima_sonda_estado_ts = self._relogio()
             return None
 
+        versao = resp.get("versao")
         with self._trava_estado:
             self._ultima_sonda_estado_ts = self._relogio()
+            pid = extraido.get("pid_worker")
+            self._versao_motor = (pid, versao if isinstance(versao, str) else None)
+            if self._estado["state"] == "error" and self._em_curso == 0 and pid != self._pid_do_erro:
+                # O erro foi com outro worker, ou sem nenhum no ar; este acabou de responder.
+                self._estado["state"] = "idle"
             if getattr(self, "_geracao_cache_radix", 0) != geracao_ini:
                 return dict(self._cache_radix) if self._cache_radix is not None else None
             self._cache_radix = extraido
@@ -1168,20 +1320,58 @@ class MotorMI300(Engine):
         return {"phase": "deferred", "reason": "each request opens its own connection to the worker"}
 
     def prepare_media(self, media_item: Media, budget: MediaBudget) -> MidiaMI300:
-        """Estima os tokens de uma mídia, reserva-os no orçamento e a deixa no formato do worker.
+        """Conta os tokens de uma mídia, reserva-os no orçamento e a deixa no formato do worker.
 
         @param media_item Item já validado pelo servidor (dados embutidos, MIME e tamanho).
         @param budget Orçamento de tokens de mídia do pedido.
         @return Item guardado na parte `media` da mensagem.
-        @throws InvalidRequest Se o worker não lê esse tipo ou a mídia não cabe no contexto.
-        @llmdoc A imagem é decodificada no worker; aqui só o cabeçalho é lido.
+        @throws InvalidRequest Se o worker não lê esse tipo, a mídia não cabe no contexto ou o servidor não tem os
+                programas de vídeo; MediaError se o arquivo for ilegível ou a opção for inválida.
+        @llmdoc A mídia é decodificada no worker; aqui só o cabeçalho é lido, com as mesmas contas (`contas_midia.py`). Nos
+                Qwen, os três tokens do marcador ficam na contagem do texto e são descontados daqui. O Mistral não tem
+                opções de mídia: recusar evita que o cliente ache que foi atendido. De um PDF, só a primeira página é
+                reservada: quantas entram depende da conversa que vem antes dele, que aqui ainda não se conhece
+                (`_limitar_pdfs`). Num PDF misto, os textos das páginas são contados aqui, um por um.
         """
         if media_item.kind not in self._midias_aceitas():
             raise media_refusal(media_item.kind)
-        tokens = _estimar_tokens_midia_bytes(media_item.kind, media_item.data)
-        budget.reserve(tokens)
-        dados_b64 = "" if budget.count_only else base64.b64encode(media_item.data).decode("ascii")
-        return MidiaMI300(media_item.kind, media_item.mime, dados_b64, media_item.name, tokens)
+        opcoes = dict(media_item.options)
+        if opcoes and self._cfg_visao is None:
+            raise InvalidRequest(REFUSAL_INVALID_CONTENT,
+                                 f"media options are not supported by {self.modelo}: {', '.join(sorted(opcoes))}")
+        from redline.engine.contas_midia import contar_tokens_midia, contar_tokens_paginas_pdf, normalizar_opcoes_midia
+        from redline.engine.mistral_imagem import contar_tokens_paginas_mistral
+
+        tipo, dados = TIPOS_MIDIA_WORKER[media_item.kind], media_item.data
+        marcador = 0 if self._cfg_visao is None else TOKENS_MARCADOR_MIDIA
+        paginas: tuple[int, ...] = ()
+        textos, numeros = media_item.page_texts, media_item.scanned_pages
+        digitalizadas: dict[int, int] = {}
+        try:
+            if tipo == "pdf":
+                escolha = {"paginas": numeros} if textos else {}
+                paginas = tuple(
+                    contar_tokens_paginas_mistral(dados, numeros if textos else None) if self._cfg_visao is None
+                    else contar_tokens_paginas_pdf(dados, normalizar_opcoes_midia(tipo, {**opcoes, **escolha}), self._cfg_visao)
+                )
+                if textos:
+                    imagens = dict(zip(numeros, paginas))
+                    paginas = tuple((self._contar_texto(texto) if texto else 0) + imagens.get(numero, 0)
+                                    for numero, texto in enumerate(textos, start=1))
+                    digitalizadas = {numero: tokens - marcador for numero, tokens in imagens.items()}
+                tokens = sum(paginas) - marcador
+            elif self._cfg_visao is None:
+                tokens = _contar_tokens_imagem_mistral(dados)
+            else:
+                tokens = contar_tokens_midia(tipo, dados, opcoes, self._cfg_visao) - marcador
+        except ValueError as erro:
+            raise MediaError(str(erro)) from erro
+        except RuntimeError as erro:
+            raise InvalidRequest(REFUSAL_ENGINE, str(erro)) from erro
+        budget.reserve(next(filter(None, paginas)) - marcador if paginas else tokens)
+        dados_b64 = "" if budget.count_only else base64.b64encode(dados).decode("ascii")
+        return MidiaMI300(media_item.kind, media_item.mime, dados_b64, media_item.name, tokens, opcoes, paginas, textos,
+                          digitalizadas)
 
     def info_modelo(self) -> dict[str, Any]:
         """Devolve metadados completos do modelo e do hardware MI300X/MI350X ativo.
@@ -1254,8 +1444,9 @@ class MotorMI300(Engine):
         @return Dicionário no contrato de `Engine.state()`, com alvo, precisão, VRAM e métricas de cache Radix
                 HBM3+RAM quando disponíveis.
         @llmdoc Lido por `GET /api/state`, `GET /health` e SSE `/api/metrics`. A fila e as vagas são acrescentadas
-                pelo servidor. Quando `self._cache_radix` está ausente, sem `pid_worker` válido ou com o worker
-                aparentando morto (ex.: reinício com novo PID), sonda `{"acao": "estado"}` com limitação de taxa.
+                pelo servidor. Quando `self._cache_radix` está ausente, sem `pid_worker` válido, de um worker ainda não
+                sondado ou com o worker aparentando morto (ex.: reinício com novo PID), sonda `{"acao": "estado"}` com
+                limitação de taxa.
         """
         metadados = self.model_metadata()
         info = metadados["active_model"]
@@ -1265,7 +1456,8 @@ class MotorMI300(Engine):
 
         with self._trava_estado:
             cache_ausente = self._cache_radix is None
-        if cache_ausente or not worker_vivo:
+            outro_worker = self._versao_motor[0] != pid_worker
+        if cache_ausente or outro_worker or not worker_vivo:
             if self._sondar_estado_worker() is not None:
                 metadados = self.model_metadata()
                 info = metadados["active_model"]
@@ -1280,7 +1472,9 @@ class MotorMI300(Engine):
             sequencias: list[dict[str, Any]] = []
             for item in sorted(self._requisicoes_ativas.values(), key=lambda x: int(x.get("vaga", 0))):
                 sequencias.append(dict(item["info"], state=item["fase"], slot=int(item.get("vaga", 0))))
+            pid_versao, versao_motor = self._versao_motor
         copia.update(metadados)
+        copia["engine_version"] = versao_motor if worker_vivo and pid_versao == pid_worker else None
         copia["maximum_context"] = self.capabilities.max_context
         copia["target"] = self.alvo
         copia["vram_gb"] = self.vram_gb
@@ -1415,7 +1609,7 @@ class MotorMI300(Engine):
         @return None
         @llmdoc Só volta `state="idle"` e `current_request=None` quando `self._em_curso == 0`; se o último
                 pedido concluir sem erro, limpa eventual estado `"error"` para `"idle"`, preservando `last_error`
-                como diagnóstico.
+                como diagnóstico. Sem pedido nenhum, quem limpa é a sonda, quando outro worker responde.
         """
         with self._trava_estado:
             removida = self._requisicoes_ativas.pop(chave_req, None)
@@ -1425,6 +1619,7 @@ class MotorMI300(Engine):
                 self._em_curso = max(0, self._em_curso - 1)
             if erro_fatal is not None:
                 self._estado["last_error"] = erro_fatal
+                self._pid_do_erro = (self._cache_radix or {}).get("pid_worker")
             if self._em_curso > 0:
                 self._recomputar_estado_ativo_travado()
             else:
@@ -1441,12 +1636,21 @@ class MotorMI300(Engine):
         """
         if not isinstance(pedido, dict):
             raise ValueError("request must be an object")
-        mensagens = pedido.get("messages")
-        if not isinstance(mensagens, list) or not mensagens:
-            raise ValueError("request without messages")
+        if "prompt" in pedido:
+            self._validar_prompt_cru(pedido)
+            mensagens = []
+        else:
+            if pedido.get("suffix") is not None:
+                raise ValueError("suffix can only be used together with prompt")
+            mensagens = pedido.get("messages")
+            if not isinstance(mensagens, list) or not mensagens:
+                raise ValueError("request without messages")
         for mensagem in mensagens:
             if not isinstance(mensagem, dict) or mensagem.get("role") not in ROLES:
                 raise ValueError(f"message with invalid role (use {ROLES})")
+            raciocinio = mensagem.get("thinking")
+            if raciocinio is not None and (not isinstance(raciocinio, str) or mensagem["role"] != "assistant"):
+                raise ValueError("thinking must be a string, in an assistant message")
             conteudo = mensagem.get("content")
             if isinstance(conteudo, str):
                 continue
@@ -1458,6 +1662,7 @@ class MotorMI300(Engine):
                         or tipo == "media" and isinstance(parte.get("media"), MidiaMI300)):
                     raise ValueError("message with an invalid content part")
         validate_history(mensagens)
+        self._validar_variaveis_template(pedido.get("template_variables") or {})
         max_tokens = pedido.get("max_tokens")
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
@@ -1476,6 +1681,118 @@ class MotorMI300(Engine):
                     raise media_refusal(midia.tipo)
         return prepare_tools(pedido), midias
 
+    def _validar_prompt_cru(self, pedido: Request) -> None:
+        """Valida o prompt sem template de `/v1/completions` e o sufixo do preenchimento do meio.
+
+        @param pedido Pedido no formato do contrato, com `prompt`.
+        @return None
+        @throws ValueError Prompt junto de campos de conversa, vazio, de outro tipo ou com id fora do vocabulário, ou
+                sufixo que não é texto ou acompanha ids.
+        @llmdoc Um prompt vazio só é aceito com sufixo: o meio pode começar o arquivo.
+        """
+        for campo in ("messages", "system", "tools", "template_variables"):
+            if pedido.get(campo):
+                raise ValueError(f"prompt cannot be used together with {campo}")
+        prompt, sufixo = pedido["prompt"], pedido.get("suffix")
+        if sufixo is not None and not (isinstance(sufixo, str) and isinstance(prompt, str)):
+            raise ValueError("suffix must be a string and needs a text prompt")
+        if isinstance(prompt, list):
+            for token in prompt:
+                validar_inteiro("prompt token id", token, 0, self._modelo_info["vocabulario"] - 1)
+        elif not isinstance(prompt, str):
+            raise ValueError("prompt must be a string or a list of token ids")
+        if not prompt and not sufixo:
+            raise ValueError("prompt must not be empty")
+
+    def _validar_variaveis_template(self, variaveis: dict[str, Any]) -> None:
+        """Valida as opções do template que só alguns modelos têm.
+
+        @param variaveis `template_variables` do pedido.
+        @return None
+        @throws ValueError Valor que não é booleano, ou opção que o modelo carregado não tem.
+        @llmdoc Pedir o que o formato do modelo não faz é recusado, para o cliente não achar que foi atendido; pedir o que
+                ele já faz sempre é aceito.
+        """
+        if variaveis.get("enable_thinking") is True and variaveis.get("reasoning_effort") == "off":
+            raise ValueError("reasoning_effort off contradicts enable_thinking true")
+        for nome, padrao in (("preserve_thinking", True), ("add_vision_id", False)):
+            valor = variaveis.get(nome)
+            if valor is None:
+                continue
+            if not isinstance(valor, bool):
+                raise ValueError(f"{nome} must be a boolean")
+            if valor is not padrao and nome not in self._modelo_info["opcoes_template"]:
+                raise ValueError(f"{nome} {str(valor).lower()} is not supported by {self.modelo}")
+
+    def _campos_opcionais_worker(self, pedido: Request, raciocinio_aberto: bool, limite_saida: int) -> dict[str, Any]:
+        """Valida os campos opcionais do pedido e os escreve no protocolo do worker.
+
+        @param pedido Pedido no formato do contrato, já conferido por `_validar_pedido`.
+        @param raciocinio_aberto True quando o prompt termina com o raciocínio aberto.
+        @param limite_saida Limite de saída efetivo.
+        @return Só os campos que mudam a geração; vazio num pedido comum.
+        @throws InvalidRequest Se algum valor for inválido.
+        @llmdoc Cada campo daqui tira a vaga do caminho rápido do motor (`redline/engine/controle_saida.py`). Por isso o
+                valor neutro não é enviado: penalidade 0, repetição 1, viés 0 e o orçamento de raciocínio que o limite de
+                saída torna inalcançável. Clientes da API Anthropic mandam o orçamento em todo pedido com raciocínio.
+        """
+        campos: dict[str, Any] = {}
+        try:
+            if pedido.get("seed") is not None:
+                campos["semente"] = validar_inteiro("seed", pedido["seed"])
+            if pedido.get("frequency_penalty") is not None:
+                penalidade = validar_frequency_penalty(pedido["frequency_penalty"])
+                if penalidade != 0.0:
+                    campos["frequency_penalty"] = penalidade
+            if pedido.get("repetition_penalty") is not None:
+                penalidade = validar_repetition_penalty(pedido["repetition_penalty"])
+                if penalidade != 1.0:
+                    campos["repetition_penalty"] = penalidade
+            if pedido.get("logit_bias"):
+                vieses = validar_logit_bias(pedido["logit_bias"], self._modelo_info["vocabulario"])
+                if vieses:
+                    campos["logit_bias"] = {str(token): vies for token, vies in vieses.items()}
+            if pedido.get("logprobs") is not None:
+                campos["logprobs"] = validar_inteiro("logprobs", pedido["logprobs"], 0, MAX_LOGPROBS)
+            if pedido.get("thinking_budget") is not None:
+                orcamento = validar_inteiro("thinking_budget", pedido["thinking_budget"], 0)
+                # O fechamento do raciocínio ocupa ao menos um token: com menos que isso de folga, ele seria o último.
+                if raciocinio_aberto and orcamento < limite_saida - 1:
+                    campos["orcamento_raciocinio"] = orcamento
+            if pedido.get("response_format") is not None:
+                campos["formato_resposta"] = self._formato_resposta_worker(pedido["response_format"])
+        except ValueError as erro:
+            raise InvalidRequest(REFUSAL_INVALID_CONTENT, str(erro)) from erro
+        if pedido.get("ignore_eos"):
+            campos["ignorar_eos"] = True
+        if pedido.get("cache_prompt") is False:
+            campos["usar_cache"] = False
+        return campos
+
+    @staticmethod
+    def _formato_resposta_worker(formato: Any) -> dict[str, Any]:
+        """Escreve `response_format` no protocolo do worker.
+
+        @param formato `response_format` do contrato.
+        @return `{"tipo": "json_object"}` ou `{"tipo": "json_schema", "esquema"}`.
+        @throws ValueError Tipo desconhecido, esquema que não é objeto ou que a máscara do motor não sabe cumprir.
+        @llmdoc `name` e `strict` não chegam ao worker: a máscara cumpre o esquema em todos os casos. O esquema é conferido
+                aqui com a função do motor, para o erro sair antes de a resposta abrir; o resultado fica guardado por
+                esquema, e a segunda conferência do mesmo pedido não custa nada.
+        """
+        from redline.engine.formato_resposta import conferir_formato_resposta
+
+        tipo = formato.get("type") if isinstance(formato, dict) else None
+        if tipo not in FORMATOS_RESPOSTA:
+            raise ValueError(f"response_format type must be one of {', '.join(sorted(FORMATOS_RESPOSTA))}")
+        do_worker = {"tipo": tipo}
+        if tipo == "json_schema":
+            if not isinstance(formato.get("schema"), dict):
+                raise ValueError("response_format schema must be an object")
+            do_worker["esquema"] = formato["schema"]
+        conferir_formato_resposta(do_worker)
+        return do_worker
+
     @staticmethod
     def _assinatura_contagem_texto(
         mensagens: list[dict[str, Any]],
@@ -1483,6 +1800,7 @@ class MotorMI300(Engine):
         preparo: PreparedTools,
         escolha_ferramenta: dict[str, Any] | None,
         variaveis_template: dict[str, Any] | None,
+        extras: Any = None,
     ) -> bytes:
         """Gera digest BLAKE2b-16 compacto do texto de entrada para deduplicar `check_request` -> `generate`.
 
@@ -1491,6 +1809,7 @@ class MotorMI300(Engine):
         @param preparo Ferramentas já preparadas (`tools`, `prefix`).
         @param escolha_ferramenta Política de escolha de ferramentas ou None.
         @param variaveis_template Preferências de template ou None.
+        @param extras O que mais entra no prompt (prompt cru, sufixo, formato de resposta), serializável em JSON, ou None.
         @return Digest BLAKE2b de 16 bytes (0 bytes de texto retidos em memória).
         @llmdoc Evita rodar uma segunda tokenização completa de 129k+ tokens entre `check_request` e `generate`.
         """
@@ -1511,7 +1830,22 @@ class MotorMI300(Engine):
         h.update(b"\x00")
         if variaveis_template is not None:
             h.update(json.dumps(variaveis_template, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+        h.update(b"\x00")
+        if extras is not None:
+            h.update(json.dumps(extras, sort_keys=True, ensure_ascii=False).encode("utf-8", errors="replace"))
         return h.digest()
+
+    def _raciocinio_aberto(self, pedido: Request) -> bool:
+        """Diz se o prompt do pedido termina com o raciocínio aberto.
+
+        @param pedido Pedido no formato do contrato.
+        @return Resultado de `thinking_active`; sempre False num prompt cru, que não passa pelo template, e no nível
+                oficial `off` do Qwen4.
+        @llmdoc Regra única da contagem, da conferência e da geração.
+        """
+        if "prompt" in pedido or (pedido.get("template_variables") or {}).get("reasoning_effort") == "off":
+            return False
+        return thinking_active(pedido, self.capabilities)
 
     def _variaveis_efetivas_template(self, pedido: Request) -> dict[str, Any]:
         """Normaliza `template_variables` com o `enable_thinking` efetivo deste motor e pedido.
@@ -1519,9 +1853,10 @@ class MotorMI300(Engine):
         @param pedido Pedido no formato do contrato.
         @return Dicionário de variáveis do template enviado ao worker.
         @llmdoc A mesma função serve à contagem e à geração, para as duas verem o mesmo prompt quando o motor raciocina
-                por padrão ou quando uma chamada forçada desliga o raciocínio.
+                por padrão ou quando uma chamada forçada desliga o raciocínio. `enable_thinking` falso sem esforço é o
+                nível oficial `off` do Qwen4.
         """
-        raciocinio_aberto = thinking_active(pedido, self.capabilities)
+        raciocinio_aberto = self._raciocinio_aberto(pedido)
         efetivas = dict(pedido.get("template_variables") or {})
         efetivas["enable_thinking"] = raciocinio_aberto
         if not raciocinio_aberto:
@@ -1545,15 +1880,21 @@ class MotorMI300(Engine):
         @return Inteiro de tokens textuais do prompt.
         @llmdoc Elimina a 2ª tokenização integral de 129k tokens no processo HTTP mantendo 100% de exatidão.
         """
-        mensagens = _mensagens_em_texto(pedido["messages"])
+        variaveis_efetivas = self._variaveis_efetivas_template(pedido)
+        # Só o Mistral escreve o esquema da resposta no prompt.
+        formato = pedido.get("response_format") if modelo_eh_mistral(self.modelo) else None
+        mensagens = pedido.get("messages") or []
+        em_texto = _mensagens_em_texto(mensagens, numerar=bool(variaveis_efetivas.get("add_vision_id")))
         sistema = pedido.get("system") or ""
         escolha_ferramenta = pedido.get("tool_choice")
-        variaveis_efetivas = self._variaveis_efetivas_template(pedido)
+        extras: dict[str, Any] = {campo: pedido[campo] for campo in ("prompt", "suffix") if campo in pedido}
+        if formato is not None:
+            extras["response_format"] = formato
         chave: bytes | None = None
         agora = self._relogio() if (popular_cache or consumir) else 0.0
         if popular_cache or consumir:
             chave = self._assinatura_contagem_texto(
-                mensagens, sistema, preparo, escolha_ferramenta, variaveis_efetivas
+                em_texto, sistema, preparo, escolha_ferramenta, variaveis_efetivas, extras or None
             )
             if consumir:
                 with self._trava_estado:
@@ -1565,18 +1906,21 @@ class MotorMI300(Engine):
                             self._cache_contagem_tokens.pop(idx_t)
                             return total_t
 
-        if hasattr(self._tokenizador, "contar_tokens"):
+        if "prompt" in pedido:
+            total = self._contar_prompt_cru(pedido["prompt"], pedido.get("suffix"))
+        elif hasattr(self._tokenizador, "contar_tokens"):
             total = int(
                 self._tokenizador.contar_tokens(
-                    mensagens, sistema, preparo.tools, escolha_ferramenta, variaveis_efetivas
+                    mensagens, sistema, preparo.tools, escolha_ferramenta, variaveis_efetivas,
+                    **({} if formato is None else {"formato_resposta": self._formato_resposta_worker(formato)})
                 )
             )
         else:
-            texto = _serializar_prompt_mi300(mensagens, sistema, preparo.tools, preparo.prefix)
-            if hasattr(self._tokenizador, "codificar"):
-                total = len(self._tokenizador.codificar(texto))
-            else:
-                total = _estimar_tokens_texto(texto)
+            texto = _serializar_prompt_mi300(em_texto, sistema, preparo.tools, preparo.prefix,
+                                             variaveis_efetivas.get("preserve_thinking") is not False)
+            if formato is not None:
+                texto += json.dumps(formato.get("schema") or {}, ensure_ascii=False)
+            total = self._contar_texto(texto)
 
         if popular_cache and not consumir and chave is not None:
             with self._trava_estado:
@@ -1588,6 +1932,152 @@ class MotorMI300(Engine):
                     self._cache_contagem_tokens = self._cache_contagem_tokens[-CACHE_CONTAGEM_MAX_ENTRADAS:]
         return total
 
+    def _contar_texto(self, texto: str) -> int:
+        """Conta os tokens de um texto com o tokenizador configurado ou, sem ele, pela estimativa.
+
+        @param texto Texto qualquer.
+        @return Quantidade de tokens.
+        @llmdoc Serve ao prompt com template e ao prompt cru.
+        """
+        if hasattr(self._tokenizador, "codificar"):
+            return len(self._tokenizador.codificar(texto))
+        return _estimar_tokens_texto(texto)
+
+    def _contar_prompt_cru(self, prompt: str | list[int], sufixo: str | None) -> int:
+        """Conta os tokens de um prompt sem template.
+
+        @param prompt Texto ou ids, já validado.
+        @param sufixo Texto depois do trecho a preencher, ou None.
+        @return Quantidade de tokens, com os três marcadores quando há sufixo.
+        @llmdoc Ids já são tokens.
+        """
+        if isinstance(prompt, list):
+            return len(prompt)
+        total = self._contar_texto(prompt)
+        return total if sufixo is None else total + self._contar_texto(sufixo) + 3
+
+    def _limitar_pdfs(
+        self, pedido: Request, preparo: PreparedTools, midias: list[MidiaMI300]
+    ) -> tuple[Request, list[MidiaMI300]]:
+        """Escolhe quantas páginas de cada PDF digitalizado entram no prompt.
+
+        @param pedido Pedido já validado.
+        @param preparo Ferramentas já preparadas.
+        @param midias Mídias do pedido, na ordem das mensagens.
+        @return O pedido e as mídias com as páginas escolhidas; os mesmos objetos quando não há PDF digitalizado.
+        @throws InvalidRequest `context_exceeded` quando nem a primeira página de um PDF cabe.
+        @llmdoc Único lugar da decisão: o worker converte o que a opção `paginas` disser. Cada PDF pode ocupar `FRACAO_PDF` dos
+                tokens que sobram depois do que vem ANTES dele, já descontada a mesma reserva de resposta de `output_budget`.
+                Por isso o corte não muda quando a conversa cresce, e o cache de prefixo continua valendo: nada do que vem
+                depois do PDF, nem `max_tokens`, `tool_choice` ou o esforço de raciocínio, entra na conta. Um PDF cortado
+                ganha um aviso para o modelo. As páginas escolhidas ficam guardadas por conversa, porque a conferência e a
+                geração do mesmo pedido passam por aqui. O pedido recebido não é alterado. Num PDF misto, o limite vale para a
+                soma dos textos e das imagens, e o PDF vira aqui os textos e as páginas digitalizadas, na ordem dele.
+        """
+        if all(midia.tipo != "pdf" for midia in midias):
+            return pedido, midias
+        variaveis = {campo: valor for campo, valor in (pedido.get("template_variables") or {}).items()
+                     if campo in self._modelo_info["opcoes_template"]}
+        variaveis["enable_thinking"] = False
+        base = {"system": pedido.get("system"), "template_variables": variaveis}
+        if modelo_eh_mistral(self.modelo) and pedido.get("response_format") is not None:
+            base["response_format"] = pedido["response_format"]
+        preparo = replace(preparo, prefix="")
+        chave = self._assinatura_contagem_texto(
+            _mensagens_em_texto(pedido["messages"]), base["system"] or "", preparo, None, variaveis,
+            [base.get("response_format"), [[midia.tokens, midia.paginas] for midia in midias]],
+        )
+        with self._trava_estado:
+            cortes = self._cache_cortes_pdf.get(chave)
+        prontos = iter(cortes or ())
+        escolhidas: list[int] = []
+        mensagens: list[dict[str, Any]] = []
+        usados = 0
+        for mensagem in pedido["messages"]:
+            if not isinstance(mensagem["content"], list):
+                mensagens.append(mensagem)
+                continue
+            partes: list[dict[str, Any]] = []
+            tem_misto = False
+            for parte in mensagem["content"]:
+                if parte["type"] == "text":
+                    partes.append(parte)
+                    continue
+                midia = parte["media"]
+                if midia.tipo != "pdf":
+                    partes.append(parte)
+                else:
+                    if cortes is None:
+                        ate_aqui = [*mensagens, {**mensagem, "content": [*partes, parte]}]
+                        if all(anterior["role"] != "user" for anterior in ate_aqui):
+                            # O formato do Flash recusa conversa sem mensagem do usuário, que aqui só vem depois do PDF.
+                            ate_aqui.insert(0, {"role": "user", "content": ""})
+                        antes = usados + self._contar_tokens_texto({**base, "messages": ate_aqui}, preparo)
+                        quantidade = self._paginas_que_cabem(midia.paginas, antes)
+                    else:
+                        quantidade = next(prontos)
+                    escolhidas.append(quantidade)
+                    if midia.textos:
+                        tem_misto = True
+                        for pedaco in midia.partes_misto(quantidade):
+                            if isinstance(pedaco, str):
+                                partes.append({"type": "text", "text": pedaco})
+                            else:
+                                partes.append({"type": "media", "media": pedaco})
+                                usados += pedaco.tokens
+                    else:
+                        midia = midia.com_paginas(quantidade)
+                        partes.append({"type": "media", "media": midia})
+                    if quantidade < len(midia.paginas):
+                        aviso = AVISO_PDF_CORTADO.format(incluidas=quantidade, total=len(midia.paginas))
+                        partes.append({"type": "text", "text": aviso})
+                    if midia.textos:
+                        continue
+                usados += midia.tokens
+            if tem_misto:
+                # Textos vizinhos viram um só, e a mensagem volta a ser texto quando o corte não deixou nenhuma imagem.
+                partes = join_parts([parte["text"] if parte["type"] == "text" else parte for parte in partes], "")
+            mensagens.append({**mensagem, "content": partes})
+        if cortes is None:
+            with self._trava_estado:
+                self._cache_cortes_pdf[chave] = escolhidas
+                while len(self._cache_cortes_pdf) > CACHE_CORTES_PDF_MAX_ENTRADAS:
+                    self._cache_cortes_pdf.popitem(last=False)
+        return {**pedido, "messages": mensagens}, _midias_das_mensagens(mensagens)
+
+    def _paginas_que_cabem(self, paginas: tuple[int, ...], antes: int) -> int:
+        """Diz quantas páginas de um PDF cabem depois do que já está no prompt.
+
+        @param paginas Tokens de cada página; zero numa página em branco de um PDF misto.
+        @param antes Tokens que vêm antes do PDF.
+        @return Quantidade de páginas inteiras, desde a primeira.
+        @throws InvalidRequest `context_exceeded` quando nem a primeira cabe.
+        @llmdoc A reserva da resposta (`MAX_OUTPUT`) sai do que sobra antes da fração. Quando sobra menos que ela, a fração vale
+                sobre tudo o que sobra, e a recusa normal de contexto decide. Quando só a reserva impede a primeira página,
+                ela entra sozinha: um documento de uma página não é recusado por falta de folga.
+        """
+        numerador, denominador = FRACAO_PDF
+        livres = self.capabilities.max_context - antes
+        limite = (livres - MAX_OUTPUT if livres > MAX_OUTPUT else livres) * numerador // denominador
+        quantidade = soma = 0
+        for tokens in paginas:
+            soma += tokens
+            if soma > limite:
+                break
+            quantidade += 1
+        primeira = next(indice for indice, tokens in enumerate(paginas, start=1) if tokens)
+        necessarios = paginas[primeira - 1]
+        if quantidade < primeira and necessarios <= livres * numerador // denominador:
+            quantidade = primeira
+        if quantidade < primeira:
+            raise InvalidRequest(
+                REFUSAL_CONTEXT_EXCEEDED,
+                f"the first page of the scanned PDF needs {necessarios} tokens and does not fit: {max(0, livres)} of the "
+                f"{self.capabilities.max_context} context tokens are left at that point of the conversation",
+                tokens_needed=antes + necessarios * denominador // numerador + 1,
+            )
+        return quantidade
+
     def count_tokens(self, request: Request) -> int:
         """Conta os tokens do prompt, somando a estimativa visual das mídias.
 
@@ -1597,6 +2087,7 @@ class MotorMI300(Engine):
         @llmdoc Valida com as mesmas regras de `generate` antes de contar.
         """
         preparo, midias = self._validar_pedido(request)
+        request, midias = self._limitar_pdfs(request, preparo, midias)
         return self._contar_tokens_texto(request, preparo) + sum(midia.tokens for midia in midias)
 
     def check_request(self, request: Request) -> None:
@@ -1608,11 +2099,14 @@ class MotorMI300(Engine):
         @llmdoc Chamado pelos tradutores antes de abrir a resposta HTTP/SSE para devolver 400 limpo.
         """
         preparo, midias = self._validar_pedido(request)
+        request, midias = self._limitar_pdfs(request, preparo, midias)
         tokens_prompt = (
             self._contar_tokens_texto(request, preparo, popular_cache=True) + sum(midia.tokens for midia in midias)
         )
-        output_budget(tokens_prompt, request.get("max_tokens"), self.capabilities)
-        self._resolver_amostragem_pedido(request, thinking_active(request, self.capabilities))
+        limite_saida = output_budget(tokens_prompt, request.get("max_tokens"), self.capabilities)
+        raciocinio_aberto = self._raciocinio_aberto(request)
+        self._resolver_amostragem_pedido(request, raciocinio_aberto)
+        self._campos_opcionais_worker(request, raciocinio_aberto, limite_saida)
 
     def _resolver_amostragem_pedido(
         self, pedido: dict[str, Any], raciocinio_aberto: bool
@@ -1723,6 +2217,11 @@ class MotorMI300(Engine):
         """
         try:
             preparo, midias = self._validar_pedido(request)
+            request, midias = self._limitar_pdfs(request, preparo, midias)
+            tokens_estimados = (
+                self._contar_tokens_texto(request, preparo, consumir=True) + sum(midia.tokens for midia in midias)
+            )
+            limite_saida = output_budget(tokens_estimados, request.get("max_tokens"), self.capabilities)
         except InvalidRequest as recusa:
             yield recusa.event()
             return
@@ -1730,43 +2229,44 @@ class MotorMI300(Engine):
             yield {"type": "error", "message": str(erro), "invalid_request": True, "refusal": REFUSAL_ENGINE}
             return
 
-        tokens_estimados = (
-            self._contar_tokens_texto(request, preparo, consumir=True) + sum(midia.tokens for midia in midias)
-        )
-        try:
-            limite_saida = output_budget(tokens_estimados, request.get("max_tokens"), self.capabilities)
-        except InvalidRequest as recusa:
-            yield recusa.event()
-            return
-
-        raciocinio_aberto = thinking_active(request, self.capabilities)
+        raciocinio_aberto = self._raciocinio_aberto(request)
         id_req = str(request.get("id") or "req_mi300")
         try:
             temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef = self._resolver_amostragem_pedido(
                 request, raciocinio_aberto
             )
             min_p_ef = self._resolver_min_p_pedido(request)
+            campos_opcionais = self._campos_opcionais_worker(request, raciocinio_aberto, limite_saida)
         except InvalidRequest as recusa:
             yield recusa.event()
             return
+        if "prompt" in request:
+            entrada = {"prompt_cru": request["prompt"]}
+            if request.get("suffix") is not None:
+                entrada["sufixo"] = request["suffix"]
+        else:
+            entrada = {
+                "sistema": request.get("system") or "",
+                "mensagens": _mensagens_do_worker(request["messages"], em_partes=bool(midias)),
+                "ferramentas": preparo.tools,
+                "prefixo_forcado": preparo.prefix,
+                "variaveis_template": self._variaveis_efetivas_template(request),
+            }
         requisicao_worker = {
             "id": id_req,
-            "sistema": request.get("system") or "",
-            "mensagens": _mensagens_do_worker(request["messages"], em_partes=bool(midias)),
+            **entrada,
             "max_tokens": limite_saida,
             "temperatura": temperatura_ef,
             "top_p": top_p_ef,
             "top_k": top_k_ef,
             "presence_penalty": presence_penalty_ef,
             "parar": list(request.get("stop") or []),
-            "ferramentas": preparo.tools,
-            "prefixo_forcado": preparo.prefix,
-            "variaveis_template": self._variaveis_efetivas_template(request),
+            **campos_opcionais,
         }
         if min_p_ef > 0.0 or request.get("min_p") is not None:
             requisicao_worker["min_p"] = min_p_ef
         if midias:
-            requisicao_worker["midias"] = [midia.para_worker() for midia in midias]
+            requisicao_worker["midias"] = _midias_para_worker(midias)
 
         def _fluxo_bruto() -> Iterator[Event]:
             t_inicio = self._relogio()
@@ -1789,6 +2289,9 @@ class MotorMI300(Engine):
                         self._atualizar_requisicao(chave_req, cache_radix=bruto["cache_radix"])
 
                     tipo = bruto.get("tipo")
+                    if tipo == "preparando":
+                        # Sinal de vida enquanto o worker converte um PDF ou vídeo: só renova o prazo de leitura.
+                        continue
                     if tipo == "erro":
                         if bruto.get("pedido_invalido") is True:
                             mensagem_recusa = str(bruto.get("mensagem") or "")
@@ -1905,7 +2408,7 @@ class MotorMI300(Engine):
                             yield {"type": "phase", "phase": "reading", "progress": progresso}
                         continue
 
-                    if tipo in ("raciocinio", "texto", "chamada"):
+                    if tipo in ("raciocinio", "texto", "chamada", "logprobs"):
                         if not emitiu_fase_gerando:
                             emitiu_fase_gerando = True
                             self._atualizar_requisicao(chave_req, fase="generating", contexto_usado=tokens_entrada)
@@ -1932,6 +2435,9 @@ class MotorMI300(Engine):
                                     info={"output_tokens": tokens_saida},
                                 )
                                 yield {"type": "text", "delta": delta}
+                        elif tipo == "logprobs":
+                            # Não soma tokens de saída: os mesmos tokens vêm depois, no evento que eles produzem.
+                            yield {"type": "logprobs", "tokens": _tokens_logprobs(bruto)}
                         else:
                             tokens_saida += _inteiro_evento(bruto.get("tokens", 1), "tokens")
                             # Sem `id`: o worker numera as chamadas a partir de zero em cada resposta (`call_0`), e
@@ -2054,9 +2560,12 @@ class MotorMI300(Engine):
         # A68: o motor Mistral 5 consome `prefixo_forcado` em Tekken (`[TOOL_CALLS]`) e emite eventos `chamada`
         # nativos (nunca completa sintaxe ChatML `<tool_call>`). Não semear o prefixo ChatML no interpretador evita
         # vazar `<tool_call>\n<function=...>` caso uma chamada forçada seja truncada por `max_tokens`.
-        if "mistral" in self.modelo.lower():
+        # Ele também entrega o raciocínio em eventos próprios: sem `raciocinio`, o `texto` já é a resposta, e procurar
+        # `</think>` nele a devolveria inteira como raciocínio.
+        eh_mistral = modelo_eh_mistral(self.modelo)
+        if eh_mistral:
             preparo = replace(preparo, prefix="")
-        yield from _envolver_raciocinio_e_ferramentas(_fluxo_bruto(), preparo, raciocinio_aberto)
+        yield from _envolver_raciocinio_e_ferramentas(_fluxo_bruto(), preparo, raciocinio_aberto and not eh_mistral)
 
 
 def _envolver_raciocinio_e_ferramentas(
@@ -2068,12 +2577,13 @@ def _envolver_raciocinio_e_ferramentas(
 
     @param eventos Iterador de eventos emitido pelo fluxo bruto do `MotorMI300`.
     @param preparo Ferramentas validadas do pedido.
-    @param raciocinio_aberto Verdadeiro quando o prompt abriu `<think>`.
+    @param raciocinio_aberto Verdadeiro quando o prompt abriu `<think>` e o motor devolve o raciocínio dentro do texto.
     @return Iterador de eventos pronto para os tradutores OpenAI e Anthropic.
     @llmdoc Se o backend já entregar o raciocínio separado, os eventos `text` seguintes não
             passam por `ThinkingSplitter` (evitando classificá-los como raciocínio); caso contrário, usa
             exatamente `llm_http_server.tools.parse_events`. Sem ferramentas no pedido, uma chamada nativa do
-            Mistral volta como texto: o cliente não ofereceu função nenhuma.
+            Mistral volta como texto: o cliente não ofereceu função nenhuma. Os eventos `logprobs` passam direto, e o
+            texto que a separação segura só sai depois deles, como o contrato pede.
     """
 
     def _separar_condicional() -> Iterator[dict[str, Any]]:
