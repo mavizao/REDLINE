@@ -20,4 +20,5 @@ dist/
 *.log
 *.tmp
 *.db
+.local/
 .DS_Store
