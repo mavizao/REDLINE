@@ -18,7 +18,6 @@ Responsabilidades:
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import re
 import secrets
@@ -29,7 +28,6 @@ import tiktoken
 
 _RE_PREFIXO_TOOL_FUNC = re.compile(r"^<tool_call>\s*<function=([^>\n]+)>\s*$")
 _RE_MARCADORES_MISTRAL_TOOL = re.compile(r"(\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\])")
-_RE_CALL_ID_TEKKEN_VALIDO = re.compile(r"^[A-Za-z0-9]{9}$")
 _ALFABETO_CALL_ID_TEKKEN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _MAPA_ESFORCO_TEKKEN: dict[str, str | None] = {
     "": None,
@@ -53,29 +51,6 @@ def gerar_call_id_tekken() -> str:
             colisões entre turnos ou requisições (`A3`/`A6`).
     """
     return "".join(secrets.choice(_ALFABETO_CALL_ID_TEKKEN) for _ in range(9))
-
-
-def normalizar_call_id_tekken(cid: str) -> str:
-    """Normaliza um `call_id` externo (ex.: `toolu_01...` Anthropic) para o formato canônico Tekken v15 (`[A-Za-z0-9]{9}`).
-
-    @param cid Identificador bruto da chamada de ferramenta (assumido único por chamada no histórico).
-    @return String vazia se `cid` vazio; `cid` preservado se já for 9 chars alfanuméricos; senão 9 chars base62 determinísticos.
-    @llmdoc Mantém correspondência determinística entre `[TOOL_CALLS]...[CALL_ID]` e `[TOOL_RESULTS][CALL_ID]`
-            para cada ID único de entrada e preserva estabilidade do prefixo Radix entre turnos sem expor `toolu_01...`.
-    """
-    limpo = str(cid or "").strip()
-    if not limpo:
-        return ""
-    if _RE_CALL_ID_TEKKEN_VALIDO.match(limpo):
-        return limpo
-    digest = hashlib.blake2b(limpo.encode("utf-8"), digest_size=8).digest()
-    val = int.from_bytes(digest, "big")
-    base = len(_ALFABETO_CALL_ID_TEKKEN)
-    chars: list[str] = []
-    for _ in range(9):
-        val, rem = divmod(val, base)
-        chars.append(_ALFABETO_CALL_ID_TEKKEN[rem])
-    return "".join(chars)
 
 
 def normalizar_esforco_raciocinio(
@@ -120,11 +95,9 @@ ID_FIM_FERRAMENTAS_TEKKEN = 6
 ID_RESULTADO_FERR_TEKKEN = 7
 ID_FIM_RESULTADO_FERR_TEKKEN = 8
 ID_CHAMADA_FERR_TEKKEN = 9
-ID_IMAGEM_TEKKEN = 10
 ID_PAD_TEKKEN = 11
 ID_SISTEMA_TEKKEN = 17
 ID_FIM_SISTEMA_TEKKEN = 18
-ID_CONTEUDO_FERR_TEKKEN = 19
 ID_ARGS_TEKKEN = 32
 ID_CALL_ID_TEKKEN = 33
 ID_PENSAR_TEKKEN = 34

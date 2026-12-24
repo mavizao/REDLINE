@@ -1,9 +1,8 @@
 """Adaptador do motor nativo MI300X (gfx942 Linux) para o servidor HTTP do projeto.
 
 Responsabilidades:
-- Implementar `MotorMI300(Engine)` para comunicar o servidor HTTP com o motor nativo MI300X
-  (`runtime/forward_composto_mi300.py`), via worker IPC (socket Unix, TCP, HTTP local ou subprocesso NDJSON)
-  configurável por `config_mi300` ou pelas variáveis de ambiente `MK_MI300_CONFIG` e `MK_MI300_ENDPOINT`.
+- Implementar `MotorMI300(Engine)` para comunicar o servidor HTTP com o worker (`redline.engine.worker_daemon`) pelo
+  socket Unix dele, com o caminho dado em `config_mi300`.
 - Implementar o contrato `llm_http_server.contract.Engine`: `generate(request)` emite eventos de início, fase,
   raciocínio, texto, chamada de ferramenta e fim com métricas e uso (`input_tokens`, `output_tokens`, `ttft_ms`,
   `tok_s`).
@@ -27,25 +26,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.client
 import io
 import json
 import math
 import os
 import re
-import selectors
 import socket
 import struct
-import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import urlsplit
 
 from llm_http_server.contract import (
     REFUSAL_CONTEXT_EXCEEDED,
@@ -71,20 +64,9 @@ from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, va
 
 from .sampling import padroes_amostragem_modo, padrao_min_p, validar_min_p, validar_presence_penalty
 
-ALVO_PADRAO_MI300 = "gfx942"
-ARQUITETURA_MI300 = "CDNA3 MI300X"
-VRAM_GB_MI300 = 192
-PRECISAO_NORMAL_MI300 = "FP8 E4M3FNUZ"
 PRECISAO_CABECA_EMBED_MI300 = "BF16"
-CONTEXTO_MAX_MI300_PADRAO = 131072
-MODULO_FORWARD_MI300 = "runtime/forward_composto_mi300.py"
-ENV_CONFIG_MI300 = "MK_MI300_CONFIG"
-ENV_ENDPOINT_MI300 = "MK_MI300_ENDPOINT"
 PRAZO_TRANSPORTE_PADRAO_S = 120.0
 CARACTERES_ASCII_POR_TOKEN_ESTIMADO = 2.5
-CARACTERES_POR_TOKEN_ESTIMADO = CARACTERES_ASCII_POR_TOKEN_ESTIMADO
-LIMITE_STDERR_BYTES = 64 * 1024
-CACHE_SONDA_TCP_S = 2.0
 CACHE_SONDA_ESTADO_S = 2.0
 PRAZO_SONDA_ESTADO_S = 0.5
 CACHE_CONTAGEM_TTL_S = 5.0
@@ -215,64 +197,37 @@ def normalizar_modelo_mi300(modelo: Any) -> dict[str, Any]:
 
 
 def carregar_configuracao_mi300(
-    config_mi300: dict[str, Any] | str | os.PathLike[str] | None = None,
-    endpoint: str | None = None,
+    config_mi300: dict[str, Any] | str | os.PathLike[str] | None,
     exigir_transporte: bool = True,
 ) -> dict[str, Any]:
-    """Carrega e valida a configuração do motor MI300X a partir de dict, JSON ou ambiente.
+    """Carrega e valida a configuração do motor MI300X a partir de dict ou JSON.
 
-    @param config_mi300 Dicionário já carregado, caminho de arquivo JSON, ou None (lê `MK_MI300_CONFIG`).
-    @param endpoint Endpoint IPC explícito (`unix://...`, `tcp://...`, `http://...`), ou None (lê `MK_MI300_ENDPOINT`).
-    @param exigir_transporte Quando True (sem transporte injetado), exige `endpoint`, `socket_unix` ou `comando_worker`.
+    @param config_mi300 Dicionário já carregado ou caminho de arquivo JSON.
+    @param exigir_transporte Quando True (sem transporte injetado), exige `endpoint`.
     @return Dicionário de configuração normalizado e validado.
-    @throws ErroConfiguracaoMI300 Se a configuração estiver ausente, ilegível, malformada ou sem backend válido.
-    @llmdoc Fail-loud: nunca recorre a configuração simulada quando `config_mi300` e as variáveis de ambiente
-            estão ausentes ou inválidas.
+    @throws ErroConfiguracaoMI300 Se a configuração estiver ausente, ilegível, malformada ou sem `endpoint` válido.
+    @llmdoc Falha alto: nunca recorre a configuração simulada.
     """
-    origem_env_config = os.environ.get(ENV_CONFIG_MI300, "").strip()
-    origem_env_endpoint = os.environ.get(ENV_ENDPOINT_MI300, "").strip()
-    endpoint_efetivo = (endpoint or "").strip() or origem_env_endpoint
-
-    dados: dict[str, Any]
     if isinstance(config_mi300, dict):
-        if not config_mi300:
-            raise ErroConfiguracaoMI300("config_mi300 cannot be an empty dictionary")
-        dados = dict(config_mi300)
+        dados = config_mi300
     elif isinstance(config_mi300, (str, os.PathLike)):
-        caminho = Path(config_mi300)
-        if not str(caminho).strip() or not caminho.is_file():
-            raise ErroConfiguracaoMI300(f"config_mi300 file not found: {caminho}")
         try:
-            bruto = json.loads(caminho.read_text(encoding="utf-8"))
+            dados = json.loads(Path(config_mi300).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as erro:
-            raise ErroConfiguracaoMI300(f"failed to read config_mi300 ({caminho}): {erro}") from erro
-        if not isinstance(bruto, dict) or not bruto:
-            raise ErroConfiguracaoMI300(f"config_mi300 must be a non-empty JSON object: {caminho}")
-        dados = dict(bruto)
-    elif config_mi300 is None:
-        if origem_env_config:
-            return carregar_configuracao_mi300(
-                Path(origem_env_config), endpoint=endpoint_efetivo, exigir_transporte=exigir_transporte
-            )
-        if endpoint_efetivo:
-            dados = {"modelo": "Qwen3.8-Flash-Next", "endpoint": endpoint_efetivo}
-        else:
-            raise ErroConfiguracaoMI300(
-                f"MI300X configuration missing: provide config_mi300, {ENV_CONFIG_MI300} or {ENV_ENDPOINT_MI300}"
-            )
+            raise ErroConfiguracaoMI300(f"failed to read config_mi300 ({config_mi300}): {erro}") from erro
     else:
-        raise ErroConfiguracaoMI300(
-            f"config_mi300 must be a dict or a JSON file path, got: {type(config_mi300).__name__}"
-        )
+        raise ErroConfiguracaoMI300("MI300X configuration missing: pass --config FILE")
+    if not isinstance(dados, dict) or not dados:
+        raise ErroConfiguracaoMI300("config_mi300 must be a non-empty JSON object")
 
     info_modelo = normalizar_modelo_mi300(dados.get("modelo"))
-    contexto_bruto = dados.get("contexto_maximo", dados.get("contexto_max", info_modelo["contexto_maximo"]))
+    contexto_bruto = dados.get("contexto_maximo", info_modelo["contexto_maximo"])
     if isinstance(contexto_bruto, bool) or not isinstance(contexto_bruto, int) or contexto_bruto < 1:
         raise ErroConfiguracaoMI300(f"invalid contexto_maximo in the MI300X configuration: {contexto_bruto!r}")
 
-    vagas_bruto = dados.get("vagas", dados.get("capacidade", 1))
+    vagas_bruto = dados.get("vagas", 1)
     if isinstance(vagas_bruto, bool) or not isinstance(vagas_bruto, int) or vagas_bruto < 1:
-        raise ErroConfiguracaoMI300(f"invalid vagas/capacidade in the MI300X configuration: {vagas_bruto!r}")
+        raise ErroConfiguracaoMI300(f"invalid vagas in the MI300X configuration: {vagas_bruto!r}")
 
     from redline.engine.gpu_arch import info_gpu_alvo
 
@@ -291,27 +246,11 @@ def carregar_configuracao_mi300(
     precisao = str(dados.get("precisao") or precisao_padrao).strip()
     precisao_cabeca = str(dados.get("precisao_cabeca_embed") or PRECISAO_CABECA_EMBED_MI300).strip()
 
-    endpoint_cfg = str(dados.get("endpoint") or "").strip()
-    socket_unix = str(dados.get("socket_unix") or "").strip()
-    comando_worker = dados.get("comando_worker")
-    if not endpoint_cfg and socket_unix:
-        endpoint_cfg = f"unix://{socket_unix}"
-    if not endpoint_cfg and endpoint_efetivo:
-        endpoint_cfg = endpoint_efetivo
-
-    if comando_worker is not None:
-        if (
-            not isinstance(comando_worker, list)
-            or not comando_worker
-            or not all(isinstance(arg, str) and arg for arg in comando_worker)
-        ):
-            raise ErroConfiguracaoMI300("comando_worker must be a non-empty list of strings")
-
-    if exigir_transporte and not endpoint_cfg and not comando_worker:
-        raise ErroConfiguracaoMI300(
-            "MI300X configuration without a configurable backend: provide 'endpoint', 'socket_unix', "
-            f"'comando_worker' or {ENV_ENDPOINT_MI300}"
-        )
+    endpoint = str(dados.get("endpoint") or "").strip()
+    if endpoint and not (endpoint.startswith("unix://") and endpoint[len("unix://"):]):
+        raise ErroConfiguracaoMI300(f"endpoint must be unix:///path/to/worker.sock, got: {endpoint!r}")
+    if exigir_transporte and not endpoint:
+        raise ErroConfiguracaoMI300("MI300X configuration without 'endpoint' (unix:///path/to/worker.sock)")
 
     prazo_s = dados.get("prazo_s", PRAZO_TRANSPORTE_PADRAO_S)
     if isinstance(prazo_s, bool) or not isinstance(prazo_s, (int, float)) or prazo_s <= 0:
@@ -337,9 +276,7 @@ def carregar_configuracao_mi300(
         "precisao_cabeca_embed": precisao_cabeca,
         "contexto_maximo": contexto_bruto,
         "vagas": vagas_bruto,
-        "endpoint": endpoint_cfg or None,
-        "comando_worker": list(comando_worker) if comando_worker else None,
-        "motor_nativo": str(dados.get("motor_nativo") or MODULO_FORWARD_MI300),
+        "endpoint": endpoint or None,
         "prazo_s": float(prazo_s),
         "raciocinio_padrao": bool(dados.get("raciocinio_padrao", False)),
         "cache_radix": dict(cache_radix) if isinstance(cache_radix, dict) else None,
@@ -398,7 +335,7 @@ def _estimar_tokens_texto(texto: str) -> int:
 
 
 class _AdaptadorTokenizadorHF:
-    """Envolve um tokenizador `tokenizers.Tokenizer` ou `transformers` no protocolo `.codificar(texto)`.
+    """Envolve um `tokenizers.Tokenizer` ou `TokenizadorTekkenV15` no protocolo `.codificar(texto)`.
 
     @llmdoc Usado apenas quando `caminho_tokenizador` está presente na configuração e a biblioteca está instalada.
     """
@@ -406,8 +343,8 @@ class _AdaptadorTokenizadorHF:
     def __init__(self, backend: Any, usa_encode_ids: bool) -> None:
         """Guarda o objeto tokenizador carregado.
 
-        @param backend Instância de `tokenizers.Tokenizer` ou `PreTrainedTokenizerBase`.
-        @param usa_encode_ids True para `tokenizers.Tokenizer` (retorna `.ids`), False para `transformers`.
+        @param backend Instância de `tokenizers.Tokenizer` ou `TokenizadorTekkenV15`.
+        @param usa_encode_ids True para `tokenizers.Tokenizer` (retorna `.ids`), False para o Tekken.
         @return None
         @llmdoc Evita acoplamento direto no caminho principal de `count_tokens`.
         """
@@ -439,35 +376,19 @@ def _carregar_tokenizador_opcional(caminho: str | os.PathLike[str] | None) -> An
     alvo = Path(caminho)
     if not alvo.exists():
         raise ErroConfiguracaoMI300(f"configured caminho_tokenizador does not exist: {alvo}")
-    erros: list[str] = []
-    arquivo_tekken = alvo / "tekken.json" if alvo.is_dir() else alvo
-    if arquivo_tekken.is_file() and arquivo_tekken.name == "tekken.json":
-        try:
+    arquivo = alvo
+    if alvo.is_dir():
+        arquivo = alvo / ("tekken.json" if (alvo / "tekken.json").is_file() else "tokenizer.json")
+    try:
+        if arquivo.name == "tekken.json":
             from redline.engine.tekken_tokenizer import TokenizadorTekkenV15
 
-            tok_tekken = TokenizadorTekkenV15(arquivo_tekken)
-            return _AdaptadorTokenizadorHF(tok_tekken, usa_encode_ids=False)
-        except Exception as exc:
-            erros.append(f"tekken: {exc}")
-    arquivo_json = alvo / "tokenizer.json" if alvo.is_dir() else alvo
-    if arquivo_json.is_file() and arquivo_json.suffix == ".json" and arquivo_json.name != "tekken.json":
-        try:
-            from tokenizers import Tokenizer  # type: ignore[import-not-found]
+            return _AdaptadorTokenizadorHF(TokenizadorTekkenV15(arquivo), usa_encode_ids=False)
+        from tokenizers import Tokenizer  # type: ignore[import-not-found]
 
-            return _AdaptadorTokenizadorHF(Tokenizer.from_file(str(arquivo_json)), usa_encode_ids=True)
-        except Exception as exc:
-            erros.append(f"tokenizers: {exc}")
-    try:
-        from transformers import AutoTokenizer  # type: ignore[import-not-found]
-
-        pasta = alvo if alvo.is_dir() else alvo.parent
-        tok = AutoTokenizer.from_pretrained(str(pasta), local_files_only=True)
-        return _AdaptadorTokenizadorHF(tok, usa_encode_ids=False)
+        return _AdaptadorTokenizadorHF(Tokenizer.from_file(str(arquivo)), usa_encode_ids=True)
     except Exception as exc:
-        erros.append(f"transformers: {exc}")
-    raise ErroConfiguracaoMI300(
-        f"Failed to load caminho_tokenizador={alvo} ({'; '.join(erros)})"
-    )
+        raise ErroConfiguracaoMI300(f"Failed to load caminho_tokenizador={arquivo}: {exc}") from exc
 
 
 def _inteiro_evento(valor: Any, campo: str) -> int:
@@ -528,7 +449,7 @@ def _objeto_evento(valor: Any, campo: str) -> dict[str, Any]:
 def _motivo_fim(bruto: dict[str, Any]) -> str:
     """Traduz o `motivo` do fim da geração no worker para o motivo do contrato.
 
-    @param bruto Evento `fim`, ou resposta compacta, do worker.
+    @param bruto Evento `fim` do worker.
     @return Motivo do contrato; sem `motivo`, `end_turn`.
     @throws ErroMotorMI300 Se o worker relatar um motivo desconhecido.
     @llmdoc Falha alto em vez de tratar um motivo novo como fim normal.
@@ -537,64 +458,6 @@ def _motivo_fim(bruto: dict[str, Any]) -> str:
     if motivo not in MOTIVOS_FIM_WORKER:
         raise ErroMotorMI300(f"unknown finish reason from the MI300X backend: {motivo!r}")
     return MOTIVOS_FIM_WORKER[motivo]
-
-
-def _alimentar_stdin(fluxo: Any, carga: bytes) -> threading.Thread:
-    """Escreve o pedido no `stdin` do worker numa thread e fecha o pipe.
-
-    @param fluxo Pipe binário `proc.stdin` do subprocesso.
-    @param carga Pedido serializado.
-    @return Thread daemon, que termina quando o worker lê tudo ou morre.
-    @llmdoc Um pedido maior que o pipe bloqueia a escrita até o worker ler. Fora da thread de quem espera a resposta, o
-            prazo da leitura vale também para o worker travado, que então é morto e solta esta escrita.
-    """
-
-    def _escrever() -> None:
-        try:
-            fluxo.write(carga)
-        except (OSError, ValueError):
-            pass  # o worker saiu sem ler tudo: o código de saída e o stderr dizem por quê
-        finally:
-            try:
-                fluxo.close()
-            except OSError:
-                pass
-
-    t = threading.Thread(target=_escrever, name="mi300-alimentar-stdin", daemon=True)
-    t.start()
-    return t
-
-
-def _drenar_stderr(fluxo: Any, limite_bytes: int = LIMITE_STDERR_BYTES) -> tuple[threading.Thread, bytearray]:
-    """Drena `proc.stderr` em thread daemon mantendo no máximo `limite_bytes` em memória.
-
-    @param fluxo Pipe binário `proc.stderr` do subprocesso.
-    @param limite_bytes Teto de bytes retidos no buffer de diagnóstico (padrão 64 KB).
-    @return Tupla `(thread_daemon, buffer_bytes)`.
-    @llmdoc Evita deadlock do pipe stderr quando o worker escreve logs extensos antes ou durante o streaming.
-    """
-    buffer = bytearray()
-
-    def _consumir() -> None:
-        try:
-            while True:
-                pedaco = fluxo.read(4096)
-                if not pedaco:
-                    break
-                espaco = limite_bytes - len(buffer)
-                if espaco > 0:
-                    buffer.extend(pedaco[:espaco])
-        except OSError:
-            pass
-        finally:
-            try:
-                fluxo.close()
-            except OSError:
-                pass
-
-    t = threading.Thread(target=_consumir, name="mi300-drenar-stderr", daemon=True)
-    t.start()
-    return t, buffer
 
 
 def _extrair_cache_radix(bruto: Any) -> dict[str, Any] | None:
@@ -615,8 +478,6 @@ def _extrair_cache_radix(bruto: Any) -> dict[str, Any] | None:
 _CHAVES_TELEMETRIA_EN: dict[str, str] = {
     "acertos_fork_h2h": "h2h_fork_hits",
     "acertos_prefixo": "prefix_hits",
-    "acertos_radix": "radix_hits",
-    "acertos_tier2": "tier2_hits",
     "alocados": "allocated",
     "arquitetura": "architecture",
     "ativo": "active",
@@ -792,54 +653,22 @@ def _telemetria_em_ingles(valor: Any) -> Any:
 
 
 class TransporteIPCWorkerMI300:
-    """Transporte IPC real para o worker MI300X via socket Unix, TCP, HTTP ou subprocesso NDJSON.
+    """Transporte IPC para o worker MI300X, NDJSON sobre socket Unix.
 
-    @llmdoc Cada chamada `executar(requisicao)` envia um JSON de requisição e lê eventos NDJSON em streaming.
+    @llmdoc Cada chamada `executar(requisicao)` abre uma conexão, envia um JSON e lê eventos em streaming.
             Qualquer falha de conexão, timeout ou JSON inválido levanta `ErroMotorMI300` (fail-loud).
     """
 
-    def __init__(
-        self,
-        endpoint: str | None = None,
-        comando_worker: list[str] | None = None,
-        prazo_s: float = PRAZO_TRANSPORTE_PADRAO_S,
-    ) -> None:
+    def __init__(self, endpoint: str, prazo_s: float = PRAZO_TRANSPORTE_PADRAO_S) -> None:
         """Configura o transporte IPC sem abrir conexão imediata.
 
-        @param endpoint URI `unix:///caminho.sock`, `tcp://host:porta` ou `http(s)://host:porta/rota`.
-        @param comando_worker Lista de argumentos para lançar um worker IPC sob demanda via stdin/stdout.
+        @param endpoint URI `unix:///caminho.sock`.
         @param prazo_s Tempo limite de conexão/leitura em segundos.
         @return None
-        @throws ErroConfiguracaoMI300 Se nem `endpoint` nem `comando_worker` forem fornecidos.
-        @llmdoc Conexões só são abertas durante a inferência; nunca executa comandos em GPU na inicialização.
+        @llmdoc Conexões só são abertas durante a inferência.
         """
-        if not endpoint and not comando_worker:
-            raise ErroConfiguracaoMI300("TransporteIPCWorkerMI300 requires endpoint or comando_worker")
         self.endpoint = endpoint
-        self.comando_worker = list(comando_worker) if comando_worker else None
         self.prazo_s = float(prazo_s)
-
-    def executar(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Envia uma requisição ao worker MI300X e produz os eventos devolvidos em streaming.
-
-        @param requisicao Dicionário JSON da requisição para o backend MI300X.
-        @return Iterador de eventos dicionário emitidos pelo worker.
-        @throws ErroMotorMI300 Se o backend não responder, falhar na conexão ou emitir saída inválida.
-        @llmdoc Seleciona o protocolo conforme o esquema do endpoint ou o `comando_worker` configurado.
-        """
-        if self.endpoint:
-            esquema = urlsplit(self.endpoint).scheme.lower()
-            if esquema == "unix":
-                yield from self._executar_socket_unix(requisicao)
-                return
-            if esquema == "tcp":
-                yield from self._executar_socket_tcp(requisicao)
-                return
-            if esquema in ("http", "https"):
-                yield from self._executar_http(requisicao)
-                return
-            raise ErroMotorMI300(f"unsupported MI300X endpoint scheme: {self.endpoint!r}")
-        yield from self._executar_subprocesso(requisicao)
 
     def _decodificar_linha_ndjson(self, linha: str, origem: str) -> dict[str, Any]:
         """Decodifica uma única linha NDJSON não vazia validando que é um objeto JSON.
@@ -848,7 +677,7 @@ class TransporteIPCWorkerMI300:
         @param origem Rótulo da origem para mensagens de erro.
         @return Dicionário JSON validado.
         @throws ErroMotorMI300 Se o JSON for malformado ou não for um objeto.
-        @llmdoc Compartilhado entre leitura de fluxo bloqueante e leitura POSIX com `selectors`.
+        @llmdoc Usado por `_ler_linhas_ndjson`.
         """
         try:
             evento = json.loads(linha)
@@ -877,19 +706,15 @@ class TransporteIPCWorkerMI300:
         if not recebeu:
             raise ErroMotorMI300(f"MI300X backend ({origem}) ended without responding")
 
-    def _executar_socket_unix(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Executa a troca NDJSON sobre um socket Unix local (`unix:///caminho.sock`).
+    def executar(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Envia uma requisição ao worker MI300X e produz os eventos devolvidos em streaming.
 
-        @param requisicao Dicionário de requisição.
+        @param requisicao Dicionário JSON da requisição.
         @return Iterador de eventos do worker.
         @throws ErroMotorMI300 Em falha de conexão, timeout ou erro de leitura.
         @llmdoc Fecha o lado de escrita após enviar a linha JSON para sinalizar fim do pedido.
         """
-        caminho_sock = self.endpoint[len("unix://"):] if self.endpoint else ""
-        if not caminho_sock:
-            raise ErroMotorMI300("unix:// endpoint without a socket path")
-        if not hasattr(socket, "AF_UNIX"):
-            raise ErroMotorMI300("Unix socket unavailable on this platform")
+        caminho_sock = self.endpoint[len("unix://"):]
         cliente = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         cliente.settimeout(self.prazo_s)
         try:
@@ -908,199 +733,6 @@ class TransporteIPCWorkerMI300:
             raise ErroMotorMI300(f"I/O error on the MI300X worker ({caminho_sock}): {erro}") from erro
         finally:
             cliente.close()
-
-    def _executar_socket_tcp(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Executa a troca NDJSON sobre um socket TCP (`tcp://host:porta`).
-
-        @param requisicao Dicionário de requisição.
-        @return Iterador de eventos do worker.
-        @throws ErroMotorMI300 Em falha de conexão, porta ausente, timeout ou erro de leitura.
-        @llmdoc Usa `socket.create_connection` com prazo explícito e leitura por linhas.
-        """
-        partes = urlsplit(self.endpoint or "")
-        if not partes.hostname or not partes.port:
-            raise ErroMotorMI300(f"invalid MI300X TCP endpoint (use tcp://host:port): {self.endpoint!r}")
-        destino = f"{partes.hostname}:{partes.port}"
-        try:
-            cliente = socket.create_connection((partes.hostname, partes.port), timeout=self.prazo_s)
-        except OSError as erro:
-            raise ErroMotorMI300(f"failed to connect to the MI300X worker ({destino}): {erro}") from erro
-        try:
-            cliente.settimeout(self.prazo_s)
-            carga = (json.dumps(requisicao, ensure_ascii=False) + "\n").encode("utf-8")
-            cliente.sendall(carga)
-            cliente.shutdown(socket.SHUT_WR)
-            with cliente.makefile("rb") as leitura:
-                yield from self._ler_linhas_ndjson(leitura, destino)
-        except ErroMotorMI300:
-            raise
-        except OSError as erro:
-            raise ErroMotorMI300(f"I/O error on the MI300X worker ({destino}): {erro}") from erro
-        finally:
-            cliente.close()
-
-    def _executar_http(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Executa POST JSON em um worker HTTP local que devolve NDJSON ou objeto JSON.
-
-        @param requisicao Dicionário de requisição.
-        @return Iterador de eventos do worker.
-        @throws ErroMotorMI300 Em erro HTTP, falha de rede ou corpo ilegível.
-        @llmdoc Aceita resposta NDJSON em streaming ou JSON único/lista quando o worker responde fechado.
-        """
-        carga = json.dumps(requisicao, ensure_ascii=False).encode("utf-8")
-        pedido_http = urllib.request.Request(
-            self.endpoint or "",
-            data=carga,
-            headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/x-ndjson, application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(pedido_http, timeout=self.prazo_s) as resposta:
-                if getattr(resposta, "status", 200) >= 400:
-                    raise ErroMotorMI300(f"worker MI300X retornou HTTP {resposta.status}")
-                tipo = (resposta.headers.get("Content-Type") or "").lower()
-                if "ndjson" in tipo or "event-stream" in tipo:
-                    yield from self._ler_linhas_ndjson(resposta, self.endpoint or "http")
-                    return
-                corpo = resposta.read().decode("utf-8", errors="replace").strip()
-                if not corpo:
-                    raise ErroMotorMI300(f"MI300X worker ({self.endpoint}) replied with an empty body")
-                if "\n" in corpo and not corpo.startswith("["):
-                    yield from self._ler_linhas_ndjson(corpo.splitlines(), self.endpoint or "http")
-                    return
-                try:
-                    decodificado = json.loads(corpo)
-                except json.JSONDecodeError as erro:
-                    raise ErroMotorMI300(f"invalid JSON from the MI300X worker ({self.endpoint}): {erro}") from erro
-                if isinstance(decodificado, list):
-                    for item in decodificado:
-                        if not isinstance(item, dict):
-                            raise ErroMotorMI300("MI300X worker returned a non-object item in the event list")
-                        yield item
-                elif isinstance(decodificado, dict):
-                    yield decodificado
-                else:
-                    raise ErroMotorMI300("worker MI300X devolveu tipo JSON inesperado")
-        except ErroMotorMI300:
-            raise
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as erro:
-            raise ErroMotorMI300(f"MI300X backend ({self.endpoint}) did not respond: {erro}") from erro
-
-    def _ler_stdout_subprocesso_posix(self, stdout: Any, origem: str) -> Iterator[dict[str, Any]]:
-        """Lê eventos NDJSON de `proc.stdout` usando `selectors.DefaultSelector` respeitando `prazo_s`.
-
-        @param stdout Pipe binário `proc.stdout` do subprocesso.
-        @param origem Nome do executável do worker para diagnóstico.
-        @return Iterador de eventos dicionário decodificados.
-        @throws ErroMotorMI300 Em timeout de leitura ou JSON malformado.
-        @llmdoc Usa `os.read` direto no descritor após `select` para evitar bloqueio falso de buffer interno.
-        """
-        fd = stdout.fileno()
-        pendente = bytearray()
-        with selectors.DefaultSelector() as seletor:
-            seletor.register(fd, selectors.EVENT_READ)
-            prazo_leitura = time.monotonic() + self.prazo_s
-            while True:
-                restante = prazo_leitura - time.monotonic()
-                if restante <= 0:
-                    raise ErroMotorMI300(
-                        f"timeout ({self.prazo_s:.2f}s) waiting for a response from the MI300X worker ({origem})"
-                    )
-                eventos_io = seletor.select(timeout=restante)
-                if not eventos_io:
-                    raise ErroMotorMI300(
-                        f"timeout ({self.prazo_s:.2f}s) waiting for a response from the MI300X worker ({origem})"
-                    )
-                bloco = os.read(fd, 4096)
-                if not bloco:
-                    break
-                pendente.extend(bloco)
-                while True:
-                    pos_nl = pendente.find(b"\n")
-                    if pos_nl < 0:
-                        break
-                    bruto = bytes(pendente[:pos_nl])
-                    del pendente[: pos_nl + 1]
-                    linha = bruto.decode("utf-8", errors="replace").strip()
-                    if not linha:
-                        continue
-                    prazo_leitura = time.monotonic() + self.prazo_s
-                    yield self._decodificar_linha_ndjson(linha, origem)
-        if pendente:
-            linha_final = bytes(pendente).decode("utf-8", errors="replace").strip()
-            if linha_final:
-                yield self._decodificar_linha_ndjson(linha_final, origem)
-
-    def _executar_subprocesso(self, requisicao: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        """Executa o worker MI300X como subprocesso IPC falando NDJSON por stdin/stdout.
-
-        @param requisicao Dicionário de requisição.
-        @return Iterador de eventos do worker.
-        @throws ErroMotorMI300 Se o processo não iniciar, exceder `prazo_s`, sair com código != 0 ou não responder.
-        @llmdoc Nunca usa `shell=True`; escreve o `stdin` e drena `stderr` (teto 64 KB) em threads daemon para evitar
-                deadlock e lê `stdout` com `selectors.DefaultSelector` respeitando `prazo_s` a cada leitura.
-        """
-        assert self.comando_worker is not None
-        origem = self.comando_worker[0]
-        try:
-            proc = subprocess.Popen(
-                self.comando_worker,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except OSError as erro:
-            raise ErroMotorMI300(f"failed to start the MI300X worker ({origem}): {erro}") from erro
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        thread_stderr, buffer_stderr = _drenar_stderr(proc.stderr, LIMITE_STDERR_BYTES)
-        recebeu = False
-        thread_stdin = None
-        try:
-            carga = (json.dumps(requisicao, ensure_ascii=False) + "\n").encode("utf-8")
-            thread_stdin = _alimentar_stdin(proc.stdin, carga)
-            if os.name != "nt":
-                for evento in self._ler_stdout_subprocesso_posix(proc.stdout, origem):
-                    recebeu = True
-                    yield evento
-            else:
-                for evento in self._ler_linhas_ndjson(proc.stdout, origem):
-                    recebeu = True
-                    yield evento
-            codigo = proc.wait(timeout=self.prazo_s)
-            thread_stderr.join(timeout=2.0)
-            detalhe = bytes(buffer_stderr).decode("utf-8", errors="replace").strip()
-            if codigo != 0:
-                raise ErroMotorMI300(f"MI300X worker exited with code {codigo}: {detalhe or 'no stderr'}")
-            if not recebeu:
-                sufixo = f": {detalhe}" if detalhe else ""
-                raise ErroMotorMI300(f"MI300X backend ({origem}) ended without responding{sufixo}")
-        except ErroMotorMI300:
-            if proc.poll() is None:
-                proc.kill()
-            raise
-        except (OSError, subprocess.SubprocessError) as erro:
-            if proc.poll() is None:
-                proc.kill()
-            raise ErroMotorMI300(f"error communicating with the MI300X worker: {erro}") from erro
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            thread_stderr.join(timeout=2.0)
-            if thread_stdin is not None:
-                thread_stdin.join(timeout=2.0)
-
 
 @dataclass(frozen=True)
 class MidiaMI300:
@@ -1325,7 +957,6 @@ class MotorMI300(Engine):
         self,
         config_mi300: dict[str, Any] | str | os.PathLike[str] | None = None,
         *,
-        endpoint: str | None = None,
         vagas: int | None = None,
         transporte: Callable[[dict[str, Any]], Any] | Any | None = None,
         tokenizador: Any | None = None,
@@ -1333,8 +964,7 @@ class MotorMI300(Engine):
     ) -> None:
         """Inicializa o adaptador MI300X com validação fail-loud de configuração.
 
-        @param config_mi300 Dicionário ou caminho JSON de configuração MI300X (ou None para `MK_MI300_CONFIG`).
-        @param endpoint Endpoint IPC explícito (opcional; sobrepõe `MK_MI300_ENDPOINT`).
+        @param config_mi300 Dicionário ou caminho JSON de configuração MI300X.
         @param vagas Sobreposição opcional do número de vagas/capacidade (>= 1).
         @param transporte Callable ou objeto com `.executar(requisicao)` para testes CPU sem GPU.
         @param tokenizador Objeto opcional com `.contar_tokens(...)` ou `.codificar(...)`.
@@ -1344,11 +974,7 @@ class MotorMI300(Engine):
                 amostragem do ambiente (`REDLINE_PRESENCE_PENALTY*`) forem inválidos.
         @llmdoc Sem `transporte` injetado, exige backend IPC real configurado; nunca cria fallback simulado.
         """
-        cfg = carregar_configuracao_mi300(
-            config_mi300=config_mi300,
-            endpoint=endpoint,
-            exigir_transporte=(transporte is None),
-        )
+        cfg = carregar_configuracao_mi300(config_mi300, exigir_transporte=(transporte is None))
         if vagas is not None:
             if isinstance(vagas, bool) or not isinstance(vagas, int) or vagas < 1:
                 raise ErroConfiguracaoMI300(f"invalid vagas for MotorMI300: {vagas!r}")
@@ -1362,7 +988,6 @@ class MotorMI300(Engine):
         self.vram_gb = cfg["vram_gb"]
         self.precisao = cfg["precisao"]
         self.precisao_cabeca_embed = cfg["precisao_cabeca_embed"]
-        self.motor_nativo = cfg["motor_nativo"]
         self._tokenizador = (
             tokenizador if tokenizador is not None else _carregar_tokenizador_opcional(cfg["caminho_tokenizador"])
         )
@@ -1373,18 +998,13 @@ class MotorMI300(Engine):
         self._requisicoes_ativas: dict[int, dict[str, Any]] = {}
         self._cache_radix: dict[str, Any] | None = cfg["cache_radix"]
         self._geracao_cache_radix: int = 0
-        self._cache_sonda_tcp: tuple[tuple[str, int, int], bool, float] | None = None
         self._ultima_sonda_estado_ts: float | None = None
         self._cache_contagem_tokens: list[tuple[bytes, int, float]] = []
 
         if transporte is not None:
             self._transporte = transporte
         else:
-            self._transporte = TransporteIPCWorkerMI300(
-                endpoint=cfg["endpoint"],
-                comando_worker=cfg["comando_worker"],
-                prazo_s=cfg["prazo_s"],
-            )
+            self._transporte = TransporteIPCWorkerMI300(endpoint=cfg["endpoint"], prazo_s=cfg["prazo_s"])
 
         self._estado: dict[str, Any] = {
             "state": "idle",
@@ -1483,15 +1103,12 @@ class MotorMI300(Engine):
 
         @param forcar Quando `True`, ignora a janela `CACHE_SONDA_ESTADO_S` (ex.: na subida em `start_engine`).
         @return Cópia do bloco `cache_radix` normalizado quando o worker responder, ou `None` se indisponível,
-                limitado por taxa ou sem transporte IPC com endpoint (`unix://`, `tcp://`, `http(s)://`).
-        @llmdoc Nunca aciona `comando_worker` (evita lançar subprocesso) nem transportes simulados injetados em
-                testes. Engole falhas de I/O, timeout ou `ErroMotorMI300` para nunca derrubar `/health` ou `/api/state`.
+                limitado por taxa ou com transporte injetado.
+        @llmdoc Nunca aciona transportes simulados injetados em testes. Engole falhas de I/O, timeout ou
+                `ErroMotorMI300` para nunca derrubar `/health` ou `/api/state`.
         """
         transporte = self._transporte
-        if not isinstance(transporte, TransporteIPCWorkerMI300) or not transporte.endpoint:
-            return None
-        esquema = urlsplit(transporte.endpoint).scheme.lower()
-        if esquema not in ("unix", "tcp", "http", "https"):
+        if not isinstance(transporte, TransporteIPCWorkerMI300):
             return None
 
         agora = self._relogio()
@@ -1510,7 +1127,7 @@ class MotorMI300(Engine):
             sonda = TransporteIPCWorkerMI300(endpoint=transporte.endpoint, prazo_s=prazo_sonda)
             with closing(sonda.executar({"acao": "estado"})) as eventos:
                 resp = next(eventos, None)
-        except (OSError, TimeoutError, http.client.HTTPException, ErroMotorMI300, ErroConfiguracaoMI300, ValueError):
+        except (OSError, ErroMotorMI300):
             with self._trava_estado:
                 self._ultima_sonda_estado_ts = self._relogio()
             return None
@@ -1537,7 +1154,6 @@ class MotorMI300(Engine):
             if getattr(self, "_geracao_cache_radix", 0) != geracao_ini:
                 return dict(self._cache_radix) if self._cache_radix is not None else None
             self._cache_radix = extraido
-            self._cache_sonda_tcp = None
         return dict(extraido)
 
     def start_engine(self) -> dict[str, Any]:
@@ -1593,7 +1209,6 @@ class MotorMI300(Engine):
             "maximum_context": self.capabilities.max_context,
             "max_context": self.capabilities.max_context,
             "slots": self.capabilities.slots,
-            "native_engine": self.motor_nativo,
             "multimodal": self._multimodal_efetivo(cache_radix),
             "radix_cache": _telemetria_em_ingles(cache_radix),
         }
@@ -1612,72 +1227,26 @@ class MotorMI300(Engine):
         }
 
     def _verificar_worker_vivo(self, pid_worker: Any) -> bool:
-        """Verifica se o processo ou endpoint do worker informado em `pid_worker` está ativo.
+        """Verifica se o processo do worker informado em `pid_worker` está ativo.
 
         @param pid_worker Valor bruto de `worker_pid` extraído da telemetria `radix_cache`.
-        @return `True` quando o PID é inteiro positivo válido e a prova de vida do transporte confirma atividade.
-        @llmdoc Valida `unix://` (socket existente + `os.kill(pid, 0)`), `tcp://`/`http(s)://` (sonda TCP com cache),
-                `comando_worker` (`os.kill(pid, 0)`) e transporte injetado em testes (sem endpoint externo).
+        @return `True` quando o PID é inteiro positivo, o socket existe e o processo responde a `os.kill(pid, 0)`.
+        @llmdoc Com transporte injetado em testes, sem `endpoint`, basta o PID válido.
         """
-        pid_valido = isinstance(pid_worker, int) and not isinstance(pid_worker, bool) and pid_worker > 0
-        if not pid_valido:
+        if not isinstance(pid_worker, int) or isinstance(pid_worker, bool) or pid_worker <= 0:
             return False
-        endpoint_cfg = str(self._config.get("endpoint") or "").strip()
-        if endpoint_cfg.startswith("unix://"):
-            caminho_sock = Path(endpoint_cfg[len("unix://") :])
-            if caminho_sock.exists():
-                try:
-                    os.kill(pid_worker, 0)
-                    return True
-                except PermissionError:
-                    return True
-                except OSError:
-                    return False
-            return False
-        if endpoint_cfg.startswith(("http://", "https://", "tcp://")):
-            try:
-                parsed = urlsplit(endpoint_cfg)
-                host_ep = parsed.hostname
-                porta_bruta = parsed.port
-                if parsed.scheme == "tcp":
-                    porta_ep = porta_bruta
-                else:
-                    porta_ep = porta_bruta if porta_bruta is not None else (443 if parsed.scheme == "https" else 80)
-                if host_ep and porta_ep is not None:
-                    chave_sonda = (host_ep, int(porta_ep), int(pid_worker))
-                    agora = self._relogio()
-                    with self._trava_estado:
-                        cache_sonda = self._cache_sonda_tcp
-                    if (
-                        cache_sonda is not None
-                        and cache_sonda[0] == chave_sonda
-                        and (agora - cache_sonda[2]) < CACHE_SONDA_TCP_S
-                    ):
-                        return cache_sonda[1]
-                    try:
-                        with socket.create_connection((host_ep, int(porta_ep)), timeout=0.2):
-                            vivo = True
-                    except OSError:
-                        vivo = False
-                    with self._trava_estado:
-                        self._cache_sonda_tcp = (chave_sonda, vivo, self._relogio())
-                    return vivo
-            except (OSError, ValueError):
-                return False
-            return False
-        if self._config.get("comando_worker"):
-            # Subprocesso local (`comando_worker`): valida prova de vida via `os.kill(pid, 0)` (A23).
-            try:
-                os.kill(pid_worker, 0)
-                return True
-            except PermissionError:
-                return True
-            except OSError:
-                return False
-        if not endpoint_cfg:
-            # Transporte in-process injetado em testes (sem endpoint externo nem `comando_worker`).
+        endpoint = self._config.get("endpoint")
+        if not endpoint:
             return True
-        return False
+        if not Path(endpoint[len("unix://"):]).exists():
+            return False
+        try:
+            os.kill(pid_worker, 0)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
 
     def state(self) -> State:
         """Devolve o estado instantâneo do motor MI300X, seguro para chamada concorrente.
@@ -1696,9 +1265,7 @@ class MotorMI300(Engine):
 
         with self._trava_estado:
             cache_ausente = self._cache_radix is None
-        endpoint_cfg = str(self._config.get("endpoint") or "").strip()
-        endpoint_rede = endpoint_cfg.startswith(("tcp://", "http://", "https://"))
-        if cache_ausente or not worker_vivo or endpoint_rede:
+        if cache_ausente or not worker_vivo:
             if self._sondar_estado_worker() is not None:
                 metadados = self.model_metadata()
                 info = metadados["active_model"]
@@ -2184,10 +1751,6 @@ class MotorMI300(Engine):
             return
         requisicao_worker = {
             "id": id_req,
-            "modelo": self.modelo,
-            "alvo": self.alvo,
-            "precisao": self.precisao,
-            "precisao_cabeca_embed": self.precisao_cabeca_embed,
             "sistema": request.get("system") or "",
             "mensagens": _mensagens_do_worker(request["messages"], em_partes=bool(midias)),
             "max_tokens": limite_saida,
@@ -2199,7 +1762,6 @@ class MotorMI300(Engine):
             "ferramentas": preparo.tools,
             "prefixo_forcado": preparo.prefix,
             "variaveis_template": self._variaveis_efetivas_template(request),
-            "streaming": True,
         }
         if min_p_ef > 0.0 or request.get("min_p") is not None:
             requisicao_worker["min_p"] = min_p_ef
@@ -2227,53 +1789,6 @@ class MotorMI300(Engine):
                         self._atualizar_requisicao(chave_req, cache_radix=bruto["cache_radix"])
 
                     tipo = bruto.get("tipo")
-                    # Aceita resposta compacta única (dict sem campo 'tipo', contendo texto/raciocinio).
-                    if tipo is None and any(k in bruto for k in ("texto", "raciocinio", "delta")):
-                        motivo_final = _motivo_fim(bruto)
-                        tokens_entrada = _inteiro_evento(
-                            bruto.get("tokens_entrada", bruto.get("tokens_prompt", tokens_entrada)),
-                            "tokens_entrada",
-                        )
-                        tokens_reaproveitados = _inteiro_evento(
-                            bruto.get("tokens_reaproveitados", 0), "tokens_reaproveitados"
-                        )
-                        emitiu_inicio = True
-                        yield {
-                            "type": "start",
-                            "id": id_req,
-                            "prompt_tokens": tokens_entrada,
-                            "input_tokens": tokens_entrada,
-                            "reused_tokens": tokens_reaproveitados,
-                        }
-                        yield {"type": "phase", "phase": "reading", "progress": 1.0}
-                        emitiu_fase_gerando = True
-                        self._atualizar_requisicao(
-                            chave_req,
-                            fase="generating",
-                            contexto_usado=tokens_entrada,
-                            info={"id": id_req, "tokens": tokens_entrada, "progress": 1.0},
-                        )
-                        yield {"type": "phase", "phase": "generating"}
-                        t_primeiro_token = self._relogio()
-                        if bruto.get("raciocinio"):
-                            yield {"type": "thinking", "delta": str(bruto["raciocinio"])}
-                        texto_unico = bruto.get("texto", bruto.get("delta", ""))
-                        if texto_unico:
-                            yield {"type": "text", "delta": str(texto_unico)}
-                        tokens_saida = _inteiro_evento(
-                            bruto.get(
-                                "tokens_saida",
-                                _estimar_tokens_texto(str(bruto.get("raciocinio") or "") + str(texto_unico or "")),
-                            ),
-                            "tokens_saida",
-                        )
-                        metricas_backend = _objeto_evento(bruto.get("metricas"), "metricas")
-                        for chave_m in ("ttft_ms", "tok_s", "decode_tok_s", "prefill_tok_s", "duracao_ms"):
-                            if chave_m in bruto and chave_m not in metricas_backend:
-                                metricas_backend[chave_m] = bruto[chave_m]
-                        emitiu_fim = True
-                        break
-
                     if tipo == "erro":
                         if bruto.get("pedido_invalido") is True:
                             mensagem_recusa = str(bruto.get("mensagem") or "")
@@ -2306,8 +1821,7 @@ class MotorMI300(Engine):
 
                     if tipo == "inicio":
                         tokens_entrada = _inteiro_evento(
-                            bruto.get("tokens_entrada", bruto.get("tokens_prompt", tokens_entrada)),
-                            "tokens_entrada",
+                            bruto.get("tokens_entrada", tokens_entrada), "tokens_entrada"
                         )
                         tokens_reaproveitados = _inteiro_evento(
                             bruto.get("tokens_reaproveitados", 0), "tokens_reaproveitados"
@@ -2454,9 +1968,6 @@ class MotorMI300(Engine):
                             if chave_m in bruto and bruto[chave_m] is not None and chave_m not in metricas_backend:
                                 metricas_backend[chave_m] = bruto[chave_m]
                         break
-
-                    if tipo == "cache_radix":
-                        continue
 
                     raise ErroMotorMI300(f"unknown event type from the MI300X backend: {tipo!r}")
 

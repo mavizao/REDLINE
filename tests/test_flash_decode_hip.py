@@ -40,14 +40,19 @@ from typing import Dict, List, Tuple
 import pytest
 import torch
 
+from redline.engine.gpu_arch import detectar_alvo_gpu
+from redline.engine.placas import gfx942
+
 
 RAIZ_REPO = Path(__file__).resolve().parent.parent
+PLACAS = ("gfx942", "gfx950")
 CAMINHO_FLASH_HIP = RAIZ_REPO / "kernels" / "gfx942" / "flash_decode.hip"
+"""Fonte da MI300X. Os testes que o usam conferem despacho, tile e LDS medidos nela; não valem para a MI350X."""
 
 
 def _resolver_flash_decode_so() -> Path | None:
-    """Resolve `flash_decode.so` na ordem: `MK_FLASH_DECODE_SO` -> `FLASH_DECODE_SO_P2_C2` -> `<repo>/build/gfx942/flash_decode.so` -> `<repo>/native/gfx942/flash_decode.so` -> `/tmp/build-p2-c2-flash-decode/flash_decode_aux.so` (fail-loud se variável explícita apontar para arquivo ausente)."""
-    for var in ("MK_FLASH_DECODE_SO", "FLASH_DECODE_SO_P2_C2"):
+    """Resolve `flash_decode.so` na ordem: `MK_FLASH_DECODE_SO` -> `<repo>/build/gfx942/flash_decode.so` (fail-loud se variável explícita apontar para arquivo ausente)."""
+    for var in ("MK_FLASH_DECODE_SO",):
         val = os.environ.get(var, "").strip()
         if val:
             caminho = Path(val)
@@ -56,8 +61,6 @@ def _resolver_flash_decode_so() -> Path | None:
             return caminho
     for cand in (
         RAIZ_REPO / "build" / "gfx942" / "flash_decode.so",
-        RAIZ_REPO / "native" / "gfx942" / "flash_decode.so",
-        Path("/tmp/build-p2-c2-flash-decode/flash_decode_aux.so"),
     ):
         if cand.is_file():
             return cand
@@ -155,7 +158,7 @@ def test_abi_v8_e_pureza_flash_decode_hip() -> None:
     texto = CAMINHO_FLASH_HIP.read_text(encoding="utf-8")
     limpo = _remover_comentarios_cpp(texto)
 
-    assert "kFlashDecodeAbiVersao = 8u" in limpo
+    assert f"kFlashDecodeAbiVersao = {gfx942.ABI['flash_decode'][1]}u" in limpo
     exports = re.findall(r'extern\s+"C"\s+(?:int|uint32_t)\s+(mk_fn_[a-zA-Z0-9_]+)\s*\(', limpo)
     assert len(exports) == 45, (
         f"Expected 45 extern C ABI v8 exports (+2 presence_penalty +1 CABECA-PODA Top-K +1 hybrid PLE +1 QSA tail), found {len(exports)}"
@@ -355,20 +358,29 @@ def test_hc_k2_inline_l8_paridade_bit_exata_e_lds(L: int) -> None:
 @pytest.mark.parametrize("L", [1, 2, 4, 5, 8, 16, 32])
 def test_moe_rotear_o1_scatter_paridade_bit_exata(L: int) -> None:
     """Ancora literalmente `moe_rotear_cta0_corpo` em `flash_decode.hip` e prova paridade do scatter O(1) vs referência serial."""
-    fonte = _remover_comentarios_cpp(CAMINHO_FLASH_HIP.read_text(encoding="utf-8"))
-    corpo_rot = _extrair_corpo_funcao(fonte, "void moe_rotear_cta0_corpo(")
+    # A ordem (especialista crescente, depois token) decide a soma do MoE: é contrato nas duas placas.
+    corpos_rot = {
+        placa: _extrair_corpo_funcao(
+            _remover_comentarios_cpp(
+                (RAIZ_REPO / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
+            ),
+            "void moe_rotear_cta0_corpo(",
+        )
+        for placa in PLACAS
+    }
     for trecho_cpp in (
         "__shared__ uint32_t lds_tok_mask[kMoeExperts];",
         "__shared__ int32_t lds_m0[kMoeExperts];",
         "const int32_t c0 = int32_t(__popc(lds_tok_mask[e0]));",
         "const int32_t sc = varredura_inclusiva_wave64_i32(c_tot, lane);",
-        "n_blks = (BLOCK_DIM == 512u) ? ((c > 0) ? 1 : 0) : ((c + 15) >> 4);",
         "const uint32_t rank = uint32_t(__popc(mask_e & ((1u << t) - 1u)));",
         "const int32_t pos = lds_m0[eid] + int32_t(rank);",
         "tok_ord_out[pos] = int64_t(t);",
         "w_ord_out[pos] = lds_top_w[t][k];",
     ):
-        assert trecho_cpp in corpo_rot, f"Snippet missing in moe_rotear_cta0_corpo: {trecho_cpp}"
+        for placa, corpo_rot in corpos_rot.items():
+            assert trecho_cpp in corpo_rot, f"{placa}: snippet missing in moe_rotear_cta0_corpo: {trecho_cpp}"
+    assert "n_blks = (BLOCK_DIM == 512u) ? ((c > 0) ? 1 : 0) : ((c + 15) >> 4);" in corpos_rot["gfx942"]
 
     torch.manual_seed(777 + L)
     # Gera rotas top-10 (kMoeTopK = 10 do Flash-Next) com colisões fortes entre tokens e faixa completa 0..511.
@@ -467,6 +479,8 @@ def test_moe_rotear_agrupar_gpu_real_paridade_o1_scatter() -> None:
     """
     if not torch.cuda.is_available():
         pytest.skip("ROCm GPU unavailable in a CPU-only run.")
+    if detectar_alvo_gpu() != "gfx942":
+        pytest.skip("MI300X only")
     build_env = os.environ.get("REDLINE_BUILD_DIR", "")
     candidatos = ([Path(build_env) / "flash_decode.so"] if build_env else []) + [
         CAMINHO_FLASH_HIP.parents[2] / "build" / "gfx942" / "flash_decode.so",
@@ -676,12 +690,13 @@ def test_gdn_replay_conv_janela_0ulp_e_lds_stride(T: int, gdn_conv_stride: int) 
         assert _f32_para_bf16_rne(nan_f) == 0x7FC0
 
     # Ancora literalmente a implementação real de `struct GdnConvJanela` em `flash_decode.hip` (A27).
-    fonte_limpa = _remover_comentarios_cpp(CAMINHO_FLASH_HIP.read_text(encoding="utf-8"))
-    corpo_janela = _extrair_corpo_funcao(fonte_limpa, "struct GdnConvJanela")
-    assert "h01 = (h01 >> 16) | (h2 << 16);" in corpo_janela
-    assert "h2 = uint32_t(x3_raw);" in corpo_janela
-    assert "const float y = fmaf(x3, w3, fmaf(x2, w2, fmaf(x1, w1, x0 * w0)));" in corpo_janela
-    assert "const float silu = y * (1.0f / (1.0f + expf(-y)));" in corpo_janela
+    for placa in PLACAS:
+        fonte_placa = (RAIZ_REPO / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
+        corpo_janela = _extrair_corpo_funcao(_remover_comentarios_cpp(fonte_placa), "struct GdnConvJanela")
+        assert "h01 = (h01 >> 16) | (h2 << 16);" in corpo_janela, placa
+        assert "h2 = uint32_t(x3_raw);" in corpo_janela, placa
+        assert "const float y = fmaf(x3, w3, fmaf(x2, w2, fmaf(x1, w1, x0 * w0)));" in corpo_janela, placa
+        assert "const float silu = y * (1.0f / (1.0f + expf(-y)));" in corpo_janela, placa
 
     torch.manual_seed(4200 + T * 31 + gdn_conv_stride)
     n_canais = 64
@@ -826,7 +841,7 @@ def test_qsa_indexer_t8_grid_608_cobertura_contigua(B: int, n_pags: int) -> None
 
 
 # =================================================================================================
-# 9. Portão ELF + ISA ao vivo sobre `/tmp/build-p2-c2-flash-decode/flash_decode_aux.so` (CPU-only)
+# 9. Portão ELF + ISA ao vivo sobre `build/gfx942/flash_decode.so` (só CPU, com a `gfx942` compilada)
 # =================================================================================================
 
 def _extrair_code_object_cpu(so_path: Path, tmp_dir: Path, llvm_tools: Dict[str, Path]) -> Path:
@@ -875,7 +890,7 @@ def test_portao_elf_isa_ao_vivo_flash_decode_so(tmp_path: Path) -> None:
     so_path = _resolver_flash_decode_so()
     llvm_tools = _descobrir_ferramentas_llvm_flash()
     if so_path is None or llvm_tools is None:
-        pytest.skip(f"flash_decode_aux.so artifact ({so_path}) or ROCm LLVM tools missing on this host.")
+        pytest.skip("Needs build/gfx942/flash_decode.so (run kernels/gfx942/build_gfx942.sh) and the ROCm LLVM tools")
 
     env = dict(os.environ)
     env.update({"CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""})

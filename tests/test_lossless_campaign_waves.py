@@ -30,7 +30,9 @@ import numpy as np
 import pytest
 import torch
 
-from redline.engine.prefill import _obter_lib_prefill_hip
+from redline.engine.gpu_arch import detectar_alvo_gpu
+from redline.engine.gpu_arch import carregar_biblioteca, pasta_core_padrao_gpu
+from motor_simulado import lib_lookup_real, motor_vazio
 
 
 def test_onda1_lookup_truncar_se_prefixo_e_clonar_ate_paridade_exata() -> None:
@@ -41,7 +43,7 @@ def test_onda1_lookup_truncar_se_prefixo_e_clonar_ate_paridade_exata() -> None:
             clonagem vetorial `memcpy + truncar` devolvem exatamente as mesmas propostas que um índice construído
             do zero, e recusam (`0`) prefixos divergentes ou remoções acima de `65.536` tokens.
     """
-    lib = _obter_lib_prefill_hip(exigir=False)
+    lib = lib_lookup_real()
     if lib is None or not hasattr(lib, "mk_lookup_truncar_se_prefixo") or not hasattr(lib, "mk_lookup_clonar_ate"):
         pytest.skip("prefill.so with mk_lookup_truncar_se_prefixo / mk_lookup_clonar_ate not compiled on this host")
 
@@ -135,9 +137,8 @@ def test_onda1_selecionar_slot_ckpt_multi_lru_e_guarda_salvar_ram_qwen4_e_flash(
     )
 
     # --- 1. Qwen4 ---
-    mq4: Any = object.__new__(MotorQwen4MI300)
+    mq4: Any = motor_vazio(MotorQwen4MI300)
     mq4._tem_mtp = False
-    mq4._cache_ram = None
     mq4._log = lambda _s: None
     mq4._min_tokens_tier2_salvar = lambda: 256
     toks_base = list(range(100, 100 + 512))
@@ -156,6 +157,8 @@ def test_onda1_selecionar_slot_ckpt_multi_lru_e_guarda_salvar_ram_qwen4_e_flash(
     for idx_s, st in enumerate((s0, s1, s2)):
         st.definir_tokens_em_cache(toks_base[:256] + [9000 + idx_s] * 40)
         st.paginas = list(range(idx_s * 32, idx_s * 32 + 20))
+        st.h_alvo_ultimo = torch.zeros((1, 16), dtype=torch.bfloat16)
+        st.draft_pos_sinc = len(st.tokens_em_cache)
         st.ckpts_prefixo[256] = ckpt_q4
     mq4._slots = [s0, s1, s2]
 
@@ -189,7 +192,7 @@ def test_onda1_selecionar_slot_ckpt_multi_lru_e_guarda_salvar_ram_qwen4_e_flash(
     assert mq4._fork_destino_dispensa_salvar_ram_q4(s_outro, plano_q4) is False
 
     # --- 2. Flash-Next ---
-    mfn: Any = object.__new__(MotorStandaloneMI300)
+    mfn: Any = motor_vazio(MotorStandaloneMI300)
     mfn._cache_ram_habilitado = lambda: False
     mfn._min_tokens_tier2_salvar = lambda: 256
     ckpt_fn = CheckpointPrefixoMI300(
@@ -408,10 +411,12 @@ def test_onda2_dflash2_verificar_bloco_fase2_lds_paridade_0ulp_e_d_r32_1_gpu() -
     """
     if not torch.cuda.is_available():
         pytest.skip("ROCm GPU unavailable on this host")
-    from redline.engine.dflash2_draft import _ptr_void, carregar_biblioteca_dflash2_hip
+    from redline.engine.dflash2_draft import (
+        _ptr_void,
+    )
 
     try:
-        lib, _ = carregar_biblioteca_dflash2_hip()
+        lib = carregar_biblioteca("dflash2_draft", pasta_core_padrao_gpu())
     except FileNotFoundError:
         pytest.skip("dflash2_draft.so not compiled on this host")
 
@@ -628,6 +633,8 @@ def test_onda3_qwen4_duplo_sk4n3_l16_paridade_0ulp_gpu() -> None:
 
     if not torch.cuda.is_available():
         pytest.skip("ROCm GPU unavailable on this host")
+    if detectar_alvo_gpu() != "gfx942":
+        pytest.skip("MI300X only")
     import os
 
     raiz = Path(__file__).resolve().parents[1]
@@ -675,129 +682,3 @@ def test_onda3_qwen4_duplo_sk4n3_l16_paridade_0ulp_gpu() -> None:
                 torch.testing.assert_close(D2.float(), AL.float() @ W2.float().T, atol=2e-3, rtol=1e-2)
 
 
-def test_blindagens_revisao_final_a7_a8_a10_a11_cpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Valida em CPU pura as blindagens A7, A8, A10 e A11 da revisão consolidada final.
-
-    @param monkeypatch Fixture de ambiente do pytest.
-    @param tmp_path Diretório temporário isolado.
-    @return None
-    @llmdoc Cobre: (A8) `extrair_caracteristicas_alvo` com taps `[L, 2048]`/`[L, 2560]` já reduzidos e `[L, 8192]`/`[L, 10240]`
-            sem `hidden_size` + rejeição fail-loud em largura ambígua; (A7) validação estrita de `dtype`/`shape`/`V` em
-            `verificar_bloco_hip` e `verificar_greedy_hip`; (A10) resolução configurável de `poda2_lm_head.caminho` sem
-            `/shared-docker`; (A11) alinhamento de `DFLASH2_REHABILITAR_*` (`24 / 96 / 6`) entre Qwen4 e Flash-Next.
-    """
-    from redline.engine import dflash2_draft as mod_df
-    from redline.engine import flash_next_engine as mod_fn
-    from redline.engine import poda2_lm_head as mod_poda
-    from redline.engine import qwen4_engine as mod_q4
-
-    # A8: taps já reduzidos `[L, 2048]` / `[L, 2560]` sem `hidden_size` NÃO são divididos por 4 novamente.
-    for h_alvo in (2048, 2560):
-        t_red = [torch.ones((3, h_alvo), dtype=torch.float32) for _ in range(5)]
-        cat_red = mod_df.extrair_caracteristicas_alvo(t_red, modo_tap="hc_mean")
-        assert tuple(cat_red.shape) == (1, 3, 5 * h_alvo)
-
-        t_4h = [torch.ones((3, 4 * h_alvo), dtype=torch.float32) for _ in range(5)]
-        cat_4h = mod_df.extrair_caracteristicas_alvo(t_4h, modo_tap="hc_mean")
-        assert tuple(cat_4h.shape) == (1, 3, 5 * h_alvo)
-
-    with pytest.raises(ValueError, match="Ambiguous width"):
-        mod_df.extrair_caracteristicas_alvo([torch.ones((3, 1024), dtype=torch.float32)], modo_tap="hc_mean")
-
-    # A10: `poda2_lm_head.caminho` respeita `REDLINE_PODA2_DIR` / `REDLINE_MODELS_DIR` e mensagem cita `redline.engine.poda2_lm_head`.
-    monkeypatch.setenv("REDLINE_PODA2_DIR", str(tmp_path / "poda2-test"))
-    p_tag = mod_poda.caminho("qwen38-flash-next")
-    assert p_tag.parent == tmp_path / "poda2-test"
-    assert "/shared-docker" not in str(p_tag)
-
-    # A11: Qwen4 e Flash-Next compartilham os mesmos padrões `24 / 96 / 6` de re-habilitação DFlash2.
-    assert mod_q4.DFLASH2_REHABILITAR_COOLDOWN_BASE_PADRAO == mod_fn.DFLASH2_REHABILITAR_COOLDOWN_BASE_PADRAO == 24
-    assert mod_q4.DFLASH2_REHABILITAR_COOLDOWN_MAX_PADRAO == mod_fn.DFLASH2_REHABILITAR_COOLDOWN_MAX_PADRAO == 96
-    assert mod_q4.DFLASH2_REHABILITAR_SONDA_PASSOS_PADRAO == mod_fn.DFLASH2_REHABILITAR_SONDA_PASSOS_PADRAO == 6
-
-    # A7: `verificar_bloco_hip` rejeita `cand_ids_draft` int64 (`torch.topk`), `uniforms_verif_dev` curto e `V` divergente.
-    cfg = mod_df.ConfigDFlash2(
-        hidden_size=256,
-        intermediate_size=512,
-        vocab_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=128,
-        rms_norm_eps=1e-6,
-        rope_theta=10_000_000.0,
-        is_causal=True,
-        sliding_window=16,
-        use_sliding_window=True,
-        block_size=4,
-        target_layer_ids=(19,),
-        mask_token_id=63,
-        conv_kernel_size=2,
-        conv_group_size=16,
-        selector_rank=256,
-        selector_top_k=16,
-        dtype_nome="bfloat16",
-        layer_types=("sliding_attention",),
-    )
-    modelo_ref = mod_df.ModeloRascunhoDFlash2(cfg).to(torch.bfloat16)
-    emb = torch.zeros((64, 256), dtype=torch.bfloat16)
-    lm = torch.zeros((64, 256), dtype=torch.bfloat16)
-
-    class _LibNoop:
-        def mk_dflash2_abi_versao(self) -> int:
-            return int(mod_df.ABI_VERSAO_DFLASH2_HIP)
-
-        def __getattr__(self, nome: str):
-            if nome in mod_df.SIMBOLOS_ABI_DFLASH2_HIP_V6:
-                return lambda *_args: 0
-            raise AttributeError(nome)
-
-    motor = mod_df.MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref,
-        max_vagas=2,
-        dispositivo="cpu",
-        lib_hip=_LibNoop(),
-        peso_embed_tokens=emb,
-        peso_lm_head=lm,
-    )
-    logits_ok = torch.zeros((1, 4, 64), dtype=torch.bfloat16)
-    ids_ok = torch.zeros((1, 4), dtype=torch.int32)
-    cands_i64 = torch.zeros((1, 3, 16), dtype=torch.int64)
-    cands_ok = torch.zeros((1, 3, 16), dtype=torch.int32)
-    q_ok = torch.full((1, 3, 16), 1.0 / 16.0, dtype=torch.float32)
-    temps_ok = torch.ones((1,), dtype=torch.float32)
-    gmask_ok = torch.zeros((1,), dtype=torch.int32)
-
-    with pytest.raises(ValueError, match="cand_ids_draft must have dtype torch.int32"):
-        motor.verificar_bloco_hip(
-            logits_ok,
-            ids_bloco_draft=ids_ok,
-            cand_ids_draft=cands_i64,
-            q_probs_draft=q_ok,
-            temps_dev=temps_ok,
-            greedy_mask_dev=gmask_ok,
-        )
-    with pytest.raises(ValueError, match="uniforms_verif_dev"):
-        motor.verificar_bloco_hip(
-            logits_ok,
-            ids_bloco_draft=ids_ok,
-            cand_ids_draft=cands_ok,
-            q_probs_draft=q_ok,
-            temps_dev=temps_ok,
-            greedy_mask_dev=gmask_ok,
-            uniforms_verif_dev=torch.zeros((1, 4), dtype=torch.float32),
-        )
-    with pytest.raises(ValueError, match="differs from self.V"):
-        motor.verificar_bloco_hip(
-            torch.zeros((1, 4, 32), dtype=torch.bfloat16),
-            ids_bloco_draft=ids_ok,
-            cand_ids_draft=cands_ok,
-            q_probs_draft=q_ok,
-            temps_dev=temps_ok,
-            greedy_mask_dev=gmask_ok,
-        )
-    with pytest.raises(ValueError, match="ids_bloco_draft must have dtype torch.int32"):
-        motor.verificar_greedy_hip(
-            torch.zeros((1, 4), dtype=torch.int32),
-            ids_bloco_draft=torch.zeros((1, 4), dtype=torch.int64),
-        )

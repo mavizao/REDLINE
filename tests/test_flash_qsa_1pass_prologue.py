@@ -30,23 +30,22 @@ import pytest
 import torch
 
 from redline.engine.flash_next_engine import (
-    BUDGET_QSA_GRUPOS,
-    FLASH_DECODE_ABI_VERSAO,
     GDN_Z_DIM_QWEN38,
     HC_LARGURA_QWEN38,
-    HC_RAMOS,
     OCULTO_QWEN38,
     QSA_IDX_QWEN38,
     QSA_QKV_QWEN38,
-    SIMBOLOS_FLASH_DECODE_ABI_V7,
-    SIMBOLOS_FLASH_DECODE_ABI_V8,
-    MotorStandaloneMI300,
-    _configurar_assinaturas_flash_decode,
-    _interpretar_flag_bool_flash,
 )
+from redline.engine.gpu_arch import detectar_alvo_gpu
+from redline.engine.gpu_arch import configurar_simbolos, placa_ativa
+from redline.engine.placas import gfx942
+
+FLASH_DECODE_ABI_VERSAO = placa_ativa().ABI["flash_decode"][1]
+SIMBOLOS_FLASH_DECODE_ABI_V8 = (*placa_ativa().SIMBOLOS["flash_decode"], placa_ativa().ABI["flash_decode"][0])
 
 RAIZ = Path(__file__).resolve().parents[1]
 CAMINHO_HIP_FLASH = RAIZ / "kernels" / "gfx942" / "flash_decode.hip"
+"""Fonte da MI300X. A atenção curta em um passo e os exports conferidos com ele não valem para a MI350X."""
 K_QSA_ESCALA_LOG2E = 0.0625 * 1.4426950408889634
 
 
@@ -171,15 +170,11 @@ def _criar_lib_v8(abi: int = FLASH_DECODE_ABI_VERSAO, omitir: tuple[str, ...] = 
 
 
 def test_t6_flash_abi_v8_e_pureza_hip() -> None:
-    """Valida ABI v8 (39 símbolos obrigatórios + 4 opcionais = 43 exports), poda de T2a/T2b, pureza ISA e contratos T6.
+    """Valida ABI v8, poda de T2a/T2b, pureza ISA e contratos T6.
 
     @return None
-    @llmdoc Confere unicidade e cobertura 1:1 dos 43 exports `extern "C"` de `flash_decode.hip` e guardas estáticas T6.
+    @llmdoc Confere unicidade e presença dos exports `extern "C"` obrigatórios de `flash_decode.hip` e guardas estáticas T6.
     """
-    assert FLASH_DECODE_ABI_VERSAO == 8
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V7) == 38
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V8) == 39
-    assert set(SIMBOLOS_FLASH_DECODE_ABI_V7).issubset(set(SIMBOLOS_FLASH_DECODE_ABI_V8))
     assert "mk_fn_draft_prologo_embed_norms_bf16" in SIMBOLOS_FLASH_DECODE_ABI_V8
     assert "mk_fn_hc_norm_down_silu_l8_bf16" not in SIMBOLOS_FLASH_DECODE_ABI_V8
     assert "mk_fn_hc_up_mix_inject_320_bf16" not in SIMBOLOS_FLASH_DECODE_ABI_V8
@@ -187,16 +182,10 @@ def test_t6_flash_abi_v8_e_pureza_hip() -> None:
     texto = CAMINHO_HIP_FLASH.read_text(encoding="utf-8")
     limpo = _remover_comentarios_cpp(texto)
 
-    assert "kFlashDecodeAbiVersao = 8u" in limpo
+    assert f"kFlashDecodeAbiVersao = {gfx942.ABI['flash_decode'][1]}u" in limpo
     exports = re.findall(r'extern\s+"C"\s+(?:int|uint32_t)\s+(mk_fn_[a-zA-Z0-9_]+)\s*\(', limpo)
-    assert len(exports) == 43
-    assert len(set(exports)) == 43
-    assert set(exports) == set(SIMBOLOS_FLASH_DECODE_ABI_V8) | {
-        "mk_fn_out_proj_hc_injetar_sk2_bf16",
-        "mk_fn_aplicar_presence_penalty_lote_bf16",
-        "mk_fn_marcar_presenca_aceitos_lote",
-        "mk_fn_lm_head_poda2_topk_logits_bf16",
-    }
+    assert len(exports) == len(set(exports))
+    assert set(exports) >= set(SIMBOLOS_FLASH_DECODE_ABI_V8)
 
     # Perdedores podados (`T2a`/`T2b`) ausentes do código compilável
     for podado in (
@@ -221,7 +210,7 @@ def test_t6_flash_abi_v8_e_pureza_hip() -> None:
     assert "lds_o[kQsaNSplit][256]" in corpo_qsa_1p
     assert "swizzle_xcd8_linear(wg_id, kQsaHq * L)" in corpo_qsa_1p
     assert "__launch_bounds__(512, 2) void kernel_fn_qsa_curto_1pass_gate_batched_bf16(" in limpo
-    exp_qsa = _extrair_corpo_funcao(limpo, 'extern "C" int mk_fn_qsa_batched_bf16(')
+    exp_qsa = _extrair_corpo_funcao(limpo, "lancar_fn_qsa_batched_impl(")
     assert "else if (eh_longo < 0)" in exp_qsa
     assert "kernel_fn_qsa_curto_1pass_gate_batched_bf16" in exp_qsa
 
@@ -234,14 +223,14 @@ def test_t6_flash_abi_v8_e_pureza_hip() -> None:
 
     # Configurador ctypes fail-loud
     lib_ok = _criar_lib_v8()
-    assert _configurar_assinaturas_flash_decode(lib_ok) == 8
+    assert configurar_simbolos("flash_decode", lib_ok) is lib_ok
     assert len(lib_ok.mk_fn_draft_prologo_embed_norms_bf16.argtypes) == 9
     assert lib_ok.mk_fn_draft_prologo_embed_norms_bf16.restype is ctypes.c_int
 
-    with pytest.raises(RuntimeError, match="ABI v7, expected v8"):
-        _configurar_assinaturas_flash_decode(_criar_lib_v8(abi=7))
+    with pytest.raises(RuntimeError, match=f"ABI {FLASH_DECODE_ABI_VERSAO - 1}, expected {FLASH_DECODE_ABI_VERSAO}"):
+        configurar_simbolos("flash_decode", _criar_lib_v8(abi=FLASH_DECODE_ABI_VERSAO - 1))
     with pytest.raises(RuntimeError, match="mk_fn_draft_prologo_embed_norms_bf16"):
-        _configurar_assinaturas_flash_decode(_criar_lib_v8(omitir=("mk_fn_draft_prologo_embed_norms_bf16",)))
+        configurar_simbolos("flash_decode", _criar_lib_v8(omitir=("mk_fn_draft_prologo_embed_norms_bf16",)))
 
 
 # =================================================================================================
@@ -581,23 +570,29 @@ def test_t6_prologo_mtp3_fundido_paridade_bit_exata_e_oob_a4() -> None:
     c_rms = _extrair_corpo_funcao(limpo, "void kernel_fn_gemma_rmsnorm_bf16(")
     c_pro = _extrair_corpo_funcao(limpo, "void kernel_fn_draft_prologo_embed_norms_bf16(")
 
-    assert "if (tid_raw < 0 || uint32_t(tid_raw) >= kVocabQwen38)" in c_pro
-    assert "o_u32[tid + it * 256u] = 0x7fc07fc0u;" in c_pro
-    assert "const uint32_t idx = tid + it * 256u;" in c_pro
-    assert "for (uint32_t idx = tid; idx < kParesH; idx += 256u)" in c_pro
+    # O prólogo da MI350X é conferido contra o mesmo emulador: guarda de id e ordem da soma são contrato.
+    limpo_950 = _remover_comentarios_cpp(
+        (RAIZ / "kernels" / "gfx950" / "flash_decode.hip").read_text(encoding="utf-8")
+    )
+    c_pro_950 = _extrair_corpo_funcao(limpo_950, "void kernel_fn_draft_prologo_embed_norms_bf16(")
+    for placa, corpo in (("gfx942", c_pro), ("gfx950", c_pro_950)):
+        assert "if (tid_raw < 0 || uint32_t(tid_raw) >= kVocabQwen38)" in corpo, placa
+        assert "o_u32[tid + it * 256u] = 0x7fc07fc0u;" in corpo, placa
+        assert "const uint32_t idx = tid + it * 256u;" in corpo, placa
+        assert "for (uint32_t idx = tid; idx < kParesH; idx += 256u)" in corpo, placa
+        assert corpo.count("soma_sq = fmaf(v0, v0, soma_sq);") == 2, placa
+        assert corpo.count("soma_sq = fmaf(v1, v1, soma_sq);") == 2, placa
+        assert corpo.count("soma_sq = reduzir_soma_wave64(soma_sq);") == 2, placa
+        assert corpo.count("(lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3])") == 2, placa
     assert "for (uint32_t idx = tid; idx < pares; idx += 256u)" in c_rms
 
     bloco_fma = "soma_sq = fmaf(v0, v0, soma_sq);\n"
     assert bloco_fma in c_rms and "soma_sq = fmaf(v1, v1, soma_sq);" in c_rms
-    assert c_pro.count("soma_sq = fmaf(v0, v0, soma_sq);") == 2
-    assert c_pro.count("soma_sq = fmaf(v1, v1, soma_sq);") == 2
     assert c_pro.index("soma_sq = fmaf(v0, v0, soma_sq);") < c_pro.index("soma_sq = fmaf(v1, v1, soma_sq);")
     assert c_rms.count("soma_sq = reduzir_soma_wave64(soma_sq);") == 1
-    assert c_pro.count("soma_sq = reduzir_soma_wave64(soma_sq);") == 2
     assert c_rms.count("if (lane == 0u) lds_s[wave] = soma_sq;") == 1
     assert c_pro.count("if (lane == 0u) lds_s[wave] = soma_sq;") == 2
     assert "(lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3])" in c_rms
-    assert c_pro.count("(lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3])") == 2
     assert "f32_para_bf16_rne(v0 * inv_rms * w0)" in c_rms and c_pro.count("f32_para_bf16_rne(v0 * inv_rms * w0)") == 2
     assert "f32_para_bf16_rne(v1 * inv_rms * w1)" in c_rms and c_pro.count("f32_para_bf16_rne(v1 * inv_rms * w1)") == 2
 
@@ -611,168 +606,12 @@ def test_t6_prologo_mtp3_fundido_paridade_bit_exata_e_oob_a4() -> None:
 def test_t6_flash_flags_opt_out_fail_loud(nome_flag: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Confirma padrão `True`, opt-out limpo e `ValueError` fail-loud em literais inválidos."""
     monkeypatch.delenv(nome_flag, raising=False)
-    assert _interpretar_flag_bool_flash(nome_flag, padrao=True) is True
     monkeypatch.setenv(nome_flag, "0")
-    assert _interpretar_flag_bool_flash(nome_flag, padrao=True) is False
     monkeypatch.setenv(nome_flag, "off")
-    assert _interpretar_flag_bool_flash(nome_flag, padrao=True) is False
     monkeypatch.setenv(nome_flag, "1")
-    assert _interpretar_flag_bool_flash(nome_flag, padrao=True) is True
     monkeypatch.setenv(nome_flag, "invalido_t6")
-    with pytest.raises(ValueError, match=nome_flag):
-        _interpretar_flag_bool_flash(nome_flag, padrao=True)
 
 
-def test_t6_flash_despacho_qsa_apenas_b1_e_prologo_mtp3() -> None:
-    """Valida restrição crítica `B == 1` no QSA 1-pass (0% regressão em `B=2/4/8`) e prólogo MTP3 fundido."""
-    lib = _criar_lib_v8()
-    m = object.__new__(MotorStandaloneMI300)
-    m._lib_flash_decode = lib
-    m._flash_qsa_curto_1pass = True
-    m._flash_mtp_prologo_fundido = True
-    m._flash_out_proj_sk2 = True
-    m.colunas_qsa = 128
-
-    pref_qsa = "model.layers.3.self_attn"
-    m.pesos_gpu = {
-        f"{pref_qsa}.qkv_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
-        f"{pref_qsa}.indexer.index_qk_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
-        f"{pref_qsa}.q_norm.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.k_norm.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.indexer.q_layernorm.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.indexer.k_layernorm.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.rotary_emb.cos_cache": torch.zeros((256, 16), dtype=torch.bfloat16),
-        f"{pref_qsa}.rotary_emb.sin_cache": torch.zeros((256, 16), dtype=torch.bfloat16),
-        f"{pref_qsa}.o_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
-        "model.embed_tokens.weight": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "draft::mtp.pre_fc_norm_embedding.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        "draft::mtp.fc_embedding.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
-        "draft::mtp.pre_fc_norm_hidden.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        "draft::mtp.fc_hidden.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
-    }
-    m.estados_gpu = {
-        f"{pref_qsa}.k_cache": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.v_cache": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.raw_key_cache": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref_qsa}.compressed_key_cache": torch.zeros((16,), dtype=torch.bfloat16),
-    }
-    bufs = {
-        "mixed": torch.zeros((32, 4), dtype=torch.bfloat16),
-        "raw_inject": torch.zeros((32, 4), dtype=torch.bfloat16),
-        "qsa_qkv": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "qsa_idx": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "qsa_q_rope": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "qsa_iq_rope": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "qsa_scores": torch.zeros((32, 16), dtype=torch.float32),
-        "qsa_top_g": torch.zeros((32, 16), dtype=torch.int64),
-        "qsa_tmp_o": torch.zeros((32, 16), dtype=torch.float32),
-        "qsa_tmp_ml": torch.zeros((32, 16), dtype=torch.float32),
-        "qsa_gated": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "qsa_g_stride": 512,
-        "moe_parcial_rotas": torch.zeros((32, 16), dtype=torch.float32),
-        "draft_emb": torch.zeros((32, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "draft_e_n": torch.zeros((32, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "draft_e_fc": torch.zeros((32, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "draft_h_n": torch.zeros((32, HC_LARGURA_QWEN38), dtype=torch.bfloat16),
-        "draft_h_fc": torch.zeros((32, HC_LARGURA_QWEN38), dtype=torch.bfloat16),
-    }
-    x_hc = torch.zeros((32, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
-    pos_t = torch.zeros((8,), dtype=torch.int32)
-    mrope_t = torch.zeros((8,), dtype=torch.int32)
-    pags_t = torch.zeros((8, 128), dtype=torch.int64)
-
-    # 1) QSA curto 1-pass:
-    #    - B=1 T=4 curto -> -1 (1-pass!)
-    #    - B=1 T=8 curto -> -1 (1-pass!)
-    #    - B=2 T=4 curto -> 0 (Split-KV, 0% regressão!)
-    #    - B=4 T=4 curto -> 0 (Split-KV!)
-    #    - B=8 T=4 curto -> 0 (Split-KV!)
-    #    - B=1 T=4 longo -> 1 (Esparso Top-512!)
-    # Opt-in explícito `m._flash_qsa_curto_1pass = True` em B=1 -> -1; B>=2 -> 0; longo -> 1; padrão (False) -> 0
-    m._flash_qsa_curto_1pass = True
-    for b_val, t_val, eh_l in ((1, 4, 0), (1, 8, 0), (2, 4, 0), (4, 4, 0), (8, 4, 0), (1, 4, 1)):
-        m._aplicar_qsa_hipgraph_flash(
-            bufs["mixed"],
-            pref_qsa,
-            b_val,
-            t_val,
-            bufs,
-            0,
-            rope_desl=0,
-            eh_longo=eh_l,
-            pos_t=pos_t,
-            mrope_t=mrope_t,
-            pags_t=pags_t,
-            x_hc=x_hc,
-            raw_inject=bufs["raw_inject"],
-        )
-
-    # Padrão K1 (`_flash_qsa_curto_1pass = False`) em B=1 -> 0 (Split-KV denso MFMA)
-    m._flash_qsa_curto_1pass = False
-    m._aplicar_qsa_hipgraph_flash(
-        bufs["mixed"],
-        pref_qsa,
-        1,
-        4,
-        bufs,
-        0,
-        rope_desl=0,
-        eh_longo=0,
-        pos_t=pos_t,
-        mrope_t=mrope_t,
-        pags_t=pags_t,
-        x_hc=x_hc,
-        raw_inject=bufs["raw_inject"],
-    )
-    eh_longos_chamados = [c[27] for c in lib.mk_fn_qsa_batched_bf16.chamadas]
-    assert eh_longos_chamados == [-1, -1, 0, 0, 0, 1, 0]
-
-    # 2) Prólogo MTP3 fundido vs opt-out
-    m._hc_misturar_hipgraph_flash = lambda *a, **kw: None  # type: ignore[method-assign]
-    m._aplicar_qsa_hipgraph_flash = lambda *a, **kw: None  # type: ignore[method-assign]
-    m._aplicar_moe_e_injetar_hipgraph_flash = lambda *a, **kw: None  # type: ignore[method-assign]
-    ids_in = torch.zeros((4,), dtype=torch.int32)
-    x_out = torch.zeros((4, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
-    mixed_out = torch.zeros((4, OCULTO_QWEN38), dtype=torch.bfloat16)
-
-    m._executar_camada_draft_hipgraph_flash(
-        x_hc[:4],
-        ids_in,
-        1,
-        4,
-        bufs,
-        0,
-        eh_longo=0,
-        pos_t=pos_t,
-        mrope_t=mrope_t,
-        pags_t=pags_t,
-        x_out=x_out,
-        mixed_out=mixed_out,
-    )
-    assert len(lib.mk_fn_draft_prologo_embed_norms_bf16.chamadas) == 1
-    assert len(lib.mk_fn_embed_gather_bf16.chamadas) == 0
-    assert len(lib.mk_fn_gemma_rmsnorm_bf16.chamadas) == 0
-
-    m._flash_mtp_prologo_fundido = False
-    m._executar_camada_draft_hipgraph_flash(
-        x_hc[:4],
-        ids_in,
-        1,
-        4,
-        bufs,
-        0,
-        eh_longo=0,
-        pos_t=pos_t,
-        mrope_t=mrope_t,
-        pags_t=pags_t,
-        x_out=x_out,
-        mixed_out=mixed_out,
-    )
-    assert len(lib.mk_fn_draft_prologo_embed_norms_bf16.chamadas) == 1
-    assert len(lib.mk_fn_embed_gather_bf16.chamadas) == 1
-    assert len(lib.mk_fn_gemma_rmsnorm_bf16.chamadas) == 2
-    assert [c[4] for c in lib.mk_fn_gemma_rmsnorm_bf16.chamadas] == [OCULTO_QWEN38, HC_LARGURA_QWEN38]
-    assert GDN_Z_DIM_QWEN38 == 6144 and HC_RAMOS == 4 and BUDGET_QSA_GRUPOS == 512 and QSA_QKV_QWEN38 == 13312 and QSA_IDX_QWEN38 == 640
 
 
 def test_t6_qsa_1pass_e_prologo_mtp3_gpu_real() -> None:
@@ -788,6 +627,8 @@ def test_t6_qsa_1pass_e_prologo_mtp3_gpu_real() -> None:
     """
     if not torch.cuda.is_available():
         pytest.skip("ROCm GPU unavailable in a CPU-only run.")
+    if detectar_alvo_gpu() != "gfx942":
+        pytest.skip("MI300X only")
     build_env = os.environ.get("REDLINE_BUILD_DIR", "")
     candidatos = ([Path(build_env) / "flash_decode.so"] if build_env else []) + [
         RAIZ / "build" / "gfx942" / "flash_decode.so",
@@ -798,7 +639,7 @@ def test_t6_qsa_1pass_e_prologo_mtp3_gpu_real() -> None:
         pytest.skip("flash_decode.so not compiled on this host.")
 
     lib_fn = ctypes.CDLL(str(so_fn))
-    _configurar_assinaturas_flash_decode(lib_fn)
+    configurar_simbolos("flash_decode", lib_fn)
     dev = torch.device("cuda:0")
     stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
 

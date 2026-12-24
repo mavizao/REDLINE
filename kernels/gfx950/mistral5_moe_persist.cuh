@@ -58,403 +58,218 @@ __device__ __forceinline__ uint4 deq_mxfp4_dword_bf16x8(uint32_t wv, uint8_t su8
 }
 
 /**
- * @brief Kernel persistente `BN=64` para MoE W1 + Clamped Squared-ReLU (`1 <= M <= 16`) com zero CTAs mortos.
- *
- * Cada CTA possui 256 threads (4 waves × 16 saídas = `BN=64`, `112` tiles/especialista) e percorre
- * `total_jobs = d_n_unicos[0] * 112` em laço persistente (`job = blockIdx.x; job < total_jobs; job += gridDim.x`).
- * Em cada passo de `K_step = 256` BF16 (`8` blocos MX = `128 B/linha`, apenas `6` iterações sobre `K=1536`),
- * os pesos `w1_u8`/`s1_u8` são trazidos em linhas de 64B 100% coalescidas via `carregar_u4_nt` com prefetch de
- * registradores, enquanto `z_bf16` (até 16 tokens) é carregado 1 única vez em LDS para as 4 waves.
- *
- * Layout de LDS (`17,792 B` = `17.38 KiB` -> `Occ=4` garantido em 160 KiB/CU):
- * - `lds_w[64][34]` (`uint32_t`, `8,704 B`): passo `34` (`34 mod 32 = 2`) garante 0 conflitos de banco em leitura.
- * - `lds_s[64][2]`  (`uint32_t`, `512 B`): 8 escalas E8M0 empacotadas por linha.
- * - `lds_a[16][33]` (`U4Pod`, `8,448 B`): 16 tokens × 32 `uint4` (passo `33` -> 0 conflitos de banco).
- * - `lds_tk[16]` + `lds_tok[16]` (`128 B`): índices de saída e de token do especialista atual.
- *
- * @param z_bf16 Entrada latente `[M, 1536]` BF16.
- * @param uniq_eid Especialistas únicos ativos `[M * 10]` int32.
- * @param uniq_cnt Contagem de tokens por especialista `[M * 10]` int32 (`1..16`).
- * @param uniq_tks Índices planos `tk = tok*10 + k` `[M * 10, 16]` int32.
- * @param d_n_unicos Total real de especialistas únicos `[1]` int32.
- * @param w1_u8 Pesos empacotados `[512, 7168, 768]` uint8 (MXFP4 E2M1).
- * @param s1_u8 Escalas E8M0 `[512, 7168, 48]` uint8.
- * @param h_out Saída ativada `[M, 10, 7168]` BF16 (`clamped_relu2`).
- * @param clamp_scale Escala de saturação tanh (`16.0f`).
- * @llmdoc 100% lossless (`<= 1 ULP` BF16, mesma ordem MFMA de `kernel_m5_moe_m16_w1_mxfp4_bf16`), zero CTAs mortos,
- *         zero `private_seg`, zero `ds_bpermute`, zero AGPR, HIP-Graph-safe.
+ * @brief Chama `f` com as constantes `0..FIM-1`, desenrolado na compilação, para indexar registradores sem scratch.
  */
-__launch_bounds__(256, 4)
-__global__ void kernel_m5_moe_m16_w1_persist_mxfp4_bf16(
-    const uint16_t* __restrict__ z_bf16,
-    const int32_t* __restrict__ uniq_eid,
-    const int32_t* __restrict__ uniq_cnt,
-    const int32_t* __restrict__ uniq_tks,
-    const int32_t* __restrict__ d_n_unicos,
-    const uint8_t* __restrict__ w1_u8,
-    const uint8_t* __restrict__ s1_u8,
-    uint16_t* __restrict__ h_out,
-    float clamp_scale
-) {
-    const int nu = d_n_unicos[0];
-    if (nu <= 0) return;
-
-    const uint32_t total_jobs = static_cast<uint32_t>(nu) * static_cast<uint32_t>(kMoePersistTilesW1);
-    const int tid      = static_cast<int>(threadIdx.x); // 0..255
-    const int wid      = tid >> 6;                      // 0..3
-    const int lane     = tid & 63;
-    const int idx      = lane & 15;                     // 0..15
-    const int g        = lane >> 4;                     // 0..3
-    const int load_row = tid >> 2;                      // 0..63 (64 linhas N)
-    const int load_blk = tid & 3;                       // 0..3 (4 threads = 64 B = 1 linha de cache)
-    const int a_row    = tid >> 4;                      // 0..15 (16 tokens)
-    const int a_col    = tid & 15;                      // 0..15 (16 uint4 = 256 B)
-    const int my_w_row = wid * 16 + idx;
-    const float inv_clamp = 1.0f / clamp_scale;
-    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-
-    __shared__ uint32_t lds_w[64][34]; // 8704 B (8 blocos MX = 32 dwords/linha, passo 34 -> 0 conflitos na leitura)
-    __shared__ uint32_t lds_s[64][2];  //  512 B (8 escalas E8M0 em 2 uint32 por linha)
-    __shared__ U4Pod    lds_a[16][33]; // 8448 B (16 tokens x 256 BF16 = 32 uint4, passo 33 -> 0 conflitos)
-    __shared__ int32_t  lds_tk[16];    //   64 B
-    __shared__ int32_t  lds_tok[16];   //   64 B (Total = 17792 B = 17.38 KiB -> Occ=4!)
-
-    #pragma unroll 1
-    for (uint32_t job = blockIdx.x; job < total_jobs; job += gridDim.x) {
-        const uint32_t u_u32  = job / static_cast<uint32_t>(kMoePersistTilesW1);
-        const uint32_t tn_u32 = job - u_u32 * static_cast<uint32_t>(kMoePersistTilesW1);
-        const int u  = static_cast<int>(u_u32);
-        const int n0 = static_cast<int>(tn_u32) * kMoePersistBN;
-
-        const int cnt_raw = uniq_cnt[u];
-        if (cnt_raw <= 0) continue;
-        const int cnt = (cnt_raw > 16) ? 16 : cnt_raw;
-        const int eid = uniq_eid[u];
-        const int32_t* tks_u = uniq_tks + static_cast<int64_t>(u) * 16;
-
-        if (tid < 16) {
-            const int tk = (tid < cnt) ? tks_u[tid] : 0;
-            lds_tk[tid]  = tk;
-            lds_tok[tid] = tk / kTopKMoeM5;
-        }
-        __syncthreads();
-
-        const uint4* w_ptr = reinterpret_cast<const uint4*>(
-            w1_u8 + (static_cast<int64_t>(eid) * kOcultoMoeM5 + (n0 + load_row)) * 768LL
-        );
-        const uint32_t* s_ptr = reinterpret_cast<const uint32_t*>(
-            s1_u8 + (static_cast<int64_t>(eid) * kOcultoMoeM5 + (n0 + load_row)) * 48LL
-        );
-        const bool a_val = (a_row < cnt);
-        const uint4* z4 = a_val
-            ? reinterpret_cast<const uint4*>(z_bf16 + static_cast<int64_t>(lds_tok[a_row]) * kLatenteMoeM5)
-            : nullptr;
-
-        F32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        // Prefetch inicial: 8 blocos MX = 128 B/linha de pesos + 256 BF16/token de ativações
-        uint4    pw0 = carregar_u4_nt(w_ptr + load_blk);
-        uint4    pw1 = carregar_u4_nt(w_ptr + 4 + load_blk);
-        uint32_t ps  = (load_blk < 2) ? __builtin_nontemporal_load(s_ptr + load_blk) : 0u;
-        uint4    pa0 = a_val ? z4[a_col]      : zero4;
-        uint4    pa1 = a_val ? z4[a_col + 16] : zero4;
-
-        #pragma unroll 1
-        for (int blk_next = 8; blk_next < kMoePersistBlksW1; blk_next += 8) {
-            lds_w[load_row][load_blk * 4 +  0] = pw0.x;
-            lds_w[load_row][load_blk * 4 +  1] = pw0.y;
-            lds_w[load_row][load_blk * 4 +  2] = pw0.z;
-            lds_w[load_row][load_blk * 4 +  3] = pw0.w;
-            lds_w[load_row][load_blk * 4 + 16] = pw1.x;
-            lds_w[load_row][load_blk * 4 + 17] = pw1.y;
-            lds_w[load_row][load_blk * 4 + 18] = pw1.z;
-            lds_w[load_row][load_blk * 4 + 19] = pw1.w;
-            if (load_blk < 2) {
-                lds_s[load_row][load_blk] = ps;
-            }
-            lds_a[a_row][a_col]      = u4_para_pod(pa0);
-            lds_a[a_row][a_col + 16] = u4_para_pod(pa1);
-            __syncthreads();
-
-            pw0 = carregar_u4_nt(w_ptr + blk_next + load_blk);
-            pw1 = carregar_u4_nt(w_ptr + blk_next + 4 + load_blk);
-            ps  = (load_blk < 2) ? __builtin_nontemporal_load(s_ptr + (blk_next >> 2) + load_blk) : 0u;
-            pa0 = a_val ? z4[blk_next * 4 + a_col]      : zero4;
-            pa1 = a_val ? z4[blk_next * 4 + a_col + 16] : zero4;
-
-            const uint32_t sp0 = lds_s[my_w_row][0];
-            const uint32_t sp1 = lds_s[my_w_row][1];
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const uint8_t su8 = static_cast<uint8_t>((sp0 >> (b * 8)) & 0xFFu);
-                acc = mfma_f32_16x16x32_bf16_cdna4(
-                    pod_para_u4(lds_a[idx][b * 4 + g]),
-                    deq_mxfp4_dword_bf16x8(lds_w[my_w_row][b * 4 + g], su8),
-                    acc
-                );
-            }
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const uint8_t su8 = static_cast<uint8_t>((sp1 >> (b * 8)) & 0xFFu);
-                acc = mfma_f32_16x16x32_bf16_cdna4(
-                    pod_para_u4(lds_a[idx][(b + 4) * 4 + g]),
-                    deq_mxfp4_dword_bf16x8(lds_w[my_w_row][(b + 4) * 4 + g], su8),
-                    acc
-                );
-            }
-            __syncthreads();
-        }
-
-        // Último bloco MX (40..47)
-        lds_w[load_row][load_blk * 4 +  0] = pw0.x;
-        lds_w[load_row][load_blk * 4 +  1] = pw0.y;
-        lds_w[load_row][load_blk * 4 +  2] = pw0.z;
-        lds_w[load_row][load_blk * 4 +  3] = pw0.w;
-        lds_w[load_row][load_blk * 4 + 16] = pw1.x;
-        lds_w[load_row][load_blk * 4 + 17] = pw1.y;
-        lds_w[load_row][load_blk * 4 + 18] = pw1.z;
-        lds_w[load_row][load_blk * 4 + 19] = pw1.w;
-        if (load_blk < 2) {
-            lds_s[load_row][load_blk] = ps;
-        }
-        lds_a[a_row][a_col]      = u4_para_pod(pa0);
-        lds_a[a_row][a_col + 16] = u4_para_pod(pa1);
-        __syncthreads();
-
-        const uint32_t sp0 = lds_s[my_w_row][0];
-        const uint32_t sp1 = lds_s[my_w_row][1];
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t su8 = static_cast<uint8_t>((sp0 >> (b * 8)) & 0xFFu);
-            acc = mfma_f32_16x16x32_bf16_cdna4(
-                pod_para_u4(lds_a[idx][b * 4 + g]),
-                deq_mxfp4_dword_bf16x8(lds_w[my_w_row][b * 4 + g], su8),
-                acc
-            );
-        }
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t su8 = static_cast<uint8_t>((sp1 >> (b * 8)) & 0xFFu);
-            acc = mfma_f32_16x16x32_bf16_cdna4(
-                pod_para_u4(lds_a[idx][(b + 4) * 4 + g]),
-                deq_mxfp4_dword_bf16x8(lds_w[my_w_row][(b + 4) * 4 + g], su8),
-                acc
-            );
-        }
-
-        const int col = n0 + my_w_row;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int r = g * 4 + i;
-            if (r < cnt) {
-                const int tk_out = lds_tk[r];
-                h_out[static_cast<int64_t>(tk_out) * kOcultoMoeM5 + col] =
-                    ativacao_clamped_relu2_bf16(acc[i], clamp_scale, inv_clamp);
-            }
-        }
-
-        // Barreira de proteção antes de reutilizar LDS na próxima iteração persistente
-        if (job + gridDim.x < total_jobs) {
-            __syncthreads();
-        }
+template <int FIM, int I = 0, typename F>
+__device__ __forceinline__ void repetir_const(F&& f) {
+    if constexpr (I < FIM) {
+        f(std::integral_constant<int, I>{});
+        repetir_const<FIM, I + 1>(f);
     }
 }
 
 /**
- * @brief Kernel persistente `BN=64` para MoE W2 (`1 <= M <= 16`) com 4× menos leituras de `h_in` e zero CTAs mortos.
+ * @brief Kernel persistente do MoE em MXFP4 para `1 <= M <= 16`: W1 com Clamped Squared-ReLU ou W2 ponderado.
  *
- * Cada CTA possui 256 threads (4 waves × 16 saídas = `BN=64`, apenas `24` tiles/especialista vs `96` antes),
- * eliminando a redução entre waves (`lds_red`) e reduzindo em 4× o tráfego de leitura de `h_in [M, 10, 7168]`.
- * Percorre `K = 7168` (`224` blocos MX) em `28` iterações de `K_step = 256` BF16 (`8` blocos MX = `128 B/linha`)
- * com cargas non-temporal + prefetch de registradores sobreposto às 8 MFMAs por iteração.
+ * Cada CTA (4 ondas, 64 linhas de peso) percorre `job = blockIdx.x, +gridDim.x, ...` sobre `d_n_unicos * linhas / 64`
+ * tarefas. Cada tile tem 256 colunas (`8` blocos MX, `128 B/linha`): `6` tiles por tarefa no W1 e `28` no W2.
  *
- * Layout de LDS (`17,792 B` = `17.38 KiB` -> `Occ=4` garantido em 160 KiB/CU):
- * - `lds_w[64][34]` (`8,704 B`), `lds_s[64][2]` (`512 B`), `lds_a[16][33]` (`8,448 B`),
- *   `lds_tk[16]` (`64 B`), `lds_tw[16]` (`64 B`, cache de `topk_weights`).
+ * As cargas formam um anel de `PROF` tiles em registradores que atravessa a fronteira entre tarefas: ao consumir os
+ * últimos tiles de uma tarefa, a onda já pede os primeiros da seguinte. Nenhuma carga fica atrás de desvio, porque um
+ * desvio faz o compilador contar menos cargas em voo e esperar por todas. Por isso as linhas de ativação sem token leem
+ * um endereço único e repetido, e o resultado delas é descartado.
  *
- * @param h_in Saída ativada W1 `[M, 10, 7168]` BF16.
+ * LDS (`17.664 B`): `lds_w[64][34]` e `lds_a[16][33]` têm passo sem conflito de banco; `lds_s[64][2]` guarda as escalas.
+ *
+ * @tparam EH_W1 `true`: `z [M,1536]` -> `h [M,10,7168]` BF16 ativado. `false`: `h` -> parcial `[M,10,1536]` FP32 ponderado.
+ * @tparam PROF Tiles em voo por onda (divisor de `6` no W1 e de `28` no W2).
+ * @param ativ Ativações BF16 (`z_bf16` no W1, `h_in` no W2).
  * @param uniq_eid Especialistas únicos ativos `[M * 10]` int32.
  * @param uniq_cnt Contagem de tokens por especialista `[M * 10]` int32 (`1..16`).
  * @param uniq_tks Índices planos `tk = tok*10 + k` `[M * 10, 16]` int32.
  * @param d_n_unicos Total real de especialistas únicos `[1]` int32.
- * @param topk_weights Pesos roteados `[M, 10]` FP32.
- * @param w2_u8 Pesos empacotados `[512, 1536, 3584]` uint8 (MXFP4 E2M1).
- * @param s2_u8 Escalas E8M0 `[512, 1536, 224]` uint8.
- * @param parcial_f32 Saída ponderada `[M, 10, 1536]` FP32 (consumida por `kernel_m5_moe_reduzir10_rmsnorm_bf16`).
- * @llmdoc Paridade `<= 1 ULP` BF16 frente à referência FP32 (contrato D-R28-2), zero `lds_red`, zero CTAs mortos,
- *         zero `private_seg`, zero `ds_bpermute`, zero AGPR, HIP-Graph-safe.
+ * @param topk_weights Pesos roteados `[M, 10]` FP32 (só o W2 lê).
+ * @param w_u8 Pesos MXFP4 E2M1 `[512, linhas, colunas/2]`.
+ * @param s_u8 Escalas E8M0 `[512, linhas, colunas/32]`.
+ * @param saida `uint16_t*` no W1, `float*` no W2.
+ * @param clamp_scale Escala de saturação tanh (`16.0f`), só no W1.
+ * @llmdoc Mesma ordem de MFMA da versão anterior, tile a tile, então o resultado é bit a bit igual.
  */
-__launch_bounds__(256, 4)
-__global__ void kernel_m5_moe_m16_w2_persist_mxfp4_bf16(
-    const uint16_t* __restrict__ h_in,
+template <bool EH_W1, int PROF>
+__attribute__((amdgpu_waves_per_eu(5))) __launch_bounds__(256, 4)
+__global__ void kernel_m5_moe_m16_persist_mxfp4_bf16(
+    const uint16_t* __restrict__ ativ,
     const int32_t* __restrict__ uniq_eid,
     const int32_t* __restrict__ uniq_cnt,
     const int32_t* __restrict__ uniq_tks,
     const int32_t* __restrict__ d_n_unicos,
     const float* __restrict__ topk_weights,
-    const uint8_t* __restrict__ w2_u8,
-    const uint8_t* __restrict__ s2_u8,
-    float* __restrict__ parcial_f32
+    const uint8_t* __restrict__ w_u8,
+    const uint8_t* __restrict__ s_u8,
+    void* __restrict__ saida,
+    float clamp_scale
 ) {
-    const int nu = d_n_unicos[0];
-    if (nu <= 0) return;
+    constexpr int LINHAS  = EH_W1 ? kOcultoMoeM5 : kLatenteMoeM5;
+    constexpr int COLUNAS = EH_W1 ? kLatenteMoeM5 : kOcultoMoeM5;
+    constexpr int TILES_N = LINHAS / kMoePersistBN;
+    constexpr int TILES_K = COLUNAS / 256;
+    static_assert(TILES_K % PROF == 0, "PROF precisa dividir os tiles de K");
 
-    const uint32_t total_jobs = static_cast<uint32_t>(nu) * static_cast<uint32_t>(kMoePersistTilesW2);
-    const int tid      = static_cast<int>(threadIdx.x); // 0..255
-    const int wid      = tid >> 6;                      // 0..3
+    const uint32_t total_jobs = static_cast<uint32_t>(d_n_unicos[0]) * static_cast<uint32_t>(TILES_N);
+    const uint32_t passo = gridDim.x;
+    uint32_t job = blockIdx.x;
+    if (job >= total_jobs) return;
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int wid      = tid >> 6;
     const int lane     = tid & 63;
-    const int idx      = lane & 15;                     // 0..15
-    const int g        = lane >> 4;                     // 0..3
-    const int load_row = tid >> 2;                      // 0..63
-    const int load_blk = tid & 3;                       // 0..3
-    const int a_row    = tid >> 4;                      // 0..15
-    const int a_col    = tid & 15;                      // 0..15
+    const int idx      = lane & 15;
+    const int g        = lane >> 4;
+    const int load_row = tid >> 2;   // 64 linhas de peso, 4 threads = 64 B
+    const int load_blk = tid & 3;
+    const int a_row    = tid >> 4;   // 16 tokens, 16 threads = 256 B
+    const int a_col    = tid & 15;
     const int my_w_row = wid * 16 + idx;
-    const uint4 zero4  = make_uint4(0u, 0u, 0u, 0u);
 
-    __shared__ uint32_t lds_w[64][34]; // 8704 B
-    __shared__ uint32_t lds_s[64][2];  //  512 B
-    __shared__ U4Pod    lds_a[16][33]; // 8448 B
-    __shared__ int32_t  lds_tk[16];    //   64 B
-    __shared__ float    lds_tw[16];    //   64 B (Total = 17792 B = 17.38 KiB -> Occ=4!)
+    __shared__ uint32_t lds_w[64][34];
+    __shared__ uint32_t lds_s[64][2];
+    __shared__ U4Pod    lds_a[16][33];
 
-    #pragma unroll 1
-    for (uint32_t job = blockIdx.x; job < total_jobs; job += gridDim.x) {
-        const uint32_t u_u32  = job / static_cast<uint32_t>(kMoePersistTilesW2);
-        const uint32_t tn_u32 = job - u_u32 * static_cast<uint32_t>(kMoePersistTilesW2);
-        const int u  = static_cast<int>(u_u32);
-        const int n0 = static_cast<int>(tn_u32) * kMoePersistBN;
+    // Deslocamentos em bytes cabem em 32 bits (W1 e W2 têm 2,8 GB por camada): a base fica em SGPR e cada lane guarda só 4 B.
+    struct Rota { int eid, cnt, tk_a; uint32_t tks; };
+    struct Tarefa { uint32_t w, s, a; int cnt, col; uint32_t tks; };
 
-        const int cnt_raw = uniq_cnt[u];
-        if (cnt_raw <= 0) continue;
-        const int cnt = (cnt_raw > 16) ? 16 : cnt_raw;
-        const int eid = uniq_eid[u];
-        const int32_t* tks_u = uniq_tks + static_cast<int64_t>(u) * 16;
+    auto ler_rota = [&](uint32_t j) __attribute__((always_inline)) {
+        const uint32_t u = j / static_cast<uint32_t>(TILES_N);
+        const int32_t* t = uniq_tks + static_cast<int64_t>(u) * 16;
+        Rota r;
+        r.eid  = uniq_eid[u];
+        r.cnt  = uniq_cnt[u];
+        r.tk_a = t[a_row];
+        // tk < 160 cabe em 1 byte: os 4 índices de saída da lane ficam em um registrador.
+        const int32_t* q = t + g * 4;
+        r.tks = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+        return r;
+    };
+    auto abrir = [&](uint32_t j, const Rota& r) __attribute__((always_inline)) {
+        const int n0 = static_cast<int>(j % static_cast<uint32_t>(TILES_N)) * kMoePersistBN;
+        const uint32_t linha = static_cast<uint32_t>(r.eid * LINHAS + n0 + load_row);
+        const int tok = EH_W1 ? r.tk_a / kTopKMoeM5 : r.tk_a;
+        Tarefa t;
+        t.w   = linha * (COLUNAS / 2) + load_blk * 16;
+        t.s   = linha * (COLUNAS / 32) + (load_blk & 1) * 4;
+        t.a   = (a_row < r.cnt) ? static_cast<uint32_t>(tok * (COLUNAS * 2) + a_col * 16) : 0u;
+        t.cnt = r.cnt;
+        t.col = n0 + my_w_row;
+        t.tks = r.tks;
+        return t;
+    };
 
-        if (tid < 16) {
-            const int tk = (tid < cnt) ? tks_u[tid] : 0;
-            lds_tk[tid] = tk;
-            lds_tw[tid] = (tid < cnt) ? topk_weights[tk] : 0.0f;
+    uint4 pw[PROF][2], pa[PROF][2];
+    uint32_t ps[PROF];
+    auto emitir = [&](auto d, const Tarefa& t, int k) __attribute__((always_inline)) {
+        const uint8_t* w = w_u8 + k * 128;
+        const uint32_t* a = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(ativ) + k * 512 + t.a);
+        pw[d][0] = carregar_u4_nt(reinterpret_cast<const uint4*>(w + t.w));
+        pw[d][1] = carregar_u4_nt(reinterpret_cast<const uint4*>(w + t.w + 64));
+        ps[d]    = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(s_u8 + k * 8 + t.s));
+        pa[d][0] = make_uint4(a[0], a[1], a[2], a[3]);
+        pa[d][1] = make_uint4(a[64], a[65], a[66], a[67]);
+        // Sem isto o escalonador troca a ordem dos tiles, e a espera pelo mais antigo passa a esperar todos.
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    // Endereços de leitura e escrita da LDS calculados uma vez; o resto vira deslocamento imediato.
+    const uint32_t* w_mfma = &lds_w[my_w_row][g];
+    const uint32_t* s_mfma = lds_s[my_w_row];
+    const U4Pod*    a_mfma = &lds_a[idx][g];
+    uint32_t* w_dst = &lds_w[load_row][load_blk * 4];
+    U4Pod*    a_dst = &lds_a[a_row][a_col];
+
+    F32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto gravar = [&](auto d) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            uint32_t* w = w_dst + m * 16;
+            w[0] = pw[d][m].x;
+            w[1] = pw[d][m].y;
+            w[2] = pw[d][m].z;
+            w[3] = pw[d][m].w;
+            a_dst[m * 16] = u4_para_pod(pa[d][m]);
+        }
+        lds_s[load_row][load_blk & 1] = ps[d];
+        __syncthreads();
+    };
+    auto acumular = [&]() __attribute__((always_inline)) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t sp = s_mfma[h];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int c = (h * 4 + b) * 4;
+                acc = mfma_f32_16x16x32_bf16_cdna4(
+                    pod_para_u4(a_mfma[c]),
+                    deq_mxfp4_dword_bf16x8(w_mfma[c], static_cast<uint8_t>(sp >> (b * 8))),
+                    acc
+                );
+            }
         }
         __syncthreads();
+    };
 
-        const uint4* w_ptr = reinterpret_cast<const uint4*>(
-            w2_u8 + (static_cast<int64_t>(eid) * kLatenteMoeM5 + (n0 + load_row)) * 3584LL
-        );
-        const uint32_t* s_ptr = reinterpret_cast<const uint32_t*>(
-            s2_u8 + (static_cast<int64_t>(eid) * kLatenteMoeM5 + (n0 + load_row)) * 224LL
-        );
-        const bool a_val = (a_row < cnt);
-        const uint4* h4 = a_val
-            ? reinterpret_cast<const uint4*>(h_in + static_cast<int64_t>(lds_tk[a_row]) * kOcultoMoeM5)
-            : nullptr;
+    Tarefa atual = abrir(job, ler_rota(job));
+    repetir_const<PROF>([&](auto d) __attribute__((always_inline)) { emitir(d, atual, d); });
 
-        F32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        uint4    pw0 = carregar_u4_nt(w_ptr + load_blk);
-        uint4    pw1 = carregar_u4_nt(w_ptr + 4 + load_blk);
-        uint32_t ps  = (load_blk < 2) ? __builtin_nontemporal_load(s_ptr + load_blk) : 0u;
-        uint4    pa0 = a_val ? h4[a_col]      : zero4;
-        uint4    pa1 = a_val ? h4[a_col + 16] : zero4;
+    // Consome uma tarefa inteira; com `TEM_PROX`, o último grupo de tiles já emite os primeiros da tarefa seguinte.
+    auto processar = [&](auto tem_prox) __attribute__((always_inline)) {
+        constexpr bool TEM_PROX = decltype(tem_prox)::value;
+        float peso[4] = {};
+        if constexpr (!EH_W1) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) peso[i] = topk_weights[(g * 4 + i < atual.cnt) ? ((atual.tks >> (8 * i)) & 0xFFu) : 0u];
+        }
+        Rota rota;
+        if constexpr (TEM_PROX) rota = ler_rota(job + passo);
+        __builtin_amdgcn_sched_barrier(0);
 
         #pragma unroll 1
-        for (int blk_next = 8; blk_next < kMoePersistBlksW2; blk_next += 8) {
-            lds_w[load_row][load_blk * 4 +  0] = pw0.x;
-            lds_w[load_row][load_blk * 4 +  1] = pw0.y;
-            lds_w[load_row][load_blk * 4 +  2] = pw0.z;
-            lds_w[load_row][load_blk * 4 +  3] = pw0.w;
-            lds_w[load_row][load_blk * 4 + 16] = pw1.x;
-            lds_w[load_row][load_blk * 4 + 17] = pw1.y;
-            lds_w[load_row][load_blk * 4 + 18] = pw1.z;
-            lds_w[load_row][load_blk * 4 + 19] = pw1.w;
-            if (load_blk < 2) {
-                lds_s[load_row][load_blk] = ps;
-            }
-            lds_a[a_row][a_col]      = u4_para_pod(pa0);
-            lds_a[a_row][a_col + 16] = u4_para_pod(pa1);
-            __syncthreads();
-
-            pw0 = carregar_u4_nt(w_ptr + blk_next + load_blk);
-            pw1 = carregar_u4_nt(w_ptr + blk_next + 4 + load_blk);
-            ps  = (load_blk < 2) ? __builtin_nontemporal_load(s_ptr + (blk_next >> 2) + load_blk) : 0u;
-            pa0 = a_val ? h4[blk_next * 4 + a_col]      : zero4;
-            pa1 = a_val ? h4[blk_next * 4 + a_col + 16] : zero4;
-
-            const uint32_t sp0 = lds_s[my_w_row][0];
-            const uint32_t sp1 = lds_s[my_w_row][1];
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const uint8_t su8 = static_cast<uint8_t>((sp0 >> (b * 8)) & 0xFFu);
-                acc = mfma_f32_16x16x32_bf16_cdna4(
-                    pod_para_u4(lds_a[idx][b * 4 + g]),
-                    deq_mxfp4_dword_bf16x8(lds_w[my_w_row][b * 4 + g], su8),
-                    acc
-                );
-            }
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const uint8_t su8 = static_cast<uint8_t>((sp1 >> (b * 8)) & 0xFFu);
-                acc = mfma_f32_16x16x32_bf16_cdna4(
-                    pod_para_u4(lds_a[idx][(b + 4) * 4 + g]),
-                    deq_mxfp4_dword_bf16x8(lds_w[my_w_row][(b + 4) * 4 + g], su8),
-                    acc
-                );
-            }
-            __syncthreads();
+        for (int k = PROF; k < TILES_K; k += PROF) {
+            repetir_const<PROF>([&](auto d) __attribute__((always_inline)) {
+                gravar(d);
+                emitir(d, atual, k + d);
+                acumular();
+            });
         }
+        Tarefa prox;
+        if constexpr (TEM_PROX) prox = abrir(job + passo, rota);
+        repetir_const<PROF>([&](auto d) __attribute__((always_inline)) {
+            gravar(d);
+            if constexpr (TEM_PROX) emitir(d, prox, d);
+            acumular();
+        });
 
-        // Último bloco MX (216..223)
-        lds_w[load_row][load_blk * 4 +  0] = pw0.x;
-        lds_w[load_row][load_blk * 4 +  1] = pw0.y;
-        lds_w[load_row][load_blk * 4 +  2] = pw0.z;
-        lds_w[load_row][load_blk * 4 +  3] = pw0.w;
-        lds_w[load_row][load_blk * 4 + 16] = pw1.x;
-        lds_w[load_row][load_blk * 4 + 17] = pw1.y;
-        lds_w[load_row][load_blk * 4 + 18] = pw1.z;
-        lds_w[load_row][load_blk * 4 + 19] = pw1.w;
-        if (load_blk < 2) {
-            lds_s[load_row][load_blk] = ps;
-        }
-        lds_a[a_row][a_col]      = u4_para_pod(pa0);
-        lds_a[a_row][a_col + 16] = u4_para_pod(pa1);
-        __syncthreads();
-
-        const uint32_t sp0 = lds_s[my_w_row][0];
-        const uint32_t sp1 = lds_s[my_w_row][1];
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t su8 = static_cast<uint8_t>((sp0 >> (b * 8)) & 0xFFu);
-            acc = mfma_f32_16x16x32_bf16_cdna4(
-                pod_para_u4(lds_a[idx][b * 4 + g]),
-                deq_mxfp4_dword_bf16x8(lds_w[my_w_row][b * 4 + g], su8),
-                acc
-            );
-        }
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t su8 = static_cast<uint8_t>((sp1 >> (b * 8)) & 0xFFu);
-            acc = mfma_f32_16x16x32_bf16_cdna4(
-                pod_para_u4(lds_a[idx][(b + 4) * 4 + g]),
-                deq_mxfp4_dword_bf16x8(lds_w[my_w_row][(b + 4) * 4 + g], su8),
-                acc
-            );
-        }
-
-        const int col = n0 + my_w_row;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int r = g * 4 + i;
-            if (r < cnt) {
-                const int tk_out = lds_tk[r];
-                parcial_f32[static_cast<int64_t>(tk_out) * kLatenteMoeM5 + col] =
-                    acc[i] * lds_tw[r];
+            if (g * 4 + i < atual.cnt) {
+                const int64_t o = static_cast<int64_t>((atual.tks >> (8 * i)) & 0xFFu) * LINHAS + atual.col;
+                if constexpr (EH_W1) {
+                    static_cast<uint16_t*>(saida)[o] = ativacao_clamped_relu2_bf16(acc[i], clamp_scale, 1.0f / clamp_scale);
+                } else {
+                    static_cast<float*>(saida)[o] = acc[i] * peso[i];
+                }
             }
         }
-
-        if (job + gridDim.x < total_jobs) {
-            __syncthreads();
+        if constexpr (TEM_PROX) {
+            atual = prox;
+            job += passo;
+            acc = F32x4{0.0f, 0.0f, 0.0f, 0.0f};
         }
-    }
+    };
+
+    #pragma unroll 1
+    while (job + passo < total_jobs) processar(std::true_type{});
+    processar(std::false_type{});
 }
 
 /**
@@ -876,8 +691,7 @@ __global__ void kernel_m5_moe_m32_w2_persist_mxfp4_bf16(
 /**
  * @brief Lança os kernels persistentes `BN=64` de W1 e W2 para `1 <= M <= 16` com grade calibrada para 256 CUs.
  *
- * Escolhe `grid_w1 = min(1024, max_u * 112)` e `grid_w2 = min(768, max_u * 24)` com `max_u = min(M * 10, 512)`,
- * calibrado em ablativo real na MI350X (`DS_ON`: `-0.20 ms`, `DS_OFF`: `-0.48 ms` vs `768×512`), mantendo 100% de segurança com HIP Graphs.
+ * Grade de até 1.280 CTAs (5 por CU em 256 CUs), o que cabe com 96 VGPRs por lane.
  *
  * @param z_bf16 Entrada latente `[M, 1536]` BF16.
  * @param topk_weights Pesos roteados `[M, 10]` FP32.
@@ -920,22 +734,22 @@ inline hipError_t lancar_moe_m16_persist_mxfp4_bf16(
     const int max_u = (M * kTopKMoeM5 < kNumEspMoeM5) ? (M * kTopKMoeM5) : kNumEspMoeM5;
     const int max_jobs_w1 = max_u * kMoePersistTilesW1;
     const int max_jobs_w2 = max_u * kMoePersistTilesW2;
-    const int grid_w1 = (max_jobs_w1 < 1024) ? max_jobs_w1 : 1024;
-    const int grid_w2 = (max_jobs_w2 < 768)  ? max_jobs_w2 : 768;
+    const int grid_w1 = (max_jobs_w1 < 1280) ? max_jobs_w1 : 1280;
+    const int grid_w2 = (max_jobs_w2 < 1280) ? max_jobs_w2 : 1280;
 
     hipLaunchKernelGGL(
-        kernel_m5_moe_m16_w1_persist_mxfp4_bf16,
+        (kernel_m5_moe_m16_persist_mxfp4_bf16<true, 2>),
         dim3(static_cast<unsigned int>(grid_w1)), dim3(256), 0, st,
         z_bf16, uniq_eid, uniq_cnt, uniq_tks, d_n_unicos,
-        w1_u8, s1_u8, h_inter, clamp_scale
+        topk_weights, w1_u8, s1_u8, h_inter, clamp_scale
     );
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
     hipLaunchKernelGGL(
-        kernel_m5_moe_m16_w2_persist_mxfp4_bf16,
+        (kernel_m5_moe_m16_persist_mxfp4_bf16<false, 2>),
         dim3(static_cast<unsigned int>(grid_w2)), dim3(256), 0, st,
         h_inter, uniq_eid, uniq_cnt, uniq_tks, d_n_unicos,
-        topk_weights, w2_u8, s2_u8, parcial_f32
+        topk_weights, w2_u8, s2_u8, parcial_f32, clamp_scale
     );
     return hipGetLastError();
 }
@@ -952,7 +766,7 @@ inline hipError_t lancar_moe_m16_persist_mxfp4_bf16(
  * @param s1_u8 Escalas W1 `[512, 7168, 48]` uint8.
  * @param w2_u8 Pesos W2 `[512, 1536, 3584]` uint8.
  * @param s2_u8 Escalas W2 `[512, 1536, 224]` uint8.
- * @param uniq_eid Especialistas únicos `[M * 10]` int32 (gerados por `kernel_m5_moe_agrupar_m32`).
+ * @param uniq_eid Especialistas únicos `[M * 10]` int32 (gerados por `mk_m5_moe_rotear_agrupar_fast`).
  * @param uniq_cnt Contagens por grupo `[M * 10]` int32 (`1..32`).
  * @param uniq_tks Índices `tk` `[M * 10, 32]` int32.
  * @param d_n_unicos Total de grupos ativos `[1]` int32.
@@ -962,7 +776,7 @@ inline hipError_t lancar_moe_m16_persist_mxfp4_bf16(
  * @param M Número de tokens (`1..32`).
  * @param st Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`hipSuccess` se `M <= 0` ou ambos os lançamentos W1/W2 forem bem-sucedidos; erro do lançamento de W1 caso falhe, sem disparar W2).
- * @llmdoc Substitui os lançamentos `dim3(224, M*10)` e `dim3(96, M*10)` em `mk_m5_moe_m32_mxfp4_bf16` por
+ * @llmdoc Usa, no lugar de um CTA por par (especialista, bloco),
  *         grade persistente calibrada para MI350X (`dim3(256)` threads/CTA, `Occ=4`), verificando
  *         `hipGetLastError()` entre W1 e W2 para nunca mascarar erro de lançamento.
  */

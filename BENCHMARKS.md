@@ -14,7 +14,7 @@
 
 ## 1. Native HIP Kernel, ELF / ISA & MALL 256 MiB Attestation (`gfx942`, ROCm 10.2)
 
-Compiled with `-O3 -shared -fPIC --offload-arch=gfx942 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17` (**`0` warnings**) and audited via `redline/tools/elf_audit.py` (`llvm-readobj --notes` + `llvm-objdump -d --mcpu=gfx942`) and `redline/tools/weight_entropy_and_mall_audit.py`:
+Compiled with `-O3 -shared -fPIC --offload-arch=gfx942 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17` (**`0` warnings**) and audited via `redline/tools/elf_audit.py` (`llvm-readobj --notes` + `llvm-objdump -d --mcpu=gfx942`) and `redline/tools/mall_audit.py`:
 
 | Binary | Size | Native Kernels | Max VGPR | Max AGPR | Max SGPR | Max LDS | VGPR/SGPR Spill | Private Seg | `ds_bpermute_b32` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -25,7 +25,7 @@ Compiled with `-O3 -shared -fPIC --offload-arch=gfx942 -Wall -Wextra -Werror -Wn
 | `speculative_tree.so` | 177.6 KB | **5** | 338 *(tree/lookup)*¹ | 82 | 68 | 2.8 KiB | **0 / 0** | **0 B** | 2 *(aux)*¹ |
 | **Total Engine (All 5 `.so`)** | **4,079.1 KB** | **455** | **100% <=128 VGPR Decode** | **0** *(decode)* | — | `<= 64 KiB` | **0 / 0** | **0 B** | **0** *(decode)* |
 
-¹ *`prefill.so` and `speculative_tree.so` retain auxiliary multi-stage prefill and tree/lookup verification kernels up to `338 VGPR` / `82 AGPR` with **`0` spill** and **`0 B` private segment** across all **455** compiled kernels; all **366** Mega-Graph decode/draft kernels across `flash_decode.so` (`148`), `qwen4_decode.so` (`173`), and `dflash2_draft.so` (`45`) strictly enforce `<= 128 VGPR` (CDNA3 register occupancy ceiling `Occ = 4`), `0 AGPR` extra overflow, `<= 64 KiB` LDS, `0` spill, `0 B` private segment, and `0` `ds_bpermute_b32`/`ds_permute_b32`. In addition, the static MALL 256 MiB cache-bypass gate (`redline/tools/weight_entropy_and_mall_audit.py`) audits all `298` `__global__` HIP kernels (`93` non-temporal streaming `grid_m=1` weight kernels enforced via `VIOLACAO_PESO_STREAMING_SEM_NT`, `8` temporal `grid_m>1` 2D/split-L kernels, `14` MALL-resident `<1 GiB` draft / sparse-row gather / generic multi-`L` fallback kernels, **`0` violations**).*
+¹ *`prefill.so` and `speculative_tree.so` retain auxiliary multi-stage prefill and tree/lookup verification kernels up to `338 VGPR` / `82 AGPR` with **`0` spill** and **`0 B` private segment** across all **455** compiled kernels; all **366** Mega-Graph decode/draft kernels across `flash_decode.so` (`148`), `qwen4_decode.so` (`173`), and `dflash2_draft.so` (`45`) strictly enforce `<= 128 VGPR` (CDNA3 register occupancy ceiling `Occ = 4`), `0 AGPR` extra overflow, `<= 64 KiB` LDS, `0` spill, `0 B` private segment, and `0` `ds_bpermute_b32`/`ds_permute_b32`. In addition, the static MALL 256 MiB cache-bypass gate (`redline/tools/mall_audit.py`) audits all `298` `__global__` HIP kernels (`93` non-temporal streaming `grid_m=1` weight kernels enforced via `VIOLACAO_PESO_STREAMING_SEM_NT`, `8` temporal `grid_m>1` 2D/split-L kernels, `14` MALL-resident `<1 GiB` draft / sparse-row gather / generic multi-`L` fallback kernels, **`0` violations**).*
 
 ---
 
@@ -263,7 +263,7 @@ Head-to-head A/B on quiet MI350X silicon (`mi350x_bench_qwen4_{base,cdna4}.json`
 | — `B=4` Controlled `160 KiB LDS` A/B / Staggered `1k` | `1,852.0` / `1,513.9 tok/s` | **`1,857.1`** (`4/4` bit-exact) / **`1,528.7 tok/s`** | `+0.3%` / **`+1.0%`** (`q4_out_proj L=16` `1.26×`) |
 | — `B=8` Controlled Wall / Staggered `1k` | `2,377.3` / `2,120.2 tok/s` | **`2,371.9`** (`8/8` bit-exact) / **`2,196.8 tok/s`** | parity / **`+3.6%`** |
 | — `B=8` Cold `64k` (`decode_interno_sum` / prefill) | `1,502.0` / `42,639.1 tok/s` | **`1,619.1`** / **`44,009.3 tok/s`** | **`+7.8%`** decode, **`+3.2%`** prefill |
-| **Qwen3.8-Flash-Next** *(`191.72 / 287.69 GiB` HBM3E w/ `FLASH_PLE_MODO=ram` vs `209.27 GiB` `auto`, `-17.55 GiB` freed · supports `8 × 524,288`)* | | | |
+| **Qwen3.8-Flash-Next** *(`191.72 / 287.69 GiB` HBM3E with the PLE table in host RAM, the only layout on MI350X; it was `209.27 GiB` with the former `auto` split · supports `8 × 524,288`)* | | | |
 | — `B=1` Code `T=0.0` (DFlash2 `auto`) | `496.1 tok/s` (`31.7 ms` TTFT) | **`511.5 tok/s`** (`32.0 ms` TTFT) | **`+3.1%`** decode |
 | — `B=1` Code `T=0.7` (DFlash2 `auto`) | `427.0 tok/s` (`31.2 ms` TTFT) | **`528.8 tok/s`** (`29.3 ms` TTFT) | **`+23.8%`** decode |
 | — `B=1` Prose `T=0.0` | `448.2 tok/s` (`31.7 ms` TTFT) | **`449.1 tok/s`** (`30.7 ms` TTFT) | `+0.2%` decode |

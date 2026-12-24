@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# REDLINE zero-to-serving installer for bare AMD Instinct MI300X (gfx942, ROCm 10.2) Linux servers.
+# REDLINE zero-to-serving installer for bare Linux servers with an AMD Instinct MI300X (gfx942) or MI350X (gfx950).
 #
 # Usage:
 #   ./deploy/install.sh [--venv /opt/redline/.venv] [--models-dir /srv/redline/models]
-#                       [--build-dir /opt/redline/build/gfx942] [--skip-pip] [--install-systemd]
+#                       [--build-dir /opt/redline/build/<arch>] [--skip-pip] [--install-systemd]
 #
 # Idempotent: safe to re-run, and needed after a git pull, with REDLINE stopped: a new version may need new Python
 # packages. The HTTP server, llm-http-server, comes from PyPI.
-# Enforces the strict ELF/ISA gate on all native gfx942 libraries.
+# Detects the GPU, compiles only the kernels of that card and enforces the strict ELF/ISA gate on them.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+GPU_ARCH="$("${SCRIPT_DIR}/detect_gpu_arch.sh")"
 VENV_EXPLICIT=0
 VENV_DIR="${REDLINE_VENV:-${REPO_ROOT}/.venv}"
 MODELS_DIR="${REDLINE_MODELS_DIR:-/srv/redline/models}"
-BUILD_DIR="${REDLINE_BUILD_DIR:-${REPO_ROOT}/build/gfx942}"
+BUILD_DIR="${REDLINE_BUILD_DIR:-${REPO_ROOT}/build/${GPU_ARCH}}"
 PYTORCH_ROCM_INDEX="${PYTORCH_ROCM_INDEX:-https://download.pytorch.org/whl/nightly/rocm10.2}"
 SKIP_PIP=0
 INSTALL_SYSTEMD=0
@@ -56,6 +57,7 @@ if [[ "${VENV_EXPLICIT}" -eq 0 && -z "${REDLINE_VENV:-}" ]]; then
 fi
 
 echo "[REDLINE] Root:       ${REPO_ROOT}"
+echo "[REDLINE] GPU:        ${GPU_ARCH}"
 echo "[REDLINE] Venv:       ${VENV_DIR}"
 echo "[REDLINE] Build dir:  ${BUILD_DIR}"
 echo "[REDLINE] Models dir: ${MODELS_DIR}"
@@ -71,7 +73,7 @@ if [[ -z "${HIPCC_BIN}" ]]; then
   done
 fi
 if [[ -z "${HIPCC_BIN}" ]]; then
-  echo "[REDLINE][ERROR] hipcc not found. Install ROCm 10.2 (gfx942) before running install.sh." >&2
+  echo "[REDLINE][ERROR] hipcc not found. Install ROCm 10.2 before running install.sh." >&2
   exit 1
 fi
 echo "[REDLINE] Using hipcc: ${HIPCC_BIN}"
@@ -134,10 +136,10 @@ if [[ "${SKIP_PIP}" -eq 0 ]]; then
   "${PIP_BIN}" install --no-deps --no-build-isolation -e "${REPO_ROOT}"
 fi
 
-# 3. Compile all 5 native gfx942 libraries + enforce ELF/ISA gate
-echo "[REDLINE] Compiling native gfx942 HIP kernels and running ELF/ISA gate..."
+# 3. Compile the native libraries of the detected GPU + enforce ELF/ISA gate
+echo "[REDLINE] Compiling native ${GPU_ARCH} HIP kernels and running ELF/ISA gate..."
 HIPCC="${HIPCC_BIN}" REDLINE_BUILD_DIR="${BUILD_DIR}" PYTHON_BIN="${PYTHON_BIN}" \
-  bash "${REPO_ROOT}/kernels/gfx942/build_gfx942.sh"
+  bash "${REPO_ROOT}/kernels/${GPU_ARCH}/build_${GPU_ARCH}.sh"
 
 # 4. Run CPU contract & server tests (hermetic, no GPU required)
 echo "[REDLINE] Running CPU server tests..."
@@ -161,13 +163,18 @@ if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
   fi
   if [[ ! -f /etc/redline/worker.env ]]; then
     sed -e "s|/srv/redline/models|${MODELS_DIR}|g" \
-        -e "s|/opt/redline/build/gfx942|${BUILD_DIR}|g" \
+        -e "s|/opt/redline/build/@GPU_ARCH@|${BUILD_DIR}|g" \
         "${REPO_ROOT}/deploy/worker.env.example" > /etc/redline/worker.env
   fi
 
+  GPU_QUEUES="$(PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -c "from redline.engine.placas.${GPU_ARCH} import LIMITES; print(LIMITES.filas_hardware)")"
+  GPU_ROCR_ENV="$(PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -c "from redline.engine.placas.${GPU_ARCH} import LIMITES; print('Environment=' + ' '.join(f'{k}={v}' for k, v in LIMITES.ambiente_rocr) if LIMITES.ambiente_rocr else '')")"
   for unit in redline-clock-gfx.service redline-worker.service redline-server.service; do
     sed -e "s|/opt/redline/.venv|${VENV_DIR}|g" \
-        -e "s|/opt/redline/build/gfx942|${BUILD_DIR}|g" \
+        -e "s|/opt/redline/build/@GPU_ARCH@|${BUILD_DIR}|g" \
+        -e "s|@GPU_ARCH@|${GPU_ARCH}|g" \
+        -e "s|@GPU_QUEUES@|${GPU_QUEUES}|g" \
+        -e "s|@GPU_ROCR_ENV@|${GPU_ROCR_ENV}|g" \
         -e "s|/opt/redline|${REPO_ROOT}|g" \
         -e "s|/srv/redline/models|${MODELS_DIR}|g" \
         "${REPO_ROOT}/deploy/systemd/${unit}" > "/etc/systemd/system/${unit}"

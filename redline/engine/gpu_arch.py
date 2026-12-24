@@ -1,21 +1,18 @@
-"""Detecção da arquitetura GPU AMD Instinct (`gfx942` CDNA3 vs `gfx950` CDNA4), contrato FP8 nativo e auto-tuning de clock/potência.
+"""Placa em uso: detecção, carga das bibliotecas nativas e ajuste de clock.
 
-Fornece fonte única de verdade para a família de silício ativa (MI300X `gfx942` com FP8 E4M3FNUZ
-ou MI350X/MI355X `gfx950` com OCP FP8 E4M3FN), preservando retrocompatibilidade total em ambientes sem GPU
-(testes CPU herméticos continuam resolvendo `gfx942` por padrão salvo `REDLINE_GPU_ARCH`). Também implementa
-auto-tuning dinâmico de piso de clock (`SCLK`, `FCLK`) e teto de potência (`PPT0`) a partir dos limites
-físicos reais expostos por `amd-smi` e sysfs.
+A placa é escolhida uma vez por processo. Símbolos, formato FP8 e limites de cada uma ficam em `redline.engine.placas`,
+um arquivo por arquitetura.
 
 @package redline.engine.gpu_arch
-@llmdoc Centraliza a detecção de alvo GPU (`gfx942` vs `gfx950`), formato FP8 nativo de hardware
-        (`E4M3FNUZ` em CDNA3 vs OCP `E4M3FN` em CDNA4), diretório padrão de binários compilados,
-        metadados de precisão/VRAM e auto-tuning idempotente de SCLK/FCLK/PPT0 via `amd-smi`.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import ctypes
+import functools
+import importlib
 import json
 import os
 import re
@@ -23,6 +20,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 ALVOS_GPU_SUPORTADOS = ("gfx942", "gfx950")
@@ -31,10 +29,6 @@ _CAMINHOS_AMD_SMI_PADRAO = (
     "/opt/rocm/bin/amd-smi",
     "/opt/rocm/core-10.2/bin/amd-smi",
 )
-_SCLK_FALLBACK_POR_ALVO: dict[str, int] = {
-    "gfx950": 2200,
-    "gfx942": 2100,
-}
 
 
 def _normalizar_alvo_gpu(valor: str | None) -> str | None:
@@ -52,128 +46,167 @@ def _normalizar_alvo_gpu(valor: str | None) -> str | None:
     return None
 
 
-def detectar_alvo_gpu(torch_mod: Any | None = None, *, falhar_desconhecida: bool = True) -> str:
-    """Detecta o alvo AMDGPU ativo (`'gfx942'` ou `'gfx950'`) via `REDLINE_GPU_ARCH` ou dispositivo HIP.
+class PlacaNaoDetectada(RuntimeError):
+    """Nenhuma placa suportada foi detectada e nenhuma foi informada."""
 
-    @param torch_mod Módulo `torch` já importado (opcional; evita import tardio em caminhos quentes).
-    @param falhar_desconhecida Quando `True` (padrão em tempo de execução), lança `RuntimeError` se houver
-                               GPU disponível com falha de consulta ou arquitetura não suportada. Use `False`
-                               exclusivamente para constantes legadas avaliadas no import de módulos/CLI.
-    @return `'gfx950'` em CDNA4 (MI350X) ou `'gfx942'` em CDNA3 (MI300X) / ambiente CPU sem GPU.
-    @throws ValueError Quando `REDLINE_GPU_ARCH` é definida explicitamente com um alvo não suportado.
-    @throws RuntimeError Quando `falhar_desconhecida=True` e há GPU CUDA/ROCm disponível, mas a consulta de
-            `gcnArchName` falha ou retorna arquitetura desconhecida/não suportada (fail-loud).
-    @llmdoc Prioridade estrita: (1) variável de ambiente `REDLINE_GPU_ARCH` (fail-loud se inválida);
-            (2) quando `torch.cuda.is_available()` é `True`, exige `get_device_properties(0).gcnArchName`
-            válido em `ALVOS_GPU_SUPORTADOS` (fail-loud com `RuntimeError` quando `falhar_desconhecida=True`);
-            (3) fallback determinístico `'gfx942'` em ambiente CPU-only sem GPU disponível (ou no import seguro).
+
+def detectar_alvo_gpu() -> str:
+    """Descobre a arquitetura da placa: a informada em `REDLINE_GPU_ARCH` ou a da GPU visível. Não há placa padrão.
+
+    @return `"gfx942"` ou `"gfx950"` (MI350X).
+    @throws ValueError Se `REDLINE_GPU_ARCH` trouxer uma arquitetura não suportada.
+    @throws PlacaNaoDetectada Se não houver GPU visível ou se ela não for suportada.
     """
-    env_raw = os.environ.get("REDLINE_GPU_ARCH", "").strip()
-    if env_raw:
-        alvo_env = _normalizar_alvo_gpu(env_raw)
-        if alvo_env is None:
-            raise ValueError(
-                f"Invalid REDLINE_GPU_ARCH={env_raw!r}; expected one of: {', '.join(ALVOS_GPU_SUPORTADOS)}"
-            )
-        return alvo_env
-
-    t = torch_mod
-    if t is None:
-        try:
-            import torch as _torch
-
-            t = _torch
-        except Exception:
-            return "gfx942"
-
-    cuda_mod = getattr(t, "cuda", None)
-    is_available_fn = getattr(cuda_mod, "is_available", None)
-    if not callable(is_available_fn) or not bool(is_available_fn()):
-        return "gfx942"
-
+    validas = ", ".join(ALVOS_GPU_SUPORTADOS)
+    informada = os.environ.get("REDLINE_GPU_ARCH", "").strip()
+    if informada:
+        alvo = _normalizar_alvo_gpu(informada)
+        if alvo is None:
+            raise ValueError(f"Invalid REDLINE_GPU_ARCH={informada!r}; expected one of: {validas}.")
+        return alvo
+    como_informar = f"Set REDLINE_GPU_ARCH to one of: {validas}."
     try:
-        props = cuda_mod.get_device_properties(0)
-    except Exception as exc:
-        if not falhar_desconhecida:
-            return "gfx942"
-        raise RuntimeError(
-            f"Failed to query GPU architecture via torch.cuda.get_device_properties(0) "
-            f"({type(exc).__name__}: {exc}). Refusing to fall back to gfx942 silently; "
-            f"set REDLINE_GPU_ARCH explicitly ({', '.join(ALVOS_GPU_SUPORTADOS)}) if needed."
-        ) from exc
-
-    arch_name = getattr(props, "gcnArchName", "") or ""
-    alvo = _normalizar_alvo_gpu(arch_name)
+        import torch
+    except ImportError as exc:
+        raise PlacaNaoDetectada(f"Cannot detect the GPU: PyTorch is not installed. {como_informar}") from exc
+    if not torch.cuda.is_available():
+        raise PlacaNaoDetectada(f"No GPU is visible to PyTorch. {como_informar}")
+    props = torch.cuda.get_device_properties(0)
+    alvo = _normalizar_alvo_gpu(props.gcnArchName)
     if alvo is None:
-        if not falhar_desconhecida:
-            return "gfx942"
-        dev_name = getattr(props, "name", "") or "unknown"
-        raise RuntimeError(
-            f"Unsupported or unrecognized GPU architecture gcnArchName={arch_name!r} "
-            f"(device={dev_name!r}); expected one of: {', '.join(ALVOS_GPU_SUPORTADOS)}. "
-            "Refusing to fall back to gfx942 silently."
-        )
+        raise PlacaNaoDetectada(f"Unsupported GPU {props.name!r} ({props.gcnArchName}). {como_informar}")
     return alvo
 
 
-def fp8_hardware_eh_fnuz(torch_mod: Any | None = None) -> bool:
-    """Indica se as instruções MFMA/CVT FP8 do silício ativo operam em E4M3FNUZ (`True`) ou OCP E4M3FN (`False`).
+@functools.lru_cache(maxsize=1)
+def placa_ativa() -> ModuleType:
+    """Devolve o módulo da placa em uso, escolhido uma vez por processo.
 
-    @param torch_mod Módulo `torch` opcional para detecção do dispositivo ativo.
-    @return `True` em CDNA3 (`gfx942`, E4M3FNUZ bias=8, ±240, `0x80`=NaN) e `False` em CDNA4
-            (`gfx950`, OCP E4M3FN bias=7, ±448, `0x7F`/`0xFF`=NaN).
-    @llmdoc Regra física de hardware: CDNA3 exige saneamento `0x80->0x00` e escalas `×2.0` sobre checkpoints
-            OCP E4M3FN; CDNA4 consome OCP E4M3FN nativamente com fator `×1.0` e sem mutação de bytes.
+    @return Módulo com `ALVO`, `LIMITES`, `ABI` e `SIMBOLOS` da arquitetura detectada.
+    @throws RuntimeError Se a GPU não puder ser consultada ou não for suportada.
     """
-    return detectar_alvo_gpu(torch_mod) == "gfx942"
+    return importlib.import_module(f"redline.engine.placas.{detectar_alvo_gpu()}")
 
 
-def pasta_core_padrao_gpu(
-    raiz_repo: Path | None = None,
-    torch_mod: Any | None = None,
-    *,
-    falhar_desconhecida: bool = True,
-) -> Path:
-    """Resolve o diretório padrão dos `.so` nativos (`build/gfx942` ou `build/gfx950`) para o silício ativo.
+def configurar_simbolos(nome: str, lib: Any) -> Any:
+    """Confere a ABI de uma biblioteca aberta e liga todos os símbolos que a placa declara.
 
-    @param raiz_repo Raiz opcional do repositório; se omitida, retorna caminho relativo `./build/<alvo>`.
-    @param torch_mod Módulo `torch` opcional para detecção do dispositivo ativo.
-    @param falhar_desconhecida Repassado a `detectar_alvo_gpu`; use `False` só em constantes de importação.
-    @return Caminho do diretório de artefatos compilados correspondente à arquitetura detectada.
-    @llmdoc Respeita `REDLINE_BUILD_DIR` quando explicitamente configurado no ambiente.
+    @param nome Nome da biblioteca, sem extensão (chave de `SIMBOLOS`).
+    @param lib Biblioteca aberta por `ctypes`.
+    @return A própria biblioteca, com `argtypes` e `restype` de todos os símbolos.
+    @throws RuntimeError Se a ABI não bater ou faltar símbolo.
     """
-    env_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    alvo = detectar_alvo_gpu(torch_mod, falhar_desconhecida=falhar_desconhecida)
-    if raiz_repo is not None:
-        return Path(raiz_repo) / "build" / alvo
-    return Path(".") / "build" / alvo
+    placa = placa_ativa()
+    if nome in placa.ABI:
+        simbolo, esperada = placa.ABI[nome]
+        fn_abi = getattr(lib, simbolo)
+        fn_abi.argtypes, fn_abi.restype = [], ctypes.c_uint32
+        obtida = int(fn_abi())
+        if obtida != esperada:
+            raise RuntimeError(f"{nome}.so: ABI {obtida}, expected {esperada}; rebuild kernels/{placa.ALVO}.")
+    faltando = []
+    for simbolo, (retorno, argumentos) in placa.SIMBOLOS[nome].items():
+        exportado = placa.NOMES_EXPORTADOS.get(simbolo, simbolo)
+        fn = getattr(lib, exportado, None)
+        if fn is None:
+            faltando.append(exportado)
+            continue
+        fn.argtypes, fn.restype = argumentos, retorno
+        setattr(lib, simbolo, fn)
+    if faltando:
+        raise RuntimeError(f"{nome}.so is missing {placa.ALVO} symbols: {', '.join(faltando)}.")
+    return lib
 
 
-def info_gpu_alvo(torch_mod: Any | None = None) -> dict[str, Any]:
-    """Retorna metadados descritivos da arquitetura GPU ativa para logs, worker e catálogo HTTP.
+@functools.lru_cache(maxsize=None)
+def _abrir_biblioteca(nome: str, caminho: Path) -> ctypes.CDLL:
+    """Abre um `.so`, confere a ABI e liga todos os símbolos que a placa declara.
 
-    @param torch_mod Módulo `torch` opcional para detecção do dispositivo ativo.
-    @return Dicionário com `alvo`, `arquitetura`, `precisao_fp8`, `vram_gb` e `fp8_nativo_fnuz`.
-    @llmdoc Mantém contrato idêntico em `gfx942` (`CDNA3 MI300X`, `FP8 E4M3FNUZ`, `192 GB`) e reporta
-            corretamente `gfx950` (`CDNA4 MI350X`, `FP8 E4M3FN`, `288 GB`).
+    @param nome Nome da biblioteca, sem extensão (chave de `SIMBOLOS`).
+    @param caminho Caminho absoluto do arquivo.
+    @return Biblioteca com `argtypes` e `restype` de todos os símbolos.
+    @throws FileNotFoundError Se o arquivo não existir.
+    @throws RuntimeError Se a ABI não bater ou faltar símbolo.
     """
-    alvo = detectar_alvo_gpu(torch_mod)
-    if alvo == "gfx950":
-        return {
-            "alvo": "gfx950",
-            "arquitetura": "CDNA4 MI350X",
-            "precisao_fp8": "FP8 E4M3FN",
-            "vram_gb": 288,
-            "fp8_nativo_fnuz": False,
-        }
+    placa = placa_ativa()
+    if not caminho.is_file():
+        raise FileNotFoundError(f"{caminho} not found; build kernels/{placa.ALVO} into {caminho.parent}.")
+    return configurar_simbolos(nome, ctypes.CDLL(str(caminho)))
+
+
+def carregar_biblioteca(nome: str, pasta_core: str | Path) -> ctypes.CDLL:
+    """Carrega uma biblioteca nativa da pasta configurada, e só dela.
+
+    @param nome Nome da biblioteca, sem extensão (ex.: `"prefill"`).
+    @param pasta_core Pasta com os `.so` da placa em uso.
+    @return Biblioteca pronta para uso; a mesma pasta devolve sempre o mesmo objeto.
+    @throws FileNotFoundError Se o arquivo não existir na pasta.
+    @throws RuntimeError Se a ABI não bater ou faltar símbolo da placa.
+    """
+    return _abrir_biblioteca(nome, (Path(pasta_core) / f"{nome}.so").resolve())
+
+
+def pasta_core_padrao_gpu(raiz_repo: Path = Path(".")) -> Path:
+    """Devolve a pasta dos `.so`: a de `REDLINE_BUILD_DIR` ou `build/<placa>` dentro do repositório.
+
+    @param raiz_repo Raiz do repositório.
+    @return Pasta das bibliotecas nativas.
+    @throws PlacaNaoDetectada Se `REDLINE_BUILD_DIR` não existir no ambiente e a placa não puder ser detectada.
+    """
+    pasta = os.environ.get("REDLINE_BUILD_DIR", "").strip()
+    return Path(pasta) if pasta else Path(raiz_repo) / "build" / detectar_alvo_gpu()
+
+
+def bytes_fp8_da_placa(peso_u8: Any) -> Any:
+    """Entrega os bytes FP8 E4M3FN do checkpoint no formato que o silício da placa lê.
+
+    @param peso_u8 Tensor `uint8` com os códigos lidos do checkpoint.
+    @return O mesmo tensor, ou uma cópia com `0x80` trocado por `0x00` onde esse byte seria NaN.
+    """
+    return peso_u8.masked_fill(peso_u8 == 0x80, 0) if placa_ativa().LIMITES.apagar_zero_negativo_fp8 else peso_u8
+
+
+def limitar_alocador_torch() -> None:
+    """Fixa o teto do alocador do PyTorch ao fim da carga, para a falta de HBM aparecer nele e não no driver.
+
+    @return None
+    @throws RuntimeError Se a HBM livre não cobrir a folga da placa.
+    @llmdoc O teto é o que o PyTorch já reservou mais a HBM livre, menos `folga_fora_torch_mib`. O que o ROCm usa por fora já
+            está descontado, porque não conta como livre. Um pedido negado pelo driver com a placa ocupada mexe nas filas em uso.
+    """
+    folga = placa_ativa().LIMITES.folga_fora_torch_mib << 20
+    if folga == 0:
+        return
+    import torch
+
+    torch.cuda.synchronize()
+    livre, _ = torch.cuda.mem_get_info()
+    if livre < folga:
+        raise RuntimeError(f"Only {livre >> 20} MiB of HBM are free after loading; the engine needs {folga >> 20} MiB for ROCm.")
+    teto = torch.cuda.memory_reserved() + livre - folga
+    torch.cuda.set_per_process_memory_fraction(teto / torch.cuda.get_device_properties(0).total_memory)
+
+
+def _sclk_nominal_mhz(alvo: str) -> int:
+    """Lê o clock nominal no arquivo da placa, sem abrir a GPU.
+
+    @param alvo `"gfx942"` ou `"gfx950"`.
+    @return SCLK nominal em MHz.
+    """
+    return importlib.import_module(f"redline.engine.placas.{alvo}").LIMITES.sclk_nominal_mhz
+
+
+def info_gpu_alvo() -> dict[str, Any]:
+    """Descreve a placa em uso para logs, worker e catálogo HTTP.
+
+    @return Dicionário com `alvo`, `arquitetura`, `precisao_fp8` e `vram_gb`.
+    """
+    placa = placa_ativa()
     return {
-        "alvo": "gfx942",
-        "arquitetura": "CDNA3 MI300X",
-        "precisao_fp8": "FP8 E4M3FNUZ",
-        "vram_gb": 192,
-        "fp8_nativo_fnuz": True,
+        "alvo": placa.ALVO,
+        "arquitetura": placa.LIMITES.arquitetura,
+        "precisao_fp8": placa.LIMITES.precisao_fp8,
+        "vram_gb": placa.LIMITES.vram_gb,
     }
 
 
@@ -307,14 +340,14 @@ def _executar_comando_smi(
 
 
 def _detectar_alvo_para_tuning(amd_smi: str, gpu_idx: int, alvo_explicito: str | None) -> str:
-    """Resolve o alvo AMDGPU (`gfx942` ou `gfx950`) para o auto-tuning sem exigir import pesado do PyTorch.
+    """Resolve o alvo AMDGPU para o auto-tuning sem exigir import pesado do PyTorch.
 
     @param amd_smi Caminho do executável `amd-smi`.
     @param gpu_idx Índice lógico da GPU no `amd-smi`.
     @param alvo_explicito Alvo fornecido explicitamente pelo chamador, se houver.
-    @return Identificador normalizado da arquitetura (`'gfx942'` ou `'gfx950'`).
+    @return Identificador normalizado da arquitetura.
     @llmdoc Ordem de resolução: argumento explícito -> `REDLINE_GPU_ARCH` -> `amd-smi static` ->
-            `MK_ALVO_GPU` -> `detectar_alvo_gpu(falhar_desconhecida=False)`.
+            `detectar_alvo_gpu`.
     """
     if alvo_explicito:
         return _normalizar_alvo_gpu(alvo_explicito) or str(alvo_explicito).strip().lower()
@@ -331,11 +364,7 @@ def _detectar_alvo_para_tuning(amd_smi: str, gpu_idx: int, alvo_explicito: str |
         if re.search(r"\bgfx942\b|\bmi300x?\b", texto, flags=re.IGNORECASE):
             return "gfx942"
 
-    alvo_mk = _normalizar_alvo_gpu(os.environ.get("MK_ALVO_GPU"))
-    if alvo_mk is not None:
-        return alvo_mk
-
-    return detectar_alvo_gpu(falhar_desconhecida=False)
+    return detectar_alvo_gpu()
 
 
 def _normalizar_bdf(bdf_bruto: str) -> str:
@@ -490,10 +519,10 @@ def _ler_sclk_max_mhz(
     @param amd_smi Caminho do executável `amd-smi`.
     @param gpu_idx Índice lógico da GPU no `amd-smi`.
     @param dir_sysfs Diretório `device` no sysfs da GPU, se localizado.
-    @param alvo Alvo AMDGPU (`'gfx950'` ou `'gfx942'`) para fallback final.
+    @param alvo Alvo AMDGPU para fallback final.
     @return Teto de frequência SCLK em MHz.
-    @llmdoc Ordem de descoberta: (1) `amd-smi metric -g <id> -c` seção `GFX_0:` (`MAX_CLK:`);
-            (2) sysfs `pp_od_clk_voltage` seção `OD_SCLK:`; (3) fallback por silício (`2200` gfx950, `2100` gfx942).
+    @llmdoc Ordem de descoberta: (1) `amd-smi metric -g <id> -c` seção `GFX_0:` (`MAX_CLK:`); (2) sysfs
+            `pp_od_clk_voltage` seção `OD_SCLK:`; (3) fallback por silício.
     """
     proc = _executar_comando_smi([amd_smi, "metric", "-g", str(gpu_idx), "-c"])
     if proc is not None and proc.returncode == 0:
@@ -543,7 +572,7 @@ def _ler_sclk_max_mhz(
             except OSError:
                 pass
 
-    return _SCLK_FALLBACK_POR_ALVO.get(alvo, 2100)
+    return _sclk_nominal_mhz(alvo)
 
 
 def _ler_fclk_max_mhz(dir_sysfs: Path | None) -> int | None:
@@ -656,7 +685,7 @@ def aplicar_tuning_clock_gpu(
     """Aplica auto-tuning idempotente de piso de clock (`SCLK`, `FCLK`) e teto de potência (`PPT0`) na GPU.
 
     @param gpu_idx Índice físico da GPU no `amd-smi` (quando `None`, resolve via `resolver_gpu_fisica_padrao()`).
-    @param alvo Alvo AMDGPU opcional (`'gfx942'` ou `'gfx950'`); detectado automaticamente se omitido.
+    @param alvo Alvo AMDGPU opcional; detectado automaticamente se omitido.
     @param silencioso Quando `True`, suprime mensagens de log em stdout/stderr.
     @return Dicionário estruturado com o estado da operação (`aplicado`, `motivo` ou `alvo`, `gpu_idx`,
             `sclk_mhz`, `fclk_mhz`, `ppt0_w`, `ppt0_anterior_w`, `avisos`, `erros`).
@@ -692,8 +721,8 @@ def aplicar_tuning_clock_gpu(
     ppt0_alvo = None if _power_cap_desabilitado_por_env() else _ler_ppt0_max_w(amd_smi, gpu_id, dir_sysfs)
 
     avisos: list[str] = []
-    sclk_nominal = _SCLK_FALLBACK_POR_ALVO.get(alvo_resolvido)
-    if sclk_nominal is not None and sclk_alvo < sclk_nominal:
+    sclk_nominal = _sclk_nominal_mhz(alvo_resolvido)
+    if sclk_alvo < sclk_nominal:
         aviso_sclk = (
             f"current sclk_max={sclk_alvo}MHz is below nominal {sclk_nominal}MHz for {alvo_resolvido}"
         )

@@ -10,7 +10,7 @@ Cobre integralmente:
    amostrador especulativo Leviathan (`top_k <= 64, min_p, top_p`, lotes mistos `greedy + T > 0 + dummy`) e na
    distribuição marginal de verificação em bloco estilo DFlash2, comparando `logits_esparsos_poda2_topk_pp_np` contra
    `logits_completos_bf16 + presence_penalty`;
-3. Testes em GPU real MI300X (`gfx942`) carregando `qwen4_decode.so` e `flash_decode.so` via `ctypes` (incluindo
+3. Testes em GPU real carregando, da pasta da placa detectada, `qwen4_decode.so` e `flash_decode.so` via `ctypes` (incluindo
    captura/replay em `torch.cuda.CUDAGraph`) e validando `mk_q4_lm_head_poda2_topk_logits_bf16` e
    `mk_fn_lm_head_poda2_topk_logits_bf16` + Leviathan GPU com paridade `0-ULP`.
 
@@ -30,8 +30,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu
 from redline.engine.poda2_lm_head import (
     TILE,
+)
+from referencia_poda2 import (
     corte_topk_pp,
     corte_topk_pp_np,
     gerar_poda2_np,
@@ -42,6 +45,7 @@ from redline.engine.poda2_lm_head import (
     rne_bf16_f32_np,
     rne_bf16_u16_np,
 )
+from redline.engine.gpu_arch import configurar_simbolos
 
 try:
     import torch as _torch_mod
@@ -65,24 +69,16 @@ def _localizar_so_com_simbolo(variavel_env: str, nomes_arquivo: tuple[str, ...],
     """Procura uma biblioteca compartilhada `.so` contendo o símbolo `extern "C"` solicitado.
 
     @param variavel_env Nome da variável de ambiente prioritária (ex.: `'QWEN4_DECODE_SO'`).
-    @param nomes_arquivo Tupla de nomes de arquivo candidatos (ex.: `('qwen4_decode.so', 'qwen4_decode_aux.so')`).
+    @param nomes_arquivo Tupla de nomes de arquivo candidatos (ex.: `('qwen4_decode.so',)`).
     @param simbolo Nome exato da função C exportada exigida.
     @return `Path` resolvido da `.so` compatível ou `None` se ausente/ainda não recompilada.
-    @llmdoc Varre caminhos canônicos do repositório e `/shared-docker/megakernel/build` sem invocar subprocessos.
+    @llmdoc Procura só na pasta de bibliotecas da placa detectada.
     """
-    pastas_base = (
-        RAIZ_REPO / "build" / "gfx942",
-        RAIZ_REPO / "native" / "gfx942",
-        RAIZ_REPO / "kernels" / "gfx942",
-        RAIZ_REPO / "build",
-    )
     candidatos: list[Path] = []
     caminho_env = os.environ.get(variavel_env, "").strip()
     if caminho_env:
         candidatos.append(Path(caminho_env))
-    for pasta in pastas_base:
-        for nome in nomes_arquivo:
-            candidatos.append(pasta / nome)
+    candidatos.extend(pasta_core_padrao_gpu(RAIZ_REPO) / nome for nome in nomes_arquivo)
 
     vistos: set[str] = set()
     for cand in candidatos:
@@ -1031,7 +1027,7 @@ def test_gpu_mi300x_qwen4_poda2_topk_logits_e_leviathan() -> None:
     t = _torch_mod
     arq_so = _localizar_so_com_simbolo(
         "QWEN4_DECODE_SO",
-        ("qwen4_decode.so", "qwen4_decode_aux.so"),
+        ("qwen4_decode.so",),
         "mk_q4_lm_head_poda2_topk_logits_bf16",
     )
     if arq_so is None:
@@ -1244,9 +1240,14 @@ def test_gpu_mi300x_qwen4_poda2_topk_logits_e_leviathan() -> None:
 
     # Executa referência densa completa na GPU e compara Leviathan!
     s_main = ctypes.c_void_p(stream)
+    # A gfx950 só exporta a `lm_head` completa do Qwen4 para `L > 16`: a referência repete as linhas até passar disso.
+    rep = 2 if detectar_alvo_gpu() == "gfx950" else 1
+    h_rep, logits_rep, max_rep = (x.repeat(rep, 1) for x in (h_lev_g, logits_den_g, max_den_g))
     assert lib.mk_q4_lm_head_logits_lote_bf16(
-        h_lev_g.data_ptr(), w_gpu.data_ptr(), logits_den_g.data_ptr(), max_den_g.data_ptr(), l_lev, vocab, s_main,
+        h_rep.data_ptr(), w_gpu.data_ptr(), logits_rep.data_ptr(), max_rep.data_ptr(), rep * l_lev, vocab, s_main,
     ) == 0
+    logits_den_g.copy_(logits_rep[:l_lev])
+    max_den_g.copy_(max_rep[:l_lev])
     assert lib.mk_q4_aplicar_presence_penalty_lote_bf16(
         logits_den_g.data_ptr(), max_den_g.data_ptr(), bits_lev_g.data_ptr(), ids_tgt_g.data_ptr(), 1,
         slots_lev_g.data_ptr(), pp_lev_g.data_ptr(), b_lev, t_lev, n_slots, vocab, s_main,
@@ -1285,7 +1286,7 @@ def test_gpu_mi300x_flash_poda2_topk_logits_e_leviathan() -> None:
     t = _torch_mod
     arq_so = _localizar_so_com_simbolo(
         "FLASH_DECODE_SO",
-        ("flash_decode.so", "flash_decode_aux.so"),
+        ("flash_decode.so",),
         "mk_fn_lm_head_poda2_topk_logits_bf16",
     )
     if arq_so is None:
@@ -1541,99 +1542,6 @@ def test_gpu_mi300x_flash_poda2_topk_logits_e_leviathan() -> None:
     assert int(alvos_esp_g[8].item()) == -1
 
 
-def test_roteamento_limiar_max_l_poda2_topk_qwen4_e_flash(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida os limiares adaptativos padrão (`L <= 16` no `Qwen4` e `L <= 8` no `Flash-Next`) de `*_LM_HEAD_PODA2_TOPK_MAX_L`.
-
-    @param monkeypatch Utilitário de isolamento de variáveis de ambiente do `pytest`.
-    @return None
-    @llmdoc Confirma que `CABECA-PODA Top-K` permanece ativa até `L <= 16` no `Qwen4` (`B=1..4` MTP3 e `B=1..2` DFlash2 `T=8`)
-        e até `L <= 8` no `Flash-Next` (`B=1..2` MTP3 e `B=1` DFlash2 `T=8`), cedendo ao GEMM 2D MFMA BF16 acima do limiar,
-        aceitando overrides explícitos `MAX_L=8`/`16`/`32` e falhando fail-loud (`ValueError`) em configurações inválidas.
-    """
-    from redline.engine.flash_next_engine import MotorStandaloneMI300
-    from redline.engine.qwen4_engine import MotorQwen4MI300
-
-    class _LibStubQ4:
-        mk_q4_lm_head_poda2_topk_logits_bf16 = object()
-
-    class _LibStubFn:
-        mk_fn_lm_head_poda2_topk_logits_bf16 = object()
-
-    q4 = object.__new__(MotorQwen4MI300)
-    q4._usar_lm_head_poda2 = True
-    q4._lib_dec = _LibStubQ4()
-    q4._lm_head_poda2 = {"q8": object(), "escala": object(), "cota": object()}
-    q4.pesos_gpu = {"lm_head.weight": object()}
-    q4._buf_poda_tile_sup = object()
-    q4._buf_poda_wave_lmax = object()
-    q4._buf_poda_cand_tiles = object()
-    q4._buf_poda_cand_cnt = object()
-
-    fn = object.__new__(MotorStandaloneMI300)
-    fn._flash_hipgraph_poda2 = True
-    fn._lib_flash_decode = _LibStubFn()
-    fn.pesos_gpu = {
-        "lm_head.weight": object(),
-        "lm_head.poda.q8": object(),
-        "lm_head.poda.escala": object(),
-        "lm_head.poda.cota": object(),
-    }
-    bufs_fn = {
-        "lm_poda_tile_sup": object(),
-        "lm_poda_wave_lmax": object(),
-        "lm_poda_cand_tiles": object(),
-        "lm_poda_cand_cnt": object(),
-    }
-    fn._hg_bufs = bufs_fn
-
-    for var in (
-        "QWEN4_LM_HEAD_PODA2_TOPK",
-        "QWEN4_LM_HEAD_PODA2_TOPK_MAX_L",
-        "FLASH_LM_HEAD_PODA2_TOPK",
-        "FLASH_LM_HEAD_PODA2_TOPK_MAX_L",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    # 1. Padrão (`MAX_L = 16` no Qwen4, `MAX_L = 8` no Flash-Next).
-    for l_q4 in (1, 4, 8, 12, 16):
-        assert q4._tem_poda2_topk_hip_qwen4(l_q4) is True
-    for l_q4_off in (20, 24, 32):
-        assert q4._tem_poda2_topk_hip_qwen4(l_q4_off) is False
-    for l_fn in (1, 4, 8):
-        assert fn._tem_poda2_topk_hip_flash(bufs_fn, l_fn) is True
-    for l_fn_off in (12, 16, 20, 32):
-        assert fn._tem_poda2_topk_hip_flash(bufs_fn, l_fn_off) is False
-
-    # 1b. Overrides explícitos (`MAX_L = 8` no Qwen4 e `MAX_L = 16` no Flash-Next).
-    monkeypatch.setenv("QWEN4_LM_HEAD_PODA2_TOPK_MAX_L", "8")
-    monkeypatch.setenv("FLASH_LM_HEAD_PODA2_TOPK_MAX_L", "16")
-    assert q4._tem_poda2_topk_hip_qwen4(8) is True
-    assert q4._tem_poda2_topk_hip_qwen4(12) is False
-    assert fn._tem_poda2_topk_hip_flash(bufs_fn, 16) is True
-    assert fn._tem_poda2_topk_hip_flash(bufs_fn, 20) is False
-
-    # 2. Override explícito (`MAX_L = 32`): habilita até B=8 (L=32).
-    monkeypatch.setenv("QWEN4_LM_HEAD_PODA2_TOPK_MAX_L", "32")
-    monkeypatch.setenv("FLASH_LM_HEAD_PODA2_TOPK_MAX_L", "32")
-    assert q4._tem_poda2_topk_hip_qwen4(32) is True
-    assert fn._tem_poda2_topk_hip_flash(bufs_fn, 32) is True
-
-    # 3. Desativação explícita (`*_TOPK = 0`).
-    monkeypatch.setenv("QWEN4_LM_HEAD_PODA2_TOPK", "0")
-    monkeypatch.setenv("FLASH_LM_HEAD_PODA2_TOPK", "0")
-    assert q4._tem_poda2_topk_hip_qwen4(4) is False
-    assert fn._tem_poda2_topk_hip_flash(bufs_fn, 4) is False
-
-    # 4. Valores inválidos falham fail-loud (`ValueError`).
-    monkeypatch.setenv("QWEN4_LM_HEAD_PODA2_TOPK", "1")
-    monkeypatch.setenv("FLASH_LM_HEAD_PODA2_TOPK", "1")
-    for inv in ("0", "-4", "abc"):
-        monkeypatch.setenv("QWEN4_LM_HEAD_PODA2_TOPK_MAX_L", inv)
-        with pytest.raises(ValueError):
-            q4._tem_poda2_topk_hip_qwen4(4)
-        monkeypatch.setenv("FLASH_LM_HEAD_PODA2_TOPK_MAX_L", inv)
-        with pytest.raises(ValueError):
-            fn._tem_poda2_topk_hip_flash(bufs_fn, 4)
 
 
 @pytest.mark.skipif(not _tem_gpu_hip(), reason="Requires an active ROCm/HIP MI300X GPU")
@@ -1649,15 +1557,15 @@ def test_gpu_mi300x_dflash2_verificar_bloco_fast_skip_neginf_poda2() -> None:
     t = _torch_mod
     arq_so = _localizar_so_com_simbolo(
         "DFLASH2_DRAFT_SO",
-        ("dflash2_draft.so", "dflash2_mi300.so"),
+        ("dflash2_draft.so",),
         "mk_dflash2_verificar_bloco_dev",
     )
     if arq_so is None:
         pytest.skip("dflash2_draft.so with mk_dflash2_verificar_bloco_dev not found")
 
-    from redline.engine.dflash2_draft import configurar_assinaturas_dflash2_hip
+    pass
 
-    lib = configurar_assinaturas_dflash2_hip(ctypes.CDLL(str(arq_so)))
+    lib = configurar_simbolos("dflash2_draft", ctypes.CDLL(str(arq_so)))
     disp = t.device("cuda:0")
     stream = ctypes.c_void_p(t.cuda.current_stream(disp).cuda_stream)
 

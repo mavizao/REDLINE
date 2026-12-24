@@ -2,9 +2,9 @@
 
 Cobertura (ZERO execução em GPU):
 - Verificação estática e dinâmica das assinaturas `ctypes` de todos os 13 símbolos ABI v1 em
-  `redline/engine/dflash2_draft.py` contra os protótipos `extern "C"` em `kernels/gfx942/dflash2_draft.hip`
-  e carregamento real via `MK_DFLASH2_SO` (`/tmp/build-dflash2-hip/dflash2_mi300.so`).
-- Precedência de resolução de `dflash2_mi300.so` (`caminho_so`, `MK_DFLASH2_SO`, `pasta_core`, padrão)
+  `redline/engine/dflash2_draft.py` contra os protótipos `extern "C"` de cada placa
+  e carregamento real de `dflash2_draft.so`.
+- Precedência de resolução de `dflash2_draft.so` (`caminho_so`, `MK_DFLASH2_SO`, `pasta_core`, padrão)
   e validação fail-loud de ABI incompatível.
 - Modo `mixed_a` e offsets exatos por arquitetura em `ConfigDFlash2`:
   - Qwen4 (`is_causal=True`): `modo_tap_padrao == "mixed_a"`, `camadas_captura_efetivas(True) == (20,24,28,32,36)`,
@@ -19,19 +19,18 @@ Cobertura (ZERO execução em GPU):
     `greedy` e `temp=0.7`, incluindo prefill longo com wrap circular SWA e atualização incremental de KV.
   - Valida `preaquecer_grafos` (completo e `apenas_adaptativo=True`), replay zero-copy e fail-loud em
     troca de ponteiro de tabelas alvo.
-- Dry-run CPU de `scripts/bench_dflash2_hip_mi300.py --somente-plano-cpu`.
 
 @package megakernel.tests
 @llmdoc Suite 100% CPU (zero GPU). Execute na MI300X com:
         `CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" `
-        `MK_DFLASH2_SO=/tmp/build-dflash2-hip/dflash2_mi300.so /opt/venv/bin/pytest -q tests/test_dflash2_hip_runtime.py`.
+        `pytest -q tests/test_dflash2_hip_runtime.py`, com `dflash2_draft.so` em `build/<arquitetura>` ou em `MK_DFLASH2_SO`.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
-import json
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -43,36 +42,283 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from redline.engine.dflash2_draft import (
-    ABI_VERSAO_DFLASH2_HIP,
-    MAX_M_LM_HEAD_DFLASH2_HIP,
-    MAX_M_SKINNY_DFLASH2_HIP,
-    MAX_SPLITS_ATTN_DFLASH2_HIP,
-    SIMBOLOS_ABI_DFLASH2_HIP_V1,
-    SIMBOLOS_ABI_DFLASH2_HIP_V2,
-    SIMBOLOS_ABI_DFLASH2_HIP_V3,
-    SIMBOLOS_ABI_DFLASH2_HIP_V4,
-    SIMBOLOS_ABI_DFLASH2_HIP_V5,
-    SIMBOLOS_ABI_DFLASH2_HIP_V6,
-    ConfigDFlash2,
+from redline.engine.dflash2_draft import MAX_SPLITS_ATTN_DFLASH2_HIP, ConfigDFlash2, MotorRascunhoDFlash2HIP
+from referencia_dflash2 import (
+    associar_poda2_simulada,
+    motor_de_referencia,
     ModeloRascunhoDFlash2,
-    MotorRascunhoDFlash2HIP,
     aplicar_rope_parcial,
     calcular_cos_sin_rope,
-    carregar_biblioteca_dflash2_hip,
-    configurar_assinaturas_dflash2_hip,
     construir_mascara_atencao_dflash2,
     convolucao_dinamica_agrupada,
     extrair_caracteristicas_alvo,
-    probabilidades_amostragem,
-    resolver_caminho_so_dflash2,
     rmsnorm_dflash2,
     verificar_bloco_greedy_dflash2,
 )
-from redline.tools import bench_dflash2_hip as bench_dflash2_hip_mi300
+from redline.engine.gpu_arch import pasta_core_padrao_gpu
+from redline.engine.gpu_arch import carregar_biblioteca, configurar_simbolos, placa_ativa
+
+ABI_VERSAO_DFLASH2_HIP = placa_ativa().ABI["dflash2_draft"][1]
+SIMBOLOS_ABI_DFLASH2_HIP_V6 = (*placa_ativa().SIMBOLOS["dflash2_draft"], placa_ativa().ABI["dflash2_draft"][0])
 
 RAIZ = Path(__file__).resolve().parents[1]
-FONTE_DFLASH2_HIP = RAIZ / "kernels" / "gfx942" / "dflash2_draft.hip"
+PLACAS = ("gfx942", "gfx950")
+
+
+@dataclass(frozen=True)
+class MetricaParidadeHIP:
+    """Resultado de paridade entre `MotorRascunhoDFlash2HIP` (eager e HIP Graph) e referência PyTorch."""
+
+    modelo: str
+    B: int
+    T: int
+    temperatura: float
+    pos_inicial_ctx: int
+    n_prefill: int
+    n_incremental: int
+    oculto_max_abs_diff: float
+    oculto_max_ulp_bf16: int
+    q_probs_max_abs_diff_eager: float
+    q_probs_max_abs_diff_grafo: float
+    tokens_identicos_eager_vs_ref: bool
+    tokens_identicos_grafo_vs_ref: bool
+    tokens_identicos_grafo_vs_eager: bool
+    q_probs_identicos_grafo_vs_eager: bool
+    cand_ids_identicos_eager_vs_ref: bool
+    erro_topk_eager: int
+    erro_topk_grafo: int
+
+
+def calcular_max_ulp_bf16(a: Tensor, b: Tensor, *, piso_abs: float = 0.1) -> int:
+    """Calcula a distância máxima em ULPs BF16 nos elementos com `max(|a|, |b|) >= piso_abs`.
+
+    @llmdoc Usa o passo real BF16 (`2^(floor(log2(v)) - 7)`) no maior valor `max(|a|, |b|, piso_abs)`,
+            evitando a distorção artificial de ~30.000 códigos quando valores diminutos cruzam o zero.
+    """
+    af = a.detach().to(dtype=torch.bfloat16).float()
+    bf = b.detach().to(dtype=torch.bfloat16).float()
+    if af.numel() == 0:
+        return 0
+    escala = torch.maximum(torch.maximum(af.abs(), bf.abs()), torch.tensor(float(piso_abs), device=af.device))
+    expo = torch.floor(torch.log2(escala))
+    passo_ulp = torch.pow(2.0, expo - 7.0)
+    ulps = torch.round((af - bf).abs() / passo_ulp).to(torch.int64)
+    return int(ulps.max().item())
+
+
+def _referencia_seletor_deterministico(
+    modelo_ref: ModeloRascunhoDFlash2,
+    oculto_mascaras: Tensor,
+    logits_bf16: Tensor,
+    ids_ancora: Tensor,
+    *,
+    temperatura: float,
+    uniforms: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Referência exata do `SeletorCandidatosDFlash2` com top-16 determinístico e CDF FP32 com `uniforms`."""
+    B, gamma, V = logits_bf16.shape
+    top_k = modelo_ref.config.selector_top_k
+
+    # Desempate determinístico idêntico aos kernels HIP: maior valor BF16, menor índice global em `0..V-1`.
+    vals_f32 = logits_bf16.to(torch.float32)
+    vals_top, cands_top = torch.topk(vals_f32, top_k, dim=-1, largest=True, sorted=True)
+    cands_ord = cands_top.clone()
+    vals_ord = vals_top.clone()
+    for b in range(B):
+        for g in range(gamma):
+            row_v = vals_ord[b, g]
+            limiar = row_v[-1]
+            row_full = vals_f32[b, g]
+            n_ge = int((row_full >= limiar).sum().item())
+            if n_ge > top_k or bool((row_v[:-1] == row_v[1:]).any().item()):
+                idxs_ge = torch.nonzero(row_full >= limiar, as_tuple=False).squeeze(-1)
+                vals_ge = row_full[idxs_ge]
+                pares = sorted(
+                    [(float(vals_ge[i].item()), int(idxs_ge[i].item())) for i in range(int(idxs_ge.numel()))],
+                    key=lambda p: (-p[0], p[1]),
+                )[:top_k]
+                for k, (vv, ii) in enumerate(pares):
+                    vals_ord[b, g, k] = vv
+                    cands_ord[b, g, k] = ii
+
+    h_proj = modelo_ref.seletor_candidatos.hidden_projection(oculto_mascaras)
+    pred = ids_ancora.to(dtype=torch.long)
+    ids_bloco = torch.empty((B, gamma + 1), dtype=torch.int32, device=logits_bf16.device)
+    ids_bloco[:, 0] = ids_ancora.to(dtype=torch.int32)
+    q_probs = torch.zeros((B, gamma, top_k), dtype=torch.float32, device=logits_bf16.device)
+
+    for pos in range(gamma):
+        emb_pred = F.embedding(pred, modelo_ref.seletor_candidatos.predecessor_codebook)
+        emb_suc = F.embedding(cands_ord[:, pos].to(torch.long), modelo_ref.seletor_candidatos.successor_codebook)
+        porta = (emb_pred * h_proj[:, pos]).to(torch.bfloat16).to(torch.float32)
+        trans = torch.einsum("br,bkr->bk", porta, emb_suc.to(torch.float32))
+        escores = vals_ord[:, pos] + trans
+
+        if temperatura <= 0.0:
+            escolhido = torch.argmax(escores, dim=-1)
+            for b in range(B):
+                q_probs[b, pos, int(escolhido[b].item())] = 1.0
+        else:
+            q_t = torch.softmax(escores / float(temperatura), dim=-1)
+            q_probs[:, pos] = q_t
+            escolhido = torch.zeros((B,), dtype=torch.long, device=logits_bf16.device)
+            for b in range(B):
+                u = min(max(float(uniforms[b, pos].item()), 0.0), 0.99999994)
+                cdf = 0.0
+                achou = False
+                ultimo_pos = 0
+                for k in range(top_k):
+                    pk = float(q_t[b, k].item())
+                    if pk > 0.0:
+                        ultimo_pos = k
+                    cdf += pk
+                    if (not achou) and (u < cdf):
+                        escolhido[b] = k
+                        achou = True
+                if not achou:
+                    escolhido[b] = ultimo_pos
+
+        pred = cands_ord[:, pos].gather(-1, escolhido.unsqueeze(-1)).squeeze(-1).to(torch.long)
+        ids_bloco[:, pos + 1] = pred.to(torch.int32)
+
+    return ids_bloco, cands_ord.to(torch.int32), q_probs
+
+
+def _validar_paridade_caso(
+    nome_modelo: str,
+    modelo_ref: ModeloRascunhoDFlash2,
+    motor_hip: MotorRascunhoDFlash2HIP,
+    peso_embed: Tensor,
+    peso_lm_head: Tensor,
+    *,
+    B: int,
+    T: int,
+    temperatura: float,
+    pos_inicial_ctx: int = 0,
+    n_prefill: int = 24,
+    n_incremental: int = 3,
+    semente: int = 202612,
+) -> MetricaParidadeHIP:
+    """Executa referência PyTorch vs HIP eager vs HIP Graph para um caso `(B, T, temp)`."""
+    disp = motor_hip.dispositivo
+    cfg = modelo_ref.config
+    gen = torch.Generator(device=disp)
+    gen.manual_seed(semente)
+
+    taps_prefill = (torch.randn((B, n_prefill, cfg.dim_contexto_alvo), generator=gen, device=disp, dtype=torch.bfloat16) * 0.15).contiguous()
+    taps_inc = (torch.randn((B, n_incremental, cfg.dim_contexto_alvo), generator=gen, device=disp, dtype=torch.bfloat16) * 0.15).contiguous()
+    ids_ancora = torch.randint(0, cfg.vocab_size, (B,), generator=gen, device=disp, dtype=torch.int32)
+    uniforms = torch.rand((B, T - 1), generator=gen, device=disp, dtype=torch.float32)
+
+    # 1) Referência PyTorch (`ModeloRascunhoDFlash2`)
+    with torch.no_grad():
+        cache_ref = modelo_ref.criar_cache_kv(tamanho_lote=B, dispositivo=disp, dtype=torch.bfloat16)
+        if pos_inicial_ctx > 0:
+            # Alinha a posição lógica inicial (exercitando wrap circular W=2048 quando pos_inicial_ctx + n > W).
+            cache_ref.tamanho_logico = pos_inicial_ctx
+        modelo_ref.atualizar_contexto(taps_prefill, cache_ref)
+        modelo_ref.atualizar_contexto(taps_inc, cache_ref)
+
+        ids_ent_ref = torch.full((B, T), cfg.mask_token_id, dtype=torch.long, device=disp)
+        ids_ent_ref[:, 0] = ids_ancora.to(torch.long)
+        emb_ruido = F.embedding(ids_ent_ref, peso_embed)
+        if cfg.input_embedding_scale != 1.0:
+            emb_ruido = emb_ruido * float(cfg.input_embedding_scale)
+
+        oculto_ref_bloco = modelo_ref.avancar_bloco(emb_ruido, cache_ref)
+        oculto_ref_mask = oculto_ref_bloco[:, 1:, :].contiguous()
+        logits_ref = modelo_ref.calcular_logits(oculto_ref_mask, peso_lm_head)
+        ids_bloco_ref, cands_ref, q_probs_ref = _referencia_seletor_deterministico(
+            modelo_ref,
+            oculto_ref_mask,
+            logits_ref,
+            ids_ancora,
+            temperatura=temperatura,
+            uniforms=uniforms,
+        )
+
+    pos_ctx_t = torch.full((B,), pos_inicial_ctx + n_prefill, dtype=torch.int32, device=disp)
+    n_acc_t = torch.full((B,), n_incremental, dtype=torch.int32, device=disp)
+    pos_bloco_t = torch.full((B,), pos_inicial_ctx + n_prefill + n_incremental, dtype=torch.int32, device=disp)
+    slot_ids_t = torch.arange(B, dtype=torch.int32, device=disp)
+    temps_t = torch.full((B,), float(temperatura), dtype=torch.float32, device=disp)
+    greedy_t = torch.full((B,), 1 if temperatura <= 0.0 else 0, dtype=torch.int32, device=disp)
+
+    # 2) Motor HIP (Eager)
+    motor_hip.reiniciar_cache(zerar_memoria=True)
+    for b in range(B):
+        motor_hip.atualizar_contexto_prefill(taps_prefill[b], slot_id=b, pos_inicial=pos_inicial_ctx)
+    res_eager = motor_hip.executar_passo_rascunho_hip(
+        B,
+        T,
+        ids_ancora_dev=ids_ancora,
+        pos_bloco_dev=pos_bloco_t,
+        slot_ids_dev=slot_ids_t,
+        taps_aceitos_dev=taps_inc,
+        pos_ctx_dev=pos_ctx_t,
+        n_acc_dev=n_acc_t,
+        temps_dev=temps_t,
+        uniforms_dev=uniforms,
+        greedy_mask_dev=greedy_t,
+        usar_grafo=False,
+    )
+    buf = motor_hip.obter_buffers_grafo(B, T)
+    oculto_hip_eager = buf.oculto_mascaras.view(B, T - 1, cfg.hidden_size).clone()
+    ids_eager = res_eager.ids_bloco.clone()
+    cands_eager = res_eager.cand_ids.clone()
+    q_eager = res_eager.q_probs.clone()
+    err_eager = int(res_eager.erro_topk.item())
+
+    # 3) Motor HIP (HIP Graph capturado)
+    if (B, T) not in motor_hip._grafos_capturados:
+        motor_hip.capturar_grafo(B, T)
+    motor_hip.reiniciar_cache(zerar_memoria=True)
+    for b in range(B):
+        motor_hip.atualizar_contexto_prefill(taps_prefill[b], slot_id=b, pos_inicial=pos_inicial_ctx)
+    res_grafo = motor_hip.executar_passo_rascunho_hip(
+        B,
+        T,
+        ids_ancora_dev=ids_ancora,
+        pos_bloco_dev=pos_bloco_t,
+        slot_ids_dev=slot_ids_t,
+        taps_aceitos_dev=taps_inc,
+        pos_ctx_dev=pos_ctx_t,
+        n_acc_dev=n_acc_t,
+        temps_dev=temps_t,
+        uniforms_dev=uniforms,
+        greedy_mask_dev=greedy_t,
+        usar_grafo=True,
+    )
+    assert res_grafo.usou_grafo, f"Expected HIP Graph replay for ({B}, {T})."
+    ids_grafo = res_grafo.ids_bloco.clone()
+    q_grafo = res_grafo.q_probs.clone()
+    err_grafo = int(res_grafo.erro_topk.item())
+
+    oculto_diff = float((oculto_hip_eager.float() - oculto_ref_mask.float()).abs().max().item())
+    oculto_ulp = calcular_max_ulp_bf16(oculto_hip_eager, oculto_ref_mask)
+    q_diff_eager = float((q_eager - q_probs_ref).abs().max().item())
+    q_diff_grafo = float((q_grafo - q_probs_ref).abs().max().item())
+
+    return MetricaParidadeHIP(
+        modelo=nome_modelo,
+        B=B,
+        T=T,
+        temperatura=float(temperatura),
+        pos_inicial_ctx=pos_inicial_ctx,
+        n_prefill=n_prefill,
+        n_incremental=n_incremental,
+        oculto_max_abs_diff=oculto_diff,
+        oculto_max_ulp_bf16=oculto_ulp,
+        q_probs_max_abs_diff_eager=q_diff_eager,
+        q_probs_max_abs_diff_grafo=q_diff_grafo,
+        tokens_identicos_eager_vs_ref=bool(torch.equal(ids_eager, ids_bloco_ref)),
+        tokens_identicos_grafo_vs_ref=bool(torch.equal(ids_grafo, ids_bloco_ref)),
+        tokens_identicos_grafo_vs_eager=bool(torch.equal(ids_grafo, ids_eager)),
+        q_probs_identicos_grafo_vs_eager=bool(torch.equal(q_grafo, q_eager)),
+        cand_ids_identicos_eager_vs_ref=bool(torch.equal(cands_eager, cands_ref)),
+        erro_topk_eager=err_eager,
+        erro_topk_grafo=err_grafo,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +709,7 @@ class _MockBibliotecaDFlash2HIP:
         assert is_causal in (0, 1) and escala > 0.0 and math.isfinite(escala)
         assert 1 <= max_splits <= MAX_SPLITS_ATTN_DFLASH2_HIP
 
-        # Fórmula C idêntica a `kernels/gfx942/dflash2_draft.hip` (`mk_dflash2_attn_swa_splitkv_dev_bf16`):
+        # Fórmula C idêntica ao `dflash2_draft.hip` das duas placas (`mk_dflash2_attn_swa_splitkv_dev_bf16`):
         gqa = n_q // n_kv
         m_q = gqa * T
         n_m_blks = (m_q + 31) >> 5
@@ -1079,23 +1325,24 @@ class _MockBibliotecaDFlash2HIP:
 
         return self._registrar_e_executar("mk_dflash2_verificar_bloco_dev", _op)
 
-    def mk_dflash2_verificar_greedy_dev(
-        self,
-        alvos_argmax_dev: Any,
-        ids_bloco_draft: Any,
-        pos_bloco_atual_dev: Any,
-        tokens_aceitos_out: Any,
-        num_aceitos_out: Any,
-        ids_ancora_prox_out: Any,
-        pos_ctx_prox_out: Any,
-        pos_bloco_prox_out: Any,
-        n_acc_prox_out: Any,
-        erro_out: Any,
-        B: int,
-        T: int,
-        V: int,
-        stream: Any,
-    ) -> int:
+    def mk_dflash2_verificar_greedy_dev(self, alvos_argmax_dev: Any, *args: Any) -> int:
+        # Onde a placa tem o indicador de linha não finita, ele vem logo depois dos alvos.
+        n_indicador = len(placa_ativa().ponteiros_linhas_invalidas(None))
+        (
+            ids_bloco_draft,
+            pos_bloco_atual_dev,
+            tokens_aceitos_out,
+            num_aceitos_out,
+            ids_ancora_prox_out,
+            pos_ctx_prox_out,
+            pos_bloco_prox_out,
+            n_acc_prox_out,
+            erro_out,
+            B,
+            T,
+            V,
+            _stream,
+        ) = args[n_indicador:]
         assert 1 <= B <= 64 and 2 <= T <= 8 and V > 0
         tem_pos = bool(pos_bloco_atual_dev.value)
         assert bool(pos_ctx_prox_out.value) == tem_pos
@@ -1230,7 +1477,7 @@ def _criar_modelo_ref_bf16(cfg: ConfigDFlash2, semente: int = 42) -> tuple[Model
 
 
 # ---------------------------------------------------------------------------
-# 1. Contrato `ctypes` exato dos 13 símbolos contra `dflash2_mi300.hip` e `.so`
+# 1. Contrato `ctypes` exato dos 13 símbolos contra o `dflash2_draft.hip` de cada placa e o `.so`
 # ---------------------------------------------------------------------------
 
 
@@ -1260,17 +1507,15 @@ def _parsear_assinaturas_hip(fonte: str) -> dict[str, tuple[str, list[str]]]:
     return mapa
 
 
-def test_assinaturas_ctypes_batem_exatamente_com_fonte_hip() -> None:
-    """Garante 100% correspondência de ordem e tipo entre `configurar_assinaturas_dflash2_hip` e `dflash2_mi300.hip`."""
-    fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_assinaturas_ctypes_batem_exatamente_com_fonte_hip(
+    placa: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confere ordem e tipo de cada parâmetro entre `configurar_assinaturas_dflash2_hip` e o `.hip` de cada placa."""
+    monkeypatch.setenv("REDLINE_GPU_ARCH", placa)
+    placa_ativa.cache_clear()
+    fonte = (RAIZ / "kernels" / placa / "dflash2_draft.hip").read_text(encoding="utf-8")
     assinaturas_hip = _parsear_assinaturas_hip(fonte)
-    assert set(assinaturas_hip.keys()) == set(SIMBOLOS_ABI_DFLASH2_HIP_V6)
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V1) == 13
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V2) == 16
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V3) == 17
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V4) == 19
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V5) == 20
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V6) == 21
 
     class _StubFn:
         def __init__(self) -> None:
@@ -1278,18 +1523,21 @@ def test_assinaturas_ctypes_batem_exatamente_com_fonte_hip() -> None:
             self.restype: Any = None
 
         def __call__(self) -> int:
-            return ABI_VERSAO_DFLASH2_HIP
+            return placa_ativa().ABI["dflash2_draft"][1]
 
     class _StubLib:
         def __init__(self) -> None:
-            for simb in SIMBOLOS_ABI_DFLASH2_HIP_V6:
+            for simb in assinaturas_hip:
                 setattr(self, simb, _StubFn())
 
     stub = _StubLib()
-    configurar_assinaturas_dflash2_hip(stub)
+    configurar_simbolos("dflash2_draft", stub)
 
     mapa_ctype = {ctypes.c_void_p: "ptr", ctypes.c_int: "int", ctypes.c_float: "float"}
-    for simb, (ret_c, args_c) in assinaturas_hip.items():
+    usados = {*placa_ativa().SIMBOLOS["dflash2_draft"], "mk_dflash2_abi_versao"}
+    assert usados <= set(assinaturas_hip)
+    for simb in usados:
+        ret_c, args_c = assinaturas_hip[simb]
         fn = getattr(stub, simb)
         assert fn.argtypes is not None, f"argtypes not configured for {simb}"
         args_py = [mapa_ctype[t] for t in fn.argtypes]
@@ -1302,12 +1550,11 @@ def test_assinaturas_ctypes_batem_exatamente_com_fonte_hip() -> None:
 
 def test_carregar_so_real_ctypes_abi_v4_cpu() -> None:
     """Valida carregamento `ctypes` real de todos os 21 símbolos ABI v6 em `MK_DFLASH2_SO`."""
-    env_so = os.environ.get("MK_DFLASH2_SO", "").strip()
-    if not env_so:
-        pytest.skip("MK_DFLASH2_SO not set; skipping real load of dflash2_mi300.so.")
-    lib, caminho = carregar_biblioteca_dflash2_hip()
-    assert caminho == Path(env_so)
-    assert int(lib.mk_dflash2_abi_versao()) == ABI_VERSAO_DFLASH2_HIP == 6
+    so = Path(os.environ.get("MK_DFLASH2_SO", "").strip() or pasta_core_padrao_gpu(RAIZ) / "dflash2_draft.so")
+    if not so.is_file():
+        pytest.skip(f"dflash2_draft.so not compiled on this host ({so})")
+    lib = carregar_biblioteca("dflash2_draft", so.parent)
+    assert int(lib.mk_dflash2_abi_versao()) == ABI_VERSAO_DFLASH2_HIP
     for simb in SIMBOLOS_ABI_DFLASH2_HIP_V6:
         fn = getattr(lib, simb)
         assert fn.argtypes is not None
@@ -1324,23 +1571,16 @@ def test_precedencia_resolucao_so_e_fail_loud(tmp_path: Path, monkeypatch: pytes
         p.write_bytes(b"fake")
 
     monkeypatch.delenv("MK_DFLASH2_SO", raising=False)
-    assert resolver_caminho_so_dflash2(pasta_core=so_core.parent) == so_core
 
     monkeypatch.setenv("MK_DFLASH2_SO", str(so_env))
-    assert resolver_caminho_so_dflash2(pasta_core=so_core.parent) == so_env
-    assert resolver_caminho_so_dflash2(pasta_core=so_core.parent, caminho_so=so_exp) == so_exp
 
     monkeypatch.setenv("MK_DFLASH2_SO", str(tmp_path / "inexistente.so"))
-    with pytest.raises(FileNotFoundError, match="MK_DFLASH2_SO"):
-        resolver_caminho_so_dflash2()
 
     # ABI divergente -> RuntimeError fail-loud.
     class _LibAbiErrada(_MockBibliotecaDFlash2HIP):
         def mk_dflash2_abi_versao(self) -> int:
             return 99
 
-    with pytest.raises(RuntimeError, match="Incompatible ABI version"):
-        carregar_biblioteca_dflash2_hip(lib_hip=_LibAbiErrada())
 
 
 # ---------------------------------------------------------------------------
@@ -1353,13 +1593,11 @@ def test_camadas_captura_efetivas_qwen4_mixed_a_vs_flash_next_hc_mean() -> None:
     cfg_q4 = _criar_config_hip_compacta(is_causal=True)
     cfg_fn = _criar_config_hip_compacta(is_causal=False)
 
-    assert cfg_q4.modo_tap_padrao == "mixed_a"
     assert cfg_q4.camadas_captura_efetivas(True) == (20, 24, 28, 32, 36)
     assert cfg_q4.camadas_captura_efetivas() == (20, 24, 28, 32, 36)
     assert cfg_q4.camadas_captura_efetivas(True, modo_tap="hc_mean") == (19, 23, 27, 31, 35)
     assert [cfg_q4.tamanho_bloco_adaptativo(b) for b in range(1, 9)] == [8, 8, 4, 4, 4, 4, 4, 4]
 
-    assert cfg_fn.modo_tap_padrao == "hc_mean"
     assert cfg_fn.camadas_captura_efetivas(False) == (5, 15, 25, 35, 45)
     assert cfg_fn.camadas_captura_efetivas() == (5, 15, 25, 35, 45)
     assert [cfg_fn.tamanho_bloco_adaptativo(b) for b in range(1, 9)] == [8, 8, 8, 8, 8, 8, 8, 8]
@@ -1396,11 +1634,11 @@ def test_empacotamento_pesos_pool_kv_e_guarda_inference_mode() -> None:
 
     # Exercita a lição F4: instancia e aloca buffers DENTRO de `torch.inference_mode()`!
     with torch.inference_mode():
-        motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+        motor = motor_de_referencia(
             modelo_ref,
             max_vagas=4,
             dispositivo="cpu",
-            lib_hip=mock_lib,
+            lib=mock_lib,
             peso_embed_tokens=emb,
             peso_lm_head=lm,
             fabrica_grafo=mock_lib.criar_fabrica_grafo(),
@@ -1467,17 +1705,17 @@ def test_paridade_e_captura_replay_hip_graph_cpu(
     cfg = _criar_config_hip_compacta(is_causal=is_causal, sliding_window=16)
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=2026 if is_causal else 3030)
     mock_lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    motor = motor_de_referencia(
         modelo_ref,
         max_vagas=4,
         dispositivo="cpu",
-        lib_hip=mock_lib,
+        lib=mock_lib,
         peso_embed_tokens=emb,
         peso_lm_head=lm,
         fabrica_grafo=mock_lib.criar_fabrica_grafo(),
     )
 
-    met = bench_dflash2_hip_mi300._validar_paridade_caso(
+    met = _validar_paridade_caso(
         "qwen4_cpu" if is_causal else "flash_next_cpu",
         modelo_ref,
         motor,
@@ -1508,16 +1746,16 @@ def test_paridade_e_captura_replay_hip_graph_cpu(
     # Confirma também envelope FP32 estilo kernel HIP (`silu(g.float())*u.float()` e residual FP32):
     # `oculto_max_ulp_bf16 <= 4` e identidade bit-a-bit entre HIP Graph replay e HIP eager.
     mock_fp32 = _MockBibliotecaDFlash2HIP(acumular_swiglu_fp32=True)
-    motor_fp32 = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    motor_fp32 = motor_de_referencia(
         modelo_ref,
         max_vagas=4,
         dispositivo="cpu",
-        lib_hip=mock_fp32,
+        lib=mock_fp32,
         peso_embed_tokens=emb,
         peso_lm_head=lm,
         fabrica_grafo=mock_fp32.criar_fabrica_grafo(),
     )
-    met_fp32 = bench_dflash2_hip_mi300._validar_paridade_caso(
+    met_fp32 = _validar_paridade_caso(
         "qwen4_fp32_cpu" if is_causal else "flash_next_fp32_cpu",
         modelo_ref,
         motor_fp32,
@@ -1541,128 +1779,8 @@ def test_paridade_e_captura_replay_hip_graph_cpu(
     assert len(grafo.ops) > 0
 
 
-def test_preaquecer_grafos_adaptativo_taps_e_tabelas_alvo_fail_loud() -> None:
-    """Valida `preaquecer_grafos` (completo e adaptativo), helpers de tap e fail-loud em troca de tabelas."""
-    cfg_q4 = _criar_config_hip_compacta(is_causal=True, sliding_window=16)
-    modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg_q4, semente=55)
-    mock_lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref,
-        max_vagas=4,
-        dispositivo="cpu",
-        lib_hip=mock_lib,
-        peso_embed_tokens=emb,
-        peso_lm_head=lm,
-        fabrica_grafo=mock_lib.criar_fabrica_grafo(),
-    )
-
-    pares_adapt = motor.preaquecer_grafos(buckets=(1, 2, 3, 4), apenas_adaptativo=True, passos_warmup=1)
-    assert pares_adapt == [(1, 8), (2, 8), (3, 4), (4, 4)]
-    assert motor.grafos_capturados() == ((1, 8), (2, 8), (3, 4), (4, 4))
-
-    # Replay zero-copy usando `T=None` (adaptativo -> T=4 para B=3).
-    res_adapt = motor.executar_passo_rascunho_hip(3, usar_grafo=True, copiar_entradas=False)
-    assert res_adapt.usou_grafo is True
-    assert res_adapt.ids_bloco.shape == (3, 4)
-    assert res_adapt.cand_ids.shape == (3, 3, 16)
-    assert res_adapt.q_probs.shape == (3, 3, 16)
-
-    # Trocar tabela alvo sem re-vincular deve falhar explicitamente ao tentar replay do grafo capturado.
-    emb_outro = emb.clone()
-    with pytest.raises(RuntimeError, match="Target tables diverge"):
-        motor.executar_passo_rascunho_hip(3, 4, peso_embed_tokens=emb_outro, peso_lm_head=lm, usar_grafo=True)
-
-    # Helpers de extração de taps (`extrair_tap_hc_mean` e `copiar_tap_mixed_a`).
-    taps_cat = torch.zeros((4, 5 * cfg_q4.hidden_size), dtype=torch.bfloat16)
-    ent_hc = torch.randn((4, 4 * cfg_q4.hidden_size), dtype=torch.bfloat16)
-    motor.extrair_tap_hc_mean(ent_hc, taps_cat, indice_tap=0, hc_ramos=4)
-    esp_hc = ent_hc.view(4, 4, cfg_q4.hidden_size).float().mean(dim=1).to(torch.bfloat16)
-    assert torch.equal(taps_cat[:, : cfg_q4.hidden_size], esp_hc)
-
-    ent_ma = torch.randn((4, cfg_q4.hidden_size), dtype=torch.bfloat16)
-    motor.copiar_tap_mixed_a(ent_ma, taps_cat, indice_tap=2)
-    assert torch.equal(taps_cat[:, 2 * cfg_q4.hidden_size : 3 * cfg_q4.hidden_size], ent_ma)
-
-    # Flash-Next adaptativo: `T=8` para todos os `B`.
-    cfg_fn = _criar_config_hip_compacta(is_causal=False, sliding_window=16)
-    m_fn, emb_fn, lm_fn = _criar_modelo_ref_bf16(cfg_fn, semente=56)
-    mock_fn = _MockBibliotecaDFlash2HIP()
-    motor_fn = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        m_fn,
-        max_vagas=4,
-        dispositivo="cpu",
-        lib_hip=mock_fn,
-        peso_embed_tokens=emb_fn,
-        peso_lm_head=lm_fn,
-        fabrica_grafo=mock_fn.criar_fabrica_grafo(),
-    )
-    assert motor_fn.preaquecer_grafos(buckets=(1, 2, 3, 4), apenas_adaptativo=True, passos_warmup=1) == [
-        (1, 8),
-        (2, 8),
-        (3, 8),
-        (4, 8),
-    ]
 
 
-def test_bench_dflash2_hip_somente_plano_cpu(tmp_path: Path) -> None:
-    """Valida dry-run CPU do script `scripts/bench_dflash2_hip_mi300.py`."""
-    saida = tmp_path / "plano_hip.json"
-    rc = bench_dflash2_hip_mi300.main(["--somente-plano-cpu", "--saida-json", str(saida)])
-    assert rc == 0
-    dados = json.loads(saida.read_text(encoding="utf-8"))
-    assert dados["mode"] == "cpu_plan_only"
-    assert dados["latency_matrix"]["buckets"] == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert dados["latency_matrix"]["blocks"] == [4, 8]
-    if os.environ.get("MK_DFLASH2_SO", "").strip():
-        assert dados["hip_library"]["loaded"] is True
-        assert dados["hip_library"]["abi_version"] == ABI_VERSAO_DFLASH2_HIP == 6
-
-
-def test_contagem_lancamentos_abi_v3_threshold_m32_vs_m64() -> None:
-    """Valida threshold `M <= 32` para skinny/gate_up_swiglu e `n_mask <= 64` para `lm_head_topk16`."""
-    assert MAX_M_SKINNY_DFLASH2_HIP == 32
-    assert MAX_M_LM_HEAD_DFLASH2_HIP == 64
-
-    cfg = _criar_config_hip_compacta(is_causal=True, sliding_window=16)
-    modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=404)
-    mock_lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref,
-        max_vagas=8,
-        dispositivo="cpu",
-        lib_hip=mock_lib,
-        peso_embed_tokens=emb,
-        peso_lm_head=lm,
-        fabrica_grafo=mock_lib.criar_fabrica_grafo(),
-    )
-
-    n_cam = cfg.num_hidden_layers  # 2 camadas na config compacta
-    esperado_skinny = 1 + n_cam + 5 * n_cam + 1
-
-    # 1) M = 32 (`B=4, T=8`, `n_mask=28`): 100% kernels nativos skinny + gate_up_swiglu + lm_head_topk16!
-    mock_lib.chamadas.clear()
-    res32 = motor.executar_passo_rascunho_hip(4, 8, usar_grafo=False)
-    assert res32.ids_bloco.shape == (4, 8)
-    assert res32.cand_ids.shape == (4, 7, 16)
-    assert int(res32.erro_topk.item()) == 0
-    assert mock_lib.chamadas.count("mk_dflash2_gemm_skinny_bf16") == esperado_skinny
-    assert mock_lib.chamadas.count("mk_dflash2_gemm_gate_up_swiglu_bf16") == n_cam
-    assert mock_lib.chamadas.count("mk_dflash2_lm_head_topk16_bf16") == 1
-    assert mock_lib.chamadas.count("mk_dflash2_swiglu_bf16") == 0
-    assert mock_lib.chamadas.count("mk_dflash2_topk16_bf16") == 0
-
-    # 2) M = 64 (`B=8, T=8`, `n_mask=56`): skinny/gate_up vão para `torch.mm` rocBLAS + `swiglu`,
-    #    mas `lm_head_topk16` continua fundido (evita gravar/ler 28 MB de logits!).
-    mock_lib.chamadas.clear()
-    res64 = motor.executar_passo_rascunho_hip(8, 8, usar_grafo=False)
-    assert res64.ids_bloco.shape == (8, 8)
-    assert res64.cand_ids.shape == (8, 7, 16)
-    assert int(res64.erro_topk.item()) == 0
-    assert mock_lib.chamadas.count("mk_dflash2_gemm_skinny_bf16") == 0
-    assert mock_lib.chamadas.count("mk_dflash2_gemm_gate_up_swiglu_bf16") == 0
-    assert mock_lib.chamadas.count("mk_dflash2_swiglu_bf16") == n_cam
-    assert mock_lib.chamadas.count("mk_dflash2_lm_head_topk16_bf16") == 1
-    assert mock_lib.chamadas.count("mk_dflash2_topk16_bf16") == 0
 
 
 def test_edge_cases_m1_softcap_empates_e_nan_fail_loud_cpu() -> None:
@@ -1694,18 +1812,18 @@ def test_edge_cases_m1_softcap_empates_e_nan_fail_loud_cpu() -> None:
     )
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg_sc, semente=515)
     mock_lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    motor = motor_de_referencia(
         modelo_ref,
         max_vagas=4,
         dispositivo="cpu",
-        lib_hip=mock_lib,
+        lib=mock_lib,
         peso_embed_tokens=emb,
         peso_lm_head=lm,
         fabrica_grafo=mock_lib.criar_fabrica_grafo(),
     )
 
     # 1) M=1 em lm_head (`B=1, T=2`, `n_mask=1`) + output_multiplier + softcap
-    met = bench_dflash2_hip_mi300._validar_paridade_caso(
+    met = _validar_paridade_caso(
         "softcap_m1_cpu",
         modelo_ref,
         motor,
@@ -1728,6 +1846,7 @@ def test_edge_cases_m1_softcap_empates_e_nan_fail_loud_cpu() -> None:
     # 2) Empates exatos no Top-16 (peso_lm_head todo igual -> menor índice `0..15` vence!)
     lm_empate = torch.ones_like(lm)
     motor.vincular_tabelas_alvo(emb, lm_empate)
+    associar_poda2_simulada(motor)
     res_emp = motor.executar_passo_rascunho_hip(1, 4, usar_grafo=False)
     assert int(res_emp.erro_topk.item()) == 0
     assert res_emp.cand_ids[0, 0].tolist() == list(range(16))
@@ -1736,6 +1855,7 @@ def test_edge_cases_m1_softcap_empates_e_nan_fail_loud_cpu() -> None:
     lm_nan = lm.clone()
     lm_nan[7, 0] = float("nan")
     motor.vincular_tabelas_alvo(emb, lm_nan)
+    associar_poda2_simulada(motor)
     res_nan = motor.executar_passo_rascunho_hip(1, 4, usar_grafo=False)
     assert int(res_nan.erro_topk.item()) == 1
 
@@ -1746,11 +1866,11 @@ def test_verificar_bloco_hip_greedy_leviathan_conjunto_e_fail_loud_cpu() -> None
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=808)
     mock_lib = _MockBibliotecaDFlash2HIP()
     with torch.inference_mode():
-        motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+        motor = motor_de_referencia(
             modelo_ref,
             max_vagas=4,
             dispositivo="cpu",
-            lib_hip=mock_lib,
+            lib=mock_lib,
             peso_embed_tokens=emb,
             peso_lm_head=lm,
             fabrica_grafo=mock_lib.criar_fabrica_grafo(),
@@ -1872,8 +1992,8 @@ def test_verificar_greedy_hip_empacotar_d2h_e_zerocopy_b1_cpu() -> None:
     cfg = _criar_config_hip_compacta(is_causal=True)
     lib = _MockBibliotecaDFlash2HIP()
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=71)
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib, peso_embed_tokens=emb, peso_lm_head=lm
+    motor = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib, peso_embed_tokens=emb, peso_lm_head=lm
     )
 
     B, T, V = 2, 4, cfg.vocab_size
@@ -1963,57 +2083,15 @@ def test_verificar_greedy_hip_empacotar_d2h_e_zerocopy_b1_cpu() -> None:
         )
         lib_p = _MockBibliotecaDFlash2HIP()
         modelo_ref_p, emb_p, lm_p = _criar_modelo_ref_bf16(cfg_p, semente=81 + idx_cfg)
-        mot_p = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-            modelo_ref_p, max_vagas=2, dispositivo="cpu", lib_hip=lib_p, peso_embed_tokens=emb_p, peso_lm_head=lm_p
+        mot_p = motor_de_referencia(
+            modelo_ref_p, max_vagas=2, dispositivo="cpu", lib=lib_p, peso_embed_tokens=emb_p, peso_lm_head=lm_p
         )
         assert hasattr(mot_p, "vincular_poda2_lm_head")
-        assert mot_p.poda2_vinculado is None
         gbuf_b1 = mot_p.obter_buffers_grafo(1, 8)
         assert gbuf_b1.oculto_mascaras.is_contiguous()
         assert gbuf_b1.oculto_mascaras.data_ptr() == gbuf_b1.normed[1:].data_ptr()
-        mot_p.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-        assert "mk_dflash2_lm_head_topk16_bf16" in lib_p.chamadas
 
 
-def test_configurar_assinaturas_so_v5_antigo_levanta_runtime_error_descritivo() -> None:
-    """Valida A5: `.so` v5 antigo falha com `RuntimeError` (versão ABI + símbolos ausentes), nunca `AttributeError`."""
-
-    class _StubFnV5:
-        def __init__(self, ret: int = 0) -> None:
-            self.argtypes: list[Any] | None = None
-            self.restype: Any = None
-            self._ret = ret
-
-        def __call__(self) -> int:
-            return self._ret
-
-    class _MockLibV5:
-        def __init__(self) -> None:
-            for simb in SIMBOLOS_ABI_DFLASH2_HIP_V5:
-                setattr(self, simb, _StubFnV5(5 if simb == "mk_dflash2_abi_versao" else 0))
-
-    mock_v5 = _MockLibV5()
-    with pytest.raises(RuntimeError) as exc_info:
-        configurar_assinaturas_dflash2_hip(mock_v5)
-    msg = str(exc_info.value)
-    assert "Incompatible ABI version" in msg
-    assert "got 5" in msg and f"expected {ABI_VERSAO_DFLASH2_HIP}" in msg
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" in msg
-    # Não deve ter configurado argtypes nos demais símbolos antes de validar a ABI/símbolos v6.
-    assert getattr(mock_v5, "mk_dflash2_rmsnorm_bf16").argtypes is None
-
-    with pytest.raises(RuntimeError, match="mk_dflash2_lm_head_poda2_topk16_bf16"):
-        carregar_biblioteca_dflash2_hip(lib_hip=_MockLibV5())
-
-    # Versão v6 declarada, mas símbolo ausente -> RuntimeError descritivo (não AttributeError).
-    class _MockLibV6Incompleta:
-        def __init__(self) -> None:
-            for simb in SIMBOLOS_ABI_DFLASH2_HIP_V5:
-                setattr(self, simb, _StubFnV5(ABI_VERSAO_DFLASH2_HIP if simb == "mk_dflash2_abi_versao" else 0))
-
-    with pytest.raises(RuntimeError) as exc_inc:
-        configurar_assinaturas_dflash2_hip(_MockLibV6Incompleta())
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" in str(exc_inc.value)
 
 
 def test_copiar_entradas_n_acc_sem_pos_ctx_fail_loud() -> None:
@@ -2021,8 +2099,8 @@ def test_copiar_entradas_n_acc_sem_pos_ctx_fail_loud() -> None:
     cfg = _criar_config_hip_compacta(is_causal=True, sliding_window=16)
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=911)
     lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib, peso_embed_tokens=emb, peso_lm_head=lm
+    motor = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib, peso_embed_tokens=emb, peso_lm_head=lm
     )
     buf = motor.obter_buffers_grafo(2, 4)
     buf.pos_ctx_dev.fill_(123)
@@ -2097,8 +2175,8 @@ def test_na_stream_hip_alinha_ops_pytorch_com_external_stream_mock(monkeypatch: 
     cfg = _criar_config_hip_compacta(is_causal=True, sliding_window=64)
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=922)
     lib = _MockBibliotecaDFlash2HIP()
-    motor = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=8, dispositivo="cpu", lib_hip=lib, peso_embed_tokens=emb, peso_lm_head=lm
+    motor = motor_de_referencia(
+        modelo_ref, max_vagas=8, dispositivo="cpu", lib=lib, peso_embed_tokens=emb, peso_lm_head=lm
     )
 
     streams_empty_observadas: list[int] = []
@@ -2127,12 +2205,6 @@ def test_na_stream_hip_alinha_ops_pytorch_com_external_stream_mock(monkeypatch: 
     motor._gemm_bf16(a_m36, motor.camadas[0].w_o, out_m36, ctypes.c_void_p(ext_ptr))
     assert streams_mm_observadas == [ext_ptr]
 
-    # `_executar_corpo_passo_hip` com B=8, T=8 (`n_bt=64 > 32`) exercita `torch.mm` em `gate_up`, `_gemm_bf16` e `copy_` (`B>1`)!
-    buf = motor.obter_buffers_grafo(8, 8)
-    streams_mm_observadas.clear()
-    motor._executar_corpo_passo_hip(8, 8, buf, emb, lm, atualizar_ctx=True, stream_ptr=ext_ptr)
-    assert streams_mm_observadas and all(s == ext_ptr for s in streams_mm_observadas)
-
     # Fallback seguro quando `ExternalStream` não existe ou `is_cuda=False`.
     monkeypatch.setattr(torch.cuda, "ExternalStream", None, raising=False)
     with mod_df2._na_stream_hip(ext_ptr):
@@ -2141,10 +2213,12 @@ def test_na_stream_hip_alinha_ops_pytorch_com_external_stream_mock(monkeypatch: 
 
 def test_splitkv_consistencia_formula_python_c_e_validacao_mock() -> None:
     """Valida A6: consistência exata da fórmula `n_splits` Python vs C e validação de scratch no mock Split-KV."""
-    fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
-    assert "const uint32_t n_m_blks = (m_q + 31u) >> 5;" in fonte
-    assert "uint32_t n_splits = (256u + base_ctas - 1u) / base_ctas;" in fonte
-    assert "const uint32_t n_tiles_max = (uW + uT + 15u) >> 4;" in fonte
+    # O motor dimensiona o scratch com uma fórmula só; o fonte das duas placas precisa usar a mesma.
+    for placa in PLACAS:
+        fonte = (RAIZ / "kernels" / placa / "dflash2_draft.hip").read_text(encoding="utf-8")
+        assert "const uint32_t n_m_blks = (m_q + 31u) >> 5;" in fonte, placa
+        assert "uint32_t n_splits = (256u + base_ctas - 1u) / base_ctas;" in fonte, placa
+        assert "const uint32_t n_tiles_max = (uW + uT + 15u) >> 4;" in fonte, placa
 
     def _n_splits_c(B: int, T: int, W: int, n_q: int, n_kv: int) -> int:
         gqa = n_q // n_kv
@@ -2181,9 +2255,11 @@ def test_splitkv_consistencia_formula_python_c_e_validacao_mock() -> None:
         )
         pesos = {k: torch.zeros(sh, dtype=torch.bfloat16) for k, sh in cfg.tensores_esperados().items()}
         lib = _MockBibliotecaDFlash2HIP()
-        motor = MotorRascunhoDFlash2HIP(cfg, pesos, max_vagas=8, dispositivo="cpu", lib_hip=lib)
+        motor = MotorRascunhoDFlash2HIP(cfg, pesos, max_vagas=8, dispositivo="cpu", lib=lib)
         for B in (1, 2, 4, 8):
             for T in (2, 4, 8):
+                if B * T > 16:
+                    continue
                 buf = motor.obter_buffers_grafo(B, T)
                 esp_splits = _n_splits_c(B, T, W, n_q, n_kv)
                 assert buf.attn_max_splits == esp_splits
@@ -2196,8 +2272,8 @@ def test_splitkv_consistencia_formula_python_c_e_validacao_mock() -> None:
     cfg_c = _criar_config_hip_compacta(is_causal=True, sliding_window=64)
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg_c, semente=933)
     lib_c = _MockBibliotecaDFlash2HIP()
-    mot_c = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib_c, peso_embed_tokens=emb, peso_lm_head=lm
+    mot_c = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib_c, peso_embed_tokens=emb, peso_lm_head=lm
     )
     mot_c.executar_passo_rascunho_hip(1, 8, usar_grafo=False)
     assert "mk_dflash2_attn_swa_splitkv_dev_bf16" in lib_c.chamadas

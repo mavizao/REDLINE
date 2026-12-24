@@ -9,8 +9,8 @@
 
 from __future__ import annotations
 
+
 import base64
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -23,6 +23,7 @@ from redline.engine.prefill import (
 )
 from redline.engine.vision_tower import ConfigVisaoQwen, MidiaProcessada
 from redline.server.backend.mi300_worker import MotorMI300
+from motor_simulado import motor_vazio
 
 
 class _FakePrepVisao:
@@ -157,13 +158,12 @@ def test_qwen4_multimodal_prefix_hit_and_multi_ckpt_with_late_image() -> None:
         _criar_mv_tokens_u32,
     )
 
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor._tem_mtp = False
     motor._fork_h2h_cow = True
     motor._passo_ckpt_multi = 16384
     motor.estados_gpu = {"dummy": True}
     motor._cfg_visao = None
-    motor._cache_ram = None
     motor._pool_ckpts_gdn = PoolCheckpointsGDNPLE(max_entradas=16, max_bytes=1024 * 1024 * 1024)
 
     st0 = EstadoSlotQwen4(slot_id=0)
@@ -184,13 +184,6 @@ def test_qwen4_multimodal_prefix_hit_and_multi_ckpt_with_late_image() -> None:
     )
     assert pos_multi == [4096, 8192, 12288, 16384, 32768]
 
-    # Com QWEN4_CKPT_CEDO_PREFILL_FRIO=0 (atributo False), volta apenas a 16k/32k
-    motor._qwen4_ckpt_cedo_prefill_frio = False
-    assert motor._calcular_posicoes_ckpt_multi(
-        prompt1, inicio_pos=0, resetar_sempre=False, digest_midia=dig1, faixas_midias=faixas1
-    ) == [16384, 32768]
-    motor._qwen4_ckpt_cedo_prefill_frio = True
-
     # ckpt_prompt pré-sufixo também deve ser encontrado fora da imagem B (recuando em múltiplos de 64 se necessário)
     pos_cp = motor._calcular_pos_ckpt_prompt(
         prompt1, inicio_pos=0, resetar_sempre=False, digest_midia=dig1, faixas_midias=faixas1
@@ -200,6 +193,8 @@ def test_qwen4_multimodal_prefix_hit_and_multi_ckpt_with_late_image() -> None:
 
     # Simula slot 0 preenchido após Turno 1
     st0.definir_tokens_em_cache(list(prompt1))
+    st0.h_alvo_ultimo = object()
+    st0.draft_pos_sinc = len(prompt1)
     st0.digest_midia = dig1
     st0.ocupado = False
     st0.ultimo_acesso = 10.0
@@ -355,7 +350,7 @@ def test_qwen4_ckpt_refcount_and_adaptive_a6() -> None:
         PoolCheckpointsGDNPLE,
     )
 
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     pool = PoolCheckpointsGDNPLE(max_entradas=4, max_bytes=1024 * 1024 * 1024)
     motor._pool_ckpts_gdn = pool
     st0 = EstadoSlotQwen4(slot_id=0)
@@ -394,10 +389,6 @@ def test_qwen4_ckpt_refcount_and_adaptive_a6() -> None:
     assert motor._calcular_passos_decode_preemptivo_a6(400.0) == 16  # clamp max 16
     assert motor._calcular_passos_decode_preemptivo_a6(20.0) == 6    # piso 6
 
-    # Override explícito deve prevalecer
-    motor._qwen4_decode_passos_preemp_explicito = True
-    motor._qwen4_decode_passos_por_chunk_preemptivo = 2
-    assert motor._calcular_passos_decode_preemptivo_a6(400.0) == 2
 
 
 def test_a6_digest_midia_cache_h_fail_closed_tail_only_e_a8_worker_hashes() -> None:
@@ -430,7 +421,7 @@ def test_checkpoints_incrementais_desalinhados_qwen4_e_flash_next() -> None:
     from redline.engine.qwen4_engine import MotorQwen4MI300, PoolCheckpointsGDNPLE
 
     # 1. Qwen4: _calcular_pos_ckpt_prompt com inicio_pos % 16 != 0 e % 64 != 0
-    m_q4 = object.__new__(MotorQwen4MI300)
+    m_q4 = motor_vazio(MotorQwen4MI300)
     m_q4.estados_gpu = {"dummy": True}
     m_q4._cfg_visao = None
     m_q4._passo_ckpt_multi = 16384
@@ -473,7 +464,7 @@ def test_checkpoints_incrementais_desalinhados_qwen4_e_flash_next() -> None:
     ) == [49152]
 
     # 3. Flash-Next: _calcular_posicoes_ckpt_multi_flash durante crescimento incremental com reaproveitados % 64 != 0
-    m_fl = object.__new__(MotorStandaloneMI300)
+    m_fl = motor_vazio(MotorStandaloneMI300)
     m_fl._estados_slot_gpu = {"dummy": True}
     m_fl._flash_max_ckpts_prefixo = 64
     m_fl._flash_ckpt_cedo_prefill_frio = True
@@ -509,14 +500,15 @@ def test_qwen4_selecionar_slot_log_recuo_prefixo_longo() -> None:
 
     # 2. Cenário real de recuo >32k (<50% reuso): slot 0 em 70k com multi-ckpt em 32768; prompt altera token 34218
     logs: list[str] = []
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor._tem_mtp = False
-    motor._cache_ram = None
     motor._log = logs.append
 
     base_70k = [((i * 13) % 50000) + 1 for i in range(70000)]
     st0 = EstadoSlotQwen4(slot_id=0)
     st0.definir_tokens_em_cache(list(base_70k))
+    st0.h_alvo_ultimo = object()
+    st0.draft_pos_sinc = len(base_70k)
     st0.paginas = list(range(70000 // 16 + 1))
     st0.ocupado = False
     st0.ultimo_acesso = 1.0

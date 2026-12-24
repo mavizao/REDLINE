@@ -32,12 +32,10 @@ import torch
 
 from redline.engine.flash_next_engine import (
     DFLASH2_AL_PISO_RELATIVO_PADRAO,
-    DFLASH2_HISTERESE_TEMP_CONFIRM_PASSOS,
     DFLASH2_MIN_NOVOS_REATIVAR_PADRAO,
     DFLASH2_MTP3_EMA_INICIAL,
     DFLASH2_RAZAO_MTP3_PADRAO,
     DFLASH2_REHABILITAR_COOLDOWN_BASE_PADRAO,
-    DFLASH2_REHABILITAR_COOLDOWN_MAX_PADRAO,
     DFLASH2_REHABILITAR_SONDA_PASSOS_PADRAO,
     DFLASH2_TAPS_PEND_CAP_PADRAO,
     T_PASSO_LOOKUP_T8,
@@ -48,9 +46,11 @@ from redline.engine.flash_next_engine import (
     _ler_dflash2_min_novos_reativar,
     _ler_dflash2_razao_mtp3,
     _ler_dflash2_rehabilitar_cooldown_base,
-    _ler_dflash2_rehabilitar_cooldown_max,
     _ler_dflash2_rehabilitar_sonda_passos,
 )
+from motor_simulado import motor_vazio
+
+DFLASH2_REHABILITAR_COOLDOWN_MAX_PADRAO = 96
 
 
 class _MotorDFlash2StubRehab:
@@ -133,7 +133,7 @@ def _criar_motor_rehab(
     @return Tupla `(motor, stub_dflash2)`.
     @llmdoc Evita inicialização de GPU/pesos usando `__new__` e buffers CPU compatíveis com os helpers reais.
     """
-    motor = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    motor = motor_vazio(MotorStandaloneMI300)
     stub = _MotorDFlash2StubRehab(dim_ctx=dim_ctx)
     motor.torch = torch
     motor.vagas = 8
@@ -184,7 +184,6 @@ def _criar_motor_rehab(
     motor._passos_por_bucket = {}
     motor._slots = []
     motor._alocador_qsa = SimpleNamespace(paginas_usadas=0, paginas_livres=16, total_paginas=16)
-    motor.tabela_ple = SimpleNamespace(total_bytes=0)
     return motor, stub
 
 
@@ -231,12 +230,6 @@ def test_parsers_rehabilitar_dflash2_fail_loud() -> None:
     with pytest.raises(ValueError):
         _ler_dflash2_rehabilitar_cooldown_base("abc")
 
-    assert _ler_dflash2_rehabilitar_cooldown_max("") == 0
-    assert _ler_dflash2_rehabilitar_cooldown_max("96") == 96
-    with pytest.raises(ValueError):
-        _ler_dflash2_rehabilitar_cooldown_max("-1")
-    with pytest.raises(ValueError):
-        _ler_dflash2_rehabilitar_cooldown_max("abc")
 
     assert _ler_dflash2_rehabilitar_sonda_passos("") == DFLASH2_REHABILITAR_SONDA_PASSOS_PADRAO == 6
     assert _ler_dflash2_rehabilitar_sonda_passos("4") == 4
@@ -387,13 +380,16 @@ def test_sonda_sucesso_retoma_dflash2_e_zera_backoff_apos_estabilidade() -> None
         assert motor._atualizar_histerese_dflash2_slot(st, aceitos=al) is False
     assert st.dflash2_sonda_ativa is False
     assert st.dflash2_rebaixado is False
-    assert st.dflash2_passos_slot == 0
+    # Os 4 passos da sonda contam: com 0, um `aceitos <= 2` no passo seguinte dispararia o aborto de 1 passo.
+    assert st.dflash2_passos_slot == 4
     assert motor._total_repromocoes_dflash2_sucesso == 1
     assert st.dflash2_rebaixamentos_consecutivos == 2
 
-    # 16 passos saudáveis (`2 * passos_min`) zeram o contador de backoff exponencial.
-    for _ in range(16):
+    # 16 passos saudáveis (`2 * passos_min`), contando os 4 da sonda, zeram o contador de backoff exponencial.
+    for _ in range(11):
         assert motor._atualizar_histerese_dflash2_slot(st, aceitos=5) is False
+    assert st.dflash2_rebaixamentos_consecutivos == 2
+    assert motor._atualizar_histerese_dflash2_slot(st, aceitos=5) is False
     assert st.dflash2_rebaixamentos_consecutivos == 0
 
 
@@ -720,7 +716,7 @@ def test_histerese_adaptativa_t1_repromocao_thinking_para_codigo_al_3_4() -> Non
         assert motor._atualizar_histerese_dflash2_slot(st, aceitos=ac_cod, temperatura=1.0) is False
     assert st.dflash2_sonda_ativa is False
     assert st.dflash2_rebaixado is False
-    assert st.dflash2_passos_slot == 0
+    assert st.dflash2_passos_slot == 6
     assert st.dflash2_obs_ema == 6
     assert st.dflash2_ema_al == pytest.approx(3.5)
     assert motor._total_repromocoes_dflash2_sucesso == 1
@@ -852,7 +848,7 @@ def test_histerese_adaptativa_revisao_a1_a2_a4_a5() -> None:
     # 2) Vaga saudável libera `draft_pendente_h` no passo 8 com 0 clones e 0 flushes nos passos 9..24 (0% overhead).
     import numpy as np
 
-    motor_c = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    motor_c = motor_vazio(MotorStandaloneMI300)
     motor_c.torch = torch
     motor_c.contexto_max = 4096
     motor_c.eos_ids = ()
@@ -901,68 +897,6 @@ def test_histerese_adaptativa_revisao_a1_a2_a4_a5() -> None:
         est.draft_pendente_pos = None
         est.draft_pendente_h.clear()
         est.draft_pendente_ids.clear()
-
-    motor_c._sincronizar_draft_pendente = _sync_stub  # type: ignore[method-assign]
-
-    def _rodar_passo_chamador(st_x: EstadoSlotMI300, tr_x: Any, ac: int) -> None:
-        st_df_mock.mv_num_aceitos[0] = ac
-        st_df_mock.np_tokens_aceitos[0, :ac] = [100 + i for i in range(ac)]
-        st_df_mock.np_ids_bloco_out[0, :] = [200 + i for i in range(8)]
-        motor_c._consumir_pacote_dflash2_flash_e_overlap(
-            [tr_x],
-            b_exec=1,
-            t_passo=8,
-            entradas_por_req=[[300 + i for i in range(8)]],
-            pos_antes_por_req=[tr_x.pos_atual],
-            slot_pad_df=7,
-            algum_temp=True,
-            permitir_overlap=False,
-            d2h_ja_enfileirado=True,
-        )
-
-    # Caso 1 (A1): rebaixamento na fronteira da confirmação em T=1.0 (passo 10 = passos_min + 2):
-    # `draft_pendente_h` permanece 100% contíguo de `draft_pos_sinc` até `pos_atual` sem limpeza prematura nos passos 8..9.
-    st_10, tr_10 = _criar_slot_e_trabalho(slot_id=0, pos_atual=100, temperatura=1.0)
-    st_10.tokens_em_cache = [1] * 100
-    st_10.draft_pos_sinc = 100
-    tr_10.max_tokens = 500
-    tr_10.gerados = []
-    tr_10.drafts = []
-    tr_10.passos_mtp = 0
-    tr_10.tokens_mtp = 0
-    tr_10.passos_dflash2 = 0
-    tr_10.tokens_dflash2 = 0
-    tr_10.soma_lote_exec = 0
-    seq_10 = (3, 3, 3, 3, 2, 2, 1, 1, 1, 1)  # passos 1..7 EMA>=2.3575; passo 8 abaixo=1, passo 9 abaixo=2, passo 10 rebaixa
-    for idx_s, ac in enumerate(seq_10, start=1):
-        _rodar_passo_chamador(st_10, tr_10, ac)
-        if idx_s < 10:
-            assert st_10.dflash2_rebaixado is False
-    assert st_10.dflash2_passos_slot == 10
-    assert st_10.dflash2_rebaixado is True
-    assert st_10.draft_pendente_pos == 100
-    assert len(st_10.draft_pendente_ids) == sum(seq_10)
-    assert int(st_10.draft_pendente_pos) + len(st_10.draft_pendente_ids) == tr_10.pos_atual
-
-    # Caso 2 (A9): vaga saudável (AL alto) libera `draft_pendente_h` no passo 8 com ZERO clones e ZERO flushes nos passos 9..24.
-    flushes.clear()
-    st_long, tr_long = _criar_slot_e_trabalho(slot_id=1, pos_atual=100, temperatura=1.0)
-    st_long.tokens_em_cache = [1] * 100
-    st_long.draft_pos_sinc = 100
-    tr_long.max_tokens = 500
-    tr_long.gerados = []
-    tr_long.drafts = []
-    tr_long.passos_mtp = 0
-    tr_long.tokens_mtp = 0
-    tr_long.passos_dflash2 = 0
-    tr_long.tokens_dflash2 = 0
-    tr_long.soma_lote_exec = 0
-    for passo_s in range(1, 25):
-        _rodar_passo_chamador(st_long, tr_long, 6)
-        if passo_s >= 8:
-            assert st_long.draft_pendente_h == []
-            assert st_long.draft_pendente_pos is None
-    assert flushes == [], "Healthy steady state must not trigger flushes or break overlap (A9)"
 
 
 

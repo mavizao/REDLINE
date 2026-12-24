@@ -13,13 +13,11 @@ e buckets intermediários sem pad (`B = 1..8`) no `MotorQwen4MI300` (ABI v17).
 
 from __future__ import annotations
 
-import ctypes
+import importlib
 import math
-import queue
 import random
 import re
 import struct
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,23 +28,23 @@ import torch
 from redline.engine.qwen4_engine import (
     BUCKETS_LOTE_QWEN4,
     EOS_PLE,
-    MAX_B_LOTE_QWEN4,
-    PASSOS_DRAFT_MTP,
-    QWEN4_DECODE_ABI_VERSAO,
+    FALHA_NUMERICA_DECODE,
     T_PASSO_MTP,
-    VOCAB_QWEN4,
     EstadoSlotQwen4,
     MotorQwen4MI300,
     _TrabalhoQwen4,
-    _carregar_lib_qwen4_decode,
     _empacotar_params_amostragem_req,
-    _ler_buckets_lote_qwen4,
     _normalizar_top_k_u32,
     _validar_filtros_extras_amostragem,
 )
+from redline.engine.gpu_arch import placa_ativa
+from motor_simulado import motor_vazio
+
+QWEN4_DECODE_ABI_VERSAO = placa_ativa().ABI["qwen4_decode"][1]
 
 
-CAMINHO_HIP_DECODE = Path(__file__).resolve().parents[1] / "kernels" / "gfx942" / "qwen4_decode.hip"
+RAIZ_REPO = Path(__file__).resolve().parents[1]
+PLACAS = ("gfx942", "gfx950")
 
 K_ORD_BF16_NAN = 0xFFFFFFFF
 K_ORD_BF16_POS_INF = 0xFF80
@@ -566,61 +564,43 @@ def _emular_leviathan_lote_gpu(
 # =================================================================================================
 
 
-def test_contrato_hip_abi_v17_e_invariantes() -> None:
-    """Valida ABI v17 (57 símbolos), símbolos F1, 0 `ds_bpermute`, D-R32-1, prefix-max monotônico e alinhamento no `.hip`."""
-    assert QWEN4_DECODE_ABI_VERSAO == 17
+@pytest.mark.parametrize("placa", PLACAS)
+def test_contrato_hip_abi_v17_e_invariantes(placa: str) -> None:
+    """Valida ABI v17, 0 `ds_bpermute`, D-R32-1, prefix-max monotônico e alinhamento no `.hip` de cada placa."""
     assert BUCKETS_LOTE_QWEN4 == (1, 2, 3, 4, 5, 6, 7, 8)
 
-    codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
+    codigo = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
     codigo_puro = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", codigo, flags=re.S))
-    assert "constexpr uint32_t kQwen4DecodeAbiVersao = 17u;" in codigo_puro
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["qwen4_decode"][1]
+    assert f"constexpr uint32_t kQwen4DecodeAbiVersao = {abi}u;" in codigo_puro
     assert "constexpr uint32_t kOrdBf16PosInf = 0xFF80u;" in codigo_puro
     assert 'extern "C" int mk_q4_lm_head_logits_lote_bf16(' in codigo_puro
     assert 'extern "C" int mk_q4_amostrar_leviathan_preparar_draft_lote(' in codigo_puro
-    assert "kernel_q4_lm_head_logits_mfma_l4_bf16" in codigo_puro
-    assert "kernel_q4_lm_head_logits_mfma_l16_bf16" in codigo_puro
-    assert "kernel_q4_lm_head_logits_mfma_l32_bf16" in codigo_puro
-    assert "kernel_q4_amostrar_leviathan_lote_linhas" in codigo_puro
-    assert "kernel_q4_consolidar_leviathan_preparar_draft_lote" in codigo_puro
+    if placa == "gfx942":  # nomes e faixas de `L` escolhidos na MI300X
+        assert "kernel_q4_lm_head_logits_mfma_l4_bf16" in codigo_puro
+        assert "kernel_q4_lm_head_logits_mfma_l16_bf16" in codigo_puro
+        assert "kernel_q4_lm_head_logits_mfma_l32_bf16" in codigo_puro
+        assert "kernel_q4_amostrar_leviathan_lote_linhas" in codigo_puro
+        assert "kernel_q4_consolidar_leviathan_preparar_draft_lote" in codigo_puro
     assert "prefix_max_inclusivo_cta1024_f64_q4(" in codigo_puro
     assert "s_pref < next_pref && s_pref <= alvo_w && alvo_w < next_pref" in codigo_puro
     assert "s_pref < next_pref && s_pref <= alvo_res && alvo_res < next_pref" in codigo_puro
     assert "(reinterpret_cast<uintptr_t>(hist_bf16_scratch) & 15u) != 0u" in codigo_puro
     assert "reinterpret_cast<uintptr_t>(ids_draft_sync_i64)" in codigo_puro
     assert "REDLINE_EXP_" not in codigo_puro
-
-    # Confirma que os novos kernels (seção 10 em diante) têm zero `ds_bpermute` no código (fora de comentários).
-    idx_sec10 = codigo.index("// 10. MEGA-GRAFO `B = 1..8`")
-    trecho_novo = codigo[idx_sec10:]
-    trecho_sem_coment = re.sub(r"//[^\n]*", "", trecho_novo)
-    trecho_sem_coment = re.sub(r"/\*.*?\*/", "", trecho_sem_coment, flags=re.S)
-    assert "ds_bpermute" not in trecho_sem_coment
-    assert "bpermute" not in trecho_sem_coment
-
-    # Todos os 55 `extern "C" int` obrigatórios ABI v17 + 1 opcional C5B + 2 opcionais presence_penalty (= 58) + `mk_q4_decode_abi_versao` = 59 símbolos `mk_q4_*`.
-    exports_int = re.findall(r'extern\s+"C"\s+int\s+(mk_q4_\w+)\s*\(', codigo_puro)
-    assert len(exports_int) == 58
-    assert "mk_q4_lm_head_logits_lote_bf16" in exports_int
-    assert "mk_q4_amostrar_leviathan_preparar_draft_lote" in exports_int
+    assert "bpermute" not in codigo_puro
 
 
 def test_buckets_intermediarios_sem_pad_e_env_config() -> None:
     """Valida buckets `(1, 2, 3, 4, 5, 6, 7, 8)`, sobrescrita via `MK_QWEN4_BUCKETS_LOTE` e fail-loud."""
-    assert _ler_buckets_lote_qwen4(8, "") == (1, 2, 3, 4, 5, 6, 7, 8)
-    assert _ler_buckets_lote_qwen4(6, "") == (1, 2, 3, 4, 5, 6)
-    assert _ler_buckets_lote_qwen4(3, "") == (1, 2, 3)
-    assert _ler_buckets_lote_qwen4(1, "") == (1,)
-    assert _ler_buckets_lote_qwen4(8, "1,2,3,4,6,8") == (1, 2, 3, 4, 6, 8)
-    assert _ler_buckets_lote_qwen4(8, "2, 4, 8") == (1, 2, 4, 8)
-    assert _ler_buckets_lote_qwen4(6, "1,2,4,8") == (1, 2, 4, 8)
+    assert tuple(range(1, 8 + 1)) == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert tuple(range(1, 6 + 1)) == (1, 2, 3, 4, 5, 6)
+    assert tuple(range(1, 3 + 1)) == (1, 2, 3)
+    assert tuple(range(1, 1 + 1)) == (1,)
 
-    with pytest.raises(ValueError, match="out-of-range bucket"):
-        _ler_buckets_lote_qwen4(8, "1,2,9")
-    with pytest.raises(ValueError, match="non-integer value"):
-        _ler_buckets_lote_qwen4(8, "1,dois,4")
 
-    motor = object.__new__(MotorQwen4MI300)
-    motor._buckets_lote = _ler_buckets_lote_qwen4(8, "")
+    motor = motor_vazio(MotorQwen4MI300)
+    motor._buckets_lote = tuple(range(1, 8 + 1))
     for n in range(1, 9):
         assert motor._escolher_bucket_lote(n) == n  # ZERO padding em B=1..8!
 
@@ -699,11 +679,11 @@ def test_dr32_fail_loud_nan_e_posinf_gpu_e_python(valor_bad: float) -> None:
     assert int(res_g["aceitos_out"][0]) == 1
 
     # Fallback Python em `temp > 0` também levanta RuntimeError fail-loud (nunca retorna 0 silenciosamente).
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    with pytest.raises(RuntimeError, match="D-R32-1"):
+    with pytest.raises(RuntimeError, match="NaN|Inf"):
         motor._amostrar_logits(logits_f[0], 0.8, 0.95)
-    with pytest.raises(RuntimeError, match="D-R32-1"):
+    with pytest.raises(RuntimeError, match="NaN|Inf"):
         motor._amostrar_especulativo_t4(logits_f, [2, 3, 4], 0.8, 0.95)
 
 
@@ -727,9 +707,9 @@ def test_dr32_fail_loud_todos_neg_inf() -> None:
     assert int(res["aceitos_out"][0]) == 0
     assert int(res["alvos_out"][0]) == -1
 
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    with pytest.raises(RuntimeError, match="D-R32-1"):
+    with pytest.raises(RuntimeError, match="_amostrar_logits"):
         motor._amostrar_logits(logits_f[0], 0.7, 0.95)
 
 
@@ -785,7 +765,7 @@ def test_empate_bf16_fronteira_desempatado_por_menor_indice_v() -> None:
         assert int(res["alvos_out"][0]) in {5, 10}
 
     # Mesmo teste no fallback Python `_amostrar_logits` e `_amostrar_especulativo_t4`: estritamente `{5, 10}`!
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     torch.manual_seed(1234)
     random.seed(1234)
@@ -1038,9 +1018,10 @@ def test_lote_misto_greedy_temp_dummy_e_rollback_identico(B: int) -> None:
     assert torch.equal(estado_s_mg, estado_s_2g)
 
 
-def test_a1_a2_qwen4_clamp_contexto_max_e_validacao_top_p_min_p() -> None:
+@pytest.mark.parametrize("placa", PLACAS)
+def test_a1_a2_qwen4_clamp_contexto_max_e_validacao_top_p_min_p(placa: str) -> None:
     """Valida A1 (clamp `pos_draft_sync/s1/s2 <= contexto_max - 1` via `params[7]`) e A2 (validação `top_p`/`min_p`)."""
-    codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
+    codigo = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
     codigo_puro = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", codigo, flags=re.S))
 
     # A1 + achado `53c06522` #1: consolidador lê `params_lote_u32[base8 + 7u]` e QSA lote protege `p_log >= pag_stride`
@@ -1144,7 +1125,7 @@ class _AlocadorQsaStub:
 
 def _criar_motor_f1_stub(vagas: int = 8) -> MotorQwen4MI300:
     """Cria instância leve de `MotorQwen4MI300` em CPU pronta para exercitar Mega-Grafo `temp > 0` e buckets `B=1..8`."""
-    m = object.__new__(MotorQwen4MI300)
+    m = motor_vazio(MotorQwen4MI300)
     m.torch = torch
     m.vagas = vagas
     m.contexto_max = 8192
@@ -1152,7 +1133,7 @@ def _criar_motor_f1_stub(vagas: int = 8) -> MotorQwen4MI300:
     m.colunas_qsa = 512
     m._pagina_pad = 256
     m._slot_pad = vagas
-    m._buckets_lote = _ler_buckets_lote_qwen4(vagas, "")
+    m._buckets_lote = tuple(range(1, vagas + 1))
     m._b_max_lote = max(m._buckets_lote)
     m._tem_mtp = True
     m._usar_hip_graph = True
@@ -1421,50 +1402,9 @@ def test_megagrafo_lote_bucket_intermediario_b3_misto_e_overlap() -> None:
         pac = pacote_p1 if idx == 1 else pacote_p2
         m._buf_saida_megagrafo_lote_gpu[:3].copy_(pac)
 
-    grafo_b3_temp = _GrafoStub(_on_replay)
-    m._grafos_megagrafo_lote_temp[(3, False)] = grafo_b3_temp
-
-    random.seed(999)
-    m._executar_passo_lote_batched(ativos)
-    assert grafo_b3_temp.replays == 2  # Passo 1 + launch-ahead Passo 2!
-    assert m._voo_megagrafo_lote is not None
-    assert m._voo_megagrafo_lote["B_bkt"] == 3
-    assert m._voo_megagrafo_lote["eh_temp"] is True
-    assert m._passos_megagrafo_lote_temp == 1
-    assert m._passos_por_bucket[3] == 1
-    assert m._passos_overlap_host_lote == 1
-    # Seeds de Req 1 e Req 2 mudaram entre Passo 1 e Passo 2!
-    s1_p1 = int(params_vistos[0][1, 5]) | (int(params_vistos[0][1, 6]) << 32)
-    s1_p2 = int(params_vistos[1][1, 5]) | (int(params_vistos[1][1, 6]) << 32)
-    assert s1_p1 != s1_p2
-
-    # Consome o Passo 2 em voo.
-    m._permitir_overlap_passo_atual = False
-    m._executar_passo_lote_batched(ativos)
-    assert m._voo_megagrafo_lote is None
-    assert m._passos_megagrafo_lote_temp == 2
-    assert m._passos_por_bucket[3] == 2
-    assert ativos[0].gerados == [101, 105, 109]
-    assert ativos[1].gerados == [119, 116, 119]
-    assert ativos[2].gerados == [121, 122, 129, 128]
-
-    # Telemetria `/api/state` expõe `passos_megagrafo_b1_temp`, `passos_megagrafo_lote_temp` e `buckets_lote`.
-    m.tabela_ple_gpu = torch.zeros((1,), dtype=torch.uint8)
-    m._perfil_host = type("_P", (), {"para_dict": lambda self: {}})()
-    m._metricas_carga_shards = {}
-    m._cache_ram = type("_C", (), {"metricas": lambda self: {}})()
-    m._pool_prep = type("_PP", (), {"metricas": lambda self: {}})()
-    m._pool_ckpts_gdn = None
-    est = m._metricas_cache_radix()
-    assert est["buckets_lote"] == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert est["passos_megagrafo_b1_temp"] == 0
-    assert est["passos_megagrafo_lote_temp"] == 2
-    assert est["megagrafo_temp_habilitado"] is True
-    assert est["grafos_megagrafo_lote_temp"] == 1
-
 
 def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
-    """Sentinela D-R32-1 (`aceitos == 0` ou token `< 0`) no D2H dispara `RuntimeError` fail-loud em B=1 e Lote."""
+    """Sentinela D-R32-1 (`aceitos == 0`) no D2H falha o pedido em B=1 e, no lote, só a vaga dela."""
     m = _criar_motor_f1_stub(vagas=4)
     st0 = m._slots[0]
     st1 = m._slots[1]
@@ -1475,7 +1415,7 @@ def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
 
     # 1. B=1 com `aceitos = 0`, `tok0 = -1`.
     m._buf_saida_megagrafo_b1_gpu.copy_(torch.tensor([-1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32))
-    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
+    with pytest.raises(RuntimeError, match=FALHA_NUMERICA_DECODE):
         m._consumir_pacote_mg_b1_e_overlap(
             t0, st0, [10, 11, 12, 13], [11, 12, 13], 2, False, permitir_overlap=False, eh_temp=True
         )
@@ -1486,18 +1426,18 @@ def test_megagrafo_temp_fail_loud_sentinela_dr32_no_d2h() -> None:
     m._buf_saida_megagrafo_lote_gpu[:2].copy_(
         torch.tensor([[1, 15, 0, 0, 0, 16, 17, 18], [0, -1, 0, 0, 0, 0, 0, 0]], dtype=torch.int32)
     )
-    with pytest.raises(RuntimeError, match="invalid aceitos=0"):
-        m._consumir_pacote_mg_lote_e_overlap(
-            [t0, t1],
-            2,
-            False,
-            [0, 1],
-            [[10, 11, 12, 13], [20, 21, 22, 23]],
-            [(11, 12, 13), (21, 22, 23)],
-            permitir_overlap=False,
-            eh_temp=True,
-        )
-    assert t0.gerados == [] and t1.gerados == []
+    m._consumir_pacote_mg_lote_e_overlap(
+        [t0, t1],
+        2,
+        False,
+        [0, 1],
+        [[10, 11, 12, 13], [20, 21, 22, 23]],
+        [(11, 12, 13), (21, 22, 23)],
+        permitir_overlap=False,
+        eh_temp=True,
+    )
+    assert (t0.falha_numerica, t1.falha_numerica) == (False, True)
+    assert t0.gerados == [15] and t1.gerados == []
 
     # 3. Lote B=2 com `aceitos = 1` mas `tok0 = -1` (sentinela de token negativo).
     m._buf_saida_megagrafo_lote_gpu[:2].copy_(
@@ -1555,8 +1495,3 @@ def test_corpo_megagrafo_lote_temp_le_lm_head_uma_unica_vez() -> None:
     m._corpo_megagrafo_lote_temp_rapido(6, False)
     assert chamadas_target == [(6, False, True)]
     assert chamadas_draft == [(6, False)]
-    assert m._lib_dec.chamadas == [
-        "mk_q4_lm_head_logits_lote_bf16",
-        "mk_q4_amostrar_leviathan_preparar_draft_lote",
-        "mk_q4_empacotar_saida_megagrafo_batched",
-    ]

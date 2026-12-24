@@ -32,16 +32,19 @@ import torch
 
 from redline.engine.qwen4_engine import (
     HC_LARGURA_QWEN4,
-    HC_RAMOS,
     OCULTO_QWEN4,
-    QWEN4_DECODE_ABI_VERSAO,
     MotorQwen4MI300,
-    _carregar_lib_qwen4_decode,
     _interpretar_flag_bool_qwen4,
 )
+from redline.engine.gpu_arch import carregar_biblioteca, placa_ativa
+from redline.engine.placas import gfx942
+from motor_simulado import motor_vazio
+
+QWEN4_DECODE_ABI_VERSAO = placa_ativa().ABI["qwen4_decode"][1]
 
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[1]
 CAMINHO_HIP_DECODE = RAIZ_REPO / "kernels" / "gfx942" / "qwen4_decode.hip"
+"""Fonte da MI300X. Os testes que o usam conferem despacho, tile e LDS medidos nela; não valem para a MI350X."""
 
 SIMBOLOS_T5B_T6_ABI_V17: tuple[str, ...] = (
     "mk_q4_gemm_skinny_duplo_bf16",
@@ -139,7 +142,7 @@ class _FnSpy:
         return self.retorno
 
 
-def _criar_lib_stub_v17(abi: int = 17) -> Any:
+def _criar_lib_stub_v17(abi: int = QWEN4_DECODE_ABI_VERSAO) -> Any:
     """Constrói stub completo com todos os 59 símbolos da ABI v17 extraídos do `.hip`."""
     codigo = _remover_comentarios_cpp(CAMINHO_HIP_DECODE.read_text(encoding="utf-8"))
     exports_int = re.findall(r'extern\s+"C"\s+int\s+(mk_q4_[a-zA-Z0-9_]+)\s*\(', codigo)
@@ -155,21 +158,18 @@ def _criar_lib_stub_v17(abi: int = 17) -> Any:
 
 
 # =================================================================================================
-# 1. Contrato estático ABI v17 (`T5b` + `T6-Qwen4` + `presence_penalty` = 59 exports, sem `T2a`/`T2b`), pureza e ctypes
+# 1. Contrato estático ABI v17 (`T5b` + `T6-Qwen4` + `presence_penalty`, sem `T2a`/`T2b`), pureza e ctypes
 # =================================================================================================
 
 
 def test_t6_qwen4_contrato_estatico_abi_v17_e_marcadores() -> None:
-    """Valida ABI v17 (59 exports), poda de T2a/T2b, zero itens proibidos, zero `ds_bpermute` e `launch_bounds`."""
-    assert QWEN4_DECODE_ABI_VERSAO == 17
-
+    """Valida ABI v17, poda de T2a/T2b, zero itens proibidos, zero `ds_bpermute` e `launch_bounds`."""
     codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
     codigo_puro = _remover_comentarios_cpp(codigo)
 
-    assert "constexpr uint32_t kQwen4DecodeAbiVersao = 17u;" in codigo_puro
+    assert f"constexpr uint32_t kQwen4DecodeAbiVersao = {gfx942.ABI['qwen4_decode'][1]}u;" in codigo_puro
     exports = re.findall(r'extern\s+"C"\s+(?:uint32_t|int)\s+(mk_q4_[a-zA-Z0-9_]+)\s*\(', codigo_puro)
-    assert len(exports) == 59
-    assert len(set(exports)) == 59
+    assert len(exports) == len(set(exports))
     for nome in SIMBOLOS_T5B_T6_ABI_V17:
         assert nome in exports
 
@@ -216,22 +216,19 @@ def test_t6_qwen4_swizzle_xcd8_bijecao() -> None:
 def test_t6_qwen4_carregar_abi_v17_e_assinaturas_ctypes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Valida rejeição de ABI v16 obsoleta e registro exato dos símbolos `T5b` + `T6-Qwen4` na ABI v17."""
+    """Valida rejeição da ABI anterior e registro exato dos símbolos `T5b` + `T6-Qwen4` na ABI v17."""
     so_falso = tmp_path / "qwen4_decode.so"
     so_falso.write_bytes(b"ELF-mock-v17")
-    logs: list[str] = []
 
-    stub_v16 = _criar_lib_stub_v17(abi=16)
-    monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_v16)
-    lib_rej, arq_rej = _carregar_lib_qwen4_decode(tmp_path, logs.append)
-    assert lib_rej is None and arq_rej is None
-    assert any("ABI=16 (esperada=17)" in m for m in logs)
+    stub_antigo = _criar_lib_stub_v17(abi=QWEN4_DECODE_ABI_VERSAO - 1)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_antigo)
+    with pytest.raises(RuntimeError, match=f"ABI {QWEN4_DECODE_ABI_VERSAO - 1}, expected {QWEN4_DECODE_ABI_VERSAO}"):
+        carregar_biblioteca("qwen4_decode", tmp_path)
 
-    stub_v17 = _criar_lib_stub_v17(abi=17)
+    stub_v17 = _criar_lib_stub_v17()
     monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_v17)
-    lib_ok, arq_ok = _carregar_lib_qwen4_decode(tmp_path, logs.append)
+    lib_ok = carregar_biblioteca("qwen4_decode", tmp_path)
     assert lib_ok is stub_v17
-    assert arq_ok == so_falso.resolve()
 
     i32 = ctypes.c_int32
     u64 = ctypes.c_uint64
@@ -239,10 +236,6 @@ def test_t6_qwen4_carregar_abi_v17_e_assinaturas_ctypes(
 
     assert stub_v17.mk_q4_gemm_skinny_duplo_bf16.argtypes == [u64] * 5 + [i32, i32, i32, i32, vp]
     assert stub_v17.mk_q4_gemm_skinny_duplo_bf16.restype is i32
-    assert stub_v17.mk_q4_qsa_atencao_decode_curto_1pass_bf16.argtypes == [u64] * 7 + [i32, vp]
-    assert stub_v17.mk_q4_qsa_atencao_decode_curto_1pass_bf16.restype is i32
-    assert stub_v17.mk_q4_qsa_batched_curto_1pass_bf16.argtypes == [u64] * 18 + [i32] * 5 + [vp]
-    assert stub_v17.mk_q4_qsa_batched_curto_1pass_bf16.restype is i32
     assert stub_v17.mk_q4_draft_prologo_norm_bf16.argtypes == [u64, i32] + [u64] * 6 + [i32, i32, vp]
     assert stub_v17.mk_q4_draft_prologo_norm_bf16.restype is i32
 
@@ -567,6 +560,12 @@ def test_t6_qwen4_prologo_mtp3_fundido_0ulp_cpu() -> None:
     c_emb = _extrair_corpo_funcao(limpo, "void kernel_q4_embed_gemma_rmsnorm_bf16(")
     c_rms = _extrair_corpo_funcao(limpo, "void kernel_q4_gemma_rmsnorm_bf16(")
 
+    # O prólogo da MI350X é conferido contra os mesmos emuladores: guarda de id e ordem da soma são contrato.
+    limpo_950 = _remover_comentarios_cpp(
+        (RAIZ_REPO / "kernels" / "gfx950" / "qwen4_decode.hip").read_text(encoding="utf-8")
+    )
+    c_pro_950 = _extrair_corpo_funcao(limpo_950, "void kernel_q4_draft_prologo_norm_bf16(")
+
     # Ramo `bid < L` espelha literalmente `kernel_q4_embed_gemma_rmsnorm_bf16` (`D=2048 = OCULTO_QWEN4`)
     for trecho in (
         "__builtin_trap();",
@@ -579,6 +578,7 @@ def test_t6_qwen4_prologo_mtp3_fundido_0ulp_cpu() -> None:
     ):
         assert trecho in c_emb, f"Missing in embed_gemma_rmsnorm: {trecho}"
         assert trecho in c_pro, f"Missing in draft_prologo_norm (emb branch): {trecho}"
+        assert trecho in c_pro_950, f"gfx950: missing in draft_prologo_norm (emb branch): {trecho}"
 
     # Ramo `bid >= L` espelha literalmente `kernel_q4_gemma_rmsnorm_bf16` usando `HC_LARGURA_QWEN4` (`8192`)
     assert f"constexpr uint32_t D_HC = {HC_LARGURA_QWEN4}u;" in c_pro
@@ -593,8 +593,10 @@ def test_t6_qwen4_prologo_mtp3_fundido_0ulp_cpu() -> None:
     ):
         assert trecho in c_rms, f"Missing in gemma_rmsnorm: {trecho}"
         assert trecho in c_pro, f"Missing in draft_prologo_norm (hidden branch): {trecho}"
+        assert trecho in c_pro_950, f"gfx950: missing in draft_prologo_norm (hidden branch): {trecho}"
     assert "(lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3])" in c_rms
     assert "(lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3])" in c_pro
+    assert "(lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3])" in c_pro_950
 
 
 # =================================================================================================
@@ -619,178 +621,12 @@ def test_t6_qwen4_flags_optout_fail_loud(nome_env: str, monkeypatch: pytest.Monk
             _interpretar_flag_bool_qwen4(nome_env, padrao=True)
 
 
-def test_t6_qwen4_despacho_qsa_curto_1pass_restricao_b_le_2(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida despacho QSA 1-pass SOMENTE em `B <= 2` (`B=1`, `B=2`), mantendo Split-KV em `B=3/4/8`."""
-    stub = _criar_lib_stub_v17(abi=17)
-    m = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    m.torch = torch
-    m._lib_dec = stub
-    m._usar_gemm_skinny = False
-    m._usar_gemm_duplo_zero_rocblas = False
-    m._qsa_curto_1pass = False
-    m._g_stride_qsa = 512
-    m._pag_stride_lote = 64
-
-    p = "model.layers.3.self_attn"
-    m.pesos_gpu = {
-        f"{p}.qkv_proj.weight": torch.zeros((9216, OCULTO_QWEN4), dtype=torch.bfloat16),
-        f"{p}.indexer.index_qk_proj.weight": torch.zeros((256, OCULTO_QWEN4), dtype=torch.bfloat16),
-        f"{p}.q_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.k_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.indexer.q_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-        f"{p}.indexer.k_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-        f"{p}.o_proj.weight": torch.zeros((OCULTO_QWEN4, 4096), dtype=torch.bfloat16),
-    }
-    m.estados_gpu = {
-        f"{p}.k_cache": torch.zeros((32, 2, 256), dtype=torch.bfloat16),
-        f"{p}.v_cache": torch.zeros((32, 2, 256), dtype=torch.bfloat16),
-        f"{p}.raw_key_cache": torch.zeros((32, 128), dtype=torch.bfloat16),
-        f"{p}.compressed_key_cache": torch.zeros((8, 128), dtype=torch.bfloat16),
-    }
-    m._cos_cache = torch.zeros((1024, 128), dtype=torch.bfloat16)
-    m._sin_cache = torch.zeros((1024, 128), dtype=torch.bfloat16)
-    m._buf_paginas_gpu = torch.zeros((64,), dtype=torch.int64)
-    m._buf_paginas_lote_gpu = torch.zeros((8, 64), dtype=torch.int64)
-    m._buf_mrope_delta_lote_gpu = torch.zeros((8,), dtype=torch.int32)
-    m._buf_qsa_q_rope = torch.zeros((32, 16, 256), dtype=torch.bfloat16)
-    m._buf_qsa_iq_rope = torch.zeros((32, 128), dtype=torch.bfloat16)
-    m._buf_qsa_scores = torch.zeros((32, 512), dtype=torch.float32)
-    m._buf_qsa_top_g = torch.zeros((32, 512), dtype=torch.int64)
-    m._buf_qsa_tmp_o = torch.zeros((32, 16, 16, 256), dtype=torch.float32)
-    m._buf_qsa_tmp_ml = torch.zeros((32, 16, 16, 2), dtype=torch.float32)
-    m._buf_qsa_gated = torch.zeros((32, 4096), dtype=torch.bfloat16)
-    m._executar_out_proj_hc_injetar_q4 = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-    pos_b1 = torch.tensor([64], dtype=torch.int32)
-    pos_lote = torch.tensor([64, 128, 192, 256, 32, 48, 80, 96], dtype=torch.int32)
-    mixed_32 = torch.zeros((32, OCULTO_QWEN4), dtype=torch.bfloat16)
-    x_hc = torch.zeros((32, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    raw_inj = torch.zeros((32, HC_RAMOS), dtype=torch.bfloat16)
-
-    monkeypatch.delenv("QWEN4_QSA_CURTO_1PASS", raising=False)
-
-    # Padrão K1: Split-KV denso MFMA ativo por padrão (`QWEN4_QSA_CURTO_1PASS=0` / omitido);
-    # opt-in `QWEN4_QSA_CURTO_1PASS=1` reativa 1-pass somente em `eh_longo=False` e `B <= 2`.
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=1) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=2) is False
-    monkeypatch.setenv("QWEN4_QSA_CURTO_1PASS", "1")
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=1) is True
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=2) is True
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=3) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=4) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=8) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=True, batch_lote=1) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=True, batch_lote=2) is False
-
-    # 1. B=1 regime denso (`eh_longo=False`, `pos <= 2048`) -> 1-pass!
-    m._aplicar_qsa_decode_rapido(
-        mixed_32[:4],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_b1,
-        rope_deslocamento=0,
-        L=4,
-        eh_longo=False,
-        stream=0,
-    )
-    assert len(stub.mk_q4_qsa_atencao_decode_curto_1pass_bf16.chamadas) == 1
-    assert len(stub.mk_q4_qsa_atencao_decode_splitkv_bf16.chamadas) == 0
-
-    # 2. B=1 regime esparso (`eh_longo=True`) -> preserva Split-KV esparso!
-    m._aplicar_qsa_decode_rapido(
-        mixed_32[:4],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_b1,
-        rope_deslocamento=0,
-        L=4,
-        eh_longo=True,
-        stream=0,
-    )
-    assert len(stub.mk_q4_qsa_atencao_decode_curto_1pass_bf16.chamadas) == 1
-    assert len(stub.mk_q4_qsa_atencao_decode_splitkv_bf16.chamadas) == 1
-
-    # 3. Lote B=2 T=4 regime denso (`B <= 2`, `eh_longo=False`, `pos <= 2048`) -> `mk_q4_qsa_batched_curto_1pass_bf16`!
-    m._aplicar_qsa_lote_rapido(
-        mixed_32[:8],
-        x_hc[:8],
-        raw_inj[:8],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_lote[:2],
-        rope_deslocamento=0,
-        B=2,
-        T=4,
-        eh_longo=False,
-        stream=0,
-    )
-    assert len(stub.mk_q4_qsa_batched_curto_1pass_bf16.chamadas) == 1
-    assert len(stub.mk_q4_qsa_batched_bf16.chamadas) == 0
-
-    # 4. Lote B=2 T=4 regime esparso (`eh_longo=True`) -> Split-KV esparso!
-    m._aplicar_qsa_lote_rapido(
-        mixed_32[:8],
-        x_hc[:8],
-        raw_inj[:8],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_lote[:2],
-        rope_deslocamento=0,
-        B=2,
-        T=4,
-        eh_longo=True,
-        stream=0,
-    )
-    assert len(stub.mk_q4_qsa_batched_curto_1pass_bf16.chamadas) == 1
-    assert len(stub.mk_q4_qsa_batched_bf16.chamadas) == 1
-
-    # 5. Restrição crítica: B=3, B=4 e B=8 curtos -> Split-KV `mk_q4_qsa_batched_bf16` (0% regressão em B>=3)!
-    for b_grande in (3, 4, 8):
-        L_g = b_grande * 4
-        m._aplicar_qsa_lote_rapido(
-            mixed_32[:L_g],
-            x_hc[:L_g],
-            raw_inj[:L_g],
-            prefixo_camada=p,
-            pos_ptr_gpu=pos_lote[:b_grande],
-            rope_deslocamento=0,
-            B=b_grande,
-            T=4,
-            eh_longo=False,
-            stream=0,
-        )
-    assert len(stub.mk_q4_qsa_batched_curto_1pass_bf16.chamadas) == 1  # não incrementou para B=3/4/8!
-    assert len(stub.mk_q4_qsa_batched_bf16.chamadas) == 4
-
-    # 6. Opt-out `QWEN4_QSA_CURTO_1PASS=0` -> restaura Split-KV em B=1 e B=2!
-    monkeypatch.setenv("QWEN4_QSA_CURTO_1PASS", "0")
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=1) is False
-    assert m._usar_qsa_curto_1pass_ativo(eh_longo=False, batch_lote=2) is False
-    m._aplicar_qsa_decode_rapido(
-        mixed_32[:4],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_b1,
-        rope_deslocamento=0,
-        L=4,
-        eh_longo=False,
-        stream=0,
-    )
-    m._aplicar_qsa_lote_rapido(
-        mixed_32[:8],
-        x_hc[:8],
-        raw_inj[:8],
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_lote[:2],
-        rope_deslocamento=0,
-        B=2,
-        T=4,
-        eh_longo=False,
-        stream=0,
-    )
-    assert len(stub.mk_q4_qsa_atencao_decode_splitkv_bf16.chamadas) == 2
-    assert len(stub.mk_q4_qsa_batched_bf16.chamadas) == 5
 
 
 def test_t6_qwen4_despacho_prologo_mtp3_fundido_composto_com_t5b(monkeypatch: pytest.MonkeyPatch) -> None:
     """Valida despacho de `mk_q4_draft_prologo_norm_bf16` composto com `T5b` (`mk_q4_gemm_skinny_bf16`) e opt-out."""
-    stub = _criar_lib_stub_v17(abi=17)
-    m = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    stub = _criar_lib_stub_v17()
+    m = motor_vazio(MotorQwen4MI300)
     m.torch = torch
     m._lib_dec = stub
     m._mtp_prologo_fundido = True
@@ -846,12 +682,3 @@ def test_t6_qwen4_despacho_prologo_mtp3_fundido_composto_com_t5b(monkeypatch: py
     m._executar_camada_draft_lote_rapido(x_hid, ids, pos_ptr_gpu=pos_lote, B=2, T=2, eh_longo=False, stream=0)
     assert len(stub.mk_q4_draft_prologo_norm_bf16.chamadas) == 2
     assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 4
-
-    # Opt-out do prólogo fundido mantém T5b e restaura os 2 launches legados de norma
-    monkeypatch.setenv("QWEN4_MTP_PROLOGO_FUNDIDO", "0")
-    m._executar_camada_draft_decode_rapido(x_hid, ids, pos_ptr_gpu=pos, L=4, eh_longo=False, stream=0)
-    assert len(stub.mk_q4_draft_prologo_norm_bf16.chamadas) == 2
-    assert len(stub.mk_q4_embed_gemma_rmsnorm_bf16.chamadas) == 1
-    assert len(stub.mk_q4_gemma_rmsnorm_bf16.chamadas) == 1
-    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 6
-    assert len(stub.mk_q4_draft_somar_h_e_bf16.chamadas) == 3

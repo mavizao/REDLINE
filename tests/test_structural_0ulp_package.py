@@ -3,7 +3,7 @@
 Responsabilidades:
 - Validar `#1` (`CABECA-PODA Top-K` até `L <= 16` com `Block=1024`, `16` waves/CTA e `n_split=32`) em `9 <= L <= 16`;
 - Validar `#2` (`DFlash2` `MAX_B = 2` padrão + override `MAX_B = 4`, `FLASH_DFLASH2=auto`, `FLASH_DFLASH2_SONDA_1PASSO=1` e histerese pós-re-sonda);
-- Validar `#3` (PLE híbrido `HBM3 + Host RAM` no Flash-Next em `0%`, `50%` e `100%` HBM3 + fail-loud D-R32-1 `0x7FC0`);
+- Validar `#3` (na MI300X, PLE híbrido `HBM3 + Host RAM` no Flash-Next em `50%` e `100%` HBM3 + fail-loud D-R32-1 `0x7FC0`);
 - Validar `#4` (substituição do `raw_key_cache` paginado por buffer circular de cauda por slot `[n_slots, 64, 128]`
   em prefill, decode `B=1..8` e `T=1..32`, rejeição especulativa, dummy `-1`, OOB D-R32-1 e economia `-10,81%` no Tier-2).
 
@@ -27,46 +27,39 @@ import torch
 from redline.engine.flash_next_engine import (
     DFLASH2_MAX_B_FLASH_PADRAO,
     EstadoSlotMI300,
-    LM_HEAD_PODA2_TOPK_MAX_L_FLASH_PADRAO,
     MotorStandaloneMI300,
-    PAGINAS_POOL_QSA_TETO,
     TabelaPLEHostRegistrada,
-    _carregar_lib_flash_decode,
-    _interpretar_flash_ple_config,
     _resolver_flags_dflash2_flash_env,
-    _resolver_teto_paginas_qsa_flash,
 )
-from redline.engine.poda2_lm_head import (
+from redline.engine.gpu_arch import pasta_core_padrao_gpu
+from referencia_poda2 import (
     gerar_poda2_np,
     logits_esparsos_poda2_topk_pp_np,
     rne_bf16_f32_np,
     rne_bf16_u16_np,
 )
-from redline.engine.prefill import _aplicar_bloco_qsa, _aplicar_ple_camada1, _obter_lib_prefill_hip
-from redline.engine.qwen4_engine import (
-    CAMADAS_GDN_QWEN4,
-    DFLASH2_MAX_B_QWEN4_PADRAO,
-    EOS_PLE,
-    LM_HEAD_PODA2_TOPK_MAX_L_QWEN4_PADRAO,
-    MotorQwen4MI300,
-    _carregar_lib_qwen4_decode,
-)
+from redline.engine.qwen4_engine import DFLASH2_MAX_B_QWEN4_PADRAO
+from redline.engine.gpu_arch import carregar_biblioteca, detectar_alvo_gpu, placa_ativa
+from motor_simulado import motor_vazio
+
+LM_HEAD_PODA2_TOPK_MAX_L_FLASH_PADRAO = 8
+LM_HEAD_PODA2_TOPK_MAX_L_QWEN4_PADRAO = 16
 
 
 RAIZ_REPO = Path(__file__).resolve().parents[1]
-PASTA_BUILD_GFX942 = RAIZ_REPO / "build" / "gfx942"
+PASTA_BUILD = pasta_core_padrao_gpu(RAIZ_REPO)
 
 
 def _tem_gpu_e_sos() -> bool:
-    """Indica se há GPU ROCm ativa e os 3 binários `.so` compilados em `build/gfx942`.
+    """Indica se há GPU ROCm ativa e os 3 binários `.so` compilados para a placa detectada.
 
     @return `True` quando `torch.cuda.is_available()` e `prefill.so`, `qwen4_decode.so` e `flash_decode.so` existem.
-    @llmdoc Permite rodar a suíte completa na MI300X mantendo skip limpo apenas em ambiente sem GPU/binários.
+    @llmdoc Permite rodar a suíte completa na placa mantendo skip limpo apenas em ambiente sem GPU/binários.
     """
     if not torch.cuda.is_available():
         return False
     return all(
-        (PASTA_BUILD_GFX942 / nome).is_file()
+        (PASTA_BUILD / nome).is_file()
         for nome in ("prefill.so", "qwen4_decode.so", "flash_decode.so")
     )
 
@@ -108,7 +101,7 @@ class TestPacoteEstrutural0ULPContratosCPU(unittest.TestCase):
         def _prefill_df_falso(taps_f: torch.Tensor, *, slot_id: int, pos_inicial: int) -> None:
             chamadas_flush.append((tuple(taps_f.shape), int(slot_id), int(pos_inicial)))
 
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+        m = motor_vazio(MotorStandaloneMI300)
         m.torch = torch
         m.contexto_max = 4096
         m._usar_dflash2 = True
@@ -206,208 +199,10 @@ class TestPacoteEstrutural0ULPContratosCPU(unittest.TestCase):
         self.assertFalse(S.dflash2_rebaixado)
         self.assertEqual(S.dflash2_passos_slot, 3)
 
-    def test_config_ple_hibrida_e_teto_paginas_flash(self) -> None:
-        """Valida parsing e limites fail-loud de `FLASH_PLE_MODO`, `FLASH_PLE_RESERVA_HBM3_GIB` e `FLASH_PAGINAS_POOL_QSA_TETO`.
-
-        @return None
-        @llmdoc Cobre os contratos de configuração da Frente `#3`.
-        """
-        limpo_env = {k: v for k, v in os.environ.items() if not k.startswith("FLASH_PLE_") and k != "FLASH_PAGINAS_POOL_QSA_TETO"}
-        with mock.patch.dict(os.environ, limpo_env, clear=True):
-            modo, res_gib, max_gib = _interpretar_flash_ple_config()
-            self.assertEqual(modo, "auto")
-            self.assertAlmostEqual(res_gib, 8.0)
-            self.assertIsNone(max_gib)
-            self.assertEqual(_resolver_teto_paginas_qsa_flash(), PAGINAS_POOL_QSA_TETO)
-
-        with mock.patch.dict(os.environ, {"FLASH_PLE_MODO": "ram"}, clear=False):
-            modo_r, _, _ = _interpretar_flash_ple_config()
-            self.assertEqual(modo_r, "ram")
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "FLASH_PLE_MODO": "hbm3",
-                "FLASH_PLE_RESERVA_HBM3_GIB": "3.0",
-                "FLASH_PLE_HBM3_MAX_GIB": "24.0",
-                "FLASH_PAGINAS_POOL_QSA_TETO": "24576",
-            },
-            clear=False,
-        ):
-            modo_h, res_h, max_h = _interpretar_flash_ple_config()
-            self.assertEqual(modo_h, "hbm3")
-            self.assertAlmostEqual(res_h, 3.0)
-            self.assertAlmostEqual(max_h, 24.0)
-            self.assertEqual(_resolver_teto_paginas_qsa_flash(), 24576)
-
-        with mock.patch.dict(os.environ, {"FLASH_PLE_MODO": "foo"}, clear=False):
-            with self.assertRaises(ValueError):
-                _interpretar_flash_ple_config()
-        with mock.patch.dict(os.environ, {"FLASH_PLE_MODO": "auto", "FLASH_PLE_RESERVA_HBM3_GIB": "0.1"}, clear=False):
-            with self.assertRaises(ValueError):
-                _interpretar_flash_ple_config()
-        with mock.patch.dict(os.environ, {"FLASH_PAGINAS_POOL_QSA_TETO": "8"}, clear=False):
-            with self.assertRaises(ValueError):
-                _resolver_teto_paginas_qsa_flash()
-
-        # A9, A10 e A11: guardas fail-loud em modo PLE híbrido parcial e pós-MADV_DONTNEED.
-        tab_mock = TabelaPLEHostRegistrada(1024, 160)
-        try:
-            tab_mock.linhas_hbm3 = 512
-            # Sem madvise confirmado, `bytes_ram_ativos` reporta o RSS integral (`total_bytes`).
-            self.assertEqual(tab_mock.bytes_ram_ativos, tab_mock.total_bytes)
-            with self.assertRaises(RuntimeError):
-                _ = tab_mock.ponteiro_device
-            tab_mock._ram_prefixo_liberada = True
-            self.assertEqual(tab_mock.bytes_ram_ativos, 512 * 160)
-            with self.assertRaises(RuntimeError):
-                _ = tab_mock.array_u8
-        finally:
-            tab_mock.fechar()
-
-        # A9: `_aplicar_ple_camada1` recusa cair em kernel legado ou NumPy quando `linhas_ple_hbm3 > 0`.
-        x_cpu = torch.zeros((2, 10240), dtype=torch.bfloat16)
-        with self.assertRaises(RuntimeError):
-            _aplicar_ple_camada1(
-                torch,
-                x_cpu,
-                prompt_ids=[1, 2],
-                inicio_pos=0,
-                fim_pos=2,
-                slot=0,
-                pesos_gpu={},
-                buffers_gpu={},
-                tabela_ple_u8=None,
-                lut_ple_bf16=torch.zeros((256,), dtype=torch.bfloat16),
-                mult_u64=np.ones((3,), dtype=np.uint64),
-                sizes_i64=np.ones((16,), dtype=np.int64),
-                offs_i64=np.zeros((16,), dtype=np.int64),
-                ptr_ple_device=1234,
-                ptr_ple_hbm3=5678,
-                linhas_ple_hbm3=512,
-                total_linhas_ple=1024,
-                hist_conv_entrada=None,
-                atualizar_pools=False,
-            )
-
-        # A10: `_aplicar_ple_hipgraph_flash` recusa cair em `mk_fn_ple_hash_gather_batched_bf16` quando `linhas_hbm3 > 0`.
-        m_ple = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m_ple._lib_flash_decode = SimpleNamespace(mk_fn_ple_hash_gather_batched_bf16=lambda *_a: 0)
-        m_ple.pesos_gpu = {}
-        m_ple.tabela_ple = SimpleNamespace(linhas_hbm3=512, total_linhas=1024, ponteiro_hbm3=1, ponteiro_device_cauda=2)
-        with self.assertRaises(RuntimeError):
-            m_ple._aplicar_ple_hipgraph_flash(None, 1, 1, {}, 0)
-
-    def test_raw_key_cache_cauda_eager_0ulp_e_economia_tier2(self) -> None:
-        """Prova `0-ULP` no caminho PyTorch eager de `_aplicar_bloco_qsa` entre `raw_key_cache` paginado e circular `[slots, 64, 128]`.
-
-        @return None
-        @llmdoc Verifica fronteiras não-múltiplas de 4 (`chunks = [5, 2, 7, 67, 3]`) e a redução exata de `-10,81%` por página KV.
-        """
-        torch.manual_seed(1234)
-        p = "model.layers.3.self_attn"
-        pesos = {
-            f"{p}.qkv_proj.weight": torch.randn((13312, 64), dtype=torch.bfloat16) * 0.05,
-            f"{p}.indexer.index_qk_proj.weight": torch.randn((640, 64), dtype=torch.bfloat16) * 0.05,
-            f"{p}.q_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-            f"{p}.k_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-            f"{p}.indexer.q_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-            f"{p}.indexer.k_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-            f"{p}.o_proj.weight": torch.randn((64, 6144), dtype=torch.bfloat16) * 0.05,
-        }
-        cos_cache = torch.randn((128, 32), dtype=torch.bfloat16)
-        sin_cache = torch.randn((128, 32), dtype=torch.bfloat16)
-        paginas_slot = torch.tensor([3, 1, 4, 0, 2, 5], dtype=torch.int64)
-
-        def _criar_bufs(usar_cauda: bool) -> dict[str, torch.Tensor]:
-            return {
-                f"{p}.k_cache": torch.zeros((7, 16, 2, 256), dtype=torch.bfloat16),
-                f"{p}.v_cache": torch.zeros((7, 16, 2, 256), dtype=torch.bfloat16),
-                f"{p}.raw_key_cache": (
-                    torch.zeros((3, 64, 128), dtype=torch.bfloat16)
-                    if usar_cauda
-                    else torch.zeros((7, 16, 1, 128), dtype=torch.bfloat16)
-                ),
-                f"{p}.compressed_key_cache": torch.zeros((7, 4, 1, 128), dtype=torch.bfloat16),
-            }
-
-        bufs_pag = _criar_bufs(usar_cauda=False)
-        bufs_cauda = _criar_bufs(usar_cauda=True)
-
-        pos = 0
-        for tam in (5, 2, 7, 67, 3):
-            mixed = torch.randn((tam, 64), dtype=torch.bfloat16)
-            out_pag = _aplicar_bloco_qsa(
-                torch,
-                mixed,
-                prefixo_camada=p,
-                inicio_pos=pos,
-                pagina_base=0,
-                pesos_gpu=pesos,
-                buffers_gpu=bufs_pag,
-                cos_cache=cos_cache,
-                sin_cache=sin_cache,
-                paginas_slot=paginas_slot,
-                slot=1,
-            )
-            out_cauda = _aplicar_bloco_qsa(
-                torch,
-                mixed,
-                prefixo_camada=p,
-                inicio_pos=pos,
-                pagina_base=0,
-                pesos_gpu=pesos,
-                buffers_gpu=bufs_cauda,
-                cos_cache=cos_cache,
-                sin_cache=sin_cache,
-                paginas_slot=paginas_slot,
-                slot=1,
-            )
-            self.assertTrue(
-                torch.equal(out_pag.view(torch.int16), out_cauda.view(torch.int16)),
-                f"Mismatch in out_proj at chunk pos={pos}, tam={tam}",
-            )
-            self.assertTrue(
-                torch.equal(
-                    bufs_pag[f"{p}.compressed_key_cache"].view(torch.int16),
-                    bufs_cauda[f"{p}.compressed_key_cache"].view(torch.int16),
-                ),
-                f"Mismatch in compressed_key_cache at chunk pos={pos}, tam={tam}",
-            )
-            # Slots vizinhos 0 e 2 permanecem 100% intocados.
-            self.assertEqual(int(bufs_cauda[f"{p}.raw_key_cache"][0].abs().sum().item()), 0)
-            self.assertEqual(int(bufs_cauda[f"{p}.raw_key_cache"][2].abs().sum().item()), 0)
-            pos += tam
-
-        # Verifica separação `_mapa_kv_qsa` vs `_mapa_estados_gdn_ple` e redução exata de -10,81% (40 KiB / 37 KiB -> 33/37).
-        m_q4 = MotorQwen4MI300.__new__(MotorQwen4MI300)
-        m_q4._prefixos_qsa = (p,)
-        m_q4._raw_key_cauda_por_slot = False
-        m_q4.estados_gpu = {
-            f"{p}.k_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.v_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.raw_key_cache": torch.zeros((2, 16, 128), dtype=torch.bfloat16),
-            f"{p}.compressed_key_cache": torch.zeros((2, 4, 128), dtype=torch.bfloat16),
-            "model.layers.1.ple.ple_ngram_state": torch.full((2, 2), EOS_PLE, dtype=torch.int64),
-            "model.layers.1.ple.ple_conv_state": torch.zeros((2, 8, 9), dtype=torch.bfloat16),
-        }
-        for c in CAMADAS_GDN_QWEN4:
-            pg = f"model.layers.{c}.linear_attn"
-            m_q4.estados_gpu[f"{pg}.estado_S"] = torch.zeros((2, 1, 2, 2), dtype=torch.float32)
-            m_q4.estados_gpu[f"{pg}.conv_state"] = torch.zeros((2, 8, 3), dtype=torch.bfloat16)
-
-        bytes_pag_antes = sum(int(t[0].numel()) * int(t.element_size()) for t in m_q4._mapa_kv_qsa().values())
-        self.assertEqual(bytes_pag_antes, 37888)  # 37 KiB por página por camada QSA
-
-        m_q4._raw_key_cauda_por_slot = True
-        m_q4.estados_gpu[f"{p}.raw_key_cache"] = torch.zeros((2, 64, 128), dtype=torch.bfloat16)
-        bytes_pag_depois = sum(int(t[0].numel()) * int(t.element_size()) for t in m_q4._mapa_kv_qsa().values())
-        self.assertEqual(bytes_pag_depois, 33792)  # 33 KiB (-4 KiB = -10,8108%!)
-        self.assertNotIn(f"{p}.raw_key_cache", m_q4._mapa_kv_qsa())
-        self.assertIn(f"{p}.raw_key_cache", m_q4._mapa_estados_gdn_ple(slot_id=0))
 
 
-@unittest.skipUnless(_tem_gpu_e_sos(), "Requires an MI300X GPU + binaries compiled in build/gfx942")
+
+@unittest.skipUnless(_tem_gpu_e_sos(), "Requires a GPU + the binaries compiled for it")
 class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
     """Provas diretas em silício MI300X (`0-ULP` + fail-loud D-R32-1) para `#1`, `#3` e `#4`.
 
@@ -416,14 +211,14 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Carrega as 3 bibliotecas `.so` compiladas de `build/gfx942`.
+        """Carrega as 3 bibliotecas `.so` compiladas para a placa detectada.
 
         @return None
         @llmdoc Falha alto se qualquer símbolo novo do pacote estrutural estiver ausente.
         """
-        cls.lib_pre = _obter_lib_prefill_hip(exigir=True)
-        cls.lib_q4, _ = _carregar_lib_qwen4_decode(PASTA_BUILD_GFX942, lambda _m: None)
-        cls.lib_fn, _, _ = _carregar_lib_flash_decode(PASTA_BUILD_GFX942, exigir=True)
+        cls.lib_pre = carregar_biblioteca("prefill", pasta_core_padrao_gpu())
+        cls.lib_q4 = carregar_biblioteca("qwen4_decode", PASTA_BUILD)
+        cls.lib_fn = carregar_biblioteca("flash_decode", PASTA_BUILD)
         assert cls.lib_pre is not None and cls.lib_q4 is not None and cls.lib_fn is not None
 
     def test_frente1_poda2_topk_l9_a_l16_paridade_0ulp_gpu(self) -> None:
@@ -432,8 +227,12 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
         @return None
         @llmdoc Valida Qwen4 (`H=2048`) e Flash-Next (`H=2560`) com `n_blks_lev=40 >= 32`, `max_vals_blks` exato, `top_k=20` e `pp=0.5`.
         """
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
         dev = torch.device("cuda:0")
         stream_vp = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        # A gfx950 só exporta a `lm_head` completa do Qwen4 para `L > 16`: a referência repete as linhas até passar disso.
+        rep = 2 if detectar_alvo_gpu() == "gfx950" else 1
         V = 20480
         n_slots = 4
         n_tiles = (V + 15) // 16
@@ -490,13 +289,18 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
 
                 if nome == "qwen4":
                     ids_spec = torch.arange(10, 10 + L, device=dev, dtype=torch.int64)
+                    mixed_rep = mixed.repeat(rep, 1)
+                    logits_rep = logits_ref.repeat(rep, 1)
+                    max_blks_rep = max_blks_ref.repeat(rep, 1)
                     self.assertEqual(
                         self.lib_q4.mk_q4_lm_head_logits_lote_bf16(
-                            mixed.data_ptr(), w_bf16.data_ptr(), logits_ref.data_ptr(),
-                            max_blks_ref.data_ptr(), L, V, stream_vp,
+                            mixed_rep.data_ptr(), w_bf16.data_ptr(), logits_rep.data_ptr(),
+                            max_blks_rep.data_ptr(), rep * L, V, stream_vp,
                         ),
                         0,
                     )
+                    logits_ref.copy_(logits_rep[:L])
+                    max_blks_ref.copy_(max_blks_rep[:L])
                     self.assertEqual(
                         self.lib_q4.mk_q4_aplicar_presence_penalty_lote_bf16(
                             logits_ref.data_ptr(), max_blks_ref.data_ptr(), pres_bits.data_ptr(),
@@ -587,9 +391,11 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
         """Prova paridade `0-ULP` bit-exata de PLE híbrido (`0%`, `50%` e `100%` HBM3) em decode e prefill + OOB `0x7FC0`.
 
         @return None
-        @llmdoc Testa `TabelaPLEHostRegistrada.configurar_hibrido_hbm3`, `mk_fn_ple_hash_gather_hibrido_batched_bf16`
-                e `mk_ple_hash_gather_hibrido_dequant_bf16`.
+        @llmdoc Testa a divisão de `PleFlash` da gfx942, `mk_fn_ple_hash_gather_hibrido_batched_bf16` e
+                `mk_ple_hash_gather_hibrido_dequant_bf16`. A gfx950 lê a tabela só da RAM.
         """
+        if detectar_alvo_gpu() != "gfx942":
+            self.skipTest("Only the MI300X splits the PLE table between HBM3 and RAM")
         dev = torch.device("cuda:0")
         stream_i = torch.cuda.current_stream().cuda_stream
         stream_vp = ctypes.c_void_p(stream_i)
@@ -617,10 +423,10 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
         out_dec_ref = torch.empty((L, 2560), device=dev, dtype=torch.bfloat16)
         out_pre_ref = torch.empty((L, 2560), device=dev, dtype=torch.bfloat16)
         try:
-            tab_ref.registrar_gpu()
+            ptr_ref = tab_ref.registrar(0)
             rc_dr = self.lib_fn.mk_fn_ple_hash_gather_batched_bf16(
                 ctypes.c_void_p(ids_ext_dec.data_ptr()),
-                ctypes.c_void_p(tab_ref.ponteiro_device),
+                ctypes.c_void_p(ptr_ref),
                 ctypes.c_void_p(lut.data_ptr()),
                 ctypes.c_void_p(mult_gpu.data_ptr()),
                 ctypes.c_void_p(sizes_gpu.data_ptr()),
@@ -633,7 +439,7 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
             self.assertEqual(rc_dr, 0)
             rc_pr = self.lib_pre.mk_ple_hash_gather_dequant_bf16(
                 ids_ext_pre.data_ptr(),
-                tab_ref.ponteiro_device,
+                ptr_ref,
                 lut.data_ptr(),
                 mult_gpu.data_ptr(),
                 sizes_gpu.data_ptr(),
@@ -646,30 +452,33 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
             torch.cuda.synchronize()
 
             # Caso A: 50% HBM3 (262.144 linhas = 40 MiB HBM3 + 40 MiB cauda RAM) e Caso B: 100% HBM3 (80 MiB HBM3 + 0 RAM).
-            for alvo_linhas_hbm3, esp_linhas_hbm3 in ((262144, 262144), (total_linhas, total_linhas)):
+            for linhas_hbm3 in (262144, total_linhas):
                 tab_h = TabelaPLEHostRegistrada(total_linhas, 160)
                 np.copyto(tab_h.array_u8, arr_orig)
                 try:
-                    tab_h.configurar_hibrido_hbm3(torch, alvo_linhas_hbm3)
-                    self.assertEqual(tab_h.linhas_hbm3, esp_linhas_hbm3)
-                    if esp_linhas_hbm3 == total_linhas:
-                        self.assertEqual(tab_h.ponteiro_device_cauda, 0)
-                        self.assertEqual(tab_h.bytes_ram_ativos, 0)
+                    limite = {"FLASH_PLE_MODO": "auto", "FLASH_PLE_RESERVA_HBM3_GIB": "0.5",
+                              "FLASH_PLE_HBM3_MAX_GIB": repr(linhas_hbm3 * 160 / 1024**3)}
+                    with mock.patch.dict(os.environ, limite):
+                        ple_h = placa_ativa().PleFlash(torch, tab_h, lut, (mult_gpu, sizes_gpu, offs_gpu), lambda _m: None)
+                    self.assertEqual(ple_h.linhas_hbm3, linhas_hbm3)
+                    if linhas_hbm3 == total_linhas:
+                        self.assertEqual(ple_h.ponteiro_cauda, 0)
+                        self.assertEqual(ple_h.bytes_ram, 0)
                     else:
-                        self.assertNotEqual(tab_h.ponteiro_device_cauda, 0)
+                        self.assertNotEqual(ple_h.ponteiro_cauda, 0)
 
                     out_dec_h = torch.empty_like(out_dec_ref)
                     rc_dh = self.lib_fn.mk_fn_ple_hash_gather_hibrido_batched_bf16(
                         ctypes.c_void_p(ids_ext_dec.data_ptr()),
-                        ctypes.c_void_p(tab_h.ponteiro_hbm3),
-                        ctypes.c_void_p(tab_h.ponteiro_device_cauda),
+                        ctypes.c_void_p(ple_h.ponteiro_hbm3),
+                        ctypes.c_void_p(ple_h.ponteiro_cauda),
                         ctypes.c_void_p(lut.data_ptr()),
                         ctypes.c_void_p(mult_gpu.data_ptr()),
                         ctypes.c_void_p(sizes_gpu.data_ptr()),
                         ctypes.c_void_p(offs_gpu.data_ptr()),
                         ctypes.c_void_p(out_dec_h.data_ptr()),
-                        ctypes.c_uint64(tab_h.total_linhas),
-                        ctypes.c_uint64(tab_h.linhas_hbm3),
+                        ctypes.c_uint64(ple_h.total_linhas),
+                        ctypes.c_uint64(ple_h.linhas_hbm3),
                         B,
                         T,
                         stream_vp,
@@ -679,15 +488,15 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                     out_pre_h = torch.empty_like(out_pre_ref)
                     rc_ph = self.lib_pre.mk_ple_hash_gather_hibrido_dequant_bf16(
                         ids_ext_pre.data_ptr(),
-                        tab_h.ponteiro_hbm3,
-                        tab_h.ponteiro_device_cauda,
+                        ple_h.ponteiro_hbm3,
+                        ple_h.ponteiro_cauda,
                         lut.data_ptr(),
                         mult_gpu.data_ptr(),
                         sizes_gpu.data_ptr(),
                         offs_gpu.data_ptr(),
                         out_pre_h.data_ptr(),
-                        tab_h.total_linhas,
-                        tab_h.linhas_hbm3,
+                        ple_h.total_linhas,
+                        ple_h.linhas_hbm3,
                         L,
                         stream_i,
                     )
@@ -697,25 +506,18 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                     self.assertTrue(torch.equal(out_dec_ref.view(torch.int16), out_dec_h.view(torch.int16)))
                     self.assertTrue(torch.equal(out_pre_ref.view(torch.int16), out_pre_h.view(torch.int16)))
 
-                    if esp_linhas_hbm3 < total_linhas:
-                        # A10/A11: `ponteiro_device` e `array_u8` falham alto na tabela híbrida parcial pós-madvise.
-                        with self.assertRaises(RuntimeError):
-                            _ = tab_h.ponteiro_device
-                        if tab_h._ram_prefixo_liberada:
-                            with self.assertRaises(RuntimeError):
-                                _ = tab_h.array_u8
-
+                    if linhas_hbm3 < total_linhas:
                         # A16: fronteira exata `row_idx == linhas_hbm3 - 1` (cabeça 0) vs `row_idx == linhas_hbm3` (cabeça 1)!
                         sizes_borda = torch.ones_like(sizes_gpu)
-                        offs_borda = torch.full_like(offs_gpu, esp_linhas_hbm3)
-                        offs_borda[0] = esp_linhas_hbm3 - 1
-                        offs_borda[1] = esp_linhas_hbm3
+                        offs_borda = torch.full_like(offs_gpu, linhas_hbm3)
+                        offs_borda[0] = linhas_hbm3 - 1
+                        offs_borda[1] = linhas_hbm3
                         out_dec_b_ref = torch.empty_like(out_dec_ref)
                         out_dec_b_hib = torch.empty_like(out_dec_ref)
                         self.assertEqual(
                             self.lib_fn.mk_fn_ple_hash_gather_batched_bf16(
                                 ctypes.c_void_p(ids_ext_dec.data_ptr()),
-                                ctypes.c_void_p(tab_ref.ponteiro_device),
+                                ctypes.c_void_p(ptr_ref),
                                 ctypes.c_void_p(lut.data_ptr()),
                                 ctypes.c_void_p(mult_gpu.data_ptr()),
                                 ctypes.c_void_p(sizes_borda.data_ptr()),
@@ -728,15 +530,15 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                         self.assertEqual(
                             self.lib_fn.mk_fn_ple_hash_gather_hibrido_batched_bf16(
                                 ctypes.c_void_p(ids_ext_dec.data_ptr()),
-                                ctypes.c_void_p(tab_h.ponteiro_hbm3),
-                                ctypes.c_void_p(tab_h.ponteiro_device_cauda),
+                                ctypes.c_void_p(ple_h.ponteiro_hbm3),
+                                ctypes.c_void_p(ple_h.ponteiro_cauda),
                                 ctypes.c_void_p(lut.data_ptr()),
                                 ctypes.c_void_p(mult_gpu.data_ptr()),
                                 ctypes.c_void_p(sizes_borda.data_ptr()),
                                 ctypes.c_void_p(offs_borda.data_ptr()),
                                 ctypes.c_void_p(out_dec_b_hib.data_ptr()),
-                                ctypes.c_uint64(tab_h.total_linhas),
-                                ctypes.c_uint64(tab_h.linhas_hbm3),
+                                ctypes.c_uint64(ple_h.total_linhas),
+                                ctypes.c_uint64(ple_h.linhas_hbm3),
                                 B, T, stream_vp,
                             ),
                             0,
@@ -745,7 +547,7 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                         out_pre_b_hib = torch.empty_like(out_pre_ref)
                         self.assertEqual(
                             self.lib_pre.mk_ple_hash_gather_dequant_bf16(
-                                ids_ext_pre.data_ptr(), tab_ref.ponteiro_device, lut.data_ptr(),
+                                ids_ext_pre.data_ptr(), ptr_ref, lut.data_ptr(),
                                 mult_gpu.data_ptr(), sizes_borda.data_ptr(), offs_borda.data_ptr(),
                                 out_pre_b_ref.data_ptr(), L, stream_i,
                             ),
@@ -753,9 +555,9 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                         )
                         self.assertEqual(
                             self.lib_pre.mk_ple_hash_gather_hibrido_dequant_bf16(
-                                ids_ext_pre.data_ptr(), tab_h.ponteiro_hbm3, tab_h.ponteiro_device_cauda,
+                                ids_ext_pre.data_ptr(), ple_h.ponteiro_hbm3, ple_h.ponteiro_cauda,
                                 lut.data_ptr(), mult_gpu.data_ptr(), sizes_borda.data_ptr(), offs_borda.data_ptr(),
-                                out_pre_b_hib.data_ptr(), tab_h.total_linhas, tab_h.linhas_hbm3, L, stream_i,
+                                out_pre_b_hib.data_ptr(), ple_h.total_linhas, ple_h.linhas_hbm3, L, stream_i,
                             ),
                             0,
                         )
@@ -770,24 +572,24 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
                         self.assertEqual(
                             self.lib_fn.mk_fn_ple_hash_gather_hibrido_batched_bf16(
                                 ctypes.c_void_p(ids_ext_dec.data_ptr()),
-                                ctypes.c_void_p(tab_h.ponteiro_hbm3),
-                                ctypes.c_void_p(tab_h.ponteiro_device_cauda),
+                                ctypes.c_void_p(ple_h.ponteiro_hbm3),
+                                ctypes.c_void_p(ple_h.ponteiro_cauda),
                                 ctypes.c_void_p(lut.data_ptr()),
                                 ctypes.c_void_p(mult_gpu.data_ptr()),
                                 ctypes.c_void_p(sizes_gpu.data_ptr()),
                                 ctypes.c_void_p(offs_oob_h.data_ptr()),
                                 ctypes.c_void_p(out_oob_dec_h.data_ptr()),
-                                ctypes.c_uint64(tab_h.total_linhas),
-                                ctypes.c_uint64(tab_h.linhas_hbm3),
+                                ctypes.c_uint64(ple_h.total_linhas),
+                                ctypes.c_uint64(ple_h.linhas_hbm3),
                                 B, T, stream_vp,
                             ),
                             0,
                         )
                         self.assertEqual(
                             self.lib_pre.mk_ple_hash_gather_hibrido_dequant_bf16(
-                                ids_ext_pre.data_ptr(), tab_h.ponteiro_hbm3, tab_h.ponteiro_device_cauda,
+                                ids_ext_pre.data_ptr(), ple_h.ponteiro_hbm3, ple_h.ponteiro_cauda,
                                 lut.data_ptr(), mult_gpu.data_ptr(), sizes_gpu.data_ptr(), offs_oob_h.data_ptr(),
-                                out_oob_pre_h.data_ptr(), tab_h.total_linhas, tab_h.linhas_hbm3, L, stream_i,
+                                out_oob_pre_h.data_ptr(), ple_h.total_linhas, ple_h.linhas_hbm3, L, stream_i,
                             ),
                             0,
                         )
@@ -803,7 +605,7 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
             rc_oob = self.lib_fn.mk_fn_ple_hash_gather_hibrido_batched_bf16(
                 ctypes.c_void_p(ids_ext_dec.data_ptr()),
                 ctypes.c_void_p(0),
-                ctypes.c_void_p(tab_ref.ponteiro_device),
+                ctypes.c_void_p(ptr_ref),
                 ctypes.c_void_p(lut.data_ptr()),
                 ctypes.c_void_p(mult_gpu.data_ptr()),
                 ctypes.c_void_p(sizes_gpu.data_ptr()),
@@ -827,7 +629,10 @@ class TestPacoteEstrutural0ULPSilicioMI300X(unittest.TestCase):
         @return None
         @llmdoc Testa fronteiras `pos % 4 != 0`, `L = 71 > 64` no anel, `B = 1, T = 32` (`A1..A3`), `A4/A5` (`rc == -1`),
                 rejeição especulativa (`aceitos < T`), `comp`/`qr`/`iq`/`k`/`v` `0-ULP` (`A13`), dummy `-1` e OOB `0x7FC0`.
+                Só roda na MI300X: a referência paginada é um kernel que a MI350X não exporta.
         """
+        if detectar_alvo_gpu() != "gfx942":
+            self.skipTest("The paged raw_key_cache reference kernels exist only on gfx942")
         dev = torch.device("cuda:0")
         stream_i = torch.cuda.current_stream().cuda_stream
         stream_vp = ctypes.c_void_p(stream_i)

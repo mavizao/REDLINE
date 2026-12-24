@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +32,7 @@ from redline.engine.qwen4_engine import (
     _PrefillEmCursoQwen4,
     _TrabalhoQwen4,
 )
+from motor_simulado import motor_vazio
 
 
 def _criar_motor_anti_hol_cpu(vagas: int = 8) -> MotorQwen4MI300:
@@ -44,7 +44,7 @@ def _criar_motor_anti_hol_cpu(vagas: int = 8) -> MotorQwen4MI300:
     @llmdoc Mantém o método real `_admitir_e_prefillar_trabalho` intacto (sem sobrescrita) para exercitar o fluxo
             completo de produção no `_loop_escalonador`.
     """
-    m = object.__new__(MotorQwen4MI300)
+    m = motor_vazio(MotorQwen4MI300)
     m.vagas = vagas
     m.contexto_max = 262144
     m._slots = [EstadoSlotQwen4(slot_id=i) for i in range(vagas)]
@@ -113,6 +113,7 @@ def test_retirar_fila_prioriza_curtos_e_cache_hits_com_anti_starvation() -> None
     # Slot 2 guarda prefixo de 12.000 tokens (representando cache hit 98% de um agente longo).
     prefixo_cache = [7 + (i % 97) for i in range(12000)]
     m._slots[2].definir_tokens_em_cache(prefixo_cache)
+    m._slots[2].h_alvo_ultimo = object()
     m._slots[2].ocupado = False
 
     longo_frio = _novo_trabalho("longo_frio", [100] * 16000)
@@ -163,6 +164,7 @@ def test_admissao_entre_chunks_com_ativos_vazio_elimina_hol_155k() -> None:
     m = _criar_motor_anti_hol_cpu(vagas=6)
     prefixo_cache = [11 + (i % 89) for i in range(12000)]
     m._slots[2].definir_tokens_em_cache(prefixo_cache)
+    m._slots[2].h_alvo_ultimo = object()
 
     eventos: list[str] = []
     erros: list[BaseException] = []
@@ -421,6 +423,7 @@ def test_admitir_curtos_entre_chunks_revalida_slot_compartilhado_e_cancelamento(
     prefixo = [13 + (i % 71) for i in range(12000)]
     m._slots[0].ocupado = True  # vaga reservada pelo `prefill_em_curso` longo
     m._slots[1].definir_tokens_em_cache(prefixo)
+    m._slots[1].h_alvo_ultimo = object()
     m._slots[1].ocupado = False
 
     hit_a = _novo_trabalho("hit_a", prefixo + [1] * 150)
@@ -470,6 +473,7 @@ def test_anti_hol_a1_a2_a3_a4_blindagens_estimativa_grade_excecao_e_pool() -> No
     prefixo = [17 + (i % 67) for i in range(12000)]
     m1._slots[0].ocupado = True  # longo pausado
     m1._slots[1].definir_tokens_em_cache(prefixo)
+    m1._slots[1].h_alvo_ultimo = object()
     m1._slots[1].ocupado = False
     m1._resetar_estado_slot = lambda st, salvar_em_ram=False: None  # type: ignore[method-assign]
     m1._liberar_plano_fork_pendente = lambda _st: None  # type: ignore[method-assign]
@@ -625,6 +629,7 @@ def test_anti_hol_a1_a2_a3_a4_blindagens_estimativa_grade_excecao_e_pool() -> No
     # Slot 1 ocioso guarda 100 páginas exclusivas de cache (1600 tokens) que o próprio `hit_a4` vai reaproveitar!
     pref_a4 = [19 + (i % 53) for i in range(1600)]
     m4._slots[1].definir_tokens_em_cache(pref_a4)
+    m4._slots[1].h_alvo_ultimo = object()
     m4._slots[1].ocupado = False
     m4._slots[1].paginas = list(range(10, 110))
     # Apenas 10 páginas livres: se contar as 100 páginas de `st1` SEM contar os 1600 tokens do prompt,

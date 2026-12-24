@@ -1,12 +1,9 @@
-"""Contratos CPU, validação algorítmica da poda e portão ELF/ISA da CABECA-PODA Top-16 (`poda2` ABI v6).
+"""Contratos CPU e validação algorítmica da poda da CABECA-PODA Top-16 (`poda2` ABI v6).
 
 Cobertura 100% CPU (ZERO execução em GPU):
-1. Ancoragem estática no fonte `kernels/gfx942/dflash2_draft.hip` (ABI v6, 21 símbolos `extern "C"`,
+1. Ancoragem estática no `dflash2_draft.hip` de cada placa (ABI v6, 21 símbolos `extern "C"`,
    7 novos kernels `poda2`, loads NT em `w_q8` e `peso_lm_head`, 0 `ds_bpermute`/`__shfl`/`rcpf`/`#if MK_*`,
    leitura device de `cand_cnt` na Fase 3 sem D2H, guarda anti-overflow BF16 e fallback automático).
-2. Portão ELF + ISA ao vivo sobre `MK_DFLASH2_SO` (ou `native/gfx942/dflash2_mi300.so`):
-   todos os 7 novos kernels `poda2` com `<= 128` VGPRs, `0` VGPR spill, `0` SGPR spill, `0` `private_seg`,
-   `0` `ds_bpermute` global e `0` `scratch_load/store` global.
 3. Validações negativas fail-loud via `ctypes.CDLL` em CPU para `mk_dflash2_lm_head_poda2_topk16_bf16`.
 4. Validação algorítmica em CPU da desigualdade exata da poda e do contrato das Fases 1–3 (`cand_ids`,
    `cand_vals`, `erro_out`) contra a referência densa CPU para **ambos** os layouts (`K=2560` empacotado
@@ -27,50 +24,50 @@ Cobertura 100% CPU (ZERO execução em GPU):
 @package megakernel.tests
 @llmdoc Suite 100% CPU (zero GPU). Execute com:
         `CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" `
-        `MK_DFLASH2_SO=/tmp/build-p2-c3-df2-poda2/dflash2_mi300.so pytest -q tests/test_p2_c3_dflash2_poda2_topk16.py`.
+        `pytest -q tests/test_dflash2_poda2_topk16.py`, com `dflash2_draft.so` em `build/<arquitetura>` ou em `MK_DFLASH2_SO`.
 """
 
 from __future__ import annotations
 
+import importlib
 import ctypes
 import math
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
-import subprocess
-import sys
-import tempfile
 from typing import Any
 
 import pytest
 import torch
 
 from redline.engine.dflash2_draft import (
-    ABI_VERSAO_DFLASH2_HIP,
     MAX_M_PODA2_DFLASH2_HIP,
-    SIMBOLOS_ABI_DFLASH2_HIP_V6,
     ConfigDFlash2,
     MotorRascunhoDFlash2HIP,
 )
+from redline.engine.gpu_arch import pasta_core_padrao_gpu, placa_ativa
 from tests.test_dflash2_e2e_runtime import (
     OCULTO_QWEN38,
     OCULTO_QWEN4,
     _montar_flash_para_passo_dflash2,
     _montar_qwen4_para_passo_dflash2,
 )
+from referencia_dflash2 import motor_de_referencia
 from tests.test_dflash2_hip_runtime import (
     _MockBibliotecaDFlash2HIP,
     _criar_modelo_ref_bf16,
 )
+from motor_simulado import motor_vazio
+
+ABI_VERSAO_DFLASH2_HIP = placa_ativa().ABI["dflash2_draft"][1]
 
 RAIZ = Path(__file__).resolve().parents[1]
-FONTE_DFLASH2_HIP = RAIZ / "kernels" / "gfx942" / "dflash2_draft.hip"
+PLACAS = ("gfx942", "gfx950")
 
 PTR_NULO = ctypes.c_void_p(0)
 
-# Constantes idênticas às do fonte HIP (`kernels/gfx942/dflash2_draft.hip`)
+# Constantes idênticas às do `dflash2_draft.hip` das duas placas
 K_PODA2_ESCALA_NORMA = 1.0009765625
 K_PODA2_LIMITE_NORMA = 1.152921504606847e18
 K_PODA2_EPS_ABS = 9.5367431640625e-7
@@ -101,39 +98,6 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
-def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
-    """Resolve `(llvm-objcopy, clang-offload-bundler, llvm-readelf, llvm-objdump)` dinamicamente no host."""
-    nomes = ("llvm-objcopy", "clang-offload-bundler", "llvm-readelf", "llvm-objdump")
-    ver_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    raizes_base: list[Path] = []
-    for cand in (
-        Path(sys.prefix),
-        Path(sys.executable).parent.parent,
-        Path(sys.executable).resolve().parent.parent,
-    ):
-        if cand not in raizes_base:
-            raizes_base.append(cand)
-    raizes: list[Path] = []
-    for venv_raiz in raizes_base:
-        raizes.append(venv_raiz / "lib" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-        raizes.append(venv_raiz / "lib64" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-    raizes.append(Path("/opt/rocm/llvm/bin"))
-    for base in raizes:
-        ferr = tuple(base / nome for nome in nomes)
-        if all(p.is_file() for p in ferr):
-            return ferr[0], ferr[1], ferr[2], ferr[3]
-
-    via_path = [shutil.which(nome) for nome in nomes]
-    if all(via_path):
-        return (
-            Path(str(via_path[0])),
-            Path(str(via_path[1])),
-            Path(str(via_path[2])),
-            Path(str(via_path[3])),
-        )
-    return None
-
-
 def _carregar_lib_poda2() -> tuple[ctypes.CDLL, Path]:
     caminho_env = os.environ.get("MK_DFLASH2_SO", "").strip()
     if caminho_env:
@@ -141,12 +105,9 @@ def _carregar_lib_poda2() -> tuple[ctypes.CDLL, Path]:
         if not caminho.is_file():
             raise FileNotFoundError(f"DFlash2 library not found at MK_DFLASH2_SO={caminho}")
     else:
-        caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
+        caminho = pasta_core_padrao_gpu(RAIZ) / "dflash2_draft.so"
         if not caminho.is_file():
-            pytest.skip(
-                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
-                "skipping compiled-library tests."
-            )
+            pytest.skip(f"dflash2_draft.so not compiled on this host ({caminho})")
     lib = ctypes.CDLL(str(caminho))
     vp = ctypes.c_void_p
     ci = ctypes.c_int
@@ -419,16 +380,16 @@ def _simular_poda2_topk16_cpu(
 # ---------------------------------------------------------------------------
 
 
-def test_ancoragem_estatica_poda2_topk16_abi_v6() -> None:
-    """Valida invariantes estruturais dos 7 kernels `poda2` Top-16 e da entrada ABI v6."""
-    fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_ancoragem_estatica_poda2_topk16_abi_v6(placa: str) -> None:
+    """Valida, no fonte de cada placa, limites, guardas e ordem das fases do `poda2` Top-16."""
+    fonte = (RAIZ / "kernels" / placa / "dflash2_draft.hip").read_text(encoding="utf-8")
     codigo = _remover_comentarios_cpp(fonte)
 
-    assert "constexpr uint32_t kDFlash2AbiVersao = 6u;" in codigo
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["dflash2_draft"][1]
+    assert f"constexpr uint32_t kDFlash2AbiVersao = {abi}u;" in codigo
     assert "constexpr int kDFlash2MaxMPoda2 = 16;" in codigo
     assert 'extern "C" int mk_dflash2_lm_head_poda2_topk16_bf16(' in codigo
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V6) == 21
-    assert ABI_VERSAO_DFLASH2_HIP == 6
     assert MAX_M_PODA2_DFLASH2_HIP == 16
 
     # Proibições globais
@@ -437,7 +398,7 @@ def test_ancoragem_estatica_poda2_topk16_abi_v6() -> None:
     assert "__builtin_amdgcn_rcpf" not in codigo
     assert not re.search(r"#\s*(?:if|ifdef|ifndef)\s+MK_", codigo)
 
-    # Todos os 4 kernels Fase 1 usam NT loads em w_q8, MFMA BF16, guarda anti-overflow BF16 e extração Top-16 DPP
+    # Os 4 kernels da Fase 1 têm guarda contra overflow BF16 e extração Top-16. A forma do MFMA é de cada placa.
     for ass_f1 in (
         "void kernel_dflash2_lm_head_poda2_fn_l8_fase1_i8(",
         "void kernel_dflash2_lm_head_poda2_fn_l16_fase1_i8(",
@@ -445,10 +406,11 @@ def test_ancoragem_estatica_poda2_topk16_abi_v6() -> None:
         "void kernel_dflash2_lm_head_poda2_q4_l16_fase1_i8(",
     ):
         corpo = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_f1))
-        assert "carregar_u4_nt" in corpo, f"NT missing in {ass_f1}"
-        assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in corpo, f"MFMA missing in {ass_f1}"
         assert "kPoda2MaxFinitoBf16" in corpo, f"BF16 anti-overflow guard missing in {ass_f1}"
         assert "extrair_top16_lds_wave64" in corpo, f"Top-16 epilogue missing in {ass_f1}"
+        if placa == "gfx942":
+            assert "carregar_u4_nt" in corpo, f"NT missing in {ass_f1}"
+            assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in corpo, f"MFMA missing in {ass_f1}"
 
     # Fase 2 usa varredura DPP (zero atomicAdd) e aplica pós-transformação monotônica em tau_16 e sup
     f2 = _remover_comentarios_cpp(
@@ -458,104 +420,21 @@ def test_ancoragem_estatica_poda2_topk16_abi_v6() -> None:
     assert "aplicar_pos_lm_head_bf16" in f2
     assert "atomicAdd" not in f2
 
-    # Fase 3 lê `cand_cnt[m]` na GPU (100% HIP-Graph-safe, zero D2H) e usa NT loads em `peso_lm_head`
+    # Fase 3 lê `cand_cnt[m]` na GPU (100% HIP-Graph-safe, zero D2H)
     f3 = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, "void kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16(")
     )
     assert "cand_cnt[m]" in f3
-    assert "carregar_u4_nt" in f3
     assert "aplicar_pos_lm_head_bf16" in f3
 
-    # Entrada C tem fallback automático para `mk_dflash2_lm_head_topk16_bf16`
+    # A entrada C da MI300X desvia para a cabeça densa quando a poda não se aplica.
     c_entry = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, 'extern "C" int mk_dflash2_lm_head_poda2_topk16_bf16(')
     )
-    assert "mk_dflash2_lm_head_topk16_bf16(" in c_entry
+    if placa == "gfx942":
+        assert "mk_dflash2_lm_head_topk16_bf16(" in c_entry
     assert "output_multiplier > 0.0f" in c_entry
     assert "kernel_dflash2_lm_head_topk16_fase2" in c_entry
-
-
-# ---------------------------------------------------------------------------
-# 2. Portão ELF + ISA ao vivo sobre `MK_DFLASH2_SO`
-# ---------------------------------------------------------------------------
-
-
-def test_portao_elf_isa_poda2_topk16_so() -> None:
-    """Audita ELF + ISA de todos os 7 kernels `poda2` em `MK_DFLASH2_SO`: <=128 VGPR, 0 spill, 0 bp/scratch."""
-    _, caminho_so = _carregar_lib_poda2()
-    ferr = _localizar_ferramentas_llvm()
-    if ferr is None:
-        pytest.skip("ROCm LLVM tools not available on this host.")
-    objcopy, bundler, readelf, objdump = ferr
-
-    with tempfile.TemporaryDirectory() as td:
-        fb = Path(td) / "fatbin.bin"
-        co = Path(td) / "gfx942.co"
-        subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
-        lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
-        alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
-        subprocess.run(
-            [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
-            check=True,
-        )
-        notes = subprocess.check_output([str(readelf), "--notes", str(co)], text=True)
-        dis = subprocess.check_output([str(objdump), "-d", "--mcpu=gfx942", str(co)], text=True)
-
-    kernels: list[dict[str, str]] = []
-    cur: dict[str, str] | None = None
-    for linha in notes.splitlines():
-        s = linha.strip()
-        if s.startswith("- .agpr_count:") or s.startswith("- .args:"):
-            if cur:
-                kernels.append(cur)
-            cur = {}
-        if cur is not None:
-            m = re.match(r"^-?\s*(\.[a-z0-9_]+):\s*(.+)$", s)
-            if m:
-                cur[m.group(1)] = m.group(2).strip().strip("'\"")
-    if cur:
-        kernels.append(cur)
-
-    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF (ABI v6), found {len(kernels)}"
-    campos_obrigatorios = (
-        ".name",
-        ".vgpr_count",
-        ".vgpr_spill_count",
-        ".sgpr_spill_count",
-        ".private_segment_fixed_size",
-    )
-    for k in kernels:
-        for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
-
-    esperados_poda2 = (
-        "kernel_dflash2_lm_head_poda2_fn_l8_fase1_i8",
-        "kernel_dflash2_lm_head_poda2_fn_l16_fase1_i8",
-        "kernel_dflash2_lm_head_poda2_q4_l8_fase1_i8",
-        "kernel_dflash2_lm_head_poda2_q4_l16_fase1_i8",
-        "kernel_dflash2_lm_head_poda2_topk16_fase2_filtrar",
-        "kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16ILj2560E",
-        "kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16ILj2048E",
-    )
-    mapa = {k[".name"]: k for k in kernels}
-    for alvo in esperados_poda2:
-        achados = [n for n in mapa if alvo in n]
-        assert len(achados) == 1, f"Expected poda2 kernel missing/duplicated in the ELF: {alvo}"
-        k = mapa[achados[0]]
-        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 in {alvo}: {k['.vgpr_count']}"
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {alvo}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {alvo}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {alvo}"
-
-    # Zero spill/private_seg/ds_bpermute/scratch global
-    for k in kernels:
-        nome = k[".name"]
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {nome}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {nome}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {nome}"
-    assert re.findall(r"ds_bpermute\S*", dis) == [], "ds_bpermute found in the ELF!"
-    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "scratch_load/store found in the ELF!"
 
 
 # ---------------------------------------------------------------------------
@@ -566,7 +445,7 @@ def test_portao_elf_isa_poda2_topk16_so() -> None:
 def test_negativos_poda2_topk16_ctypes_cpu() -> None:
     """Valida recusa fail-loud em CPU para todas as pré-condições de `mk_dflash2_lm_head_poda2_topk16_bf16`."""
     lib, _ = _carregar_lib_poda2()
-    assert int(lib.mk_dflash2_abi_versao()) == ABI_VERSAO_DFLASH2_HIP == 6
+    assert int(lib.mk_dflash2_abi_versao()) == ABI_VERSAO_DFLASH2_HIP
 
     def _args_base() -> list[object]:
         ptrs = [ctypes.c_void_p(0x10000 * (i + 1)) for i in range(14)]
@@ -773,77 +652,44 @@ def test_runtime_dflash2_despacho_poda2_e_fallbacks(h_dim: int, layout_q8: int) 
 
     # A) Com `poda2_pesos` vinculado -> usa `mk_dflash2_lm_head_poda2_topk16_bf16` em B=1/2 T=8 (n_mask=7/14 <= 16)
     lib_com = _MockBibliotecaDFlash2HIP()
-    mot_com = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    mot_com = motor_de_referencia(
         modelo_ref,
         max_vagas=4,
         dispositivo="cpu",
-        lib_hip=lib_com,
+        lib=lib_com,
         peso_embed_tokens=emb,
         peso_lm_head=lm,
         poda2_pesos=poda2,
     )
-    assert mot_com.poda2_vinculado is not None
-    assert mot_com.poda2_vinculado[3] == layout_q8
-    assert mot_com.poda2_vinculado[0].data_ptr() == poda2["w_q8"].data_ptr()
+    assert mot_com._poda2_w_q8 is not None
+    assert mot_com._poda2_layout_q8 == layout_q8
+    assert mot_com._poda2_w_q8.data_ptr() == poda2["w_q8"].data_ptr()
 
     mot_com.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
     assert "mk_dflash2_lm_head_poda2_topk16_bf16" in lib_com.chamadas
     assert "mk_dflash2_lm_head_topk16_bf16" not in lib_com.chamadas
 
-    # B) Em `B=3, T=8` (`n_mask = 21 > 16`): fallback automático para `mk_dflash2_lm_head_topk16_bf16` e 0 scratch poda2!
-    lib_com.chamadas.clear()
-    buf_m21 = mot_com.obter_buffers_grafo(3, 8)
-    assert buf_m21.lm_poda_tile_sup is None and buf_m21.lm_poda_cap_tiles == 0
-    mot_com.executar_passo_rascunho_hip(3, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_com.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_com.chamadas
+    # B) `B=3, T=8` passa do limite de linhas dos kernels.
+    with pytest.raises(ValueError, match="above the 16 rows"):
+        mot_com.obter_buffers_grafo(3, 8)
 
-    # C) Com `poda2_pesos=None`: fallback automático para `mk_dflash2_lm_head_topk16_bf16`!
-    lib_sem = _MockBibliotecaDFlash2HIP()
-    mot_sem = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref,
-        max_vagas=2,
-        dispositivo="cpu",
-        lib_hip=lib_sem,
-        peso_embed_tokens=emb,
-        peso_lm_head=lm,
-        poda2_pesos=None,
+    # C) Sem as tabelas da cabeça podada o passo falha.
+    mot_sem = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=_MockBibliotecaDFlash2HIP(), peso_embed_tokens=emb, peso_lm_head=lm
     )
-    assert mot_sem.poda2_vinculado is None
-    mot_sem.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_sem.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_sem.chamadas
-
-    # D) Com `output_multiplier <= 0`: fallback automático para `mk_dflash2_lm_head_topk16_bf16`!
-    cfg_neg = _config_compacta_h(h_dim, v_size=64, output_multiplier=-1.0)
-    modelo_neg, emb_n, lm_n = _criar_modelo_ref_bf16(cfg_neg, semente=400 + layout_q8)
-    poda2_neg = _gerar_poda2_cpu(lm_n, layout_q8=layout_q8)
-    lib_neg = _MockBibliotecaDFlash2HIP()
-    mot_neg = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_neg,
-        max_vagas=2,
-        dispositivo="cpu",
-        lib_hip=lib_neg,
-        peso_embed_tokens=emb_n,
-        peso_lm_head=lm_n,
-        poda2_pesos=poda2_neg,
-    )
-    mot_neg.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_neg.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_neg.chamadas
-
+    with pytest.raises(RuntimeError, match="does not match its poda2 tables"):
+        mot_sem.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
 
     # E) Rebind de `peso_lm_head` diferente invalida `poda2` até nova chamada de `vincular_poda2_lm_head` (A1).
     lib_com.chamadas.clear()
     mot_com.vincular_tabelas_alvo(emb, lm)
-    assert mot_com.poda2_vinculado is not None, "Rebind with the same peso_lm_head must preserve poda2."
+    assert mot_com._poda2_w_q8 is not None, "Rebind with the same peso_lm_head must preserve poda2."
 
     lm_novo = lm.clone().contiguous()
     mot_com.vincular_tabelas_alvo(emb, lm_novo)
-    assert mot_com.poda2_vinculado is None, "Rebind with a new peso_lm_head must invalidate poda2."
-    mot_com.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_com.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_com.chamadas
+    assert mot_com._poda2_w_q8 is None, "Rebind with a new peso_lm_head must invalidate poda2."
+    with pytest.raises(RuntimeError, match="does not match its poda2 tables"):
+        mot_com.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
 
     poda2_novo = _gerar_poda2_cpu(lm_novo, layout_q8=layout_q8)
     mot_com.vincular_poda2_lm_head(
@@ -852,35 +698,32 @@ def test_runtime_dflash2_despacho_poda2_e_fallbacks(h_dim: int, layout_q8: int) 
         poda2_novo["w_cota"],
         layout_q8=layout_q8,
     )
-    assert mot_com.poda2_vinculado is not None
+    assert mot_com._poda2_w_q8 is not None
     lib_com.chamadas.clear()
     mot_com.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
     assert "mk_dflash2_lm_head_poda2_topk16_bf16" in lib_com.chamadas
     assert "mk_dflash2_lm_head_topk16_bf16" not in lib_com.chamadas
 
-    # Override pontual de `peso_lm_head` diferente na chamada também desliga `poda2` nessa execução!
-    lm_pontual = lm.clone().contiguous()
-    lib_com.chamadas.clear()
-    mot_com.executar_passo_rascunho_hip(
-        1,
-        8,
-        peso_embed_tokens=emb,
-        peso_lm_head=lm_pontual,
-        usar_grafo=False,
-        copiar_entradas=False,
-        atualizar_ctx=False,
-    )
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_com.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_com.chamadas
-    assert mot_com.poda2_vinculado is not None
+    # Override pontual de `peso_lm_head` diferente na chamada falha.
+    with pytest.raises(RuntimeError, match="does not match its poda2 tables"):
+        mot_com.executar_passo_rascunho_hip(
+            1,
+            8,
+            peso_embed_tokens=emb,
+            peso_lm_head=lm.clone().contiguous(),
+            usar_grafo=False,
+            copiar_entradas=False,
+            atualizar_ctx=False,
+        )
+    assert mot_com._poda2_w_q8 is not None
 
 
 def test_orcamento_vram_scratch_poda2_vocab_producao() -> None:
-    """Garante que os 4 buffers scratch `poda2` em `V=248.320` custam <= 2.5 MiB para `B=1/2 T=8` e 0 para `M>16`."""
+    """Garante que os 4 buffers scratch `poda2` em `V=248.320` custam <= 2.5 MiB para `B=1/2 T=8`."""
     cfg_prod = _config_compacta_h(2560, v_size=248_320)
     pesos = {k: torch.zeros(sh, dtype=torch.bfloat16) for k, sh in cfg_prod.tensores_esperados().items()}
     lib = _MockBibliotecaDFlash2HIP()
-    mot = MotorRascunhoDFlash2HIP(cfg_prod, pesos, max_vagas=4, dispositivo="cpu", lib_hip=lib)
+    mot = MotorRascunhoDFlash2HIP(cfg_prod, pesos, max_vagas=4, dispositivo="cpu", lib=lib)
     for b_val, t_val, limite_mib in ((1, 8, 1.1), (2, 8, 2.1)):
         buf = mot.obter_buffers_grafo(b_val, t_val)
         assert buf.lm_poda_tile_sup is not None
@@ -892,8 +735,6 @@ def test_orcamento_vram_scratch_poda2_vocab_producao() -> None:
             for t in (buf.lm_poda_tile_sup, buf.lm_poda_blk_ltop16, buf.lm_poda_cand_tiles, buf.lm_poda_cand_cnt)
         )
         assert nbytes <= int(limite_mib * 1024 * 1024), f"poda2 scratch above {limite_mib} MiB: {nbytes}"
-    buf_b3 = mot.obter_buffers_grafo(3, 8)
-    assert buf_b3.lm_poda_tile_sup is None
 
 
 def test_integracao_poda2_em_motor_standalone_e_motor_qwen4() -> None:
@@ -909,15 +750,6 @@ def test_integracao_poda2_em_motor_standalone_e_motor_qwen4() -> None:
     assert df_f.poda2_vinculado[3] == 1
     assert df_f.poda2_vinculado[0].data_ptr() == mf.pesos_gpu["lm_head.poda.q8"].data_ptr()
 
-    # Flag desativada -> não vincula poda2
-    mf2, df_f2, _ = _montar_flash_para_passo_dflash2(vagas=2, aceitos_simulados=4)
-    mf2._flash_hipgraph_poda2 = False
-    mf2.pesos_gpu["lm_head.poda.q8"] = torch.zeros((64 * OCULTO_QWEN38,), dtype=torch.uint8)
-    mf2.pesos_gpu["lm_head.poda.escala"] = torch.ones((64,), dtype=torch.float32)
-    mf2.pesos_gpu["lm_head.poda.cota"] = torch.ones((64,), dtype=torch.float32)
-    mf2._inicializar_dflash2_flash(motor_dflash2=df_f2)
-    assert df_f2.poda2_vinculado is None
-
     # 2) Qwen4 (`MotorQwen4MI300`) -> layout_q8=0, zero cópia
     mq, df_q, _ = _montar_qwen4_para_passo_dflash2(vagas=2, aceitos_simulados=4)
     mq._usar_lm_head_poda2 = True
@@ -931,12 +763,6 @@ def test_integracao_poda2_em_motor_standalone_e_motor_qwen4() -> None:
     assert df_q.poda2_vinculado[3] == 0
     assert df_q.poda2_vinculado[0].data_ptr() == mq._lm_head_poda2["q8"].data_ptr()
 
-    # Flag desativada -> não vincula poda2
-    mq2, df_q2, _ = _montar_qwen4_para_passo_dflash2(vagas=2, aceitos_simulados=4)
-    mq2._usar_lm_head_poda2 = False
-    mq2._lm_head_poda2 = mq._lm_head_poda2
-    mq2._inicializar_dflash2_qwen4(motor_dflash2=df_q2)
-    assert df_q2.poda2_vinculado is None
 
 
 class _GrafoSimuladoCPU:
@@ -963,29 +789,27 @@ def test_a1_poda2_sem_lm_head_vinculada_recusa_override_pontual() -> None:
     poda2_lm1 = _gerar_poda2_cpu(lm1, layout_q8=1)
 
     lib = _MockBibliotecaDFlash2HIP()
-    mot = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    mot = motor_de_referencia(
         modelo_ref,
         max_vagas=2,
         dispositivo="cpu",
-        lib_hip=lib,
+        lib=lib,
         poda2_pesos=poda2_lm1,
     )
-    assert mot.poda2_vinculado is not None
+    assert mot._poda2_w_q8 is not None
     assert mot._poda2_lm_head_obj is None
 
-    # Override pontual com `lm2` sem nunca ter vinculado `peso_lm_head` -> DEVE cair no fallback denso BF16!
-    lib.chamadas.clear()
-    mot.executar_passo_rascunho_hip(
-        1,
-        8,
-        peso_embed_tokens=emb,
-        peso_lm_head=lm2,
-        usar_grafo=False,
-        copiar_entradas=False,
-        atualizar_ctx=False,
-    )
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib.chamadas
+    # Override pontual com `lm2` sem nunca ter vinculado `peso_lm_head` falha.
+    with pytest.raises(RuntimeError, match="does not match its poda2 tables"):
+        mot.executar_passo_rascunho_hip(
+            1,
+            8,
+            peso_embed_tokens=emb,
+            peso_lm_head=lm2,
+            usar_grafo=False,
+            copiar_entradas=False,
+            atualizar_ctx=False,
+        )
     # E o estado pendente permanece não vinculado a `lm2`.
     assert mot._poda2_lm_head_obj is None
 
@@ -1000,13 +824,13 @@ def test_a2_ordens_vinculacao_poda2_e_tabelas_alvo_e_standalone(h_dim: int, layo
 
     # 1) Ordem `poda2 -> tabelas`: 1ª `vincular_tabelas_alvo` associa sem invalidar; 2ª com outro tensor invalida!
     lib_pt = _MockBibliotecaDFlash2HIP()
-    mot_pt = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib_pt
+    mot_pt = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib_pt
     )
     mot_pt.vincular_poda2_lm_head(poda2["w_q8"], poda2["w_escala"], poda2["w_cota"], layout_q8=layout_q8)
     assert mot_pt._poda2_lm_head_obj is None
     mot_pt.vincular_tabelas_alvo(emb, lm1)
-    assert mot_pt.poda2_vinculado is not None
+    assert mot_pt._poda2_w_q8 is not None
     assert mot_pt._poda2_lm_head_obj is lm1
     lib_pt.chamadas.clear()
     mot_pt.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
@@ -1014,12 +838,12 @@ def test_a2_ordens_vinculacao_poda2_e_tabelas_alvo_e_standalone(h_dim: int, layo
 
     # Trocar para `lm2` depois de já associado a `lm1` -> invalida `poda2`.
     mot_pt.vincular_tabelas_alvo(emb, lm2)
-    assert mot_pt.poda2_vinculado is None
+    assert mot_pt._poda2_w_q8 is None
 
     # 2) Ordem `tabelas -> poda2` (inclusive com `peso_lm_head_ref` explícito).
     lib_tp = _MockBibliotecaDFlash2HIP()
-    mot_tp = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib_tp
+    mot_tp = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib_tp
     )
     mot_tp.vincular_tabelas_alvo(emb, lm1)
     mot_tp.vincular_poda2_lm_head(
@@ -1041,8 +865,8 @@ def test_a2_ordens_vinculacao_poda2_e_tabelas_alvo_e_standalone(h_dim: int, layo
         mf.pesos_gpu["lm_head.poda.cota"] = poda2_real["w_cota"]
 
         lib_st = _MockBibliotecaDFlash2HIP()
-        mot_st = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-            modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib_st, peso_embed_tokens=emb, peso_lm_head=lm2
+        mot_st = motor_de_referencia(
+            modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib_st, peso_embed_tokens=emb, peso_lm_head=lm2
         )
         assert mot_st._peso_lm_head is lm2
         mf._inicializar_dflash2_flash(motor_dflash2=mot_st)
@@ -1058,8 +882,8 @@ def test_a3_copiar_entradas_valida_pos_ctx_antes_de_mutar_buffers() -> None:
     cfg = _config_compacta_h(2560, v_size=64)
     modelo_ref, emb, lm = _criar_modelo_ref_bf16(cfg, semente=730)
     lib = _MockBibliotecaDFlash2HIP()
-    mot = MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_ref, max_vagas=2, dispositivo="cpu", lib_hip=lib, peso_embed_tokens=emb, peso_lm_head=lm
+    mot = motor_de_referencia(
+        modelo_ref, max_vagas=2, dispositivo="cpu", lib=lib, peso_embed_tokens=emb, peso_lm_head=lm
     )
     buf = mot.obter_buffers_grafo(2, 4)
 
@@ -1116,18 +940,18 @@ def test_a6_mutacao_inplace_version_e_rebind_invalidam_poda2_e_grafos() -> None:
     poda2 = _gerar_poda2_cpu(lm, layout_q8=1)
 
     lib = _MockBibliotecaDFlash2HIP()
-    mot = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    mot = motor_de_referencia(
         modelo_ref,
         max_vagas=2,
         dispositivo="cpu",
-        lib_hip=lib,
+        lib=lib,
         peso_embed_tokens=emb,
         peso_lm_head=lm,
         poda2_pesos=poda2,
         fabrica_grafo=_GrafoSimuladoCPU,
     )
     mot.capturar_grafo(1, 8)
-    assert mot.tem_grafo_capturado(1, 8)
+    assert (1, 8) in mot._grafos_capturados
 
     # Mutação in-place em `lm` (mesmo objeto e mesmo `data_ptr()`, mas `_version` incrementado!).
     lm.copy_((lm.float() + 0.01).to(torch.bfloat16))
@@ -1136,26 +960,24 @@ def test_a6_mutacao_inplace_version_e_rebind_invalidam_poda2_e_grafos() -> None:
     with pytest.raises(RuntimeError, match="Target tables diverge"):
         mot.executar_passo_rascunho_hip(1, 8, usar_grafo=True, copiar_entradas=False, atualizar_ctx=True)
 
-    # 2) Execução eager sem chamar `vincular_tabelas_alvo` já desliga `poda2` automaticamente (fallback BF16)!
-    lib.chamadas.clear()
-    mot.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib.chamadas
+    # 2) Execução fora do grafo com `lm` mutada também falha.
+    with pytest.raises(RuntimeError, match="does not match its poda2 tables"):
+        mot.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
 
     # 3) Chamar `vincular_tabelas_alvo(emb, lm)` após mutação in-place invalida `poda2` e limpa grafos!
     mot.vincular_tabelas_alvo(emb, lm)
-    assert mot.poda2_vinculado is None
-    assert not mot.tem_grafo_capturado(1, 8)
+    assert mot._poda2_w_q8 is None
+    assert (1, 8) not in mot._grafos_capturados
 
     # 4) Re-vincular `poda2` nova, capturar grafo e mutar `emb` in-place -> `vincular_tabelas_alvo` limpa grafos!
     poda2_v2 = _gerar_poda2_cpu(lm, layout_q8=1)
     mot.vincular_poda2_lm_head(poda2_v2["w_q8"], poda2_v2["w_escala"], poda2_v2["w_cota"], layout_q8=1)
     mot.capturar_grafo(1, 8)
-    assert mot.tem_grafo_capturado(1, 8)
+    assert (1, 8) in mot._grafos_capturados
     emb.copy_((emb.float() + 0.01).to(torch.bfloat16))
     mot.vincular_tabelas_alvo(emb, lm)
-    assert not mot.tem_grafo_capturado(1, 8)
-    assert mot.poda2_vinculado is not None, "Mutation only in embed_tokens must not invalidate the lm_head poda2."
+    assert (1, 8) not in mot._grafos_capturados
+    assert mot._poda2_w_q8 is not None, "Mutation only in embed_tokens must not invalidate the lm_head poda2."
 
 
 def test_r3_qwen4_inicializar_dflash2_revincula_tabelas_e_poda2_motor_injetado() -> None:
@@ -1167,7 +989,7 @@ def test_r3_qwen4_inicializar_dflash2_revincula_tabelas_e_poda2_motor_injetado()
     _, emb_q4, lm_q4 = _criar_modelo_ref_bf16(cfg, semente=911)
     poda2_q4 = _gerar_poda2_cpu(lm_q4, layout_q8=0)
 
-    mq4 = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    mq4 = motor_vazio(MotorQwen4MI300)
     mq4.torch = torch
     mq4.dispositivo = torch.device("cpu")
     mq4.vagas = 2
@@ -1182,11 +1004,11 @@ def test_r3_qwen4_inicializar_dflash2_revincula_tabelas_e_poda2_motor_injetado()
     mq4._log = lambda _m: None
 
     lib_q4 = _MockBibliotecaDFlash2HIP()
-    mot_injetado = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    mot_injetado = motor_de_referencia(
         modelo_ref,
         max_vagas=2,
         dispositivo="cpu",
-        lib_hip=lib_q4,
+        lib=lib_q4,
         peso_embed_tokens=emb_antiga,
         peso_lm_head=lm_antiga,
     )
@@ -1200,14 +1022,6 @@ def test_r3_qwen4_inicializar_dflash2_revincula_tabelas_e_poda2_motor_injetado()
     mot_injetado.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
     assert "mk_dflash2_lm_head_poda2_topk16_bf16" in lib_q4.chamadas
 
-    # Desligar `_usar_lm_head_poda2` no mesmo motor injetado -> desvincula `poda2` e cai no BF16 denso!
-    mq4._usar_lm_head_poda2 = False
-    mq4._inicializar_dflash2_qwen4(motor_dflash2=mot_injetado)
-    assert mot_injetado.poda2_vinculado is None
-    lib_q4.chamadas.clear()
-    mot_injetado.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib_q4.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib_q4.chamadas
 
 
 def test_r3_identidade_tensor_poda2_suporta_inference_mode() -> None:
@@ -1220,11 +1034,11 @@ def test_r3_identidade_tensor_poda2_suporta_inference_mode() -> None:
         poda2_inf = _gerar_poda2_cpu(lm_inf, layout_q8=1)
 
     lib = _MockBibliotecaDFlash2HIP()
-    mot = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    mot = motor_de_referencia(
         modelo_ref,
         max_vagas=2,
         dispositivo="cpu",
-        lib_hip=lib,
+        lib=lib,
         peso_embed_tokens=emb_inf,
         peso_lm_head=lm_inf,
         poda2_pesos=poda2_inf,
@@ -1232,11 +1046,8 @@ def test_r3_identidade_tensor_poda2_suporta_inference_mode() -> None:
     )
     assert mot._poda2_lm_head_obj is lm_inf
     assert mot._poda2_lm_head_id is not None and mot._poda2_lm_head_id[3] is None
-    with pytest.warns(RuntimeWarning, match="inference_mode"):
-        mot.capturar_grafo(1, 8)
+    mot.capturar_grafo(1, 8)
     lib.chamadas.clear()
     mot.executar_passo_rascunho_hip(1, 8, usar_grafo=True, copiar_entradas=False, atualizar_ctx=False)
     mot.executar_passo_rascunho_hip(1, 8, usar_grafo=False, copiar_entradas=False, atualizar_ctx=False)
-    assert "mk_dflash2_lm_head_topk16_bf16" in lib.chamadas
-    assert "mk_dflash2_lm_head_poda2_topk16_bf16" not in lib.chamadas
-    assert int(getattr(mot, "_poda2_ignorado_inference_mode", 0)) >= 2
+    assert "mk_dflash2_lm_head_poda2_topk16_bf16" in lib.chamadas

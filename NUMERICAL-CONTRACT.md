@@ -12,7 +12,7 @@ REDLINE v1.0 enforces four strict numerical invariants across all kernels and ru
 | :--- | :--- | :--- |
 | **IEEE-754 Edge-Value Parity** | `NaN`, `±Inf`, `-0.0`, ties | Preserves exact PyTorch/IEEE-754 semantics: sticky `NaN` propagation (`0x7FC0` canonical BF16 qNaN and fail-loud sampling abort), empty softmax masks (`l_tot == 0 -> NaN`), and deterministic lowest-index tie-breaking in `argmax` / `topk`. |
 | **BF16 GEMM FP32-Accumulation Bound (`D-R28-2` / `D-R29-2`)** | Custom Split-K / dual GEMMs | **Target primary gate (`D-R28-2`, `native_dentro`):** `max_ulp <= 1` vs `rocBLAS` and `frac(> 0 ULP) <= 0.1%`. **Near-zero destructive-cancellation adjudication (`D-R29-2`):** when a `K >= 2048` Split-K reduction exceeds `1 ULP` vs `rocBLAS` (`native_fora` under strict `D-R28-2`), promotion requires `rocBLAS` itself to exhibit `>= 10 ULP` FP32 cancellation noise (`ref_vs_fp32_max_ulp >= 10`), `frac(> 0 ULP) <= 0.1%`, `frac(> 1 ULP) <= 0.005%`, `cnt(> 4 ULP) <= 1` (`frac <= 0.002%`), and `max_abs <= 1e-3` (`2^-10`), with runtime opt-out (`QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0`) preserved. **Draft-only projections (`draft::mtp.*`):** `max_ulp <= 4` and `frac(> 1 ULP) <= 0.01%` (`D-R29-2`, verified downstream by the exact `δ = 0` target verifier). |
-| **Same-Frame Verdict & Promotion Gate** | Real-weight GPU verification | Every same-frame silicon proof records the strict `D-R28-2` tag (`native_dentro` vs `native_fora` vs `baseline_instavel` when `Original × Original` is non-deterministic); any `native_fora` shape is rejected unless it satisfies every quantitative `D-R29-2` bound above and retains a documented `rocBLAS` opt-out flag. Absence of runtime error is never treated as numerical approval. |
+| **Same-Frame Verdict & Promotion Gate** | Real-weight GPU verification | Every same-frame silicon proof records the strict `D-R28-2` tag (`native_dentro` vs `native_fora` vs `baseline_instavel` when `Original × Original` is non-deterministic); any `native_fora` shape is rejected unless it satisfies every quantitative `D-R29-2` bound above and retains a documented `rocBLAS` opt-out flag. Absence of runtime error is never treated as numerical approval. The only accepted exception is in Section 5. |
 | **Exact `δ = 0` Speculative Sampling** | `T > 0` (`top_k`, `top_p`, `min_p`, `pp`) | Target marginal distribution is preserved with `δ = 0` distortion relative to non-speculative target execution for both **Leviathan** (MTP3 `B = 1..8`) and **Sun et al. Block Verification** (DFlash2 `B = 1..2`), reusing the bit-identical `W_tot` normalization across acceptance and residual phases. |
 
 ---
@@ -50,3 +50,25 @@ Where Qwen4 fuses `qkv_proj + idx_proj` and `PLE key_proj + value_proj` or repla
 | **`PLE value_proj`** (dual vs rocBLAS) | `L = 1, 4, 8, 16, 32` | **`0..1`** | **`0.000%..0.027%`** | **`0.0000%`** | **`PASS`** across 100% of `L` |
 | **`PLE key_proj` (`L = 1, 4`)** | `L = 1, 4` | **`1`** | **`0.012%..0.024%`** | **`0.0000%`** | **`PASS` (`D-R28-2` `native_dentro`)** |
 | **`PLE key_proj` (`L = 8, 16, 32`)** | `L = 8, 16, 32` (`65k..262k` elems) | `5` (`L=8, 16`), `16` (`L=32`)<br>*(`max_abs = 9.77e-4 = 2^-10`)* | **`0.013%..0.024%`** (`<< 0.1%`) | `0.0015%..0.0031%` (`2` elems at `L=8,16`; `4` elems at `L=32`; `cnt_gt_4 = 1`) | **`PASS` under `D-R29-2` (`native_fora` under strict `<=1 ULP` `D-R28-2`)** — across `65,536..262,144` outputs (`K = 2048` dot product), only `2..4` near-zero cancellation elements exceed `1 ULP` (`cnt_2_a_4 = 1..3`, `cnt_gt_4 = 1`, `max_abs = 9.77e-4 <= 1e-3`), where both Split-K (`16..24 ULP` vs FP32) and `rocBLAS` itself (`12..40 ULP` vs FP32: `12` at `L=8,16`, `40` at `L=32`) experience FP32 cancellation noise. Set **`QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0`** to fall back to `F.linear` (`rocBLAS`) bit-for-bit. |
+
+---
+
+## 5. Accepted Exception: Qwen4 Batched MoE on MI350X
+
+On `gfx950`, Qwen4 decode with several requests (up to `32` tokens per step) uses the same MoE route as a single request: `kernel_q4_moe_decode_gate_up_sn16_sk8_fp8` followed by `kernel_q4_moe_decode_down_scatter_f32_fp8`. The previous batched route (`sk4`) added the partial sums in another order, so the two do not meet the strict `D-R28-2` bound when compared with each other. **This exception covers only that change of route. It does not relax `D-R28-2` or `D-R29-2` for any other kernel, model or GPU.**
+
+Measured on MI350X with the real weights and activations of Qwen4-35B-A3B, in `205` MoE calls of `32` tokens across the `41` layers (`13.4` million BF16 values):
+
+| Compared with FP64 | Previous route | Accepted route |
+| :--- | :---: | :---: |
+| Mean relative error | `4.8036e-4` | `4.8054e-4` |
+| Largest relative error | `7.139e-3` | `7.139e-3` |
+| BF16 values that differ from FP64 | `16.019%` | `16.024%` |
+| BF16 values more than `1 ULP` from FP64 | `4.051%` | `4.053%` |
+
+- **Between the two routes:** `0.081%` of the BF16 values differ and `0.016%` (`2,192`) differ by more than `1 ULP`. The largest difference is `29,010 ULP`. These numbers are outside `D-R28-2` and also outside the `0.005%` of `D-R29-2`.
+- **Why it is accepted:** the error against FP64 is equivalent. The accepted route has `0.04%` more mean error, and its error is lower or equal in `104` of the `205` calls.
+- **Repeatability:** `20` repetitions of each call gave the same bits, and a repeated batch gave the same text in `40` of `40` cases.
+- **Effect on the text:** batched answers can differ from those of the previous version. In `40` texts of `160` tokens, `6` were identical to the same request running alone, against `3` before.
+- **Single request:** the code of the kernels it uses did not change, and the output was identical in the `22` requests tested.
+- **Fallback:** there is no switch for the previous route.

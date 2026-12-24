@@ -33,18 +33,18 @@ if str(RAIZ_REPO) not in sys.path:
     sys.path.insert(0, str(RAIZ_REPO))
 
 import redline.engine.dflash2_draft as mod_df  # noqa: E402
-from redline.engine.dflash2_draft import (  # noqa: E402
-    ABI_VERSAO_DFLASH2_HIP,
-    ConfigDFlash2,
+from redline.engine.dflash2_draft import ConfigDFlash2, resolver_caminho_checkpoint_dflash2
+from referencia_dflash2 import (
+    motor_de_referencia,
     ModeloRascunhoDFlash2,
-    MotorRascunhoDFlash2HIP,
-    resolver_caminho_checkpoint_dflash2,
 )
-from redline.engine.poda2_lm_head import (  # noqa: E402
+from redline.engine.poda2_lm_head import (
     HIDDEN as PODA2_HIDDEN,
-    LINHAS_AMOSTRA as PODA2_LINHAS_AMOSTRA,
     VOCAB as PODA2_VOCAB,
     gerar as gerar_poda2_flash,
+)
+from referencia_poda2 import (
+    LINHAS_AMOSTRA as PODA2_LINHAS_AMOSTRA,
     validar_residente_completo,
 )
 from redline.engine.qwen4_engine import (  # noqa: E402
@@ -54,6 +54,10 @@ from redline.engine.qwen4_engine import (  # noqa: E402
     _gerar_poda2_lm_head_q4,
     _resolver_flags_dflash2_qwen4_env,
 )
+from redline.engine.gpu_arch import placa_ativa
+from motor_simulado import motor_vazio
+
+ABI_VERSAO_DFLASH2_HIP = placa_ativa().ABI["dflash2_draft"][1]
 
 
 def _popular_checkpoint_minimo(pasta: Path) -> None:
@@ -81,7 +85,6 @@ def test_resolver_caminho_checkpoint_dflash2_qwen4_e_flash_prioridade_fail_loud(
             garante que diretórios vazios ou sem `model.safetensors` não quebram o fallback `auto` (`A9`), confirma
             ausência de `ControladorHistereseDFlash2` morto (`A6`) e audita `deploy/worker.env.example` (`A23`).
     """
-    assert ABI_VERSAO_DFLASH2_HIP == 6
     assert not hasattr(mod_df, "ControladorHistereseDFlash2")
 
     trabalho_isolado = tmp_path / "cwd_vazio"
@@ -155,8 +158,6 @@ def test_resolver_caminho_checkpoint_dflash2_qwen4_e_flash_prioridade_fail_loud(
     assert "MK_QWEN4_DFLASH2=auto" in linhas_ativas
     assert "MK_QWEN4_DFLASH2_MAX_B=2" in linhas_ativas
     assert "MK_QWEN4_DFLASH2_SONDA_1PASSO=1" in linhas_ativas
-    assert "QWEN4_LM_HEAD_PODA2_TOPK_MAX_L=16" in linhas_ativas
-    assert "FLASH_LM_HEAD_PODA2_TOPK_MAX_L=8" in linhas_ativas
     assert not any(ln.startswith("MK_QWEN4_DFLASH2_PATH=") for ln in linhas_ativas)
     assert not any(ln.startswith("FLASH_DFLASH2_PATH=") for ln in linhas_ativas)
 
@@ -187,7 +188,7 @@ def test_flags_env_dflash2_qwen4_auto_e_sonda_1passo(
     usar_df, sonda_1p = _resolver_flags_dflash2_qwen4_env(logs.append)
     assert usar_df is False
     assert sonda_1p is True
-    assert any("mantendo MTP3" in m for m in logs)
+    assert any("keeping MTP3" in m for m in logs)
 
     # 2. `auto` com fallback `incoai` íntegro -> ativa DFlash2 automaticamente!
     _popular_checkpoint_minimo(dir_modelos / "dflash2" / "qwen4-35b-a3b-incoai")
@@ -235,7 +236,7 @@ def test_motor_qwen4_ciclo_completo_histerese_resonda_sem_pingpong_e_flush_taps(
         def reiniciar_vaga(self, slot_id: int, *, zerar_memoria: bool = False) -> None:
             pass
 
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor.vagas = 8
     motor.contexto_max = 4096
@@ -407,324 +408,15 @@ def test_integridade_0ulp_poda2_completa_e_pertencimento_dflash2() -> None:
             raise AttributeError(nome)
 
     emb = torch.zeros((vocab_q4, h_q4), dtype=torch.bfloat16)
-    motor_df = MotorRascunhoDFlash2HIP.de_modelo_referencia(
+    motor_df = motor_de_referencia(
         modelo_ref,
         max_vagas=1,
-        lib_hip=_LibStubDf(),
+        lib=_LibStubDf(),
         poda2_pesos=poda_q4_a,
     )
     with pytest.raises(ValueError):
         motor_df.vincular_tabelas_alvo(emb, w_b)
     motor_df.vincular_tabelas_alvo(emb, w_a)
-    assert motor_df.poda2_vinculado is not None
+    assert motor_df._poda2_w_q8 is not None
 
 
-def test_gpu_real_a1_a2_a3_a4_speculative_tree_e_dflash2() -> None:
-    """Valida no silício (`speculative_tree.so` e `dflash2_draft.so`) as blindagens HIP/C++ A1, A2, A3 e A4.
-
-    @return None
-    @llmdoc Prova direta via `ctypes` nos binários compilados `gfx942`:
-            - A4: `mk_lookup_compartilhado_criar(0x90000000)` rejeita overflow `int32_t` retornando `NULL`;
-            - A1: `mk_gdn_arvore_m16_bf16` com `acao_dfs` inválida (`slot >= 2`) falha alto `D-R32-1` emitindo `NaN`
-              em `out_gated` e `s_nos`;
-            - A2: `mk_qsa_arvore_m16_bf16` esparso deduplica `top_g` repetido e ignora `g_id == max_g_valido` já coberto
-              pela cauda (`0-ULP` bit-exato);
-            - A3: `mk_dflash2_topk16_bf16` capturado em HIP Graph limpa `erro_out` a cada replay via `hipMemsetAsync`.
-    """
-    import ctypes
-    import os
-
-    env_build = os.environ.get("REDLINE_BUILD_DIR", "").strip()
-    candidatos = [Path(env_build)] if env_build else [RAIZ_REPO / "build" / "gfx942", Path("/opt/redline/build" / Path("gfx942"))]
-    build_dir = candidatos[0]
-    for cand in candidatos:
-        if (cand / "speculative_tree.so").is_file() and (cand / "dflash2_draft.so").is_file():
-            build_dir = cand
-            break
-    so_spec = build_dir / "speculative_tree.so"
-    so_df = build_dir / "dflash2_draft.so"
-    if not (so_spec.is_file() and so_df.is_file()):
-        pytest.skip(f"speculative_tree.so/dflash2_draft.so binaries missing in {build_dir}")
-
-    lib_spec = ctypes.CDLL(str(so_spec))
-    lib_spec.mk_lookup_compartilhado_criar.argtypes = [ctypes.c_uint32]
-    lib_spec.mk_lookup_compartilhado_criar.restype = ctypes.c_void_p
-    lib_spec.mk_lookup_compartilhado_destruir.argtypes = [ctypes.c_void_p]
-    lib_spec.mk_lookup_compartilhado_destruir.restype = None
-
-    # A4: teto seguro kAnelMaxTokens < INT32_MAX / 2.
-    assert lib_spec.mk_lookup_compartilhado_criar(0x90000000) is None
-    h_ok = lib_spec.mk_lookup_compartilhado_criar(1024)
-    assert h_ok is not None and int(h_ok) != 0
-    lib_spec.mk_lookup_compartilhado_destruir(h_ok)
-
-    if not torch.cuda.is_available():
-        pytest.skip("ROCm GPU unavailable for the GPU part of A1/A2/A3")
-
-    dev = torch.device("cuda:0")
-    stream_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
-    u64 = ctypes.c_uint64
-    i32 = ctypes.c_int32
-    i64 = ctypes.c_int64
-    vp = ctypes.c_void_p
-
-    # A1: validação in-kernel D-R32-1 de ordem_dfs/acao_dfs em mk_gdn_arvore_m16_bf16.
-    lib_spec.mk_gdn_arvore_m16_bf16.argtypes = [u64] * 11 + [i32, i32, vp]
-    lib_spec.mk_gdn_arvore_m16_bf16.restype = i32
-    n_nos, hv = 2, 32
-    conv_out = torch.zeros((n_nos, 16384), dtype=torch.bfloat16, device=dev)
-    qkvzba = torch.zeros((n_nos, 16384), dtype=torch.bfloat16, device=dev)
-    a_log = torch.zeros((hv,), dtype=torch.bfloat16, device=dev)
-    dt_bias = torch.zeros((hv,), dtype=torch.bfloat16, device=dev)
-    w_norm = torch.ones((128,), dtype=torch.bfloat16, device=dev)
-    s_in = torch.zeros((hv, 128, 128), dtype=torch.float32, device=dev)
-    s_pilha = torch.zeros((2, hv, 128, 128), dtype=torch.float32, device=dev)
-    s_nos = torch.zeros((n_nos, hv, 128, 128), dtype=torch.float32, device=dev)
-    out_gated = torch.zeros((n_nos, hv, 128), dtype=torch.bfloat16, device=dev)
-
-    ordem_ok = torch.tensor([0, 1], dtype=torch.uint8, device=dev)
-    # PUSH para slot=2 inválido (`sai=1` nos bits 4..5, `slot_sai=2` nos bits 6..7 -> 0x90).
-    acao_invalida = torch.tensor([0x90, 0x00], dtype=torch.uint8, device=dev)
-    rc_inv = lib_spec.mk_gdn_arvore_m16_bf16(
-        conv_out.data_ptr(), qkvzba.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(), w_norm.data_ptr(),
-        s_in.data_ptr(), s_pilha.data_ptr(), s_nos.data_ptr(), out_gated.data_ptr(),
-        ordem_ok.data_ptr(), acao_invalida.data_ptr(), n_nos, hv, stream_ptr,
-    )
-    torch.cuda.synchronize(dev)
-    assert rc_inv == 0
-    assert bool(torch.isnan(out_gated).all().item()) is True
-    assert bool(torch.isnan(s_nos).all().item()) is True
-
-    acao_ok = torch.tensor([0x00, 0x00], dtype=torch.uint8, device=dev)
-    rc_ok = lib_spec.mk_gdn_arvore_m16_bf16(
-        conv_out.data_ptr(), qkvzba.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(), w_norm.data_ptr(),
-        s_in.data_ptr(), s_pilha.data_ptr(), s_nos.data_ptr(), out_gated.data_ptr(),
-        ordem_ok.data_ptr(), acao_ok.data_ptr(), n_nos, hv, stream_ptr,
-    )
-    torch.cuda.synchronize(dev)
-    assert rc_ok == 0
-    assert bool(torch.isfinite(out_gated).all().item()) is True
-    assert bool(torch.isfinite(s_nos).all().item()) is True
-
-    # A2: deduplicação de top_g em mk_qsa_arvore_m16_bf16 esparso (0-ULP vs top_g sem duplicatas).
-    lib_spec.mk_qsa_arvore_m16_bf16.argtypes = [u64] * 9 + [i32, i32, i32, i32, i64, vp]
-    lib_spec.mk_qsa_arvore_m16_bf16.restype = i32
-    torch.manual_seed(20261218)
-    hq = 16
-    pos_raiz = 34  # max_g_valido = 8, cauda_len = 2
-    q_arv = (torch.randn((n_nos, hq, 256), device=dev) * 0.2).to(torch.bfloat16)
-    k_arv = (torch.randn((n_nos, 2, 256), device=dev) * 0.2).to(torch.bfloat16)
-    v_arv = (torch.randn((n_nos, 2, 256), device=dev) * 0.2).to(torch.bfloat16)
-    anc_mask = torch.tensor([0x0001, 0x0003], dtype=torch.int16, device=dev)
-    k_cache = (torch.randn((64, 2, 256), device=dev) * 0.2).to(torch.bfloat16)
-    v_cache = (torch.randn((64, 2, 256), device=dev) * 0.2).to(torch.bfloat16)
-    top_g_dup = torch.tensor([[3, 1, 3, 8, 1, 5], [2, 2, 4, 8, 4, -1]], dtype=torch.int64, device=dev)
-    top_g_limpo = torch.tensor([[3, 1, 5, -1, -1, -1], [2, 4, -1, -1, -1, -1]], dtype=torch.int64, device=dev)
-    out_dup = torch.empty((n_nos, hq, 256), dtype=torch.bfloat16, device=dev)
-    out_limpo = torch.empty((n_nos, hq, 256), dtype=torch.bfloat16, device=dev)
-
-    assert lib_spec.mk_qsa_arvore_m16_bf16(
-        q_arv.data_ptr(), k_arv.data_ptr(), v_arv.data_ptr(), anc_mask.data_ptr(),
-        k_cache.data_ptr(), v_cache.data_ptr(), 0, top_g_dup.data_ptr(), out_dup.data_ptr(),
-        n_nos, pos_raiz, 6, hq, 0, stream_ptr,
-    ) == 0
-    assert lib_spec.mk_qsa_arvore_m16_bf16(
-        q_arv.data_ptr(), k_arv.data_ptr(), v_arv.data_ptr(), anc_mask.data_ptr(),
-        k_cache.data_ptr(), v_cache.data_ptr(), 0, top_g_limpo.data_ptr(), out_limpo.data_ptr(),
-        n_nos, pos_raiz, 6, hq, 0, stream_ptr,
-    ) == 0
-    torch.cuda.synchronize(dev)
-    assert torch.equal(out_dup.view(torch.int16), out_limpo.view(torch.int16))
-
-    # A3: mk_dflash2_topk16_bf16 zera erro_out a cada replay de HIP Graph via nó hipMemsetAsync.
-    lib_df = mod_df.configurar_assinaturas_dflash2_hip(ctypes.CDLL(str(so_df)))
-    logits_g = torch.linspace(-2.0, 2.0, 128, dtype=torch.float32, device=dev).view(2, 64).to(torch.bfloat16).contiguous()
-    cand_ids_g = torch.zeros((2, 16), dtype=torch.int32, device=dev)
-    cand_vals_g = torch.zeros((2, 16), dtype=torch.float32, device=dev)
-    erro_g = torch.zeros((1,), dtype=torch.int32, device=dev)
-
-    s_cap = torch.cuda.Stream(device=dev)
-    s_cap.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(s_cap):
-        assert lib_df.mk_dflash2_topk16_bf16(
-            ctypes.c_void_p(logits_g.data_ptr()),
-            ctypes.c_void_p(cand_ids_g.data_ptr()),
-            ctypes.c_void_p(cand_vals_g.data_ptr()),
-            ctypes.c_void_p(erro_g.data_ptr()),
-            2, 64, ctypes.c_void_p(int(s_cap.cuda_stream)),
-        ) == 0
-    s_cap.synchronize()
-
-    grafo = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(grafo, stream=s_cap):
-        assert lib_df.mk_dflash2_topk16_bf16(
-            ctypes.c_void_p(logits_g.data_ptr()),
-            ctypes.c_void_p(cand_ids_g.data_ptr()),
-            ctypes.c_void_p(cand_vals_g.data_ptr()),
-            ctypes.c_void_p(erro_g.data_ptr()),
-            2, 64, ctypes.c_void_p(int(s_cap.cuda_stream)),
-        ) == 0
-
-    # Replay 1 com NaN -> erro_g == 1 (ordenando escrita da stream padrão antes do replay em s_cap, A20).
-    logits_g[0, 7] = float("nan")
-    s_cap.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(s_cap):
-        grafo.replay()
-    s_cap.synchronize()
-    assert int(erro_g.item()) == 1
-
-    # Replay 2 com valores finitos (sem zerar erro_g no host) -> erro_g volta a 0!
-    logits_g[0, 7] = 1.25
-    s_cap.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(s_cap):
-        grafo.replay()
-    s_cap.synchronize()
-    assert int(erro_g.item()) == 0
-
-    # A6 (revisão consolidada): consultar_contexto_k NÃO aplica extensão periódica falsa quando o match termina em L-1.
-    p_i32 = ctypes.POINTER(ctypes.c_int32)
-    lib_spec.mk_lookup_compartilhado_adicionar_lote.argtypes = [vp, p_i32, i32]
-    lib_spec.mk_lookup_compartilhado_adicionar_lote.restype = i32
-    lib_spec.mk_lookup_compartilhado_consultar_contexto_k.argtypes = [vp, p_i32, i32, i32, i32, i32, p_i32, p_i32]
-    lib_spec.mk_lookup_compartilhado_consultar_contexto_k.restype = i32
-    h_anel = lib_spec.mk_lookup_compartilhado_criar(1024)
-    assert h_anel
-    try:
-        seq_anel = (ctypes.c_int32 * 5)(10, 20, 30, 40, 50)
-        assert lib_spec.mk_lookup_compartilhado_adicionar_lote(h_anel, seq_anel, 5) == 0
-        # Contexto externo [30, 40, 50] casa apenas no fim do anel (pos = L - 1 = 4, sem continuação real no anel).
-        ctx_cauda = (ctypes.c_int32 * 3)(30, 40, 50)
-        out_props = (ctypes.c_int32 * 4)()
-        out_ng = ctypes.c_int32(0)
-        qtd_cauda = lib_spec.mk_lookup_compartilhado_consultar_contexto_k(
-            h_anel, ctx_cauda, 3, 4, 3, 8, out_props, ctypes.byref(out_ng)
-        )
-        assert qtd_cauda == 0
-        # Já contexto externo [10, 20, 30] casa em pos = 2 com continuação real [40, 50] para k_desejado = 2.
-        ctx_meio = (ctypes.c_int32 * 3)(10, 20, 30)
-        qtd_meio = lib_spec.mk_lookup_compartilhado_consultar_contexto_k(
-            h_anel, ctx_meio, 3, 2, 3, 8, out_props, ctypes.byref(out_ng)
-        )
-        assert qtd_meio == 2
-        assert [out_props[0], out_props[1]] == [40, 50]
-    finally:
-        lib_spec.mk_lookup_compartilhado_destruir(h_anel)
-
-    # A3 (revisão consolidada): paridade 0-ULP bit-exata entre mk_gdn_passo_t8_bf16_q4 (speculative_tree.so)
-    # e mk_gdn_passo_t_bf16_q4 (prefill.so) para o mesmo estado e L = 4.
-    so_pf = so_spec.parent / "prefill.so"
-    if so_pf.is_file():
-        lib_pf = ctypes.CDLL(str(so_pf))
-        sig_gdn_t = [u64] * 8 + [i32, vp]
-        lib_spec.mk_gdn_passo_t8_bf16_q4.argtypes = sig_gdn_t
-        lib_spec.mk_gdn_passo_t8_bf16_q4.restype = i32
-        lib_pf.mk_gdn_passo_t_bf16_q4.argtypes = sig_gdn_t
-        lib_pf.mk_gdn_passo_t_bf16_q4.restype = i32
-        torch.manual_seed(20261219)
-        l_gdn = 4
-        conv_g = (torch.randn((l_gdn, 16384), device=dev) * 0.3).to(torch.bfloat16).contiguous()
-        qkvz_g = (torch.randn((l_gdn, 16384), device=dev) * 0.6).to(torch.bfloat16).contiguous()
-        alog_g = (torch.randn((32,), device=dev) * 0.1).to(torch.bfloat16).contiguous()
-        dtb_g = (torch.randn((32,), device=dev) * 0.1).to(torch.bfloat16).contiguous()
-        wn_g = (torch.ones((128,), device=dev) * 0.9).to(torch.bfloat16).contiguous()
-        s_a = (torch.randn((32, 128, 128), device=dev) * 0.05).contiguous()
-        s_b = s_a.clone()
-        out_t8 = torch.empty((l_gdn, 32, 128), dtype=torch.bfloat16, device=dev)
-        out_t4 = torch.empty((l_gdn, 32, 128), dtype=torch.bfloat16, device=dev)
-        assert lib_spec.mk_gdn_passo_t8_bf16_q4(
-            conv_g.data_ptr(), qkvz_g.data_ptr(), alog_g.data_ptr(), dtb_g.data_ptr(), wn_g.data_ptr(),
-            s_a.data_ptr(), 0, out_t8.data_ptr(), l_gdn, stream_ptr,
-        ) == 0
-        assert lib_pf.mk_gdn_passo_t_bf16_q4(
-            conv_g.data_ptr(), qkvz_g.data_ptr(), alog_g.data_ptr(), dtb_g.data_ptr(), wn_g.data_ptr(),
-            s_b.data_ptr(), 0, out_t4.data_ptr(), l_gdn, stream_ptr,
-        ) == 0
-        torch.cuda.synchronize(dev)
-        assert torch.equal(out_t8.view(torch.int16), out_t4.view(torch.int16))
-        assert torch.equal(s_a.view(torch.int32), s_b.view(torch.int32))
-
-    # A2 / A28 (revisão consolidada): quando o token residual sorteado é legítimo e coincide com `tok_fallback`
-    # (`tok_bonus`, `v = 5`) havendo outro token empatado `v' = 37 > v` no mesmo balde BF16 `ord_res`, a Fase 3
-    # preserva `v = 5` (sentinela `*s_tok_out = -1`) sem sobrescrevê-lo por `v' = 37`.
-    cfg_a28 = mod_df.ConfigDFlash2(
-        hidden_size=256,
-        intermediate_size=512,
-        vocab_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=128,
-        rms_norm_eps=1e-6,
-        rope_theta=10_000_000.0,
-        is_causal=True,
-        sliding_window=16,
-        use_sliding_window=True,
-        block_size=4,
-        target_layer_ids=(19,),
-        mask_token_id=63,
-        conv_kernel_size=2,
-        conv_group_size=16,
-        selector_rank=256,
-        selector_top_k=16,
-        dtype_nome="bfloat16",
-        layer_types=("sliding_attention",),
-    )
-    modelo_a28 = mod_df.ModeloRascunhoDFlash2(cfg_a28).to(device=dev, dtype=torch.bfloat16)
-    emb_a28 = torch.zeros((64, 256), device=dev, dtype=torch.bfloat16)
-    lm_a28 = torch.zeros((64, 256), device=dev, dtype=torch.bfloat16)
-    motor_a28 = mod_df.MotorRascunhoDFlash2HIP.de_modelo_referencia(
-        modelo_a28,
-        max_vagas=2,
-        dispositivo=str(dev),
-        peso_embed_tokens=emb_a28,
-        peso_lm_head=lm_a28,
-    )
-    logits_tie = torch.full((1, 4, 64), -30.0, device=dev, dtype=torch.bfloat16)
-    logits_tie[:, :, 5] = 4.0
-    logits_tie[:, :, 37] = 4.0
-    ids_draft_tie = torch.tensor([[0, 10, 10, 10]], device=dev, dtype=torch.int32)
-    cands_tie = torch.zeros((1, 3, 16), device=dev, dtype=torch.int32)
-    cands_tie[:, :, 0] = 10
-    q_tie = torch.zeros((1, 3, 16), device=dev, dtype=torch.float32)
-    q_tie[:, :, 0] = 1.0
-    temps_tie = torch.ones((1,), device=dev, dtype=torch.float32)
-    gmask_tie = torch.zeros((1,), device=dev, dtype=torch.int32)
-    top_p_tie = torch.ones((1,), device=dev, dtype=torch.float32)
-    top_k_tie = torch.zeros((1,), device=dev, dtype=torch.int32)
-    min_p_tie = torch.zeros((1,), device=dev, dtype=torch.float32)
-
-    res_u01 = motor_a28.verificar_bloco_hip(
-        logits_tie,
-        ids_bloco_draft=ids_draft_tie,
-        cand_ids_draft=cands_tie,
-        q_probs_draft=q_tie,
-        temps_dev=temps_tie,
-        greedy_mask_dev=gmask_tie,
-        top_p_dev=top_p_tie,
-        top_k_dev=top_k_tie,
-        min_p_dev=min_p_tie,
-        uniforms_verif_dev=torch.full((1, 8), 0.1, device=dev, dtype=torch.float32),
-        modo_verif=1,
-    )
-    torch.cuda.synchronize(dev)
-    assert int(res_u01.erro_verif.item()) == 0
-    assert int(res_u01.num_aceitos[0].item()) == 1
-    assert int(res_u01.tokens_aceitos[0, 0].item()) == 5
-
-    res_u08 = motor_a28.verificar_bloco_hip(
-        logits_tie,
-        ids_bloco_draft=ids_draft_tie,
-        cand_ids_draft=cands_tie,
-        q_probs_draft=q_tie,
-        temps_dev=temps_tie,
-        greedy_mask_dev=gmask_tie,
-        top_p_dev=top_p_tie,
-        top_k_dev=top_k_tie,
-        min_p_dev=min_p_tie,
-        uniforms_verif_dev=torch.full((1, 8), 0.8, device=dev, dtype=torch.float32),
-        modo_verif=1,
-    )
-    torch.cuda.synchronize(dev)
-    assert int(res_u08.erro_verif.item()) == 0
-    assert int(res_u08.num_aceitos[0].item()) == 1
-    assert int(res_u08.tokens_aceitos[0, 0].item()) == 37

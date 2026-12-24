@@ -150,20 +150,6 @@ def _extract_code_objects(
     return arch_resolvida or "gfx942", objs
 
 
-def _extract_gfx942_code_objects(so_path: Path, objcopy: str, bundler: str, tmp_dir: Path) -> list[Path]:
-    """Compatibilidade direta com chamadores existentes: extrai code objects `gfx942` de `.hip_fatbin`.
-
-    @param so_path Caminho da biblioteca compartilhada `.so`.
-    @param objcopy Caminho de `llvm-objcopy`.
-    @param bundler Caminho de `clang-offload-bundler`.
-    @param tmp_dir Diretório temporário de extração.
-    @return Lista de caminhos `.co` extraídos para `gfx942`.
-    @llmdoc Delega para `_extract_code_objects(..., arch='gfx942')`.
-    """
-    _, objs = _extract_code_objects(so_path, objcopy, bundler, tmp_dir, arch="gfx942")
-    return objs
-
-
 def audit_binary(
     so_path: Path,
     readobj: str,

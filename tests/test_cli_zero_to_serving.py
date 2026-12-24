@@ -175,6 +175,7 @@ def test_deploy_artifacts_and_templates_exist_and_valid() -> None:
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "requirements.txt",
         REPO_ROOT / "DEPLOY.md",
+        REPO_ROOT / "deploy" / "detect_gpu_arch.sh",
         REPO_ROOT / "deploy" / "install.sh",
         REPO_ROOT / "deploy" / "download_models.sh",
         REPO_ROOT / "deploy" / "config.example.json",
@@ -200,6 +201,12 @@ def test_deploy_artifacts_and_templates_exist_and_valid() -> None:
     assert "Qwen/Qwen4-35B-A3B-FP8" in dl
     assert "incoai/Qwen3.8-Flash-Next-DFlash2" in dl
     assert "RadixArk/Qwen4-35B-A3B-Dflash2" in dl
+    assert "mistralai/NemoChonk-Flash-422B-A24B-Preview" in dl
+
+    # The installer writes the detected architecture: a template with a fixed one would run on the wrong card.
+    for path in (REPO_ROOT / "deploy" / "worker.env.example", *(REPO_ROOT / "deploy" / "systemd").iterdir()):
+        text = path.read_text(encoding="utf-8")
+        assert "gfx942" not in text and "gfx950" not in text, path
 
 
 def test_http_server_boot_and_endpoints_smoke(tmp_path: Path) -> None:
@@ -296,11 +303,7 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
     def _fail_run(*_a, **_kw):
         return sp.CompletedProcess(args=[], returncode=1, stdout="", stderr="simulated failure")
 
-    def _fail_popen(*_a, **_kw):
-        raise OSError("simulated spawn failure")
-
     monkeypatch.setattr("redline.server.core.model_catalog.subprocess.run", _fail_run)
-    monkeypatch.setattr("redline.server.core.model_catalog.subprocess.Popen", _fail_popen)
 
     with pytest.raises(ModelSwitchError) as exc1:
         ctrl.iniciar_troca("Qwen4-35B-A3B", "8x262144")
@@ -314,10 +317,10 @@ def test_model_catalog_switcher_command_matches_model_switcher_cli(tmp_path: Pat
 
     # When a real switch is active in disk state, HTTP 409 IS enforced
     estado_arq.write_text(json.dumps({
-        "em_andamento": True,
-        "fase": "aguardando_worker",
-        "modelo": "Qwen4-35B-A3B",
-        "atualizado_em": "2099-01-01T00:00:00+00:00",
+        "in_progress": True,
+        "phase": "aguardando_worker",
+        "model": "Qwen4-35B-A3B",
+        "updated_at": "2099-01-01T00:00:00+00:00",
     }))
     with pytest.raises(ModelSwitchError) as exc3:
         ctrl.iniciar_troca("Qwen4-35B-A3B", "8x262144")

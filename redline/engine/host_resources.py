@@ -1,27 +1,12 @@
-"""Motor dinâmico de aproveitamento de CPU e RAM do host para inferência MI300X (`gfx942`).
+"""CPU e RAM do host a serviço dos motores.
 
-Responsabilidades:
-- Detectar dinamicamente recursos reais do host (`PerfilRecursosHost`) respeitando cota de cgroup v2
-  (`/sys/fs/cgroup/cpu.max`) e memória livre real (`/proc/meminfo`, com fallback fora de Linux), dimensionando
-  threads de carga de pesos, tokenização, lookup CPU e orçamento de RAM para cache Tier 2 sem valores fixos de máquina.
-- Gerenciar cache LRU multi-prefixo em RAM do host (`CachePrefixoTier2RAM`) com verificação exata de tokens
-  (`(blake2b(tokens), len(tokens))` + comparação exata de tupla), busca pelo maior prefixo comum exato,
-  compactação de páginas KV usadas (`0..n_pags-1`) e cópia DMA assíncrona em stream dedicada (`torch.cuda.Stream`)
-  com `pin_memory=True` em GPU e fallback transparente para CPU pura em testes unitários.
-- Paralelizar a leitura de shards `.safetensors` (`CarregadorShardsParalelo`) em `ThreadPoolExecutor` com trava
-  fina de alocação/H2D na GPU, suporte a buffer pinned reutilizável (`non_blocking=True`) e propagação fail-loud
-  de exceções com cancelamento imediato de pendentes.
-- Isolar tokenização e aplicação de `chat_template` fora da thread do escalonador GPU (`PoolPreprocessamentoCPU`),
-  incluindo divisão segura em blocos alinhados para textos longos (`> 64 KiB`).
-- Compartilhar um índice O(1) de Prompt/Suffix Lookup entre múltiplas conversas/subagentes
-  (`IndiceLookupCompartilhadoCPU`), envolvendo `spec_arvore_mi300.so` (`mk_lookup_compartilhado_*`) quando
-  disponível e fornecendo fallback puro Python O(1) thread-safe com anel limitado e ingestão assíncrona em
-  segundo plano.
+- `PerfilRecursosHost`: núcleos e memória livres, respeitando o cgroup.
+- `CachePrefixoTier2RAM`: cache de prefixos em RAM, com cópia DMA em stream própria.
+- `CarregadorShardsParalelo`: leitura paralela dos shards `.safetensors`.
+- `PoolPreprocessamentoCPU`: chat template e tokenização fora da thread da GPU.
+- `IndiceLookupCompartilhadoCPU`: índice nativo de lookup entre conversas.
 
-@package megakernel.runtime
-@llmdoc Módulo 100% autocontido e dinâmico para aproveitamento de CPU e RAM do host no servidor MI300X (`gfx942`),
-        sem constantes fixas de máquina, sem macros experimentais e sem SHA gate. Toda a telemetria é exportada em
-        dicionários JSON-compatíveis para `/api/state`.
+@package redline.engine.host_resources
 """
 
 from __future__ import annotations
@@ -52,14 +37,6 @@ except Exception:
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 LIMIAR_TEXTO_LONGO_PADRAO_BYTES = 64 * 1024
-TAMANHO_BLOCO_TEXTO_PADRAO_BYTES = 32 * 1024
-LOOKUP_MAX_CADEIA = 32
-LOOKUP_SENTINELA = -1
-CAMINHO_SPEC_ARVORE_SO_PADRAO = Path(
-    os.environ.get("REDLINE_BUILD_DIR", "./build/gfx942")
-) / "speculative_tree.so"
-
-
 def _ler_cota_cpus_cgroup_v2(caminho_cpu_max: str | Path = "/sys/fs/cgroup/cpu.max") -> int | None:
     """Lê o limite de CPUs imposto pelo cgroup v2 (`cpu.max`), quando presente e finito.
 
@@ -134,19 +111,6 @@ def _ler_ram_livre_cgroup_v2(dir_cgroup: Path | None = None) -> tuple[int | None
     except (OSError, ValueError):
         atual = 0
     return lim, max(0, lim - atual)
-
-
-def _bytes_alocados_pinned(nbytes: int) -> int:
-    """Estima o consumo real em RAM pinada considerando arredondamento potência-de-2 do CachingHostAllocator (A7).
-
-    @param nbytes Tamanho exato do tensor em bytes (`>= 0`).
-    @return Bytes contabilizados no orçamento do cache Tier 2 (próxima potência de 2 para blocos `>= 512` B).
-    @llmdoc Impede subestimação de até 2x na RAM travada do host pelo alocador cacheado do PyTorch.
-    """
-    nb = max(0, int(nbytes))
-    if nb < 512:
-        return nb
-    return 1 << (nb - 1).bit_length()
 
 
 def _ler_meminfo_bytes(caminho_meminfo: str | Path = "/proc/meminfo") -> tuple[int, int]:
@@ -359,7 +323,6 @@ class PerfilRecursosHost:
         """Serializa o perfil de recursos em dicionário JSON-compatível para `/api/state`.
 
         @return Dicionário com métricas brutas (bytes) e derivadas (GiB) para telemetria.
-        @llmdoc Contrato estável consumido pelos endpoints de observabilidade do servidor MI300X.
         """
         return {
             "cpus": self.cpus,
@@ -380,28 +343,6 @@ class PerfilRecursosHost:
         }
 
 
-def _chave_prefixo_tokens(tokens: Sequence[int]) -> tuple[bytes, int]:
-    """Calcula a chave `(blake2b(tokens), len(tokens))` para indexação rápida de prefixos.
-
-    @param tokens Sequência de IDs inteiros de tokens.
-    @return Tupla `(digest_16_bytes, quantidade_tokens)`.
-    @llmdoc Usa `array('q')` (int64 nativo) em little-endian com `blake2b(digest_size=16)`. A chave é sempre
-            combinada com comparação exata `entrada.tokens == tuple(prompt_ids[:n])` para risco zero de colisão.
-    """
-    buf = array.array("q", (int(x) for x in tokens))
-    if buf.itemsize != 8:
-        # Garantia de portabilidade caso 'q' não tenha 8 bytes em alguma plataforma incomum.
-        dados = b"".join(int(x).to_bytes(8, byteorder="little", signed=True) for x in tokens)
-    else:
-        if sys.byteorder != "little":
-            buf.byteswap()
-        dados = buf.tobytes()
-    return hashlib.blake2b(dados, digest_size=16).digest(), len(buf)
-
-
-_CHAVE_PREFIXO_PADRAO = _chave_prefixo_tokens
-
-
 def _nbytes_tensor(tensor: Any) -> int:
     """Retorna o tamanho exato em bytes de um tensor PyTorch ou array compatível.
 
@@ -414,6 +355,46 @@ def _nbytes_tensor(tensor: Any) -> int:
     if hasattr(tensor, "nbytes"):
         return int(tensor.nbytes)
     raise TypeError(f"Object has no tensor-compatible byte size: {type(tensor)!r}")
+
+
+def _id_armazem(tensor: Any) -> int:
+    """Identifica o armazenamento de um tensor, comum a todas as vistas dele.
+
+    @param tensor Tensor PyTorch.
+    @return Endereço do `StorageImpl`, válido enquanto alguma vista viver.
+    """
+    return int(tensor.untyped_storage()._cdata)
+
+
+def _usos_do_armazem(tensor: Any) -> int:
+    """Conta quantos tensores vivos apontam para o armazenamento de `tensor`, ele incluído.
+
+    @param tensor Tensor PyTorch.
+    @return Contagem de referências do `StorageImpl`; só serve comparada com outra leitura feita do mesmo jeito.
+    """
+    import torch
+
+    return int(torch._C._storage_Use_Count(_id_armazem(tensor)))
+
+
+@dataclass(eq=False)
+class _SlabEmprestado:
+    """Slab da reserva cedido a um checkpoint.
+
+    @llmdoc `usos_base` é a contagem no empréstimo, sem nenhuma vista. `eventos` existe a partir do momento em que a última
+            vista morreu.
+    """
+
+    slab: Any
+    usos_base: int
+    eventos: list[Any] | None = None
+
+    def em_uso(self) -> bool:
+        """Indica se alguma vista do slab ainda vive.
+
+        @return `True` enquanto um motor ou uma entrada do cache guarda algum estado dele.
+        """
+        return self.eventos is None and _usos_do_armazem(self.slab) > self.usos_base
 
 
 def _eh_tensor_cuda(tensor: Any) -> bool:
@@ -450,6 +431,7 @@ class _BlocoKVCompartilhado:
     evento_leitura: Any | None = None
     pendente_liberar: bool = False
     tokens_bloco_raw: bytes = b""
+    em_conferencia: bool = False
 
 
 def _tokens_bloco_iguais(
@@ -515,15 +497,37 @@ class EntradaPrefixoRAM:
     tag_caminho_dedup: str = ""
     leitores_ativos: int = 0
     expulsa: bool = False
+    em_conferencia: bool = False
     mv_u32: memoryview | None = field(default=None, repr=False)
+    slabs_emprestados: tuple[int, ...] = ()
 
 
 BLOCO_PAGINAS_KV_TIER2_PADRAO = 64
 TOKENS_POR_PAGINA_TIER2_PADRAO = 16
 TAMANHO_SLAB_U8_TIER2_PADRAO = 32 * MIB
-RESERVA_SLABS_U8_MAX_BYTES_PADRAO = 6 * GIB
-PREAQUECER_SLABS_U8_STARTUP_BYTES_PADRAO = 4096 * MIB
+RESERVA_SLABS_U8_BYTES = 16 * GIB  # Formada na carga.
+ALVO_OCIOSO_SLABS_U8_BYTES = 64 * GIB  # Slabs prontos que o motor ocioso acumula: em rajada quase não há folga.
+ESPERA_OCIOSO_S = 0.02  # Sem pedido por este tempo, o motor está ocioso; em pedidos colados a reserva não cresce.
 ALINHAMENTO_FATIA_SLAB_U8 = 256
+
+
+def _alinhar_fatia_slab(nbytes: int) -> int:
+    """Arredonda `nbytes` para cima até o alinhamento das fatias de slab.
+
+    @param nbytes Quantidade de bytes.
+    @return Múltiplo de `ALINHAMENTO_FATIA_SLAB_U8`.
+    """
+    return -(-nbytes // ALINHAMENTO_FATIA_SLAB_U8) * ALINHAMENTO_FATIA_SLAB_U8
+
+
+@dataclass(eq=False)
+class _SlabPinned:
+    """Slab de memória fixada em uso: os bytes já fatiados, os blocos que saíram dele e quantos estão livres."""
+
+    tensor: Any
+    usado: int = 0
+    blocos: int = 0
+    livres: int = 0
 
 
 def _registrar_stream_seguro(tensor: Any, stream: Any) -> None:
@@ -742,6 +746,9 @@ class CachePrefixoTier2RAM:
             no pool fixo pinned (`self._pool_blocos_livres`, A7/A21).
     """
 
+    # Área na GPU por onde passam os lotes da volta da RAM: cabe um slab de KV ou os estados recorrentes do Qwen4.
+    ESTAGIO_RESTAURACAO_BYTES = 64 * 1024 * 1024
+
     def __init__(
         self,
         orcamento_bytes: int,
@@ -750,7 +757,6 @@ class CachePrefixoTier2RAM:
         bloco_paginas_kv: int = BLOCO_PAGINAS_KV_TIER2_PADRAO,
         tokens_por_pagina: int = TOKENS_POR_PAGINA_TIER2_PADRAO,
         torch_mod: Any | None = None,
-        reserva_slabs_u8_bytes: int | None = None,
         tamanho_slab_u8_bytes: int = TAMANHO_SLAB_U8_TIER2_PADRAO,
     ) -> None:
         """Inicializa o cache Tier 2 em RAM respeitando o orçamento dinâmico.
@@ -761,16 +767,10 @@ class CachePrefixoTier2RAM:
         @param bloco_paginas_kv Quantidade fixa de páginas KV por bloco reciclável e deduplicável (padrão `64`).
         @param tokens_por_pagina Quantidade de tokens por página KV para hash de prefixo dos blocos (padrão `16`).
         @param torch_mod Módulo `torch` opcional (importado sob demanda se omitido).
-        @param reserva_slabs_u8_bytes Reserva alvo em bytes de slabs genéricos `uint8` pinados pré-aquecidos em
-                                      thread de fundo. Padrão `None` -> `0` (desabilitado durante serviço ao vivo:
-                                      medição em silício MI300X mostrou que `hipHostMalloc` em thread de fundo durante
-                                      prefill ativo disputa a trava KFD e eleva o TTFT inicial de `499 ms` para
-                                      `1.324 ms`; informe valor explícito `> 0` apenas para pré-aquecimento controlado
-                                      fora do caminho quente ou em testes).
-        @param tamanho_slab_u8_bytes Tamanho potência-de-2 de cada slab genérico `uint8` pinado (padrão `32 MiB`).
+        @param tamanho_slab_u8_bytes Tamanho de cada slab genérico `uint8` pinado (padrão `32 MiB`).
         @return None
-        @llmdoc Não inicializa o contexto CUDA no construtor; stream, pinagem e o worker de pré-aquecimento em fundo
-                só são ativados sob demanda após o contexto CUDA já estar inicializado.
+        @llmdoc Não inicializa o contexto CUDA no construtor; stream e pinagem
+                só são ativadas sob demanda após o contexto CUDA já estar inicializado.
         """
         self._orcamento_bytes = max(0, int(orcamento_bytes))
         self._usar_pinned = bool(usar_pinned)
@@ -785,41 +785,28 @@ class CachePrefixoTier2RAM:
         self._indice: dict[tuple[bytes, int], list[int]] = {}
         self._contagem_tamanhos: dict[int, int] = {}
 
-        # Pool próprio de blocos fixos pinned (A7): chave = (forma, dtype) -> lista de tensores prontos para reuso.
-        self._pool_blocos_livres: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
+        # Memória fixada do cache. `_slabs_u8_prontos` é a reserva ainda inteira; `_slabs_em_uso` são os slabs já
+        # fatiados em blocos; `_pool_blocos_livres` guarda, por `(forma, dtype)`, os blocos devolvidos.
+        # `_origem_bloco[id(bloco)] = (slab, tensor_tipado, idx)` permite recompor slabs e fundir cópias D2H.
+        # `_bytes_pool_alocados` cresce na carga, com o motor ocioso e, com a reserva seca, no próprio pedido.
+        self._tamanho_slab_u8 = max(4096, int(tamanho_slab_u8_bytes))
+        self._reserva_slabs = RESERVA_SLABS_U8_BYTES // self._tamanho_slab_u8
+        self._alvo_ocioso_slabs = ALVO_OCIOSO_SLABS_U8_BYTES // self._tamanho_slab_u8
+        self._max_slabs = 0
         self._bytes_pool_alocados = 0
+        self._slabs_u8_prontos: list[Any] = []
+        self._slabs_em_uso: dict[int, _SlabPinned] = {}
+        self._slab_aberto: _SlabPinned | None = None
+        self._pool_blocos_livres: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
+        self._origem_bloco: dict[int, tuple[_SlabPinned, Any, int]] = {}
+        # Slabs emprestados a checkpoints dos motores, por identidade do armazenamento. A reserva os mantém consigo e os
+        # retoma quando a última vista morre; `_slabs_em_entradas` conta os que já pertencem a entradas do cache.
+        self._slabs_emprestados: dict[int, _SlabEmprestado] = {}
+        self._slabs_em_entradas = 0
         self._blocos_reusados_pool = 0
-        # Rastreamento real de slabs pinned (A11):
-        # `_slabs_pinned[slab_id] = [custo_real_slab_bytes, views_vivas]` e `_bloco_para_slab[id(view)] = slab_id`.
-        # `_bloco_para_meta_slab[id(view)] = (slab_typed, idx_k)` habilita fusão DMA D2H também em blocos reciclados/pré-aquecidos.
-        # O custo real do slab (potência de 2 do total do slab) só é descontado quando `views_vivas == 0`.
-        self._slabs_pinned: dict[int, list[int]] = {}
-        self._bloco_para_slab: dict[int, int] = {}
-        self._bloco_para_meta_slab: dict[int, tuple[Any, int]] = {}
-
-        # Pool opcional de slabs genéricos `uint8` pinados (32 MiB): desabilitado por padrão (`0`) durante serviço
-        # ao vivo porque medição em silício MI300X comprovou contenção na trava KFD (`hipHostMalloc` concorrente
-        # degradando `fill_ttfts[0]` de 499 ms para 1.324 ms). Ativo apenas quando `reserva_slabs_u8_bytes > 0`.
-        self._tamanho_slab_u8 = _bytes_alocados_pinned(max(4096, int(tamanho_slab_u8_bytes)))
-        if reserva_slabs_u8_bytes is None:
-            alvo_res_bytes = 0
-        else:
-            alvo_res_bytes = (
-                max(0, min(int(reserva_slabs_u8_bytes), self._orcamento_bytes // 2))
-                if self._usar_pinned
-                else 0
-            )
-        self._reserva_slabs_u8_alvo_bytes = alvo_res_bytes
-        self._reserva_slabs_u8_alvo_qtd = alvo_res_bytes // self._tamanho_slab_u8 if alvo_res_bytes > 0 else 0
-        self._slabs_u8_prontos: list[tuple[int, Any]] = []
-        self._slab_u8_parcial: list[Any] | None = None  # [slab_u8, slab_id, offset_atual, capacidade]
-        self._slabs_u8_em_alocacao = 0
         self._slabs_u8_preaquecidos_total = 0
         self._slabs_u8_consumidos_total = 0
-        self._geracao_pool = 0
         self._encerrado = False
-        self._cond_preaquecer = threading.Condition(self._trava)
-        self._thread_preaquecer: threading.Thread | None = None
 
         # Cache O(1) de último prefixo hasheado (evita re-hashear 7–10 multi-checkpoints `16k..112k` do mesmo slot).
         self._cache_prefixo_hash: tuple[tuple[int, ...], memoryview, int, list[Any], list[Any]] | None = None
@@ -828,9 +815,12 @@ class CachePrefixoTier2RAM:
         self._blocos_compartilhados: dict[tuple[Any, ...], _BlocoKVCompartilhado] = {}
         self._dedup_hits = 0
         self._bytes_economizados_dedup_total = 0
+        self._eids_em_conferencia: list[int] = []
 
         # Stream dedicada para DMA assíncrono H2D/D2H (criada sob demanda).
         self._stream_copia: Any | None = None
+        self._estagio_restauracao: Any | None = None
+        self._trava_estagio = threading.Lock()
 
         # Telemetria acumulada.
         self._bytes_usados = 0
@@ -845,7 +835,6 @@ class CachePrefixoTier2RAM:
         """Obtém o módulo `torch` configurado ou realiza importação tardia.
 
         @return Módulo `torch`.
-        @llmdoc Permite injeção de mock em testes unitários sem acoplamento rígido.
         """
         if self._torch is None:
             import torch as _torch
@@ -896,37 +885,17 @@ class CachePrefixoTier2RAM:
             return True
         return False
 
-    def _alocar_host_direto(self, t: Any, forma: tuple[int, ...], dtype: Any, pinned: bool) -> Any:
-        """Aloca um tensor em RAM do host assumindo que o contexto `inference_mode(False)` já está ativo.
-
-        @param t Módulo `torch` já resolvido.
-        @param forma Tupla de dimensões do tensor.
-        @param dtype Tipo de dado PyTorch.
-        @param pinned Se `True`, tenta alocar em memória pinned.
-        @return Tensor recém-alocado na CPU.
-        @llmdoc Evita reentrar em `torch.inference_mode(False)` milhares de vezes em alocações de lote/slab.
-        """
-        if pinned:
-            try:
-                return t.empty(forma, dtype=dtype, device="cpu", pin_memory=True)
-            except (RuntimeError, TypeError):
-                return t.empty(forma, dtype=dtype, device="cpu")
-        return t.empty(forma, dtype=dtype, device="cpu")
-
-    def _alocar_host(self, forma: tuple[int, ...], dtype: Any, pinned: bool) -> Any:
-        """Aloca um tensor em RAM do host (`pin_memory=pinned` quando suportado).
+    def _alocar_host(self, forma: tuple[int, ...], dtype: Any) -> Any:
+        """Aloca um tensor em RAM comum do host, fora do modo de inferência.
 
         @param forma Tupla de dimensões do tensor.
         @param dtype Tipo de dado PyTorch.
-        @param pinned Se `True`, tenta alocar em memória pinned.
         @return Tensor recém-alocado na CPU.
-        @llmdoc Em caso de `RuntimeError` ao pinar (ex.: limite de memória travada), degrada para CPU normal.
         """
         t = self._obter_torch()
         inf_mode = getattr(t, "inference_mode", None)
-        ctx_aloc = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
-        with ctx_aloc:
-            return self._alocar_host_direto(t, forma, dtype, pinned)
+        with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+            return t.empty(forma, dtype=dtype, device="cpu")
 
     def sincronizar_entrada(self, entrada: EntradaPrefixoRAM) -> None:
         """Sincroniza eventos DMA pendentes (D2H de gravação e eventual H2D de leitura) da entrada e blocos compartilhados.
@@ -958,25 +927,23 @@ class CachePrefixoTier2RAM:
             evento_lei.synchronize()
             entrada.evento_leitura = None
 
-    def _custo_bloco_pinned(self, forma: tuple[int, ...], dtype: Any, elem_size: int) -> int:
-        """Calcula o custo real em bytes de um bloco fixo pinado (incluindo arredondamento potência-de-2).
+    def _custo_bloco_pinned(self, forma: tuple[int, ...], elem_size: int) -> int:
+        """Calcula os bytes que um bloco ocupa dentro de um slab, com o alinhamento de `256 B`.
 
         @param forma Forma exata do bloco fixo.
-        @param dtype Tipo de dado PyTorch.
         @param elem_size Tamanho em bytes de cada elemento.
-        @return Quantidade inteira de bytes contabilizados no teto do pool pinned.
-        @llmdoc Mantém a invariante `self._bytes_pool_alocados <= self._orcamento_bytes` (A7).
+        @return Quantidade inteira de bytes contabilizados no orçamento.
         """
-        nelem = 1
+        nbytes = int(elem_size)
         for d in forma:
-            nelem *= int(d)
-        return _bytes_alocados_pinned(nelem * int(elem_size))
+            nbytes *= int(d)
+        return _alinhar_fatia_slab(max(1, nbytes))
 
     def _devolver_blocos_pool_locked(
         self,
         blocos: Sequence[tuple[tuple[tuple[int, ...], Any], Any]],
     ) -> None:
-        """Devolve blocos fixos pinados ao pool livre interno sem devolvê-los ao `CachingHostAllocator` (A7).
+        """Devolve blocos ao pool livre interno, prontos para reuso na mesma forma (A7).
 
         @param blocos Lista de pares `((forma, dtype), tensor_bloco)` a reciclar.
         @return None
@@ -986,507 +953,254 @@ class CachePrefixoTier2RAM:
         """
         for chave_bloco, bloco in reversed(blocos):
             self._pool_blocos_livres.setdefault(chave_bloco, []).append(bloco)
+            origem = self._origem_bloco.get(id(bloco))
+            if origem is not None:
+                origem[0].livres += 1
 
-    def _descontar_bloco_descartado_locked(self, bloco: Any) -> int:
-        """Contabiliza o descarte de um bloco/view do pool pinned respeitando o ciclo de vida real do slab (A11).
+    def _tirar_do_pool_locked(self, chave_bloco: tuple[tuple[int, ...], Any]) -> Any | None:
+        """Retira do pool livre um bloco da forma pedida.
 
-        @param bloco Tensor removido de `self._pool_blocos_livres`.
-        @return Bytes efetivamente liberados de `self._bytes_pool_alocados` (`0` enquanto restarem views vivas do slab).
-        @llmdoc Deve ser chamada sob `self._trava`. Para blocos individuais (`slab_id is None`), desconta a potência de 2
-                do bloco; para views de slab, só desconta o custo real do slab (`_bytes_alocados_pinned(slab_bytes)`)
-                quando `views_vivas` atingir `0`.
-        """
-        self._bloco_para_meta_slab.pop(id(bloco), None)
-        slab_id = self._bloco_para_slab.pop(id(bloco), None)
-        if slab_id is None:
-            custo = _bytes_alocados_pinned(_nbytes_tensor(bloco))
-            self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo)
-            return custo
-        info = self._slabs_pinned.get(slab_id)
-        if info is None:
-            return 0
-        info[1] -= 1
-        if info[1] <= 0:
-            self._slabs_pinned.pop(slab_id, None)
-            custo_slab = int(info[0])
-            self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_slab)
-            return custo_slab
-        return 0
-
-    def _fechar_slab_u8_parcial_locked(self) -> int:
-        """Encerra o cursor aberto de `_slab_u8_parcial` liberando o slab se nenhuma view estiver viva.
-
-        @return Bytes liberados de `self._bytes_pool_alocados` (`0` enquanto houver views vivas).
+        @param chave_bloco Par `(forma, dtype)`.
+        @return Tensor do bloco ou `None` quando não há bloco livre dessa forma.
         @llmdoc Deve ser chamada sob `self._trava`.
         """
-        parcial = self._slab_u8_parcial
-        if parcial is None:
-            return 0
-        self._slab_u8_parcial = None
-        slab_id = int(parcial[1])
-        info = self._slabs_pinned.get(slab_id)
-        if info is None:
-            return 0
-        info[1] -= 1
-        if info[1] <= 0:
-            self._slabs_pinned.pop(slab_id, None)
-            custo_slab = int(info[0])
-            self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_slab)
-            return custo_slab
-        return 0
+        fila = self._pool_blocos_livres.get(chave_bloco)
+        if not fila:
+            return None
+        bloco = fila.pop()
+        if not fila:
+            del self._pool_blocos_livres[chave_bloco]
+        origem = self._origem_bloco.get(id(bloco))
+        if origem is not None:
+            origem[0].livres -= 1
+        self._blocos_reusados_pool += 1
+        return bloco
 
-    def _bytes_slabs_u8_disponiveis_locked(self) -> int:
-        """Retorna quantos bytes prontos já existem em `_slabs_u8_prontos` e na cauda livre de `_slab_u8_parcial`.
+    def _posicao_no_slab(self, bloco: Any) -> tuple[int, int]:
+        """Chave de ordenação que junta os blocos do mesmo lote, na ordem em que estão no slab.
 
-        @return Total de bytes prontos para fatiamento imediato sem nova syscall `hipHostMalloc`.
+        @param bloco Bloco fatiado de um slab.
+        @return Par `(identidade do lote, índice no lote)`.
+        """
+        _slab, tipado, idx_k = self._origem_bloco[id(bloco)]
+        return id(tipado), idx_k
+
+    def _recompor_slabs_livres_locked(self) -> bool:
+        """Devolve à reserva os slabs cujos blocos estão todos livres, para servirem a qualquer forma.
+
+        @return `True` se pelo menos um slab voltou à reserva.
+        @llmdoc Deve ser chamada sob `self._trava`. Não aloca nem libera memória do host.
+        """
+        livres = {sid for sid, slab in self._slabs_em_uso.items() if slab.livres == slab.blocos}
+        if not livres:
+            return False
+        for chave_bloco, fila in list(self._pool_blocos_livres.items()):
+            ficam: list[Any] = []
+            for bloco in fila:
+                origem = self._origem_bloco.get(id(bloco))
+                if origem is not None and id(origem[0]) in livres:
+                    del self._origem_bloco[id(bloco)]
+                else:
+                    ficam.append(bloco)
+            if ficam:
+                self._pool_blocos_livres[chave_bloco] = ficam
+            else:
+                del self._pool_blocos_livres[chave_bloco]
+        for sid in livres:
+            slab = self._slabs_em_uso.pop(sid)
+            if self._slab_aberto is slab:
+                self._slab_aberto = None
+            self._slabs_u8_prontos.append(slab.tensor)
+        return True
+
+    def _bytes_na_reserva_locked(self) -> int:
+        """Soma os bytes ainda não fatiados: slabs prontos e a sobra do slab aberto.
+
+        @return Bytes disponíveis sem expulsar entradas.
         @llmdoc Deve ser chamada sob `self._trava`.
         """
-        disp = sum(c for c, _ in self._slabs_u8_prontos)
-        if self._slab_u8_parcial is not None:
-            disp += max(0, int(self._slab_u8_parcial[3]) - int(self._slab_u8_parcial[2]))
-        return disp
+        sobra = self._tamanho_slab_u8 - self._slab_aberto.usado if self._slab_aberto is not None else 0
+        return len(self._slabs_u8_prontos) * self._tamanho_slab_u8 + sobra
 
-    def _carvar_de_slab_u8_locked(
-        self,
-        forma: tuple[int, ...],
-        dtype: Any,
-        bytes_lote: int,
-        lote_n: int,
-    ) -> tuple[Any, int, list[Any]] | None:
-        """Fatia `lote_n` blocos contíguos `(lote_n,) + forma` (ou `forma`) de um slab `uint8` pré-aquecido.
+    def emprestar_estados(self, formas: Mapping[str, tuple[tuple[int, ...], Any, int]]) -> dict[str, Any] | None:
+        """Empresta memória fixada da reserva para os estados recorrentes de um checkpoint.
 
-        @param forma Forma de um bloco unitário.
-        @param dtype Tipo de dado PyTorch alvo.
-        @param bytes_lote Tamanho exato em bytes de `lote_n` blocos contíguos.
-        @param lote_n Quantidade de blocos no lote (`>= 1`).
-        @return Tupla `(slab_typed, slab_id, views)` ou `None` se não houver slab `uint8` pronto compatível.
-        @llmdoc Zero novas syscalls `hipHostMalloc`, zero acréscimo em `_bytes_pool_alocados` (já contabilizado na
-                pré-alocação) e alinhamento de `256 B` para compatibilidade DMA e tipos escalares/vetoriais.
+        @param formas Mapa `{nome: (forma, dtype, bytes)}` dos estados.
+        @return Mapa `{nome: tensor}` sobre slabs inteiros da reserva, ou `None` se não há como liberar o bastante.
+        @llmdoc Ninguém devolve os slabs: quando a última vista morre, `_recolher_emprestados_locked` os recupera.
+                Com a reserva seca, cresce até o teto do cache; no teto, expulsa as entradas mais antigas.
         """
-        if bytes_lote <= 0 or bytes_lote > self._tamanho_slab_u8:
-            return None
-        forma_lote = ((lote_n,) + forma) if lote_n >= 2 else forma
-
-        # Caso 1: consumo exato de um slab `uint8` inteiro (ex.: 32 blocos x 1 MiB = 32 MiB exatos).
-        if bytes_lote == self._tamanho_slab_u8:
-            if not self._slabs_u8_prontos:
+        cap = self._tamanho_slab_u8
+        lugares: list[tuple[str, tuple[int, ...], Any, int, int, int]] = []
+        qtd_slabs, usado = 0, cap
+        for nome, (forma, dtype, nbytes) in formas.items():
+            if nbytes > cap:
                 return None
-            custo_sl, slab_u8 = self._slabs_u8_prontos.pop()
-            try:
-                slab_typed = slab_u8.view(dtype).view(forma_lote)
-            except Exception:
-                self._slabs_u8_prontos.append((custo_sl, slab_u8))
+            if cap - usado < nbytes:
+                qtd_slabs += 1
+                usado = 0
+            lugares.append((nome, forma, dtype, nbytes, qtd_slabs - 1, usado))
+            usado = _alinhar_fatia_slab(usado + nbytes)
+        with self._trava:
+            if qtd_slabs * cap > self._bytes_ao_alcance_locked():
                 return None
-            slab_id = id(slab_u8)
-            self._slabs_pinned[slab_id] = [custo_sl, lote_n]
-            views = [slab_typed[idx_k] for idx_k in range(lote_n)] if lote_n >= 2 else [slab_typed]
-            self._slabs_u8_consumidos_total += 1
-            return slab_typed, slab_id, views
+            while len(self._slabs_u8_prontos) < qtd_slabs:
+                if (
+                    self._recolher_emprestados_locked()
+                    or self._recompor_slabs_livres_locked()
+                    or self._crescer_ate_o_teto_locked()
+                ):
+                    continue
+                if not self._lru:
+                    return None
+                self._remover_entrada_id_locked(next(iter(self._lru)), contar_eviction=True)
+            slabs = [self._slabs_u8_prontos.pop() for _ in range(qtd_slabs)]
+            for slab in slabs:
+                self._slabs_emprestados[_id_armazem(slab)] = _SlabEmprestado(slab, _usos_do_armazem(slab))
+        with self._obter_torch().inference_mode(False):
+            return {
+                nome: slabs[k][ini : ini + nbytes].view(dtype).reshape(forma)
+                for nome, forma, dtype, nbytes, k, ini in lugares
+            }
 
-        # Caso 2: sub-alocação bump-aligned em `_slab_u8_parcial` (empacota formas menores com ~99% de densidade).
-        if self._slab_u8_parcial is None or (int(self._slab_u8_parcial[3]) - int(self._slab_u8_parcial[2])) < bytes_lote:
-            if not self._slabs_u8_prontos:
-                return None
-            self._fechar_slab_u8_parcial_locked()
-            custo_sl, slab_u8_novo = self._slabs_u8_prontos.pop()
-            slab_id_novo = id(slab_u8_novo)
-            self._slabs_pinned[slab_id_novo] = [custo_sl, 1]  # +1 representa o cursor aberto `_slab_u8_parcial`
-            self._slab_u8_parcial = [slab_u8_novo, slab_id_novo, 0, custo_sl]
+    def _recolher_emprestados_locked(self) -> bool:
+        """Traz de volta à reserva os slabs emprestados que ninguém mais usa.
 
-        slab_u8, slab_id, off, cap = self._slab_u8_parcial
-        try:
-            slab_typed = slab_u8[off : off + bytes_lote].view(dtype).view(forma_lote)
-        except Exception:
-            return None
-        novo_off = (
-            (off + bytes_lote + ALINHAMENTO_FATIA_SLAB_U8 - 1) // ALINHAMENTO_FATIA_SLAB_U8
-        ) * ALINHAMENTO_FATIA_SLAB_U8
-        self._slabs_pinned[slab_id][1] += lote_n
-        if novo_off >= cap:
-            self._fechar_slab_u8_parcial_locked()
-        else:
-            self._slab_u8_parcial[2] = novo_off
-        views = [slab_typed[idx_k] for idx_k in range(lote_n)] if lote_n >= 2 else [slab_typed]
-        self._slabs_u8_consumidos_total += 1
-        return slab_typed, slab_id, views
-
-    def _cuda_ja_inicializada_para_preaquecer(self) -> bool:
-        """Verifica se CUDA/ROCm já está pronta para pré-alocar slabs `uint8` sem inicializar o contexto.
-
-        @return `True` somente quando CUDA já foi inicializada pelo motor (ou mock explícito está disponível).
-        @llmdoc Garante que testes puramente CPU nunca acionem inicialização de runtime CUDA/HIP.
+        @return `True` se pelo menos um slab voltou.
+        @llmdoc Deve ser chamada sob `self._trava`. O motor solta um checkpoint sem avisar, talvez com cópia ainda na fila
+                da GPU: o slab solto só volta depois que a stream corrente e a de cópia passam do ponto em que ele foi visto.
         """
-        if self._torch is not None:
-            cuda = getattr(self._torch, "cuda", None)
-            if cuda is None or not cuda.is_available():
-                return False
-            is_init = getattr(cuda, "is_initialized", None)
-            return bool(is_init()) if callable(is_init) else True
-        torch_mod = sys.modules.get("torch")
-        if torch_mod is None:
-            return False
-        cuda = getattr(torch_mod, "cuda", None)
-        if cuda is None:
-            return False
-        is_init = getattr(cuda, "is_initialized", None)
-        if not callable(is_init) or not is_init():
-            return False
-        return bool(cuda.is_available())
+        voltou = False
+        for cdata, emprestimo in list(self._slabs_emprestados.items()):
+            if emprestimo.eventos is None:
+                if emprestimo.em_uso():
+                    continue
+                cuda = self._obter_torch().cuda
+                emprestimo.eventos = []
+                for stream in (cuda.current_stream(), self._stream_copia):
+                    if stream is not None:
+                        evento = cuda.Event()
+                        evento.record(stream)
+                        emprestimo.eventos.append(evento)
+            if all(evento.query() for evento in emprestimo.eventos):
+                del self._slabs_emprestados[cdata]
+                self._slabs_u8_prontos.append(emprestimo.slab)
+                voltou = True
+        return voltou
 
-    def _iniciar_ou_acordar_worker_preaquecer_locked(self) -> None:
-        """Inicia sob demanda (ou acorda) a thread daemon de pré-aquecimento de slabs `uint8` pinados.
+    def _bytes_ao_alcance_locked(self) -> int:
+        """Soma a memória que o cache consegue juntar crescendo até o teto e expulsando entradas.
 
-        @return None
-        @llmdoc Deve ser chamada sob `self._trava`. Nunca bloqueia o chamador.
+        @return Bytes do teto, menos os slabs emprestados que ainda estão com as vagas.
+        @llmdoc Deve ser chamada sob `self._trava`. Impede esvaziar o cache por um pedido que não caberia mesmo assim.
         """
-        if self._encerrado or self._reserva_slabs_u8_alvo_qtd <= 0:
-            return
-        if self._thread_preaquecer is None or not self._thread_preaquecer.is_alive():
-            th = threading.Thread(
-                target=self._loop_worker_preaquecer,
-                name="tier2-ram-preaquecer-pinned",
-                daemon=True,
-            )
-            self._thread_preaquecer = th
-            th.start()
-        self._cond_preaquecer.notify()
+        nas_vagas = max(0, sum(e.em_uso() for e in self._slabs_emprestados.values()) - self._slabs_em_entradas)
+        return (self._max_slabs - nas_vagas) * self._tamanho_slab_u8
 
-    def _disparar_preaquecimento_se_pronto(self) -> None:
-        """Dispara ou reabastece o pool assíncrono de slabs `uint8` quando CUDA já estiver inicializada.
+    def _alocar_slab_locked(self) -> bool:
+        """Aloca um slab de memória fixada e o põe na reserva.
 
-        @return None
-        @llmdoc Caminho rápido O(1) sem contenção de trava quando a reserva já está cheia ou desabilitada.
+        @return `True` em sucesso; `False` quando o sistema recusa mais memória fixada, e o teto passa a ser o atual.
+        @llmdoc Único ponto do cache que chama `hipHostMalloc`, cerca de 6 ms por slab com a GPU parada. A carga e o motor
+                ocioso alocam adiantado; um pedido só chega aqui com a reserva seca e o cache abaixo do teto.
         """
-        if self._encerrado or self._reserva_slabs_u8_alvo_qtd <= 0:
-            return
-        if (
-            self._thread_preaquecer is not None
-            and self._thread_preaquecer.is_alive()
-            and (len(self._slabs_u8_prontos) + self._slabs_u8_em_alocacao) >= self._reserva_slabs_u8_alvo_qtd
-        ):
-            return
-        if not self._cuda_ja_inicializada_para_preaquecer():
-            return
-        with self._trava:
-            if (
-                not self._encerrado
-                and (len(self._slabs_u8_prontos) + self._slabs_u8_em_alocacao) < self._reserva_slabs_u8_alvo_qtd
-            ):
-                self._iniciar_ou_acordar_worker_preaquecer_locked()
-
-    def _loop_worker_preaquecer(self) -> None:
-        """Loop da thread daemon que pré-aloca e reabastece slabs `uint8` pinados fora de `self._trava`.
-
-        @return None
-        @llmdoc Reserva o orçamento sob trava antes de `hipHostMalloc`, executa a alocação/pinamento fora da trava
-                para nunca bloquear `salvar_slot_assincrono` nem `buscar_melhor_prefixo`, e descarta de forma segura
-                caso `limpar()` ou `fechar()` avance `self._geracao_pool` durante a alocação.
-        """
-        while True:
-            with self._cond_preaquecer:
-                while not self._encerrado:
-                    total_res = len(self._slabs_u8_prontos) + self._slabs_u8_em_alocacao
-                    folga = self._orcamento_bytes - self._bytes_pool_alocados
-                    if total_res < self._reserva_slabs_u8_alvo_qtd and folga >= self._tamanho_slab_u8:
-                        break
-                    self._cond_preaquecer.wait(timeout=0.5)
-                if self._encerrado:
-                    return
-                geracao_ini = self._geracao_pool
-                custo_sl = self._tamanho_slab_u8
-                self._bytes_pool_alocados += custo_sl
-                self._slabs_u8_em_alocacao += 1
-                t = self._obter_torch()
-
-            slab_novo: Any | None = None
-            erro_aloc = False
-            try:
-                dtype_u8 = getattr(t, "uint8", None)
-                if dtype_u8 is None:
-                    erro_aloc = True
-                else:
-                    inf_mode = getattr(t, "inference_mode", None)
-                    ctx_aloc = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
-                    with ctx_aloc:
-                        slab_novo = self._alocar_host_direto(t, (custo_sl,), dtype_u8, pinned=True)
-                    if slab_novo is None or not hasattr(slab_novo, "view"):
-                        slab_novo = None
-                        erro_aloc = True
-            except Exception:
-                slab_novo = None
-                erro_aloc = True
-
-            descartar_cache = False
-            with self._cond_preaquecer:
-                self._slabs_u8_em_alocacao = max(0, self._slabs_u8_em_alocacao - 1)
-                if erro_aloc or slab_novo is None or self._encerrado or geracao_ini != self._geracao_pool:
-                    self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_sl)
-                    if slab_novo is not None:
-                        slab_novo = None
-                        descartar_cache = True
-                    self._cond_preaquecer.notify_all()
-                    if erro_aloc and not self._encerrado:
-                        self._cond_preaquecer.wait(timeout=1.0)
-                else:
-                    self._slabs_u8_prontos.append((custo_sl, slab_novo))
-                    self._slabs_u8_preaquecidos_total += 1
-                    self._cond_preaquecer.notify_all()
-            if descartar_cache:
-                self._liberar_cache_host_pinned()
-
-    def pre_aquecer_slabs_u8(self, *, alvo_bytes: int | None = None, assincrono: bool = True) -> int:
-        """Pré-aquece explicitamente a reserva de slabs `uint8` pinados (síncrono ou em thread de fundo).
-
-        @param alvo_bytes Novo alvo de reserva em bytes (limitado a `orcamento_bytes // 2`); se `None`, usa o atual.
-        @param assincrono Se `True`, inicia/acorda a thread daemon e retorna imediatamente; se `False`, aguarda atingir.
-        @return Quantidade alvo de slabs `uint8` configurada na reserva.
-        @llmdoc Permite pré-aquecimento explícito no boot do motor ou em testes determinísticos sem GPU real.
-        """
-        with self._trava:
-            if not self._usar_pinned or self._orcamento_bytes <= 0 or self._encerrado:
-                return 0
-            if alvo_bytes is not None:
-                lim = max(0, min(int(alvo_bytes), self._orcamento_bytes // 2))
-                self._reserva_slabs_u8_alvo_bytes = lim
-                self._reserva_slabs_u8_alvo_qtd = lim // self._tamanho_slab_u8 if lim > 0 else 0
-            alvo_qtd = self._reserva_slabs_u8_alvo_qtd
-            if alvo_qtd <= 0:
-                return 0
-            if self._cuda_ja_inicializada_para_preaquecer():
-                self._iniciar_ou_acordar_worker_preaquecer_locked()
-        if not assincrono:
-            self.aguardar_preaquecimento(timeout=30.0)
-        return alvo_qtd
-
-    def pre_aquecer_slabs_u8_startup(self, *, alvo_bytes: int | None = None) -> int:
-        """Pré-aloca slabs `uint8` pinados 1 única vez no startup sem iniciar thread de fundo (C6C).
-
-        @param alvo_bytes Quantidade alvo em bytes a pré-alocar no startup (padrão
-                          `PREAQUECER_SLABS_U8_STARTUP_BYTES_PADRAO = 4096 MiB`, limitado a
-                          `orcamento_bytes // 4` e à folga disponível em `_orcamento_bytes`).
-        @return Quantidade de slabs `uint8` efetivamente pré-alocados nesta chamada.
-        @llmdoc Elimina os `~350–500 ms` de `hipHostMalloc` síncrono frio na 1ª evicção Tier-2 (ex.: `B4_T00`),
-                preservando `reserva_slabs_u8_bytes == 0` e ZERO thread background concorrente disputando a
-                trava KFD durante prefills ao vivo. Não inicializa o runtime CUDA em testes puramente CPU.
-        """
-        if not self._usar_pinned or self._orcamento_bytes <= 0 or self._encerrado:
-            return 0
-        if not self._cuda_ja_inicializada_para_preaquecer():
-            return 0
-
-        alvo_bruto = PREAQUECER_SLABS_U8_STARTUP_BYTES_PADRAO if alvo_bytes is None else int(alvo_bytes)
-        if alvo_bruto <= 0:
-            return 0
-
-        alocados_nesta = 0
-        with self._trava:
-            if self._encerrado or not self._usar_pinned or self._orcamento_bytes <= 0:
-                return 0
-            lim = max(0, min(alvo_bruto, self._orcamento_bytes // 4))
-            alvo_qtd = lim // self._tamanho_slab_u8 if lim > 0 else 0
-            if alvo_qtd <= len(self._slabs_u8_prontos):
-                return 0
-            t = self._obter_torch()
-            dtype_u8 = getattr(t, "uint8", None)
-            if dtype_u8 is None:
-                return 0
-
+        t = self._obter_torch()
         inf_mode = getattr(t, "inference_mode", None)
-        ctx_aloc = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
-        custo_sl = self._tamanho_slab_u8
+        try:
+            with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+                slab = t.empty((self._tamanho_slab_u8,), dtype=t.uint8, device="cpu", pin_memory=True)
+        except RuntimeError:
+            self._max_slabs = self._bytes_pool_alocados // self._tamanho_slab_u8
+            return False
+        self._slabs_u8_prontos.append(slab)
+        self._slabs_u8_preaquecidos_total += 1
+        self._bytes_pool_alocados += self._tamanho_slab_u8
+        return True
 
-        while True:
-            with self._trava:
-                if self._encerrado:
-                    break
-                if len(self._slabs_u8_prontos) >= alvo_qtd:
-                    break
-                if (self._orcamento_bytes - self._bytes_pool_alocados) < custo_sl:
-                    break
-                geracao_ini = self._geracao_pool
-                self._bytes_pool_alocados += custo_sl
-                self._slabs_u8_em_alocacao += 1
+    def _crescer_ate_o_teto_locked(self) -> bool:
+        """Aloca um slab se o cache ainda está abaixo do teto.
 
-            slab_novo: Any | None = None
-            erro_aloc = False
-            try:
-                with ctx_aloc:
-                    slab_novo = self._alocar_host_direto(t, (custo_sl,), dtype_u8, pinned=True)
-                if slab_novo is None or not hasattr(slab_novo, "view"):
-                    slab_novo = None
-                    erro_aloc = True
-            except Exception:
-                slab_novo = None
-                erro_aloc = True
-
-            descartar_cache = False
-            with self._trava:
-                self._slabs_u8_em_alocacao = max(0, self._slabs_u8_em_alocacao - 1)
-                if erro_aloc or slab_novo is None or self._encerrado or geracao_ini != self._geracao_pool:
-                    self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_sl)
-                    if slab_novo is not None:
-                        slab_novo = None
-                        descartar_cache = True
-                    self._cond_preaquecer.notify_all()
-                    break
-                self._slabs_u8_prontos.append((custo_sl, slab_novo))
-                self._slabs_u8_preaquecidos_total += 1
-                alocados_nesta += 1
-                self._cond_preaquecer.notify_all()
-            if descartar_cache:
-                self._liberar_cache_host_pinned()
-
-        return alocados_nesta
-
-    def aguardar_preaquecimento(self, timeout: float | None = 5.0) -> bool:
-        """Aguarda a thread de pré-aquecimento atingir a reserva alvo (ou o limite de orçamento disponível).
-
-        @param timeout Tempo máximo em segundos (`None` aguarda sem limite).
-        @return `True` se a reserva atingiu a meta ou esgotou a folga de orçamento; `False` em timeout.
-        @llmdoc Útil em testes determinísticos e benchmarks; nunca é chamada no caminho quente do servidor.
+        @return `True` se alocou; `False` no teto, quando só resta expulsar.
+        @llmdoc Deve ser chamada sob `self._trava`.
         """
-        prazo = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
-        with self._cond_preaquecer:
-            while not self._encerrado:
-                prontos = len(self._slabs_u8_prontos)
-                folga = self._orcamento_bytes - self._bytes_pool_alocados
-                if prontos >= self._reserva_slabs_u8_alvo_qtd:
-                    return True
-                if self._slabs_u8_em_alocacao == 0 and folga < self._tamanho_slab_u8:
-                    return True
-                if self._thread_preaquecer is None or not self._thread_preaquecer.is_alive():
-                    return prontos >= self._reserva_slabs_u8_alvo_qtd
-                restante = None if prazo is None else (prazo - time.monotonic())
-                if restante is not None and restante <= 0.0:
-                    return False
-                self._cond_preaquecer.wait(timeout=min(0.1, restante) if restante is not None else 0.1)
-            return True
+        return self._bytes_pool_alocados // self._tamanho_slab_u8 < self._max_slabs and self._alocar_slab_locked()
 
-    def fechar(self, wait: bool = True) -> None:
-        """Encerra a thread de pré-aquecimento em fundo e libera slabs `uint8` ociosos não utilizados.
+    def reservar_na_carga(self, perfil: PerfilRecursosHost) -> str:
+        """Forma a reserva de memória fixada do cache, uma vez, antes do primeiro pedido.
 
-        @param wait Se `True`, aguarda o encerramento limpo da thread daemon.
+        @param perfil Perfil do host lido agora; a folga é a RAM disponível menos a preservada para o sistema.
+        @return Linha de log em inglês, com aviso quando a reserva fica menor que `RESERVA_SLABS_U8_BYTES`.
+        @llmdoc Sem folga para a reserva inteira, o teto do cache também cai para a folga.
+        """
+        t0 = time.perf_counter()
+        folga = max(0, perfil.ram_disponivel_bytes - perfil.reserva_ram_bytes)
+        with self._trava:
+            self._max_slabs = min(self._orcamento_bytes, folga) // self._tamanho_slab_u8
+            alvo = min(self._reserva_slabs, self._max_slabs)
+            while len(self._slabs_u8_prontos) < alvo and self._alocar_slab_locked():
+                pass
+            reservado = self._bytes_pool_alocados
+        linha = f"Tier-2 RAM reserve: {reservado / GIB:.1f} GiB pinned in {time.perf_counter() - t0:.1f} s"
+        if reservado < RESERVA_SLABS_U8_BYTES:
+            linha += (
+                f" | WARNING: wanted {RESERVA_SLABS_U8_BYTES / GIB:.0f} GiB, "
+                f"host has {folga / GIB:.1f} GiB to spare; older prefixes will be evicted sooner"
+            )
+        return linha
+
+    def crescer_no_ocioso(self) -> bool:
+        """Aloca um slab adiantado, até `ALVO_OCIOSO_SLABS_U8_BYTES` prontos ou o teto; só o escalonador ocioso chama.
+
+        @return `True` se alocou um slab e ainda pode haver outro a repor.
+        @llmdoc Confere que a stream do escalonador e a de cópia terminaram, para nunca mapear memória com a GPU em uso.
+                Um slab leva cerca de 6 ms, que é o atraso máximo de um pedido que chegue no meio da alocação.
+        """
+        with self._trava:
+            total = self._bytes_pool_alocados // self._tamanho_slab_u8
+            if self._encerrado or total >= self._max_slabs:
+                return False
+            if len(self._slabs_u8_prontos) < self._alvo_ocioso_slabs:
+                self._recolher_emprestados_locked()
+                self._recompor_slabs_livres_locked()
+            if len(self._slabs_u8_prontos) >= self._alvo_ocioso_slabs:
+                return False
+            if not self._obter_torch().cuda.current_stream().query():
+                return False
+            if self._stream_copia is not None and not self._stream_copia.query():
+                return False
+            return self._alocar_slab_locked()
+
+    def _descartar_reserva_locked(self) -> None:
+        """Libera de volta ao sistema os slabs sem bloco em uso.
+
+        @return None
+        @llmdoc Só no encerramento do motor: desmapear memória fixada com pedido em andamento é proibido.
+        """
+        self._recompor_slabs_livres_locked()
+        # Os emprestados saem da conta: o PyTorch os libera quando a última vista morrer.
+        self._bytes_pool_alocados -= len(self._slabs_emprestados) * self._tamanho_slab_u8
+        self._slabs_emprestados.clear()
+        if self._slabs_u8_prontos:
+            self._bytes_pool_alocados -= len(self._slabs_u8_prontos) * self._tamanho_slab_u8
+            self._slabs_u8_prontos.clear()
+            self._liberar_cache_host_pinned()
+
+    def fechar(self) -> None:
+        """Encerra a reserva e libera os slabs sem bloco em uso.
+
         @return None
         @llmdoc Idempotente e segura para múltiplas chamadas no encerramento do motor.
         """
-        descartou = False
-        with self._cond_preaquecer:
+        with self._trava:
             self._encerrado = True
-            self._geracao_pool += 1
-            if self._fechar_slab_u8_parcial_locked() > 0:
-                descartou = True
-            while self._slabs_u8_prontos:
-                custo_sl, _sl = self._slabs_u8_prontos.pop()
-                self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_sl)
-                descartou = True
-            self._cond_preaquecer.notify_all()
-            th = self._thread_preaquecer
-            self._thread_preaquecer = None
-        if wait and th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=5.0)
-        if descartou:
-            self._liberar_cache_host_pinned()
-
-    def _descartar_blocos_livres_pool_locked(
-        self,
-        bytes_alvo: int,
-        *,
-        preservar_por_chave: dict[tuple[tuple[int, ...], Any], int] | None = None,
-    ) -> bool:
-        """Libera blocos livres ociosos de formas excedentes quando necessário para respeitar o orçamento (A7/A11).
-
-        @param bytes_alvo Quantidade de bytes que precisa ficar livre abaixo de `self._orcamento_bytes`.
-        @param preservar_por_chave Mapa opcional `{(forma, dtype): qtd_minima}` de blocos que devem permanecer
-               no pool livre para reuso imediato na aquisição atual (descartando primeiro apenas excedentes/outras formas).
-        @return `True` se pelo menos um bloco livre foi descartado; `False` caso contrário.
-        @llmdoc Prioriza primeiro slabs `uint8` pré-aquecidos ociosos, depois blocos individuais e slabs cujas todas
-                as views vivas estão descartáveis no pool (liberando RAM real imediatamente); só depois descarta
-                views soltas de slabs parcialmente compartilhados.
-        """
-        descartou = False
-        if self._bytes_pool_alocados + bytes_alvo <= self._orcamento_bytes:
-            return False
-
-        # Passada 0: libera slabs `uint8` pré-aquecidos ociosos antes de tocar em blocos tipados ou entradas LRU.
-        while self._slabs_u8_prontos and (self._bytes_pool_alocados + bytes_alvo > self._orcamento_bytes):
-            custo_sl, _sl = self._slabs_u8_prontos.pop()
-            self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_sl)
-            descartou = True
-        if self._bytes_pool_alocados + bytes_alvo > self._orcamento_bytes and self._slab_u8_parcial is not None:
-            if self._fechar_slab_u8_parcial_locked() > 0:
-                descartou = True
-        if self._bytes_pool_alocados + bytes_alvo <= self._orcamento_bytes:
-            if descartou:
-                self._liberar_cache_host_pinned()
-            return descartou
-
-        # Mapeia quantas views descartáveis de cada slab existem atualmente no pool livre (respeitando `minimo_manter`).
-        contagem_desc_slab: dict[int, int] = {}
-        for chave_bloco, fila in self._pool_blocos_livres.items():
-            minimo_manter = int(preservar_por_chave.get(chave_bloco, 0)) if preservar_por_chave is not None else 0
-            excedente = max(0, len(fila) - minimo_manter)
-            if excedente <= 0:
-                continue
-            for blk in fila[minimo_manter:]:
-                sid = self._bloco_para_slab.get(id(blk))
-                if sid is not None:
-                    contagem_desc_slab[sid] = contagem_desc_slab.get(sid, 0) + 1
-
-        slabs_completos: set[int] = {
-            sid
-            for sid, qtd_desc in contagem_desc_slab.items()
-            if sid in self._slabs_pinned and qtd_desc >= self._slabs_pinned[sid][1]
-        }
-
-        # Passada 1: descarta blocos individuais (`sid is None`) e slabs 100% descartáveis (liberam bytes reais agora).
-        for chave_bloco in list(self._pool_blocos_livres.keys()):
-            if self._bytes_pool_alocados + bytes_alvo <= self._orcamento_bytes:
-                break
-            minimo_manter = int(preservar_por_chave.get(chave_bloco, 0)) if preservar_por_chave is not None else 0
-            fila = self._pool_blocos_livres[chave_bloco]
-            if len(fila) <= minimo_manter:
-                continue
-            manter: list[Any] = list(fila[:minimo_manter])
-            restantes: list[Any] = []
-            for blk in fila[minimo_manter:]:
-                sid = self._bloco_para_slab.get(id(blk))
-                pode_liberar_agora = sid is None or sid in slabs_completos
-                if pode_liberar_agora and (self._bytes_pool_alocados + bytes_alvo > self._orcamento_bytes):
-                    self._descontar_bloco_descartado_locked(blk)
-                    descartou = True
-                else:
-                    restantes.append(blk)
-            nova_fila = manter + restantes
-            if nova_fila:
-                self._pool_blocos_livres[chave_bloco] = nova_fila
-            else:
-                self._pool_blocos_livres.pop(chave_bloco, None)
-
-        # Passada 2: se ainda excede o orçamento, descarta views excedentes de slabs parciais para que o slab
-        # seja liberado integralmente assim que suas views compartilhadas saírem do LRU (`views_vivas -> 0`).
-        for chave_bloco in list(self._pool_blocos_livres.keys()):
-            if self._bytes_pool_alocados + bytes_alvo <= self._orcamento_bytes:
-                break
-            minimo_manter = int(preservar_por_chave.get(chave_bloco, 0)) if preservar_por_chave is not None else 0
-            fila = self._pool_blocos_livres[chave_bloco]
-            while len(fila) > minimo_manter and (self._bytes_pool_alocados + bytes_alvo > self._orcamento_bytes):
-                bloco = fila.pop()
-                self._descontar_bloco_descartado_locked(bloco)
-                descartou = True
-            if not fila:
-                self._pool_blocos_livres.pop(chave_bloco, None)
-
-        if descartou:
-            self._liberar_cache_host_pinned()
-        return descartou
+            self._descartar_reserva_locked()
 
     def _liberar_cache_host_pinned(self) -> None:
         """Libera blocos soltos do `CachingHostAllocator` pinned sem sincronizar a GPU (A11).
 
         @return None
         @llmdoc Invoca exclusivamente `_C._host_emptyCache()` (ou `_C._accelerator_emptyHostCache()`) para devolver
-                RAM pinned liberada ao SO sem chamar `torch.cuda.empty_cache()`, evitando qualquer sincronização
-                global de GPU durante operações de cache host.
+                RAM pinned liberada ao SO sem chamar `torch.cuda.empty_cache()`.
         """
         try:
             t = self._obter_torch()
@@ -1501,67 +1215,65 @@ class CachePrefixoTier2RAM:
         except Exception:
             pass
 
-    def _estimar_demanda_extra_sem_u8_locked(
+    def _planejar_blocos_locked(
         self,
-        requisicoes_blocos: Sequence[tuple[tuple[int, ...], Any, int]],
-        saldo_livre: dict[tuple[tuple[int, ...], Any], int],
-    ) -> int:
-        """Estima conservadoramente quantos bytes extras de alocação direta serão exigidos após reuso e slabs `uint8`.
+        grupos: Mapping[tuple[tuple[int, ...], Any], tuple[int, int]],
+    ) -> dict[tuple[tuple[int, ...], Any], tuple[int, list[tuple[bool, int]]]] | None:
+        """Decide de onde sai cada bloco, sem alterar nada: pool livre da forma, slab aberto ou slab pronto.
 
-        @param requisicoes_blocos Sequência de `(forma, dtype, elem_size)` solicitados nesta aquisição.
-        @param saldo_livre Cópia do saldo disponível em `self._pool_blocos_livres` por `(forma, dtype)`.
-        @return Total em bytes que não pode ser atendido pelo pool livre nem pelos slabs `uint8` prontos/parcial,
-                respeitando alinhamento de `256 B`, cauda não aproveitável de `_slab_u8_parcial` e blocos maiores
-                que `_tamanho_slab_u8`.
-        @llmdoc Corrige subestimativa de `demanda_nova - disp_u8` que ignorava alinhamento/cauda e podia pular
-                eviction LRU (achado revisão `53c06522` #4). Deve ser chamada sob `self._trava`.
+        @param grupos Mapa `{(forma, dtype): (quantidade, bytes_por_bloco)}`.
+        @return `{(forma, dtype): (do_pool, [(abre_slab, blocos_no_lote), ...])}` ou `None` se a reserva não basta.
+        @llmdoc Deve ser chamada sob `self._trava`. `_adquirir_blocos_pinned_locked` executa o plano na mesma ordem.
         """
-        faltantes_bytes: list[tuple[int, int]] = []
-        for forma, dtype, elem_size in requisicoes_blocos:
-            chave_b = (forma, dtype)
-            disp = saldo_livre.get(chave_b, 0)
-            if disp > 0:
-                saldo_livre[chave_b] = disp - 1
-                continue
-            nelem_b = 1
-            for d_f in forma:
-                nelem_b *= int(d_f)
-            bytes_bruto_b = max(1, nelem_b * int(elem_size))
-            custo_b = self._custo_bloco_pinned(forma, dtype, elem_size)
-            faltantes_bytes.append((bytes_bruto_b, custo_b))
+        cap = self._tamanho_slab_u8
+        usado = self._slab_aberto.usado if self._slab_aberto is not None else cap
+        prontos = len(self._slabs_u8_prontos)
+        plano: dict[tuple[tuple[int, ...], Any], tuple[int, list[tuple[bool, int]]]] = {}
+        for chave_b, (qtd, bytes_b) in grupos.items():
+            do_pool = min(qtd, len(self._pool_blocos_livres.get(chave_b, ())))
+            falta = qtd - do_pool
+            lotes: list[tuple[bool, int]] = []
+            while falta > 0:
+                abre = (cap - usado) < bytes_b
+                if abre:
+                    if prontos == 0:
+                        return None
+                    prontos -= 1
+                    usado = 0
+                lote = min(falta, (cap - usado) // bytes_b)
+                usado = _alinhar_fatia_slab(usado + lote * bytes_b)
+                lotes.append((abre, lote))
+                falta -= lote
+            plano[chave_b] = (do_pool, lotes)
+        return plano
 
-        if not faltantes_bytes:
-            return 0
+    def _fatiar_slab_locked(
+        self, chave_bloco: tuple[tuple[int, ...], Any], bytes_bloco: int, abre: bool, lote: int
+    ) -> list[Any]:
+        """Fatia `lote` blocos contíguos do slab aberto, abrindo antes um slab da reserva quando pedido.
 
-        cap_parcial = (
-            max(0, int(self._slab_u8_parcial[3]) - int(self._slab_u8_parcial[2]))
-            if self._slab_u8_parcial is not None
-            else 0
-        )
-        prontos_caps = [int(c) for c, _ in self._slabs_u8_prontos]
-        demanda_extra = 0
-
-        for bytes_bruto_b, custo_b in faltantes_bytes:
-            if bytes_bruto_b > self._tamanho_slab_u8:
-                demanda_extra += custo_b
-                continue
-            if bytes_bruto_b == self._tamanho_slab_u8:
-                if prontos_caps:
-                    prontos_caps.pop()
-                else:
-                    demanda_extra += custo_b
-                continue
-            alinhado = (
-                (bytes_bruto_b + ALINHAMENTO_FATIA_SLAB_U8 - 1) // ALINHAMENTO_FATIA_SLAB_U8
-            ) * ALINHAMENTO_FATIA_SLAB_U8
-            if cap_parcial >= bytes_bruto_b:
-                cap_parcial = max(0, cap_parcial - alinhado)
-            elif prontos_caps:
-                cap_parcial = max(0, prontos_caps.pop() - alinhado)
-            else:
-                demanda_extra += custo_b
-
-        return demanda_extra
+        @param chave_bloco Par `(forma, dtype)` dos blocos.
+        @param bytes_bloco Bytes exatos de um bloco.
+        @param abre Se `True`, tira um slab da reserva e passa a fatiar nele.
+        @param lote Quantidade de blocos.
+        @return Views na ordem do slab.
+        @llmdoc Deve ser chamada sob `self._trava`, com o lote já conferido por `_planejar_blocos_locked`.
+        """
+        if abre:
+            self._slab_aberto = _SlabPinned(self._slabs_u8_prontos.pop())
+            self._slabs_em_uso[id(self._slab_aberto)] = self._slab_aberto
+        slab = self._slab_aberto
+        assert slab is not None
+        forma, dtype = chave_bloco
+        fim = slab.usado + lote * bytes_bloco
+        tipado = slab.tensor[slab.usado : fim].view(dtype).view((lote,) + forma)
+        slab.usado = _alinhar_fatia_slab(fim)
+        slab.blocos += lote
+        self._slabs_u8_consumidos_total += 1
+        views = [tipado[k] for k in range(lote)]
+        for k, vw in enumerate(views):
+            self._origem_bloco[id(vw)] = (slab, tipado, k)
+        return views
 
     def _adquirir_blocos_pinned_locked(
         self,
@@ -1569,194 +1281,58 @@ class CachePrefixoTier2RAM:
         *,
         meta_slab_out: dict[int, tuple[Any, int]] | None = None,
     ) -> list[tuple[tuple[tuple[int, ...], Any], Any]] | None:
-        """Adquire todos os blocos fixos pinados de uma entrada respeitando estritamente `self._orcamento_bytes` (A7).
+        """Adquire todos os blocos fixados de uma entrada.
 
-        @param requisicoes_blocos Sequência de `(forma, dtype, elem_size)` para cada bloco fixo necessário.
-        @param meta_slab_out Mapa opcional preenchido com `{id(bloco): (tensor_slab, idx_no_slab)}` para blocos
-               alocados em lote contíguo (novos, reciclados ou fatiados de slabs `uint8` pré-aquecidos), permitindo
-               fundir cópias DMA D2H na Fase 2.
-        @return Lista de pares `((forma, dtype), tensor)` ou `None` se não couber no orçamento.
-        @llmdoc Ordem de prioridade sem syscall bloqueante: (1) reuso em `self._pool_blocos_livres`, (2) fatiamento
-                em O(1) de slabs `uint8` pré-aquecidos em fundo (`_slabs_u8_prontos` / `_slab_u8_parcial`), e apenas
-                como fallback (3) alocação direta em slabs contíguos (até 64 blocos / 32 MiB) sob um único contexto
-                `inference_mode(False)`, garantindo rollback atômico e `_bytes_pool_alocados <= _orcamento_bytes`.
+        @param requisicoes_blocos Sequência de `(forma, dtype, elem_size)` para cada bloco necessário.
+        @param meta_slab_out Mapa opcional preenchido com `{id(bloco): (tensor_slab, idx_no_slab)}`, para fundir cópias
+               DMA D2H de blocos vizinhos na Fase 2.
+        @return Lista de pares `((forma, dtype), tensor)` na ordem pedida, ou `None` se a entrada não cabe no teto.
+        @llmdoc Ordem: blocos livres da mesma forma, slabs da reserva, slabs recompostos, memória nova até o teto e só
+                então expulsão. Refazer o prefill de uma conversa expulsa custa segundos; um slab, cerca de 6 ms.
         """
-        if not requisicoes_blocos:
-            return []
-        # Verifica se o conjunto inteiro de blocos cabe no orçamento total.
-        custo_total = sum(self._custo_bloco_pinned(f, dt, es) for f, dt, es in requisicoes_blocos)
-        if custo_total > self._orcamento_bytes:
+        grupos: dict[tuple[tuple[int, ...], Any], tuple[int, int]] = {}
+        for forma, dtype, elem_size in requisicoes_blocos:
+            bytes_b = int(elem_size)
+            for d in forma:
+                bytes_b *= int(d)
+            qtd, _ = grupos.get((forma, dtype), (0, 0))
+            grupos[(forma, dtype)] = (qtd + 1, max(1, bytes_b))
+        # Entrada que não cabe nem com o cache vazio não pode expulsar as outras.
+        if any(b > self._tamanho_slab_u8 for _q, b in grupos.values()) or (
+            sum(q * b for q, b in grupos.values()) > self._bytes_ao_alcance_locked()
+        ):
             return None
 
-        necessario_por_chave: dict[tuple[tuple[int, ...], Any], int] = {}
-        for forma, dtype, _elem_size in requisicoes_blocos:
-            chave_b = (forma, dtype)
-            necessario_por_chave[chave_b] = necessario_por_chave.get(chave_b, 0) + 1
-
-        # Estima demanda efetiva por chave de forma respeitando pool livre, alinhamento 256 B e cauda real dos slabs
-        # `uint8` (sem jamais liberar `self._trava` via `wait()` no meio da Fase 1 — achado revisão `53c06522` #4).
-        while True:
-            saldo_livre: dict[tuple[tuple[int, ...], Any], int] = {
-                k: len(v) for k, v in self._pool_blocos_livres.items()
-            }
-            demanda_efetiva = self._estimar_demanda_extra_sem_u8_locked(requisicoes_blocos, saldo_livre)
-            if self._bytes_pool_alocados + demanda_efetiva <= self._orcamento_bytes:
-                break
-            if self._descartar_blocos_livres_pool_locked(
-                demanda_efetiva, preservar_por_chave=necessario_por_chave
+        plano = self._planejar_blocos_locked(grupos)
+        while plano is None:
+            if not (
+                self._recolher_emprestados_locked()
+                or self._recompor_slabs_livres_locked()
+                or self._crescer_ate_o_teto_locked()
             ):
-                saldo_pos = {k: len(v) for k, v in self._pool_blocos_livres.items()}
-                dem_pos = self._estimar_demanda_extra_sem_u8_locked(requisicoes_blocos, saldo_pos)
-                if self._bytes_pool_alocados + dem_pos <= self._orcamento_bytes:
-                    break
-            if self._lru:
-                eid_antigo = next(iter(self._lru))
-                self._remover_entrada_id_locked(eid_antigo, contar_eviction=True)
-                continue
-            self._descartar_blocos_livres_pool_locked(demanda_efetiva)
-            saldo_fim = {k: len(v) for k, v in self._pool_blocos_livres.items()}
-            dem_fim = self._estimar_demanda_extra_sem_u8_locked(requisicoes_blocos, saldo_fim)
-            if self._bytes_pool_alocados + dem_fim > self._orcamento_bytes:
-                return None
-            break
+                if not self._lru:
+                    return None
+                self._remover_entrada_id_locked(next(iter(self._lru)), contar_eviction=True)
+            plano = self._planejar_blocos_locked(grupos)
 
-        # Conta exatamente quantos blocos novos faltam por chave `(forma, dtype)` e seu custo unitário após o pool livre.
-        faltantes_por_chave: dict[tuple[tuple[int, ...], Any], int] = {}
-        custo_unit_por_chave: dict[tuple[tuple[int, ...], Any], int] = {}
-        for forma_u, dt_u, es_u in requisicoes_blocos:
-            ch_u = (forma_u, dt_u)
-            if ch_u not in custo_unit_por_chave:
-                custo_unit_por_chave[ch_u] = self._custo_bloco_pinned(forma_u, dt_u, es_u)
-        for chave_b, qtd_nec in necessario_por_chave.items():
-            disp_liv = len(self._pool_blocos_livres.get(chave_b, ()))
-            if qtd_nec > disp_liv:
-                faltantes_por_chave[chave_b] = qtd_nec - disp_liv
-
+        inf_mode = getattr(self._obter_torch(), "inference_mode", None)
+        filas: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
+        with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+            for chave_b, (do_pool, lotes) in plano.items():
+                fila = [self._tirar_do_pool_locked(chave_b) for _ in range(do_pool)]
+                # Blocos expulsos voltam um a um; na ordem do slab, os vizinhos saem de novo em uma cópia D2H só.
+                fila.sort(key=self._posicao_no_slab)
+                for abre, lote in lotes:
+                    fila += self._fatiar_slab_locked(chave_b, grupos[chave_b][1], abre, lote)
+                fila.reverse()
+                filas[chave_b] = fila
         adquiridos: list[tuple[tuple[tuple[int, ...], Any], Any]] = []
-        # Fila local de views fatiadas de slabs recém-alocados/carvados por chave `(forma, dtype)`.
-        slab_filas: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
-        t = self._obter_torch()
-        inf_mode = getattr(t, "inference_mode", None)
-        ctx_aloc = inf_mode(False) if callable(inf_mode) else contextlib.nullcontext()
-        max_slab_bytes = max(32 * 1024 * 1024, self._tamanho_slab_u8)
-        max_slab_blocos = 64
-        consumiu_slab_u8 = False
-
-        def _devolver_nao_consumidos() -> None:
-            for chave_s, fila_s in slab_filas.items():
-                if fila_s:
-                    self._devolver_blocos_pool_locked([(chave_s, b) for b in fila_s])
-                    fila_s.clear()
-
-        try:
-            with ctx_aloc:
-                for forma, dtype, elem_size in requisicoes_blocos:
-                    chave_b = (forma, dtype)
-                    fila = self._pool_blocos_livres.get(chave_b)
-                    if fila:
-                        bloco = fila.pop()
-                        if not fila:
-                            self._pool_blocos_livres.pop(chave_b, None)
-                        self._blocos_reusados_pool += 1
-                        if meta_slab_out is not None:
-                            meta_sl = self._bloco_para_meta_slab.get(id(bloco))
-                            if meta_sl is not None:
-                                meta_slab_out[id(bloco)] = meta_sl
-                        adquiridos.append((chave_b, bloco))
-                        continue
-
-                    fila_slab = slab_filas.get(chave_b)
-                    if fila_slab:
-                        bloco = fila_slab.pop()
-                        adquiridos.append((chave_b, bloco))
-                        continue
-
-                    custo_b = self._custo_bloco_pinned(forma, dtype, elem_size)
-                    falt = faltantes_por_chave.get(chave_b, 1)
-                    nelem_b = 1
-                    for d_f in forma:
-                        nelem_b *= int(d_f)
-                    bytes_bruto_b = max(1, nelem_b * int(elem_size))
-                    cap_lote = max(1, min(max_slab_blocos, max_slab_bytes // bytes_bruto_b))
-                    lote_n = min(falt, cap_lote)
-
-                    # Caminho rápido sem `hipHostMalloc`: fatia de slab `uint8` pré-aquecido (startup ou fundo)!
-                    if self._slabs_u8_prontos or self._slab_u8_parcial is not None:
-                        cap_u8 = max(1, min(max_slab_blocos, self._tamanho_slab_u8 // bytes_bruto_b))
-                        lote_u8 = min(falt, cap_u8)
-                        if not self._slabs_u8_prontos and self._slab_u8_parcial is not None:
-                            sobra_parcial = max(0, int(self._slab_u8_parcial[3]) - int(self._slab_u8_parcial[2]))
-                            lote_parcial = sobra_parcial // bytes_bruto_b
-                            if lote_parcial > 0:
-                                lote_u8 = min(lote_u8, lote_parcial)
-                        bytes_lote_u8 = bytes_bruto_b * lote_u8
-                        carvado = self._carvar_de_slab_u8_locked(forma, dtype, bytes_lote_u8, lote_u8)
-                        if carvado is not None:
-                            slab_typed, slab_id, views = carvado
-                            consumiu_slab_u8 = True
-                            for idx_k, vw in enumerate(views):
-                                self._bloco_para_slab[id(vw)] = slab_id
-                                if lote_u8 >= 2:
-                                    self._bloco_para_meta_slab[id(vw)] = (slab_typed, idx_k)
-                                    if meta_slab_out is not None:
-                                        meta_slab_out[id(vw)] = (slab_typed, idx_k)
-                            faltantes_por_chave[chave_b] = max(0, falt - lote_u8)
-                            bloco = views[0]
-                            if lote_u8 > 1:
-                                slab_filas[chave_b] = list(reversed(views[1:]))
-                            adquiridos.append((chave_b, bloco))
-                            continue
-
-                    # Fallback direto: garante que o custo REAL do slab (`_bytes_alocados_pinned`, potência de 2)
-                    # + reserva dos blocos ainda pendentes respeite `_orcamento_bytes` (A11).
-                    cap_direto = max(1, min(max_slab_blocos, (32 * 1024 * 1024) // bytes_bruto_b))
-                    lote_n = min(falt, cap_direto)
-                    folga_orc = self._orcamento_bytes - self._bytes_pool_alocados
-                    demanda_outras = sum(
-                        q_f * custo_unit_por_chave.get(ch_f, 0)
-                        for ch_f, q_f in faltantes_por_chave.items()
-                        if ch_f != chave_b and q_f > 0
-                    )
-                    while lote_n > 1:
-                        custo_sl_cand = _bytes_alocados_pinned(bytes_bruto_b * lote_n)
-                        demanda_rest_chave = max(0, falt - lote_n) * custo_b
-                        if custo_sl_cand + demanda_rest_chave + demanda_outras <= folga_orc:
-                            break
-                        lote_n = 1 << ((lote_n - 1).bit_length() - 1) if lote_n > 2 else 1
-                    custo_lote = _bytes_alocados_pinned(bytes_bruto_b * lote_n) if lote_n >= 2 else custo_b
-                    if lote_n <= 0 or custo_lote > folga_orc:
-                        _devolver_nao_consumidos()
-                        self._devolver_blocos_pool_locked(adquiridos)
-                        return None
-
-                    if lote_n >= 2:
-                        slab = self._alocar_host_direto(t, (lote_n,) + forma, dtype, pinned=True)
-                        # Mantém a ordem crescente `[0, 1, ..., lote_n - 1]` ao fazer `.pop()` (empilhando invertido).
-                        views = [slab[idx_k] for idx_k in range(lote_n)]
-                        slab_id = id(slab)
-                        self._slabs_pinned[slab_id] = [custo_lote, lote_n]
-                        for idx_k, vw in enumerate(views):
-                            self._bloco_para_slab[id(vw)] = slab_id
-                            self._bloco_para_meta_slab[id(vw)] = (slab, idx_k)
-                            if meta_slab_out is not None:
-                                meta_slab_out[id(vw)] = (slab, idx_k)
-                        self._bytes_pool_alocados += custo_lote
-                        faltantes_por_chave[chave_b] = max(0, falt - lote_n)
-                        bloco = views[0]
-                        if lote_n > 1:
-                            slab_filas[chave_b] = list(reversed(views[1:]))
-                        adquiridos.append((chave_b, bloco))
-                    else:
-                        bloco = self._alocar_host_direto(t, forma, dtype, pinned=True)
-                        self._bytes_pool_alocados += custo_b
-                        faltantes_por_chave[chave_b] = max(0, falt - 1)
-                        adquiridos.append((chave_b, bloco))
-        except Exception:
-            _devolver_nao_consumidos()
-            self._devolver_blocos_pool_locked(adquiridos)
-            raise
-        if consumiu_slab_u8 and self._reserva_slabs_u8_alvo_qtd > 0:
-            self._iniciar_ou_acordar_worker_preaquecer_locked()
+        for forma, dtype, _elem_size in requisicoes_blocos:
+            bloco = filas[(forma, dtype)].pop()
+            if meta_slab_out is not None:
+                _slab, tipado, idx_k = self._origem_bloco[id(bloco)]
+                meta_slab_out[id(bloco)] = (tipado, idx_k)
+            adquiridos.append(((forma, dtype), bloco))
         return adquiridos
 
     def _sincronizar_bloco_compartilhado(self, bloco: _BlocoKVCompartilhado) -> None:
@@ -1811,6 +1387,14 @@ class CachePrefixoTier2RAM:
             self._devolver_blocos_pool_locked(entrada.blocos_fixos_pool)
             entrada.blocos_fixos_pool = []
             entrada.kv_blocos_pool = {}
+        if entrada.slabs_emprestados:
+            # `sincronizar_entrada` já esperou as cópias: sem outra vista viva, o slab serve na hora.
+            entrada.estados_gdn_ple = {}
+            for cdata in entrada.slabs_emprestados:
+                emprestimo = self._slabs_emprestados.get(cdata)
+                if emprestimo is not None and emprestimo.eventos is None and not emprestimo.em_uso():
+                    del self._slabs_emprestados[cdata]
+                    self._slabs_u8_prontos.append(emprestimo.slab)
 
     def _remover_entrada_id_locked(self, eid: int, *, contar_eviction: bool) -> None:
         """Remove a entrada `eid` de todas as estruturas internas, atualiza `refcount` e recicla blocos (A7/A21).
@@ -1824,6 +1408,7 @@ class CachePrefixoTier2RAM:
         """
         entrada = self._lru.pop(eid)
         entrada.expulsa = True
+        self._slabs_em_entradas -= len(entrada.slabs_emprestados)
         bytes_priv = entrada.nbytes if entrada.nbytes_privados is None else entrada.nbytes_privados
         self._bytes_usados = max(0, self._bytes_usados - bytes_priv)
         if entrada.blocos_kv_compartilhados:
@@ -1865,42 +1450,6 @@ class CachePrefixoTier2RAM:
             self._remover_entrada_id_locked(eid_antigo, contar_eviction=True)
         return (self._bytes_usados + bytes_necessarios) <= self._orcamento_bytes
 
-    def _compactar_kv_fonte(
-        self,
-        tensor_kv: Any,
-        paginas_usadas: Sequence[int] | None,
-    ) -> tuple[Any, int]:
-        """Seleciona apenas as páginas usadas de `tensor_kv` formando um tensor `[n_pags, ...]`.
-
-        @param tensor_kv Tensor KV fonte (`[total_paginas, ...]` ou já compactado `[n_pags, ...]`).
-        @param paginas_usadas Índices físicos das páginas usadas pelo slot, ou `None` se já compactado.
-        @return Tupla `(tensor_compacto, n_pags)`.
-        @throws ValueError Se algum índice de página estiver fora dos limites de `tensor_kv`.
-        @llmdoc Quando `paginas_usadas` é faixa contígua, faz fatiamento zero-copy antes do DMA; caso contrário,
-                usa `index_select(0, ...)` para copiar somente as páginas ativas do slot.
-        """
-        if paginas_usadas is None:
-            n_pags = int(tensor_kv.shape[0]) if getattr(tensor_kv, "ndim", 0) >= 1 else 0
-            return tensor_kv, n_pags
-
-        pags = [int(p) for p in paginas_usadas]
-        n_pags = len(pags)
-        total_disp = int(tensor_kv.shape[0])
-        for p in pags:
-            if p < 0 or p >= total_disp:
-                raise ValueError(f"Page index out of range [0, {total_disp}): {p}")
-        if n_pags == 0:
-            return tensor_kv[:0], 0
-
-        # Caminho rápido sem cópia extra quando as páginas são contíguas.
-        inicio = pags[0]
-        if all(pags[i] == inicio + i for i in range(n_pags)):
-            return tensor_kv[inicio : inicio + n_pags], n_pags
-
-        t = self._obter_torch()
-        idx_t = t.as_tensor(pags, dtype=t.long, device=tensor_kv.device)
-        return tensor_kv.index_select(0, idx_t), n_pags
-
     def tocar_se_existe(
         self,
         tokens: Sequence[int],
@@ -1934,16 +1483,12 @@ class CachePrefixoTier2RAM:
             and len(mv_tokens) == n_tok
         )
         tokens_tupla: tuple[int, ...] | None = None
-        if _chave_prefixo_tokens is _CHAVE_PREFIXO_PADRAO:
-            if mv_valido:
-                assert mv_tokens is not None
-                chave = _hash_mv_u32_para_chave(mv_tokens, n_tok)
-            else:
-                tokens_tupla, raw_b = _normalizar_tokens_e_bytes(tokens)
-                chave = (hashlib.blake2b(raw_b, digest_size=16).digest(), n_tok)
+        if mv_valido:
+            assert mv_tokens is not None
+            chave = _hash_mv_u32_para_chave(mv_tokens, n_tok)
         else:
-            tokens_tupla = tuple(int(x) for x in tokens)
-            chave = _chave_prefixo_tokens(tokens_tupla)
+            tokens_tupla, raw_b = _normalizar_tokens_e_bytes(tokens)
+            chave = (hashlib.blake2b(raw_b, digest_size=16).digest(), n_tok)
 
         tag_req = str(tag_caminho_dedup or "")
         pos_min = max(0, int(pos_prefill_puro_min))
@@ -1953,7 +1498,7 @@ class CachePrefixoTier2RAM:
                 return False
             for eid in eids:
                 ent = self._lru.get(eid)
-                if ent is None or ent.expulsa:
+                if ent is None or ent.expulsa or ent.em_conferencia:
                     continue
                 if ent.pos_prefill_puro < pos_min:
                     continue
@@ -2004,12 +1549,15 @@ class CachePrefixoTier2RAM:
         tag_intra_slot: str = "",
         tag_cow_compartilhado: str = "",
         pos_cow_compartilhado: int = 0,
+        em_conferencia: bool = False,
     ) -> EntradaPrefixoRAM | None:
         """Salva snapshot completo de um slot em RAM (Tier 2) com deduplicação KV por hash/refcount, LRU e DMA.
 
         @param tokens Sequência exata de IDs de tokens comprometidos do prefixo.
         @param kv_paginas Mapa `{nome: tensor}` das páginas KV (compactado para `0..n_pags-1` via `paginas_usadas`).
-        @param estados_gdn_ple Mapa `{nome: tensor}` dos estados recorrentes GDN e PLE do slot.
+        @param estados_gdn_ple Mapa `{nome: tensor}` dos estados recorrentes GDN e PLE do slot. Com páginas KV na GPU,
+                               os estados que já estão na CPU são retidos por referência, sem cópia: o chamador não
+                               pode mais escrever neles.
         @param h_alvo_ultimo Tensor opcional `[1, H]` do último estado oculto do modelo alvo.
         @param gdn_write_pos Posição de escrita no anel da convolução GDN.
         @param num_accepted_prev Quantidade de tokens aceitos no passo anterior (`1..4`).
@@ -2034,6 +1582,8 @@ class CachePrefixoTier2RAM:
         @param pos_cow_compartilhado Limite em tokens do prefixo CoW fisicamente compartilhado sob
                                      `tag_cow_compartilhado`. Blocos cheios estritamente contidos nesse intervalo
                                      são deduplicados sob namespace isolado `"cow::" + tag_cow_compartilhado`.
+        @param em_conferencia Se `True`, a entrada e os blocos novos ficam fora das buscas e da deduplicação de outros
+                              pedidos até `confirmar_conferencia`. Só um pedido por vez pode gravar assim.
         @return `EntradaPrefixoRAM` armazenada ou `None` quando o cache está desabilitado, sem tokens ou excede o
                 orçamento total.
         @llmdoc Invariante de grade canônica e escopo intra-slot: todo bloco KV cheio (`bloco_paginas_kv` páginas)
@@ -2043,7 +1593,7 @@ class CachePrefixoTier2RAM:
                 identificador único da mesma geração/despejo de slot (mesmas páginas físicas imutáveis), sob
                 namespace isolado `"intra::" + tag_intra_slot`, mantendo `EntradaPrefixoRAM.pos_prefill_puro`
                 restrito ao limite global. Blocos novos e estados recorrentes são copiados via stream dedicada
-                com `non_blocking=True` em GPU, preservando `_bytes_pool_alocados <= _orcamento_bytes`.
+                com `non_blocking=True` em GPU, para blocos da reserva fixada.
         """
         if self._orcamento_bytes <= 0:
             return None
@@ -2057,68 +1607,52 @@ class CachePrefixoTier2RAM:
         raw_bytes_toks: memoryview | None = None
         meta_alvo: list[tuple[bytes, bytes, Any]] = []
         meta_draft: list[tuple[bytes, bytes, Any]] = []
-        usar_caminho_hash_rapido = _chave_prefixo_tokens is _CHAVE_PREFIXO_PADRAO
-        if usar_caminho_hash_rapido:
-            tokens_tupla, raw_bytes_toks = _normalizar_tokens_e_bytes(tokens)
-            n_tok_total = len(tokens_tupla)
-            limite_dedup = max(0, min(n_tok_total, int(pos_prefill_puro)))
-            limite_cow = max(0, min(n_tok_total, int(pos_cow_compartilhado))) if tag_cow else 0
-            limite_meta = n_tok_total if tag_intra else max(limite_dedup, limite_cow)
-            chave = (hashlib.blake2b(raw_bytes_toks, digest_size=16).digest(), n_tok_total)
-            # Reaproveita em O(1) os digests encadeados já calculados quando todos os blocos cheios coincidem
-            # com o último snapshot (caso de multi-checkpoints e de rajadas Fork H2H CoW com sufixo curto diferente,
-            # onde apenas a cauda fora de blocos cheios muda — mantendo também identidade `is` nos `bytes` dos blocos!).
-            cache_hit_meta = False
-            if limite_meta > 0:
-                max_b_alvo_need = limite_meta // toks_por_bloco
-                max_b_draft_need = max(0, (limite_meta - 1) // toks_por_bloco)
-                toks_need_meta = max(
-                    max_b_alvo_need * toks_por_bloco,
-                    (max_b_draft_need * toks_por_bloco + 1) if max_b_draft_need > 0 else 0,
-                )
-                if toks_need_meta == 0:
-                    cache_hit_meta = True
-                else:
-                    with self._trava:
-                        cache_pref = self._cache_prefixo_hash
-                    if (
-                        cache_pref is not None
-                        and toks_need_meta <= cache_pref[2]
-                        and len(cache_pref[1]) >= toks_need_meta * 8
-                        and cache_pref[1][: toks_need_meta * 8] == raw_bytes_toks[: toks_need_meta * 8]
-                    ):
-                        meta_alvo = cache_pref[3][:max_b_alvo_need]
-                        meta_draft = cache_pref[4][:max_b_draft_need]
-                        cache_hit_meta = True
-            if limite_meta > 0 and not cache_hit_meta:
-                meta_alvo, meta_draft = _calcular_metadados_blocos_prefixo(
-                    tokens_tupla[:limite_meta],
-                    bloco_paginas_kv=bloco_p,
-                    tokens_por_pagina=self._tokens_por_pagina,
-                    _raw_bytes=raw_bytes_toks[: limite_meta * 8],
-                    _em_bytes_brutos=True,
-                )
+        tokens_tupla, raw_bytes_toks = _normalizar_tokens_e_bytes(tokens)
+        n_tok_total = len(tokens_tupla)
+        limite_dedup = max(0, min(n_tok_total, int(pos_prefill_puro)))
+        limite_cow = max(0, min(n_tok_total, int(pos_cow_compartilhado))) if tag_cow else 0
+        limite_meta = n_tok_total if tag_intra else max(limite_dedup, limite_cow)
+        chave = (hashlib.blake2b(raw_bytes_toks, digest_size=16).digest(), n_tok_total)
+        # Reaproveita em O(1) os digests encadeados já calculados quando todos os blocos cheios coincidem
+        # com o último snapshot (caso de multi-checkpoints e de rajadas Fork H2H CoW com sufixo curto diferente,
+        # onde apenas a cauda fora de blocos cheios muda — mantendo também identidade `is` nos `bytes` dos blocos!).
+        cache_hit_meta = False
+        if limite_meta > 0:
+            max_b_alvo_need = limite_meta // toks_por_bloco
+            max_b_draft_need = max(0, (limite_meta - 1) // toks_por_bloco)
+            toks_need_meta = max(
+                max_b_alvo_need * toks_por_bloco,
+                (max_b_draft_need * toks_por_bloco + 1) if max_b_draft_need > 0 else 0,
+            )
+            if toks_need_meta == 0:
+                cache_hit_meta = True
+            else:
                 with self._trava:
-                    self._cache_prefixo_hash = (
-                        tokens_tupla,
-                        raw_bytes_toks,
-                        limite_meta,
-                        meta_alvo,
-                        meta_draft,
-                    )
-        else:
-            tokens_tupla = tuple(int(x) for x in tokens)
-            n_tok_total = len(tokens_tupla)
-            limite_dedup = max(0, min(n_tok_total, int(pos_prefill_puro)))
-            limite_cow = max(0, min(n_tok_total, int(pos_cow_compartilhado))) if tag_cow else 0
-            limite_meta = n_tok_total if tag_intra else max(limite_dedup, limite_cow)
-            chave = _chave_prefixo_tokens(tokens_tupla)
-            if limite_meta > 0:
-                meta_alvo, meta_draft = _calcular_metadados_blocos_prefixo(
-                    tokens_tupla[:limite_meta],
-                    bloco_paginas_kv=bloco_p,
-                    tokens_por_pagina=self._tokens_por_pagina,
-                    _em_bytes_brutos=True,
+                    cache_pref = self._cache_prefixo_hash
+                if (
+                    cache_pref is not None
+                    and toks_need_meta <= cache_pref[2]
+                    and len(cache_pref[1]) >= toks_need_meta * 8
+                    and cache_pref[1][: toks_need_meta * 8] == raw_bytes_toks[: toks_need_meta * 8]
+                ):
+                    meta_alvo = cache_pref[3][:max_b_alvo_need]
+                    meta_draft = cache_pref[4][:max_b_draft_need]
+                    cache_hit_meta = True
+        if limite_meta > 0 and not cache_hit_meta:
+            meta_alvo, meta_draft = _calcular_metadados_blocos_prefixo(
+                tokens_tupla[:limite_meta],
+                bloco_paginas_kv=bloco_p,
+                tokens_por_pagina=self._tokens_por_pagina,
+                _raw_bytes=raw_bytes_toks[: limite_meta * 8],
+                _em_bytes_brutos=True,
+            )
+            with self._trava:
+                self._cache_prefixo_hash = (
+                    tokens_tupla,
+                    raw_bytes_toks,
+                    limite_meta,
+                    meta_alvo,
+                    meta_draft,
                 )
 
         todos_fontes: list[Any] = list(kv_paginas.values()) + list(estados_gdn_ple.values())
@@ -2209,7 +1743,7 @@ class CachePrefixoTier2RAM:
                     n_blocos = (n_p + bloco_p - 1) // bloco_p
                     forma_cheia = (bloco_p,) + forma_src[1:]
                     custo_cheio = (
-                        self._custo_bloco_pinned(forma_cheia, tensor_kv.dtype, elem_sz)
+                        self._custo_bloco_pinned(forma_cheia, elem_sz)
                         if usar_dma
                         else int(bloco_p * elem_sz * nelem_por_pagina)
                     )
@@ -2224,7 +1758,7 @@ class CachePrefixoTier2RAM:
                         else:
                             forma_b = (qtd,) + forma_src[1:]
                             custo_b = (
-                                self._custo_bloco_pinned(forma_b, tensor_kv.dtype, elem_sz)
+                                self._custo_bloco_pinned(forma_b, elem_sz)
                                 if usar_dma
                                 else int(qtd * elem_sz * nelem_por_pagina)
                             )
@@ -2288,7 +1822,7 @@ class CachePrefixoTier2RAM:
             eh_cuda_e = bool(usar_dma and _eh_tensor_cuda(src_est))
             if eh_cuda_e:
                 tem_est_cuda = True
-            custo_e = self._custo_bloco_pinned(forma_e, src_est.dtype, elem_sz) if eh_cuda_e else _nbytes_tensor(src_est)
+            custo_e = self._custo_bloco_pinned(forma_e, elem_sz) if eh_cuda_e else _nbytes_tensor(src_est)
             plano_est.append((nome, src_est, forma_e, src_est.dtype, elem_sz, custo_e, eh_cuda_e))
             bytes_priv_est_h += custo_e
 
@@ -2300,7 +1834,7 @@ class CachePrefixoTier2RAM:
             forma_h = tuple(int(d) for d in h_alvo_ultimo.shape)
             elem_sz_h = int(h_alvo_ultimo.element_size()) if hasattr(h_alvo_ultimo, "element_size") else 4
             eh_cuda_h = bool(usar_dma and _eh_tensor_cuda(h_alvo_ultimo))
-            custo_h = self._custo_bloco_pinned(forma_h, h_alvo_ultimo.dtype, elem_sz_h) if eh_cuda_h else _nbytes_tensor(h_alvo_ultimo)
+            custo_h = self._custo_bloco_pinned(forma_h, elem_sz_h) if eh_cuda_h else _nbytes_tensor(h_alvo_ultimo)
             bytes_priv_est_h += custo_h
 
         bytes_logicos_entrada += bytes_priv_est_h
@@ -2323,18 +1857,13 @@ class CachePrefixoTier2RAM:
         # remove eventual duplicata de mesma chave exata, garante espaço incremental e adquire blocos novos.
         decisoes_kv: dict[tuple[str, int], tuple[str, Any]] = {}  # (nome, bi) -> ("reuso", blk) | ("novo", (chave_pool, tensor))
         adquiridos_pinned_todos: list[tuple[tuple[tuple[int, ...], Any], Any]] = []
-        # Destinos quentes (reuso/slab pré-aquecido) opcionais para estados já em CPU (evita cold `hipHostMalloc`).
-        est_cpu_warm_dst: dict[str, tuple[tuple[tuple[int, ...], Any], Any]] = {}
-        h_cpu_warm_dst: tuple[tuple[tuple[int, ...], Any], Any] | None = None
         meta_slab_pinned: dict[int, tuple[Any, int]] = {}
         with self._trava:
             # 1a. Fixa refcount dos blocos compartilhados já existentes antes de remover duplicata ou evictar LRU.
             requisicoes_pinned_novas: list[tuple[tuple[int, ...], Any, int]] = []
             novos_indices_kv: list[tuple[str, int, tuple[Any, ...] | None, tuple[tuple[int, ...], Any], bytes, tuple[int, ...], int]] = []
             bytes_novos_necessarios = bytes_priv_est_h
-            bytes_slab_u8_disp = len(self._slabs_u8_prontos) * self._tamanho_slab_u8
-            if self._slab_u8_parcial is not None:
-                bytes_slab_u8_disp += max(0, int(self._slab_u8_parcial[3]) - int(self._slab_u8_parcial[2]))
+            bytes_slab_u8_disp = self._bytes_na_reserva_locked()
             reservas_pool_exato: dict[tuple[tuple[int, ...], Any], int] = {}
 
             for nome, _tensor_kv, _forma_src, n_p, blocos_tensor in plano_kv_meta:
@@ -2342,7 +1871,12 @@ class CachePrefixoTier2RAM:
                     blk_hit: _BlocoKVCompartilhado | None = None
                     if chave_dedup is not None:
                         cand = self._blocos_compartilhados.get(chave_dedup)
-                        if cand is not None and cand.pinned == bool(usar_dma) and cand.hash_prev == dig_prev:
+                        if (
+                            cand is not None
+                            and cand.pinned == bool(usar_dma)
+                            and cand.hash_prev == dig_prev
+                            and (em_conferencia or not cand.em_conferencia)
+                        ):
                             if isinstance(toks_loc, bytes) and cand.tokens_bloco_raw:
                                 if cand.tokens_bloco_raw is toks_loc or cand.tokens_bloco_raw == toks_loc:
                                     blk_hit = cand
@@ -2361,11 +1895,7 @@ class CachePrefixoTier2RAM:
                             disp_pool_ex = len(self._pool_blocos_livres.get(chave_ex, ())) - reservas_pool_exato.get(chave_ex, 0)
                             if disp_pool_ex > 0:
                                 reservas_pool_exato[chave_ex] = reservas_pool_exato.get(chave_ex, 0) + 1
-                            elif (
-                                custo_b <= self._tamanho_slab_u8
-                                and bytes_slab_u8_disp >= custo_b
-                                and (self._bytes_pool_alocados + bytes_novos_necessarios + custo_b) <= self._orcamento_bytes
-                            ):
+                            elif bytes_slab_u8_disp >= custo_b:
                                 bytes_slab_u8_disp -= custo_b
                             else:
                                 forma_ch, custo_ch = cauda_fallback_cheia
@@ -2407,11 +1937,6 @@ class CachePrefixoTier2RAM:
                 if adquiridos_pinned_todos:
                     self._devolver_blocos_pool_locked(adquiridos_pinned_todos)
                     adquiridos_pinned_todos.clear()
-                if est_cpu_warm_dst:
-                    self._devolver_blocos_pool_locked(list(est_cpu_warm_dst.values()))
-                    est_cpu_warm_dst.clear()
-                if h_cpu_warm_dst is not None:
-                    self._devolver_blocos_pool_locked([h_cpu_warm_dst])
 
             if bytes_logicos_entrada > self._orcamento_bytes or not self._garantir_espaco_locked(bytes_novos_necessarios):
                 _rollback_fase1_locked()
@@ -2425,30 +1950,6 @@ class CachePrefixoTier2RAM:
                     _rollback_fase1_locked()
                     return None
                 adquiridos_pinned_todos = adquiridos
-
-            # Para estados já em CPU (`ckpt_prompt_estados`, multi-checkpoints `16k`), aproveita blocos quentes
-            # já disponíveis em `_pool_blocos_livres` sem jamais disparar `hipHostMalloc` frio na thread crítica.
-            if usar_dma:
-                for nome_e, _src_est, forma_e, dt_e, _es_e, _ce, eh_cuda_e in plano_est:
-                    if eh_cuda_e:
-                        continue
-                    chave_e = (forma_e, dt_e)
-                    fila_e = self._pool_blocos_livres.get(chave_e)
-                    if fila_e:
-                        bl_e = fila_e.pop()
-                        if not fila_e:
-                            self._pool_blocos_livres.pop(chave_e, None)
-                        self._blocos_reusados_pool += 1
-                        est_cpu_warm_dst[nome_e] = (chave_e, bl_e)
-                if h_alvo_ultimo is not None and not eh_cuda_h:
-                    chave_h_p = (forma_h, h_alvo_ultimo.dtype)
-                    fila_h = self._pool_blocos_livres.get(chave_h_p)
-                    if fila_h:
-                        bl_h = fila_h.pop()
-                        if not fila_h:
-                            self._pool_blocos_livres.pop(chave_h_p, None)
-                        self._blocos_reusados_pool += 1
-                        h_cpu_warm_dst = (chave_h_p, bl_h)
 
         # Fase 2 (fora da trava): copia apenas os blocos novos + estados recorrentes (zero `index_select` e zero D2H
         # em blocos reusados!). Quando `paginas_usadas` é não-contígua, fatia zero-copy para blocos/runs contíguos e
@@ -2555,7 +2056,7 @@ class CachePrefixoTier2RAM:
                         pos_b = 0
                         for nome, tensor_kv, forma_src, n_p, blocos_tensor in plano_kv_meta:
                             if n_p == 0:
-                                kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype, pinned=False)
+                                kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype)
                                 kv_blocos_pool[nome] = []
                                 continue
                             lista_bl: list[Any] = []
@@ -2570,7 +2071,7 @@ class CachePrefixoTier2RAM:
                             run_p_fim = 0
 
                             def _descarregar_run_slab() -> None:
-                                nonlocal run_slab, run_idx0, run_cnt, run_p_ini, run_p_fim, bytes_copiados_d2h_reais
+                                nonlocal run_slab, run_idx0, run_cnt, bytes_copiados_d2h_reais
                                 if run_cnt <= 0 or run_slab is None:
                                     return
                                 dst_run = run_slab[run_idx0 : run_idx0 + run_cnt].reshape(
@@ -2651,83 +2152,28 @@ class CachePrefixoTier2RAM:
                     # Todos os blocos KV foram 100% deduplicados (zero `index_select`, zero D2H KV, zero stream GPU).
                     for nome, tensor_kv, forma_src, n_p, blocos_tensor in plano_kv_meta:
                         if n_p == 0:
-                            kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype, pinned=False)
+                            kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype)
                             kv_blocos_pool[nome] = []
                             continue
                         lista_bl = [decisoes_kv[(nome, bi)][1].tensor for bi, *_rest in blocos_tensor]
                         kv_blocos_pool[nome] = lista_bl
                         kv_ram[nome] = lista_bl[0][:n_p] if len(lista_bl) == 1 else lista_bl
 
-                # 2d. Copia estados já residentes em CPU fora da stream GPU (em paralelo ao SDMA D2H já disparado!).
-                tem_est_ou_h_cpu = any(not eh_cuda_e for *_r, eh_cuda_e in plano_est) or (
-                    h_alvo_ultimo is not None and not eh_cuda_h
-                )
-                if tem_est_ou_h_cpu:
-                    inf_mode_cpu = getattr(t, "inference_mode", None)
-                    ctx_cpu = inf_mode_cpu(False) if callable(inf_mode_cpu) else contextlib.nullcontext()
-                    with ctx_cpu:
-                        # Empacota todos os estados CPU sem destino quente em 1 único slab `uint8` contíguo
-                        # (elimina ~60 syscalls `mmap` + page faults separados: 7,9 ms -> 2,2 ms!).
-                        frios_cpu: list[tuple[str, Any, tuple[int, ...], Any, int]] = []
-                        for nome, src_est, forma_e, dt_e, es_e, _ce, eh_cuda_e in plano_est:
-                            if eh_cuda_e:
-                                continue
-                            par_warm = est_cpu_warm_dst.get(nome)
-                            if par_warm is not None:
-                                chave_pool, dst = par_warm
-                                dst.copy_(src_est.detach(), non_blocking=False)
-                                estados_ram[nome] = dst
-                                blocos_fixos_privados.append((chave_pool, dst))
-                            else:
-                                frios_cpu.append((nome, src_est, forma_e, dt_e, es_e))
-
-                        if frios_cpu:
-                            dtype_u8_cpu = getattr(t, "uint8", None)
-                            usou_slab_cpu = False
-                            if dtype_u8_cpu is not None and len(frios_cpu) >= 2:
-                                meta_frios: list[tuple[str, Any, tuple[int, ...], Any, int, int]] = []
-                                off_sl = 0
-                                for nome, src_est, forma_e, dt_e, es_e in frios_cpu:
-                                    ne_f = 1
-                                    for d_f in forma_e:
-                                        ne_f *= int(d_f)
-                                    nb_f = max(1, ne_f * max(1, int(es_e)))
-                                    alinh = (off_sl + 255) & ~255
-                                    meta_frios.append((nome, src_est, forma_e, dt_e, alinh, nb_f))
-                                    off_sl = alinh + nb_f
-                                try:
-                                    slab_cpu = self._alocar_host_direto(t, (off_sl,), dtype_u8_cpu, pinned=False)
-                                    if hasattr(slab_cpu, "view"):
-                                        for nome, src_est, forma_e, dt_e, off_i, nb_i in meta_frios:
-                                            dst = slab_cpu[off_i : off_i + nb_i].view(dt_e).reshape(forma_e)
-                                            dst.copy_(src_est.detach(), non_blocking=False)
-                                            estados_ram[nome] = dst
-                                        usou_slab_cpu = True
-                                except (RuntimeError, TypeError, AttributeError):
-                                    usou_slab_cpu = False
-                            if not usou_slab_cpu:
-                                for nome, src_est, forma_e, dt_e, _es_e in frios_cpu:
-                                    dst = self._alocar_host_direto(t, forma_e, dt_e, pinned=False)
-                                    dst.copy_(src_est.detach(), non_blocking=False)
-                                    estados_ram[nome] = dst
-
-                        if h_alvo_ultimo is not None and not eh_cuda_h:
-                            if h_cpu_warm_dst is not None:
-                                chave_pool, h_ram = h_cpu_warm_dst
-                                h_ram.copy_(h_alvo_ultimo.detach(), non_blocking=False)
-                                blocos_fixos_privados.append((chave_pool, h_ram))
-                            else:
-                                h_ram = self._alocar_host_direto(t, forma_h, h_alvo_ultimo.dtype, pinned=False)
-                                h_ram.copy_(h_alvo_ultimo.detach(), non_blocking=False)
+                # 2d. Estados que já estão na CPU (checkpoints do slot) passam a ser da entrada, sem cópia.
+                for nome, src_est, _fe, _de, _ee, _ce, eh_cuda_e in plano_est:
+                    if not eh_cuda_e:
+                        estados_ram[nome] = src_est.detach()
+                if h_alvo_ultimo is not None and not eh_cuda_h:
+                    h_ram = h_alvo_ultimo.detach()
             else:
                 for nome, tensor_kv, forma_src, n_p, blocos_tensor in plano_kv_meta:
                     if n_p == 0:
-                        kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype, pinned=False)
+                        kv_ram[nome] = self._alocar_host(forma_src, tensor_kv.dtype)
                         continue
                     src_det = tensor_kv.detach()
                     if len(blocos_tensor) == 1 and blocos_tensor[0][8] is None:
                         # Caminho CPU direto sem deduplicação de blocos (100% compatível com layout legado).
-                        dst = self._alocar_host(forma_src, tensor_kv.dtype, pinned=False)
+                        dst = self._alocar_host(forma_src, tensor_kv.dtype)
                         bytes_copiados_d2h_reais += _copiar_intervalo_kv(
                             src_det, dst, 0, n_p, non_blocking=False, stream_alvo=None
                         )
@@ -2740,7 +2186,7 @@ class CachePrefixoTier2RAM:
                             blk_hit = dec[1]
                             lista_bl_cpu.append(blk_hit.tensor)
                         else:
-                            dst_b = self._alocar_host(forma_b, dt_b, pinned=False)
+                            dst_b = self._alocar_host(forma_b, dt_b)
                             bytes_copiados_d2h_reais += _copiar_intervalo_kv(
                                 src_det, dst_b[:qtd], p_ini, p_fim, non_blocking=False, stream_alvo=None
                             )
@@ -2753,12 +2199,12 @@ class CachePrefixoTier2RAM:
                     kv_ram[nome] = lista_bl_cpu[0][:n_p] if len(lista_bl_cpu) == 1 else lista_bl_cpu
 
                 for nome, src_est, forma_e, dt_e, _ee, _ce, _eh_c in plano_est:
-                    dst = self._alocar_host(forma_e, dt_e, pinned=False)
+                    dst = self._alocar_host(forma_e, dt_e)
                     dst.copy_(src_est.detach(), non_blocking=False)
                     estados_ram[nome] = dst
                 if h_alvo_ultimo is not None:
                     h_ram = self._alocar_host(
-                        tuple(h_alvo_ultimo.shape), h_alvo_ultimo.dtype, pinned=False
+                        tuple(h_alvo_ultimo.shape), h_alvo_ultimo.dtype
                     )
                     h_ram.copy_(h_alvo_ultimo.detach(), non_blocking=False)
         except Exception:
@@ -2770,11 +2216,8 @@ class CachePrefixoTier2RAM:
             with self._trava:
                 for blk_r in blocos_reusados_pin:
                     self._liberar_bloco_compartilhado_locked(blk_r)
-                devolver_exc = list(adquiridos_pinned_todos) + list(est_cpu_warm_dst.values())
-                if h_cpu_warm_dst is not None:
-                    devolver_exc.append(h_cpu_warm_dst)
-                if devolver_exc:
-                    self._devolver_blocos_pool_locked(devolver_exc)
+                if adquiridos_pinned_todos:
+                    self._devolver_blocos_pool_locked(adquiridos_pinned_todos)
             raise
 
         # Fase 3 (sob trava): registra novos blocos compartilhados no índice global (resolvendo eventual corrida),
@@ -2801,6 +2244,7 @@ class CachePrefixoTier2RAM:
                     existente_blk is not None
                     and existente_blk.pinned == bool(usar_dma)
                     and existente_blk.hash_prev == dig_prev
+                    and (em_conferencia or not existente_blk.em_conferencia)
                     and _tokens_bloco_iguais(existente_blk, toks_tup_n, toks_raw_n)
                 ):
                     # Outra thread registrou o mesmo bloco durante nossa cópia: reutiliza e devolve nosso buffer.
@@ -2831,6 +2275,7 @@ class CachePrefixoTier2RAM:
                         refcount=1,
                         evento_copia=evento_copia,
                         tokens_bloco_raw=toks_raw_n,
+                        em_conferencia=em_conferencia,
                     )
                     novos_blks_inseridos.append(novo_blk)
                     blocos_comp_finais.append(novo_blk)
@@ -2878,12 +2323,19 @@ class CachePrefixoTier2RAM:
                 pinned=bool(usar_dma),
                 pos_prefill_puro=limite_dedup,
                 tag_caminho_dedup=tag_dedup,
+                em_conferencia=em_conferencia,
                 mv_u32=_criar_mv_u32_entrada(tokens_tupla, raw_bytes_toks),
             )
 
+            if self._slabs_emprestados:
+                armazens = {_id_armazem(e) for e in estados_ram.values()}
+                entrada.slabs_emprestados = tuple(armazens & self._slabs_emprestados.keys())
+                self._slabs_em_entradas += len(entrada.slabs_emprestados)
             self._seq_id += 1
             eid = self._seq_id
             self._lru[eid] = entrada
+            if em_conferencia:
+                self._eids_em_conferencia.append(eid)
             self._indice.setdefault(chave, []).append(eid)
             tam = len(tokens_tupla)
             self._contagem_tamanhos[tam] = self._contagem_tamanhos.get(tam, 0) + 1
@@ -2892,9 +2344,45 @@ class CachePrefixoTier2RAM:
             self._dedup_hits += dedup_hits_nesta
             self._bytes_economizados_dedup_total += bytes_econ_nesta
 
-        if usar_dma:
-            self._disparar_preaquecimento_se_pronto()
         return entrada
+
+    def confirmar_conferencia(self) -> None:
+        """Torna visíveis as entradas gravadas com `em_conferencia=True` e os blocos KV que elas criaram.
+
+        @return None
+        @llmdoc Chamada pelo motor depois de conferir que o prefill terminou com estado finito.
+        """
+        with self._trava:
+            for eid in self._eids_em_conferencia:
+                entrada = self._lru.get(eid)
+                if entrada is None:
+                    continue
+                entrada.em_conferencia = False
+                for bloco in entrada.blocos_kv_compartilhados:
+                    bloco.em_conferencia = False
+            self._eids_em_conferencia.clear()
+
+    def descartar_prefixos(self, prompt_ids: Sequence[int]) -> int:
+        """Remove toda entrada cujos tokens são prefixo de `prompt_ids`, inclusive as que estão em conferência.
+
+        @param prompt_ids Tokens do pedido que falhou.
+        @return Quantidade de entradas removidas.
+        @llmdoc O pedido repetido recomeça do zero: nem o que ele gravou nem o prefixo de onde ele partiu sobram. Blocos
+                KV que outras entradas também usam continuam vivos pelo `refcount`.
+        """
+        prompt = tuple(prompt_ids)
+        with self._trava:
+            eids = [
+                eid
+                for eid, ent in self._lru.items()
+                if len(ent.tokens) <= len(prompt)
+                and ent.tokens[-1] == prompt[len(ent.tokens) - 1]
+                and ent.tokens == prompt[: len(ent.tokens)]
+            ]
+            for eid in eids:
+                self._remover_entrada_id_locked(eid, contar_eviction=False)
+            self._eids_em_conferencia = [eid for eid in self._eids_em_conferencia if eid in self._lru]
+        return len(eids)
 
     def buscar_melhor_prefixo(
         self,
@@ -2913,10 +2401,8 @@ class CachePrefixoTier2RAM:
                 `list(entrada.tokens) == list(prompt_ids[:len(entrada.tokens)])`, ou `None` em caso de miss.
         @llmdoc Curto-circuita em O(1) antes de converter `prompt_ids` quando o cache está vazio ou sem prefixos
                 em `(min_tokens, len(prompt_ids))`, converte apenas o prefixo `[:max_n]` necessário e calcula
-                `blake2b` incremental O(max_n) fora da trava (A13). Dispara de forma não-bloqueante o pré-aquecimento
-                de slabs `uint8` em thread de fundo assim que CUDA já estiver inicializada pelo motor.
+                `blake2b` incremental O(max_n) fora da trava (A13).
         """
-        self._disparar_preaquecimento_se_pronto()
         tam_prompt = len(prompt_ids)
         piso_tokens = max(0, int(min_tokens))
         with self._trava:
@@ -2935,58 +2421,94 @@ class CachePrefixoTier2RAM:
         # Passada incremental O(max_n) fora da trava: converte int64 uma única vez via `islice` (sem fatiar
         # `list` nem criar `tuple` intermediária de até 2M tokens sob trava do chamador) e acumula blake2b (A13/A4).
         chaves_por_tam: list[tuple[int, tuple[bytes, int]]] = []
-        buf_q: array.array | None = None
-        prompt_pref: tuple[int, ...] | None = None
-        if _chave_prefixo_tokens is _CHAVE_PREFIXO_PADRAO:
-            buf = array.array("q", itertools.islice(prompt_ids, max_n))
-            buf_q = buf
-            if buf.itemsize == 8:
-                if sys.byteorder != "little":
-                    buf_le = array.array("q", buf)
-                    buf_le.byteswap()
-                    raw_bytes = memoryview(buf_le).cast("B")
-                else:
-                    raw_bytes = memoryview(buf).cast("B")
+        buf_q = buf = array.array("q", itertools.islice(prompt_ids, max_n))
+        if buf.itemsize == 8:
+            if sys.byteorder != "little":
+                buf_le = array.array("q", buf)
+                buf_le.byteswap()
+                raw_bytes = memoryview(buf_le).cast("B")
             else:
-                raw_bytes = memoryview(
-                    b"".join(int(x).to_bytes(8, byteorder="little", signed=True) for x in buf)
-                )
-            hasher = hashlib.blake2b(digest_size=16)
-            pos_ant = 0
-            for n in tamanhos_asc:
-                hasher.update(raw_bytes[pos_ant * 8 : n * 8])
-                chaves_por_tam.append((n, (hasher.digest(), n)))
-                pos_ant = n
+                raw_bytes = memoryview(buf).cast("B")
         else:
-            prompt_pref = tuple(int(x) for x in itertools.islice(prompt_ids, max_n))
-            for n in tamanhos_asc:
-                chaves_por_tam.append((n, _chave_prefixo_tokens(prompt_pref[:n])))
+            raw_bytes = memoryview(
+                b"".join(int(x).to_bytes(8, byteorder="little", signed=True) for x in buf)
+            )
+        hasher = hashlib.blake2b(digest_size=16)
+        pos_ant = 0
+        for n in tamanhos_asc:
+            hasher.update(raw_bytes[pos_ant * 8 : n * 8])
+            chaves_por_tam.append((n, (hasher.digest(), n)))
+            pos_ant = n
 
         with self._trava:
             for n, chave in reversed(chaves_por_tam):
                 ids = self._indice.get(chave)
                 if not ids:
                     continue
-                if buf_q is not None:
-                    for eid in ids:
-                        entrada = self._lru[eid]
-                        if len(entrada.tokens) == n and all(a == b for a, b in zip(entrada.tokens, buf_q)):
-                            self._lru.move_to_end(eid)
-                            self._hits += 1
-                            return entrada
-                else:
-                    assert prompt_pref is not None
-                    prefixo = prompt_pref[:n]
-                    for eid in ids:
-                        entrada = self._lru[eid]
-                        if entrada.tokens == prefixo:
-                            self._lru.move_to_end(eid)
-                            self._hits += 1
-                            return entrada
+                for eid in ids:
+                    entrada = self._lru[eid]
+                    if entrada.em_conferencia:
+                        continue
+                    if len(entrada.tokens) == n and all(a == b for a, b in zip(entrada.tokens, buf_q)):
+                        self._lru.move_to_end(eid)
+                        self._hits += 1
+                        return entrada
 
             if contar_miss:
                 self._misses += 1
             return None
+
+    def reservar_estagio_restauracao(self) -> None:
+        """Reserva na GPU, na carga, a área por onde passam os lotes da restauração H2D.
+
+        @return None
+        @llmdoc Feita uma vez: em serviço, um pedido de HBM que não coubesse faria o ROCr mexer nas filas em uso.
+        """
+        if self._estagio_restauracao is not None or self._orcamento_bytes <= 0 or not self._usar_pinned:
+            return
+        t = self._obter_torch()
+        cuda = getattr(t, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            inf_mode = getattr(t, "inference_mode", None)
+            with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+                self._estagio_restauracao = t.empty((self.ESTAGIO_RESTAURACAO_BYTES,), dtype=t.uint8, device="cuda:0")
+
+    def _copiar_lotes_h2d(self, pecas: list[tuple[Any, Any]]) -> None:
+        """Leva peças da RAM para a GPU juntando as vizinhas na memória do host em uma cópia só.
+
+        @param pecas Pares `(origem, gravar)`: tensor contíguo na CPU, de até `ESTAGIO_RESTAURACAO_BYTES`, e a função que
+               recebe a mesma peça já na GPU e a grava no destino.
+        @return None
+        @llmdoc Cada cópia H2D custa de 20 a 50 us de despacho, qualquer que seja o tamanho. Aqui a quantidade delas depende
+                dos blocos contíguos na RAM, e não da fragmentação das páginas de destino. Chamar dentro da stream de cópia:
+                a ordem dela permite reusar o estágio de um lote para o outro, e a trava impede que duas voltas se misturem.
+        """
+        t = self._obter_torch()
+        self.reservar_estagio_restauracao()
+        estagio = self._estagio_restauracao
+        cap = int(estagio.numel())
+        fila = sorted(((int(src.data_ptr()), _nbytes_tensor(src), src, gravar) for src, gravar in pecas), key=lambda x: x[0])
+        with self._trava_estagio:
+            i = 0
+            while i < len(fila):
+                base, nb, src, _ = fila[i]
+                arm = src.untyped_storage()
+                ini_arm = int(arm.data_ptr())
+                fim = base + nb
+                j = i + 1
+                while (
+                    j < len(fila)
+                    and fila[j][0] - fim < 4096
+                    and fila[j][0] + fila[j][1] - base <= cap
+                    and int(fila[j][2].untyped_storage().data_ptr()) == ini_arm
+                ):
+                    fim = max(fim, fila[j][0] + fila[j][1])
+                    j += 1
+                lote = t.empty((0,), dtype=t.uint8).set_(arm, base - ini_arm, (fim - base,))
+                estagio[: fim - base].copy_(lote, non_blocking=True)
+                for ptr, nb_p, src_p, gravar in fila[i:j]:
+                    gravar(estagio[ptr - base : ptr - base + nb_p].view(src_p.dtype).view(src_p.shape))
+                i = j
 
     def restaurar_slot_gpu(
         self,
@@ -3068,7 +2590,7 @@ class CachePrefixoTier2RAM:
             bytes_copiados = 0
             h_restaurado: Any | None = None
 
-            def _executar_copias(non_blocking: bool, stream_alvo: Any | None = None) -> Any:
+            def _copias_na_cpu() -> Any:
                 nonlocal bytes_copiados
                 runs_cache: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
                 idx_dst_por_device: dict[Any, Any] = {}
@@ -3095,8 +2617,7 @@ class CachePrefixoTier2RAM:
                     ):
                         for off_r, pag_r, qtd_r in runs:
                             dst_kv[pag_r : pag_r + qtd_r].copy_(
-                                fatia_src[off_r : off_r + qtd_r],
-                                non_blocking=non_blocking,
+                                fatia_src[off_r : off_r + qtd_r]
                             )
                         return
                     dev_dst = dst_kv.device
@@ -3104,15 +2625,12 @@ class CachePrefixoTier2RAM:
                     if idx_total is None:
                         t_idx = self._obter_torch()
                         idx_total = t_idx.as_tensor(pags_dst, dtype=t_idx.long, device=dev_dst)
-                        if stream_alvo is not None and _eh_tensor_cuda(idx_total):
-                            _registrar_stream_seguro(idx_total, stream_alvo)
                         idx_dst_por_device[dev_dst] = idx_total
                     idx_sub = idx_total[p_ini:p_fim]
                     if fatia_src.device != dev_dst or fatia_src.dtype != dst_kv.dtype:
                         fatia_gpu = fatia_src.to(
                             device=dev_dst,
                             dtype=dst_kv.dtype,
-                            non_blocking=non_blocking,
                         )
                     else:
                         fatia_gpu = fatia_src
@@ -3143,7 +2661,7 @@ class CachePrefixoTier2RAM:
                                 p_fim = p_ini + qtd
                             fatia_src = bloco_src[:qtd]
                             if pags_dst is None:
-                                dst_kv[p_ini:p_fim].copy_(fatia_src, non_blocking=non_blocking)
+                                dst_kv[p_ini:p_fim].copy_(fatia_src)
                             else:
                                 _restaurar_fatia_kv_em_paginas(dst_kv, fatia_src, p_ini, p_fim)
                             bytes_copiados += _nbytes_tensor(fatia_src)
@@ -3152,7 +2670,7 @@ class CachePrefixoTier2RAM:
                         if n_p > 0:
                             if pags_dst is None:
                                 alvo = dst_kv[:n_p] if int(dst_kv.shape[0]) > n_p else dst_kv
-                                alvo.copy_(src_kv, non_blocking=non_blocking)
+                                alvo.copy_(src_kv)
                             else:
                                 _restaurar_fatia_kv_em_paginas(dst_kv, src_kv, 0, n_p)
                         bytes_copiados += _nbytes_tensor(src_kv)
@@ -3178,14 +2696,14 @@ class CachePrefixoTier2RAM:
                                 f"destination={tuple(dst_raw.shape)}, source={tuple(src_est.shape)}"
                             )
                         dst_est = dst_raw
-                    dst_est.copy_(src_est, non_blocking=non_blocking)
+                    dst_est.copy_(src_est)
                     bytes_copiados += _nbytes_tensor(src_est)
 
                 if entrada.h_alvo_ultimo is None:
                     return None
                 bytes_copiados += _nbytes_tensor(entrada.h_alvo_ultimo)
                 if h_alvo_destino is not None:
-                    h_alvo_destino.copy_(entrada.h_alvo_ultimo, non_blocking=non_blocking)
+                    h_alvo_destino.copy_(entrada.h_alvo_ultimo)
                     return h_alvo_destino
 
                 # Infere dispositivo a partir dos destinos disponíveis e devolve cópia isolada.
@@ -3195,15 +2713,95 @@ class CachePrefixoTier2RAM:
                         dispositivo = cand.device
                         break
                 if dispositivo is not None and str(dispositivo) != "cpu":
-                    return entrada.h_alvo_ultimo.to(device=dispositivo, non_blocking=non_blocking)
+                    return entrada.h_alvo_ultimo.to(device=dispositivo)
                 return entrada.h_alvo_ultimo.clone()
+
+            def _copias_em_lotes(stream_alvo: Any) -> Any:
+                """Monta as peças da entrada (KV por trecho contíguo na RAM e um estado por peça) e as envia em lotes."""
+                nonlocal bytes_copiados
+                t = self._obter_torch()
+                cap = self.ESTAGIO_RESTAURACAO_BYTES
+                pecas: list[tuple[Any, Any]] = []
+                idx_dst: Any = None
+
+                def _gravar_kv(dst_kv: Any, p_ini: int, p_fim: int) -> Any:
+                    nonlocal idx_dst
+                    pag = p_ini if pags_dst is None else pags_dst[p_ini]
+                    if pags_dst is None or all(p == pag + k for k, p in enumerate(pags_dst[p_ini:p_fim])):
+                        return dst_kv[pag : pag + p_fim - p_ini].copy_
+                    if idx_dst is None:
+                        idx_dst = t.as_tensor(pags_dst, dtype=t.long, device=dst_kv.device)
+                        _registrar_stream_seguro(idx_dst, stream_alvo)
+                    idx = idx_dst[p_ini:p_fim]
+                    return lambda peca: dst_kv.index_copy_(0, idx, peca)
+
+                for nome, src_kv in entrada.kv_paginas.items():
+                    blocos = (entrada.kv_blocos_pool.get(nome) if entrada.kv_blocos_pool else None) or [src_kv]
+                    # A14: só as páginas salvas daquele tensor; o resto do último bloco nunca foi escrito.
+                    resta = sum(int(b.shape[0]) for b in blocos)
+                    if len(blocos) > 1:
+                        resta = min(resta, int(entrada.num_paginas), int(entrada.kv_num_paginas_por_tensor.get(nome, resta)))
+                    else:
+                        resta = min(resta, int(src_kv.shape[0]))
+                    trechos: list[list[int]] = []  # [bloco, primeira página no bloco, ponteiro, páginas]
+                    for bi, b in enumerate(blocos):
+                        qtd = min(resta, int(b.shape[0]))
+                        if qtd <= 0:
+                            break
+                        resta -= qtd
+                        nb_pag = _nbytes_tensor(b) // int(b.shape[0])
+                        max_pag = cap // nb_pag
+                        ptr, arm = int(b.data_ptr()), int(b.untyped_storage().data_ptr())
+                        if trechos:
+                            b_ant, _o, ptr_ant, n_ant = trechos[-1]
+                            if (
+                                ptr == ptr_ant + n_ant * nb_pag
+                                and n_ant + qtd <= max_pag
+                                and int(blocos[b_ant].untyped_storage().data_ptr()) == arm
+                            ):
+                                trechos[-1][3] += qtd
+                                continue
+                        for o in range(0, qtd, max_pag):
+                            trechos.append([bi, o, ptr + o * nb_pag, min(max_pag, qtd - o)])
+                    p_ini = 0
+                    dst_kv = kv_destino[nome]
+                    for bi, o, _ptr, n in trechos:
+                        b = blocos[bi]
+                        por_pag = int(b.numel()) // int(b.shape[0])
+                        origem = t.empty((0,), dtype=b.dtype).set_(
+                            b.untyped_storage(), int(b.storage_offset()) + o * por_pag, (n, *b.shape[1:])
+                        )
+                        pecas.append((origem, _gravar_kv(dst_kv, p_ini, p_ini + n)))
+                        bytes_copiados += _nbytes_tensor(origem)
+                        p_ini += n
+
+                for nome, src_est in entrada.estados_gdn_ple.items():
+                    dst_est = estados_gdn_ple_destino[nome]
+                    if slot_id is not None:
+                        dst_est = dst_est[int(slot_id)]
+                    if tuple(dst_est.shape) != tuple(src_est.shape):
+                        raise ValueError(
+                            f"Incompatible shape when restoring state {nome!r} in slot {slot_id}: "
+                            f"destination={tuple(dst_est.shape)}, source={tuple(src_est.shape)}"
+                        )
+                    pecas.append((src_est, dst_est.copy_))
+                    bytes_copiados += _nbytes_tensor(src_est)
+                self._copiar_lotes_h2d(pecas)
+
+                h_ram = entrada.h_alvo_ultimo
+                if h_ram is None:
+                    return None
+                bytes_copiados += _nbytes_tensor(h_ram)
+                if h_alvo_destino is not None:
+                    return h_alvo_destino.copy_(h_ram, non_blocking=True)
+                return h_ram.to(device=destinos_checar[0].device, non_blocking=True)
 
             if usar_dma:
                 t = self._obter_torch()
                 stream_copia = self._obter_stream_copia()
                 stream_copia.wait_stream(t.cuda.current_stream())
                 with t.cuda.stream(stream_copia):
-                    h_restaurado = _executar_copias(non_blocking=True, stream_alvo=stream_copia)
+                    h_restaurado = _copias_em_lotes(stream_copia)
                     evento_h2d = t.cuda.Event()
                     evento_h2d.record(stream_copia)
                 if sincronizar:
@@ -3212,7 +2810,7 @@ class CachePrefixoTier2RAM:
                     evento_h2d_pendente = evento_h2d
                     t.cuda.current_stream().wait_event(evento_h2d)
             else:
-                h_restaurado = _executar_copias(non_blocking=False, stream_alvo=None)
+                h_restaurado = _copias_na_cpu()
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             with self._trava:
@@ -3248,33 +2846,17 @@ class CachePrefixoTier2RAM:
                     self._liberar_blocos_entrada_locked(entrada)
 
     def limpar(self) -> None:
-        """Esvazia completamente o cache Tier 2 e descarta o pool interno de blocos pinados livres (A7).
+        """Esvazia o cache Tier 2 e libera a memória fixada sem bloco em uso (A7).
 
         @return None
-        @llmdoc Sincroniza eventos pendentes antes de descartar as entradas, invalida slabs `uint8` pré-aquecidos
-                (inclusive eventual alocação em voo via `_geracao_pool`) e limpa `_pool_blocos_livres` preservando
-                blocos ainda protegidos por `leitores_ativos > 0` em voo.
+        @llmdoc Só no encerramento do motor. Sincroniza eventos pendentes antes de descartar as entradas e preserva os
+                slabs com blocos ainda protegidos por `leitores_ativos > 0`.
         """
-        descartou_host = False
         with self._trava:
-            self._geracao_pool += 1
             self._cache_prefixo_hash = None
             for eid in list(self._lru.keys()):
                 self._remover_entrada_id_locked(eid, contar_eviction=False)
-            if self._fechar_slab_u8_parcial_locked() > 0:
-                descartou_host = True
-            while self._slabs_u8_prontos:
-                custo_sl, _sl = self._slabs_u8_prontos.pop()
-                self._bytes_pool_alocados = max(0, self._bytes_pool_alocados - custo_sl)
-                descartou_host = True
-            if self._pool_blocos_livres:
-                for fila in self._pool_blocos_livres.values():
-                    for bloco in fila:
-                        self._descontar_bloco_descartado_locked(bloco)
-                self._pool_blocos_livres.clear()
-                descartou_host = True
-            if descartou_host:
-                self._liberar_cache_host_pinned()
+            self._descartar_reserva_locked()
 
     def metricas(self) -> dict[str, Any]:
         """Retorna telemetria completa do cache Tier 2 (incluindo deduplicação KV e slabs pré-aquecidos) para `/api/state`.
@@ -3294,7 +2876,6 @@ class CachePrefixoTier2RAM:
                 max(0, blk.refcount - 1) * blk.custo_bytes
                 for blk in self._blocos_compartilhados.values()
             )
-            bytes_res_u8 = sum(c for c, _ in self._slabs_u8_prontos)
             return {
                 "habilitado": self._orcamento_bytes > 0,
                 "orcamento_bytes": self._orcamento_bytes,
@@ -3317,16 +2898,8 @@ class CachePrefixoTier2RAM:
                 "slabs_u8_prontos": len(self._slabs_u8_prontos),
                 "slabs_u8_preaquecidos_total": self._slabs_u8_preaquecidos_total,
                 "slabs_u8_consumidos_total": self._slabs_u8_consumidos_total,
-                "bytes_reserva_slabs_u8": bytes_res_u8,
+                "bytes_reserva_slabs_u8": self._bytes_na_reserva_locked(),
             }
-
-    def estatisticas(self) -> dict[str, Any]:
-        """Retorna telemetria completa do cache Tier 2 (alias explícito para `metricas()`).
-
-        @return Mesmo dicionário de `metricas()`, incluindo `blocos_compartilhados` e `bytes_economizados_dedup`.
-        @llmdoc Mantém compatibilidade com consumidores que consultam `estatisticas()` ou `metricas()`.
-        """
-        return self.metricas()
 
 
 class CarregadorShardsParalelo:
@@ -3386,52 +2959,6 @@ class CarregadorShardsParalelo:
         """
         with self._trava_gpu:
             yield
-
-    def copiar_h2d_seguro(
-        self,
-        tensor_cpu: Any,
-        destino: Any,
-        *,
-        non_blocking: bool = True,
-    ) -> Any:
-        """Copia `tensor_cpu` para `destino` sob trava fina GPU, usando buffer pinned reutilizável quando ativo.
-
-        @param tensor_cpu Tensor fonte na CPU.
-        @param destino Tensor destino (HBM3 GPU ou CPU).
-        @param non_blocking Habilita DMA assíncrono quando `destino` residir em GPU e origem estiver pinada.
-        @return O próprio tensor `destino`.
-        @llmdoc Se `usar_buffer_pinned=True` e `destino.is_cuda`, reutiliza um único buffer byte pinned crescendo
-                apenas sob demanda para acelerar H2D sem fragmentar memória travada do host.
-        """
-        with self._trava_gpu:
-            eh_gpu = _eh_tensor_cuda(destino)
-            if eh_gpu and self._usar_buffer_pinned and not bool(getattr(tensor_cpu, "is_pinned", lambda: False)()):
-                t = self._torch
-                if t is None:
-                    import torch as _torch
-
-                    self._torch = _torch
-                    t = _torch
-                src_cont = tensor_cpu.contiguous()
-                nbytes = _nbytes_tensor(src_cont)
-                # Aguarda eventual transferência DMA anterior do staging antes de sobrescrevê-lo (A6).
-                if self._evento_staging is not None:
-                    self._evento_staging.synchronize()
-                    self._evento_staging = None
-                if self._buffer_pinned_u8 is None or int(self._buffer_pinned_u8.numel()) < nbytes:
-                    self._buffer_pinned_u8 = t.empty(nbytes, dtype=t.uint8, device="cpu", pin_memory=True)
-                vista_u8 = self._buffer_pinned_u8[:nbytes]
-                vista_u8.copy_(src_cont.view(t.uint8).reshape(-1), non_blocking=False)
-                vista_tipada = vista_u8.view(src_cont.dtype).reshape(src_cont.shape)
-                destino.copy_(vista_tipada, non_blocking=bool(non_blocking))
-                if non_blocking and getattr(t, "cuda", None) is not None and t.cuda.is_available():
-                    ev = t.cuda.Event()
-                    ev.record(t.cuda.current_stream())
-                    self._evento_staging = ev
-                return destino
-
-            destino.copy_(tensor_cpu, non_blocking=bool(non_blocking and eh_gpu))
-            return destino
 
     def carregar_shards(
         self,
@@ -3500,32 +3027,6 @@ class CarregadorShardsParalelo:
             self._ultimo_tempo_s = decorrido
         return resultados
 
-    def ler_e_despachar_shards(
-        self,
-        shards: Sequence[Any],
-        ler_shard: Callable[[int, Any], Any],
-        despachar_gpu: Callable[[int, Any, Any], Any],
-        *,
-        callback_progresso: Callable[[int, int, float], None] | None = None,
-    ) -> list[Any]:
-        """Pipeline de dois estágios: leitura paralela em CPU/RAM + despacho serializado sob `secao_gpu()`.
-
-        @param shards Sequência de shards `.safetensors`.
-        @param ler_shard Callback paralelo `(idx, shard) -> dados_cpu` para leitura de disco/page-cache.
-        @param despachar_gpu Callback `(idx, shard, dados_cpu) -> resultado` executado sob trava fina GPU.
-        @param callback_progresso Callback opcional `(concluidos, total, tempo_s)`.
-        @return Lista de resultados de `despachar_gpu` na ordem exata de `shards`.
-        @throws BaseException Re-lança a exceção original caso leitura ou despacho falhe.
-        @llmdoc Maximiza sobreposição entre E/S de disco em N threads e transferências H2D coordenadas na GPU.
-        """
-
-        def _processar(idx: int, shard: Any) -> Any:
-            dados_cpu = ler_shard(idx, shard)
-            with self._trava_gpu:
-                return despachar_gpu(idx, shard, dados_cpu)
-
-        return self.carregar_shards(shards, _processar, callback_progresso=callback_progresso)
-
     def metricas(self) -> dict[str, Any]:
         """Retorna métricas operacionais do carregador paralelo de shards.
 
@@ -3540,111 +3041,6 @@ class CarregadorShardsParalelo:
                 "ultimo_tempo_s": round(self._ultimo_tempo_s, 4),
                 "usar_buffer_pinned": self._usar_buffer_pinned,
             }
-
-
-def dividir_texto_em_blocos_seguros(
-    texto: str,
-    tamanho_bloco_bytes: int = TAMANHO_BLOCO_TEXTO_PADRAO_BYTES,
-) -> list[str]:
-    """Divide um texto longo em blocos alinhados a quebras de linha dupla, simples ou espaços seguros.
-
-    @param texto Texto completo a segmentar.
-    @param tamanho_bloco_bytes Tamanho alvo aproximado de cada bloco em bytes UTF-8 (`>= 64`).
-    @return Lista de trechos não vazios cuja concatenação `"".join(blocos)` reproduz `texto` exatamente.
-    @throws ValueError Se `tamanho_bloco_bytes < 64`.
-    @llmdoc Busca o ponto de corte preferindo `\\n\\n`, depois `\\n`, depois espaço/tabulação, garantindo zero perda
-            de caracteres e preservando fronteiras léxicas naturais.
-    """
-    if tamanho_bloco_bytes < 64:
-        raise ValueError(f"tamanho_bloco_bytes must be >= 64: {tamanho_bloco_bytes!r}")
-    if not texto:
-        return []
-    if len(texto.encode("utf-8")) <= tamanho_bloco_bytes:
-        return [texto]
-
-    # Estima passo em caracteres proporcional à densidade UTF-8 do texto.
-    total_chars = len(texto)
-    total_bytes = len(texto.encode("utf-8"))
-    fator_bytes_char = max(1.0, total_bytes / max(1, total_chars))
-    passo_chars = max(32, int(tamanho_bloco_bytes / fator_bytes_char))
-    janela_min = max(16, passo_chars // 2)
-
-    blocos: list[str] = []
-    pos = 0
-    while pos < total_chars:
-        fim_alvo = min(total_chars, pos + passo_chars)
-        if fim_alvo >= total_chars:
-            blocos.append(texto[pos:])
-            break
-
-        # Ajusta se o trecho em UTF-8 ultrapassar muito o alvo (caracteres multibyte).
-        while fim_alvo > pos + 16 and len(texto[pos:fim_alvo].encode("utf-8")) > int(tamanho_bloco_bytes * 1.25):
-            fim_alvo = pos + max(16, (fim_alvo - pos) * 3 // 4)
-
-        limite_busca_ini = min(fim_alvo, pos + janela_min)
-        corte = -1
-
-        # 1. Quebra de linha dupla (\n\n) — inclui o separador no bloco anterior.
-        idx_nn = texto.rfind("\n\n", limite_busca_ini, fim_alvo)
-        if idx_nn >= pos:
-            corte = idx_nn + 2
-
-        # 2. Quebra de linha simples (\n).
-        if corte < 0:
-            idx_n = texto.rfind("\n", limite_busca_ini, fim_alvo)
-            if idx_n >= pos:
-                corte = idx_n + 1
-
-        # 3. Espaço ou tabulação.
-        if corte < 0:
-            idx_sp = max(
-                texto.rfind(" ", limite_busca_ini, fim_alvo),
-                texto.rfind("\t", limite_busca_ini, fim_alvo),
-            )
-            if idx_sp >= pos:
-                corte = idx_sp + 1
-
-        # 4. Fallback seguro caso o trecho seja um único bloco contínuo sem separadores.
-        if corte <= pos:
-            corte = fim_alvo
-
-        blocos.append(texto[pos:corte])
-        pos = corte
-
-    return blocos
-
-
-def _codificar_trecho_tokenizador(
-    tokenizador: Any,
-    texto: str,
-    *,
-    add_special_tokens: bool,
-) -> list[int]:
-    """Executa a codificação de um trecho aceitando tokenizadores HuggingFace ou callables simples.
-
-    @param tokenizador Objeto com `.encode(...)` ou callable `(texto) -> list[int] | dict`.
-    @param texto Trecho textual a tokenizar.
-    @param add_special_tokens Flag repassada a `.encode()` quando suportada.
-    @return Lista de IDs inteiros de tokens.
-    @throws TypeError Se o tokenizador não expuser `.encode` nem for invocável.
-    @llmdoc Uniformiza testes unitários com tokenizadores leves e tokenizadores reais `transformers`/`tokenizers`.
-    """
-    if hasattr(tokenizador, "encode") and callable(tokenizador.encode):
-        try:
-            saida = tokenizador.encode(texto, add_special_tokens=add_special_tokens)
-        except TypeError:
-            saida = tokenizador.encode(texto)
-    elif callable(tokenizador):
-        try:
-            saida = tokenizador(texto, add_special_tokens=add_special_tokens)
-        except TypeError:
-            saida = tokenizador(texto)
-    else:
-        raise TypeError(f"Incompatible tokenizer (no .encode method and not callable): {type(tokenizador)!r}")
-
-    if isinstance(saida, Mapping) and "input_ids" in saida:
-        saida = saida["input_ids"]
-    return [int(x) for x in saida]
 
 
 class PoolPreprocessamentoCPU:
@@ -3749,160 +3145,6 @@ class PoolPreprocessamentoCPU:
 
         return self._pool.submit(_envolver)
 
-    def aplicar_template_async(
-        self,
-        tokenizador: Any,
-        mensagens: Any,
-        **kwargs: Any,
-    ) -> concurrent.futures.Future[Any]:
-        """Executa `tokenizador.apply_chat_template(mensagens, **kwargs)` no pool CPU.
-
-        @param tokenizador Tokenizador com método `apply_chat_template`.
-        @param mensagens Lista de mensagens no formato chat.
-        @param kwargs Parâmetros extras encaminhados para `apply_chat_template`.
-        @return `Future` com o texto formatado ou IDs retornados pelo template.
-        @throws RuntimeError Se o pool estiver fechado.
-        @llmdoc Mantém a montagem de prompts multi-turno fora do loop da GPU.
-        """
-        return self.tokenizar_async(tokenizador.apply_chat_template, mensagens, **kwargs)
-
-    @staticmethod
-    def _fronteiras_bpe_invariantes(
-        tokenizador: Any,
-        blocos: Sequence[str],
-        *,
-        janela_chars: int = 64,
-    ) -> bool:
-        """Verifica se cortar `blocos` nas fronteiras produz exatamente os mesmos IDs BPE do texto inteiro (A8).
-
-        @param tokenizador Tokenizador com `.encode(...)` ou callable compatível.
-        @param blocos Sequência de `>= 2` blocos contíguos do texto original.
-        @param janela_chars Largura da janela de contexto (em caracteres) testada de cada lado da fronteira.
-        @return `True` somente se todas as fronteiras preservarem `encode(cauda) + encode(cabeca) == encode(cauda + cabeca)`.
-        @llmdoc Garante paridade exata de IDs BPE (`δ = 0`) quando `dividir_seguro=True`, detectando merges BPE
-                entre espaços, quebras de linha ou palavras divididas para recuar à codificação em passada única.
-        """
-        for i in range(len(blocos) - 1):
-            cauda = blocos[i][-janela_chars:]
-            cabeca = blocos[i + 1][:janela_chars]
-            if not cauda or not cabeca:
-                continue
-            ids_sep = _codificar_trecho_tokenizador(tokenizador, cauda, add_special_tokens=False)
-            ids_sep.extend(_codificar_trecho_tokenizador(tokenizador, cabeca, add_special_tokens=False))
-            ids_junto = _codificar_trecho_tokenizador(tokenizador, cauda + cabeca, add_special_tokens=False)
-            if ids_sep != ids_junto:
-                return False
-        return True
-
-    def tokenizar_texto_longo(
-        self,
-        tokenizador: Any,
-        texto: str,
-        *,
-        dividir_seguro: bool = False,
-        tamanho_bloco_bytes: int = TAMANHO_BLOCO_TEXTO_PADRAO_BYTES,
-        add_special_tokens: bool = False,
-        retornar_future: bool = False,
-    ) -> list[int] | concurrent.futures.Future[list[int]]:
-        """Tokeniza textos grandes (`> 64 KiB`) fora do loop GPU, com divisão paralela segura com guarda BPE `δ = 0`.
-
-        @param tokenizador Tokenizador com `.encode(...)` ou callable compatível.
-        @param texto Texto de entrada.
-        @param dividir_seguro Se `True` e o texto ultrapassar `limiar_texto_longo_bytes`, divide em blocos alinhados
-                              em `\\n\\n` / `\\n` / espaços e verifica invariância BPE em cada fronteira (`64` chars de
-                              cada lado); se qualquer fronteira fundir/alterar IDs BPE, recua automaticamente para
-                              codificação em passada única no pool CPU garantindo paridade exata (`δ = 0`, A8).
-        @param tamanho_bloco_bytes Tamanho alvo de cada bloco em bytes quando `dividir_seguro=True`.
-        @param add_special_tokens Flag repassada ao tokenizador (aplicada só ao 1º bloco quando dividido).
-        @param retornar_future Se `True`, retorna um `Future[list[int]]` não-bloqueante em vez de aguardar.
-        @return Lista de token IDs (`list[int]`) ou `Future[list[int]]` quando `retornar_future=True`.
-        @throws RuntimeError Se o pool já estiver fechado.
-        @llmdoc Quando `dividir_seguro=True` e `retornar_future=True`, combina os sub-futuros por callback
-                (`add_done_callback`), garantindo ausência total de deadlock mesmo com `max_workers == 1`.
-        """
-        if not texto:
-            if retornar_future:
-                fut_vazio: concurrent.futures.Future[list[int]] = concurrent.futures.Future()
-                fut_vazio.set_result([])
-                return fut_vazio
-            return []
-
-        usar_divisao = (
-            bool(dividir_seguro)
-            and len(texto.encode("utf-8")) > self.limiar_texto_longo_bytes
-        )
-        if not usar_divisao:
-            fut = self.tokenizar_async(
-                _codificar_trecho_tokenizador,
-                tokenizador,
-                texto,
-                add_special_tokens=add_special_tokens,
-            )
-            return fut if retornar_future else fut.result()
-
-        blocos = dividir_texto_em_blocos_seguros(texto, tamanho_bloco_bytes=tamanho_bloco_bytes)
-        if len(blocos) <= 1 or not self._fronteiras_bpe_invariantes(tokenizador, blocos):
-            if len(blocos) > 1:
-                with self._trava:
-                    self._fallbacks_fronteira_bpe += 1
-            fut = self.tokenizar_async(
-                _codificar_trecho_tokenizador,
-                tokenizador,
-                texto,
-                add_special_tokens=add_special_tokens,
-            )
-            return fut if retornar_future else fut.result()
-
-        with self._trava:
-            if self._fechado:
-                raise RuntimeError("PoolPreprocessamentoCPU has already been closed.")
-            self._textos_longos_divididos += 1
-
-        sub_futuros = [
-            self.tokenizar_async(
-                _codificar_trecho_tokenizador,
-                tokenizador,
-                bloco,
-                add_special_tokens=(add_special_tokens if i == 0 else False),
-            )
-            for i, bloco in enumerate(blocos)
-        ]
-
-        if not retornar_future:
-            saida: list[int] = []
-            for sf in sub_futuros:
-                saida.extend(sf.result())
-            return saida
-
-        # Agrega os sub-futuros via callback sem ocupar nenhuma thread do pool (zero deadlock).
-        fut_agregado: concurrent.futures.Future[list[int]] = concurrent.futures.Future()
-        estado_agreg = {"restantes": len(sub_futuros), "falhou": False}
-        partes: list[list[int] | None] = [None] * len(sub_futuros)
-        trava_agreg = threading.Lock()
-
-        def _ao_concluir(indice: int, f_sub: concurrent.futures.Future[list[int]]) -> None:
-            with trava_agreg:
-                if estado_agreg["falhou"]:
-                    return
-                exc = f_sub.exception()
-                if exc is not None:
-                    estado_agreg["falhou"] = True
-                    fut_agregado.set_exception(exc)
-                    return
-                partes[indice] = f_sub.result()
-                estado_agreg["restantes"] -= 1
-                if estado_agreg["restantes"] == 0:
-                    combinado: list[int] = []
-                    for parte in partes:
-                        if parte:
-                            combinado.extend(parte)
-                    fut_agregado.set_result(combinado)
-
-        for idx_b, sf in enumerate(sub_futuros):
-            sf.add_done_callback(lambda f_done, i=idx_b: _ao_concluir(i, f_done))
-
-        return fut_agregado
-
     def fechar(self, wait: bool = True) -> None:
         """Encerra o pool de pré-processamento de forma idempotente e limpa.
 
@@ -3935,180 +3177,35 @@ class PoolPreprocessamentoCPU:
             }
 
 
-def _carregar_lib_lookup_compartilhado(caminho_so: str | Path | None) -> Any | None:
-    """Tenta carregar `spec_arvore_mi300.so` e validar os símbolos C `mk_lookup_compartilhado_*`.
-
-    @param caminho_so Caminho da biblioteca compartilhada ou `None`.
-    @return Instância `ctypes.CDLL` configurada com `argtypes`/`restype`, ou `None` quando indisponível.
-    @llmdoc Exige todos os símbolos essenciais (`criar`, `destruir`, `registrar`, `consultar_k`,
-            `consultar_multi_ramo`) antes de habilitar o backend nativo; na ausência, retorna `None` para fallback
-            puro Python O(1).
-    """
-    if caminho_so is None:
-        return None
-    arq = Path(caminho_so)
-    if not arq.is_file():
-        return None
-    try:
-        lib = ctypes.CDLL(str(arq))
-    except OSError:
-        return None
-
-    simbolos = (
-        "mk_lookup_compartilhado_criar",
-        "mk_lookup_compartilhado_destruir",
-        "mk_lookup_compartilhado_adicionar_lote",
-        "mk_lookup_compartilhado_consultar_k",
-        "mk_lookup_compartilhado_consultar_contexto_k",
-        "mk_lookup_compartilhado_consultar_multi_ramo",
-        "mk_lookup_compartilhado_consultar_contexto_multi_ramo",
-        "mk_lookup_compartilhado_estatisticas_anel",
-    )
-    if not all(hasattr(lib, nome) for nome in simbolos):
-        return None
-
-    i32_ptr = ctypes.POINTER(ctypes.c_int32)
-    u64_ptr = ctypes.POINTER(ctypes.c_uint64)
-    lib.mk_lookup_compartilhado_criar.argtypes = [ctypes.c_uint32]
-    lib.mk_lookup_compartilhado_criar.restype = ctypes.c_void_p
-
-    lib.mk_lookup_compartilhado_destruir.argtypes = [ctypes.c_void_p]
-    lib.mk_lookup_compartilhado_destruir.restype = None
-
-    if hasattr(lib, "mk_lookup_compartilhado_limpar"):
-        lib.mk_lookup_compartilhado_limpar.argtypes = [ctypes.c_void_p]
-        lib.mk_lookup_compartilhado_limpar.restype = None
-
-    lib.mk_lookup_compartilhado_adicionar_lote.argtypes = [ctypes.c_void_p, i32_ptr, ctypes.c_int]
-    lib.mk_lookup_compartilhado_adicionar_lote.restype = ctypes.c_int
-
-    if hasattr(lib, "mk_lookup_compartilhado_adicionar_lote_conversa"):
-        lib.mk_lookup_compartilhado_adicionar_lote_conversa.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            i32_ptr,
-            ctypes.c_int,
-        ]
-        lib.mk_lookup_compartilhado_adicionar_lote_conversa.restype = ctypes.c_int
-
-    lib.mk_lookup_compartilhado_consultar_k.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int32,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        i32_ptr,
-        i32_ptr,
-    ]
-    lib.mk_lookup_compartilhado_consultar_k.restype = ctypes.c_int
-
-    lib.mk_lookup_compartilhado_consultar_multi_ramo.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int32,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        i32_ptr,
-        i32_ptr,
-        i32_ptr,
-    ]
-    lib.mk_lookup_compartilhado_consultar_multi_ramo.restype = ctypes.c_int
-
-    lib.mk_lookup_compartilhado_consultar_contexto_k.argtypes = [
-        ctypes.c_void_p,
-        i32_ptr,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        i32_ptr,
-        i32_ptr,
-    ]
-    lib.mk_lookup_compartilhado_consultar_contexto_k.restype = ctypes.c_int
-
-    lib.mk_lookup_compartilhado_consultar_contexto_multi_ramo.argtypes = [
-        ctypes.c_void_p,
-        i32_ptr,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        i32_ptr,
-        i32_ptr,
-        i32_ptr,
-    ]
-    lib.mk_lookup_compartilhado_consultar_contexto_multi_ramo.restype = ctypes.c_int
-
-    if hasattr(lib, "mk_lookup_compartilhado_consultar_contexto_multi_ramo_ng"):
-        lib.mk_lookup_compartilhado_consultar_contexto_multi_ramo_ng.argtypes = [
-            ctypes.c_void_p,
-            i32_ptr,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            i32_ptr,
-            i32_ptr,
-            i32_ptr,
-            i32_ptr,
-        ]
-        lib.mk_lookup_compartilhado_consultar_contexto_multi_ramo_ng.restype = ctypes.c_int
-
-    lib.mk_lookup_compartilhado_estatisticas_anel.argtypes = [
-        ctypes.c_void_p,
-        u64_ptr,
-        u64_ptr,
-        u64_ptr,
-        u64_ptr,
-    ]
-    lib.mk_lookup_compartilhado_estatisticas_anel.restype = ctypes.c_int
-    return lib
-
-
 class IndiceLookupCompartilhadoCPU:
     """Índice O(1) compartilhado entre conversas/subagentes para Prompt/Suffix Lookup em CPU.
 
-    @llmdoc Envolve `spec_arvore_mi300.so` (`mk_lookup_compartilhado_*`) quando presente, com fallback puro Python
-            O(1) thread-safe baseado em anel circular limitado (`max_tokens_anel`) + tabela de trigramas com
-            eviction automática (zero vazamento de memória). Mantém pool dedicado de threads
-            (`perfil.threads_lookup_cpu`) para ingestão em segundo plano sem bloquear o decode da GPU.
+    @llmdoc Mantém pool dedicado de threads (`perfil.threads_lookup_cpu`) para ingestão em segundo plano sem bloquear
+            o decode da GPU.
     """
 
     def __init__(
         self,
         max_tokens_anel: int = 524_288,
         *,
-        max_workers: int | None = None,
-        perfil: PerfilRecursosHost | None = None,
-        caminho_so: str | Path | None = None,
-        usar_nativo: bool = True,
+        lib: Any,
+        perfil: PerfilRecursosHost,
     ) -> None:
         """Inicializa o índice compartilhado e seu pool assíncrono de ingestão.
 
         @param max_tokens_anel Capacidade fixa do anel circular de tokens (`>= 16`).
-        @param max_workers Número de threads para ingestão em segundo plano (sobrepõe `perfil.threads_lookup_cpu`).
-        @param perfil Perfil dinâmico do host (detectado automaticamente se omitido junto com `max_workers`).
-        @param caminho_so Caminho opcional para `spec_arvore_mi300.so` (padrão busca no build MI300 se `usar_nativo=True`).
-        @param usar_nativo Se `True`, tenta carregar `spec_arvore_mi300.so` antes de usar o fallback Python O(1).
+        @param lib `speculative_tree.so` já carregada pelo motor.
+        @param perfil Perfil do host, usado na telemetria de threads.
         @return None
-        @throws ValueError Se `max_tokens_anel < 16` ou `max_workers < 1`.
+        @throws ValueError Se `max_tokens_anel < 16`.
+        @throws RuntimeError Se o índice nativo não puder ser criado.
         @llmdoc Separa lotes de conversas distintas por sentinela interna (`-1`), impedindo casamentos falsos entre
                 conversas diferentes ao mesmo tempo em que permite reuso cross-conversa com latência `< 1 ms`.
         """
         if int(max_tokens_anel) < 16:
             raise ValueError(f"max_tokens_anel must be >= 16: {max_tokens_anel!r}")
-        if max_workers is not None:
-            if int(max_workers) < 1:
-                raise ValueError(f"max_workers must be >= 1: {max_workers!r}")
-            workers = int(max_workers)
-        elif perfil is not None:
-            workers = int(perfil.threads_lookup_cpu)
-        else:
-            workers = PerfilRecursosHost.detectar().threads_lookup_cpu
-
         self.max_tokens_anel = int(max_tokens_anel)
-        self.max_workers = max(1, workers)
+        self.max_workers = max(1, int(perfil.threads_lookup_cpu))
         self._trava = threading.RLock()
         # Trava externa de serialização de ingestão (A12): permite fatiar lotes grandes em janelas curtas
         # de `self._trava` (<10 us por fatia) sem intercalar conversas distintas, mantendo `consultar_k`
@@ -4116,25 +3213,10 @@ class IndiceLookupCompartilhadoCPU:
         self._trava_ingestao = threading.Lock()
         self._fechado = False
 
-        # Tenta backend nativo C (`spec_arvore_mi300.so`) se solicitado e disponível.
-        self._lib_nativa: Any | None = None
-        self._handle_nativo: int | None = None
-        if usar_nativo:
-            alvo_so = caminho_so if caminho_so is not None else CAMINHO_SPEC_ARVORE_SO_PADRAO
-            lib = _carregar_lib_lookup_compartilhado(alvo_so)
-            if lib is not None:
-                handle = lib.mk_lookup_compartilhado_criar(self.max_tokens_anel)
-                if handle:
-                    self._lib_nativa = lib
-                    self._handle_nativo = int(handle)
-
-        # Fallback puro Python O(1) com anel limitado e eviction exata de trigramas.
-        self._anel: list[int] = [LOOKUP_SENTINELA] * self.max_tokens_anel
-        self._anel_chaves: list[tuple[int, int, int] | None] = [None] * self.max_tokens_anel
-        self._trigrama_pos: dict[tuple[int, int, int], deque[int]] = {}
-        self._total_inseridos = 0
-        self._tokens_ativos_python = 0
-        self._ultima_origem: int | None = None
+        self._lib_nativa = lib
+        self._handle_nativo: int | None = lib.mk_lookup_compartilhado_criar(self.max_tokens_anel)
+        if not self._handle_nativo:
+            raise RuntimeError(f"mk_lookup_compartilhado_criar({self.max_tokens_anel}) returned no handle.")
 
         # Pool dedicado de ingestão serializada (`max_workers=1`) para preservar ordem contígua por conversa (A9).
         self._pool = concurrent.futures.ThreadPoolExecutor(
@@ -4175,54 +3257,11 @@ class IndiceLookupCompartilhadoCPU:
 
     @property
     def backend(self) -> str:
-        """Retorna o nome do backend ativo (`'nativo'` ou `'python'`).
+        """Retorna o nome do backend do índice, que é sempre o nativo.
 
-        @return String `'nativo'` ou `'python'`.
+        @return String `'nativo'`.
         """
-        return "nativo" if self._handle_nativo is not None else "python"
-
-    def _inserir_um_python_locked(self, token: int) -> None:
-        """Insere um token (ou sentinela `-1`) no anel Python em O(1) mantendo memória estritamente limitada.
-
-        @param token ID inteiro do token ou `LOOKUP_SENTINELA`.
-        @return None
-        @llmdoc Antes de sobrescrever `slot = pos % cap`, remove do dicionário o trigrama expirado que residia naquele
-                slot, garantindo `len(self._trigrama_pos) <= self.max_tokens_anel` para sempre.
-        """
-        cap = self.max_tokens_anel
-        pos = self._total_inseridos
-        slot = pos % cap
-
-        chave_antiga = self._anel_chaves[slot]
-        if chave_antiga is not None:
-            dq_antiga = self._trigrama_pos.get(chave_antiga)
-            if dq_antiga is not None:
-                limite_expirado = pos - cap
-                while dq_antiga and dq_antiga[0] <= limite_expirado:
-                    dq_antiga.popleft()
-                if not dq_antiga:
-                    del self._trigrama_pos[chave_antiga]
-            self._anel_chaves[slot] = None
-
-        antigo = self._anel[slot]
-        if antigo != LOOKUP_SENTINELA:
-            self._tokens_ativos_python = max(0, self._tokens_ativos_python - 1)
-        self._anel[slot] = token
-        if token != LOOKUP_SENTINELA:
-            self._tokens_ativos_python += 1
-        if token != LOOKUP_SENTINELA and pos >= 2:
-            t2 = self._anel[(pos - 2) % cap]
-            t1 = self._anel[(pos - 1) % cap]
-            if t2 != LOOKUP_SENTINELA and t1 != LOOKUP_SENTINELA:
-                chave = (t2, t1, token)
-                dq = self._trigrama_pos.get(chave)
-                if dq is None:
-                    dq = deque(maxlen=LOOKUP_MAX_CADEIA)
-                    self._trigrama_pos[chave] = dq
-                dq.append(pos)
-                self._anel_chaves[slot] = chave
-
-        self._total_inseridos = pos + 1
+        return "nativo"
 
     @staticmethod
     def _normalizar_id_origem(id_origem: str | int | None) -> int:
@@ -4351,61 +3390,22 @@ class IndiceLookupCompartilhadoCPU:
                 with self._trava:
                     if self._fechado:
                         return total_ing
-                    precisa_sentinela = primeira_fatia and (
-                        self._tokens_ingeridos > 0 and (id_u64 == 0 or id_u64 != self._ultima_origem)
-                    )
-                    if self._handle_nativo is not None and self._lib_nativa is not None:
-                        if hasattr(self._lib_nativa, "mk_lookup_compartilhado_adicionar_lote_conversa"):
-                            # Nas fatias seguintes de `id_u64 == 0`, usa sentinela apenas na 1ª fatia.
-                            if primeira_fatia:
-                                arr_c = _para_c_int32(fatia)
-                                self._lib_nativa.mk_lookup_compartilhado_adicionar_lote_conversa(
-                                    self._handle_nativo, ctypes.c_uint64(id_u64), arr_c, len(fatia)
-                                )
-                            else:
-                                arr_c = _para_c_int32(fatia)
-                                self._lib_nativa.mk_lookup_compartilhado_adicionar_lote(
-                                    self._handle_nativo, arr_c, len(fatia)
-                                )
-                        else:
-                            if precisa_sentinela:
-                                lote_nat = (LOOKUP_SENTINELA, *fatia)
-                                arr_c = (ctypes.c_int32 * len(lote_nat))(*lote_nat)
-                                n_lote = len(lote_nat)
-                            else:
-                                arr_c = _para_c_int32(fatia)
-                                n_lote = len(fatia)
-                            self._lib_nativa.mk_lookup_compartilhado_adicionar_lote(
-                                self._handle_nativo, arr_c, n_lote
-                            )
+                    # Nas fatias seguintes de `id_u64 == 0`, usa sentinela apenas na 1ª fatia.
+                    if primeira_fatia:
+                        arr_c = _para_c_int32(fatia)
+                        self._lib_nativa.mk_lookup_compartilhado_adicionar_lote_conversa(
+                            self._handle_nativo, ctypes.c_uint64(id_u64), arr_c, len(fatia)
+                        )
                     else:
-                        if precisa_sentinela:
-                            self._inserir_um_python_locked(LOOKUP_SENTINELA)
-                        for tk in fatia:
-                            if tk >= 0:
-                                self._inserir_um_python_locked(tk)
-                    self._ultima_origem = id_u64
+                        arr_c = _para_c_int32(fatia)
+                        self._lib_nativa.mk_lookup_compartilhado_adicionar_lote(
+                            self._handle_nativo, arr_c, len(fatia)
+                        )
                     self._tokens_ingeridos += len(fatia)
                     if ultima_fatia:
                         self._lotes_ingeridos += 1
                     total_ing += len(fatia)
         return total_ing
-
-    def registrar(self, tokens: Sequence[int], *, id_origem: str | int | None = None) -> int:
-        """Registra sincronamente uma sequência de tokens comprometidos no índice compartilhado.
-
-        @param tokens Sequência de IDs inteiros de tokens.
-        @param id_origem Identificador opcional da conversa (mantém contiguidade entre passos da mesma conversa).
-        @return Quantidade de tokens ingeridos.
-        @throws RuntimeError Se o índice já tiver sido fechado.
-        @llmdoc Útil em inicializações síncronas ou testes determinísticos; evita conversão redundante quando
-                `tokens` já chega como `array.array('I'|'i')`, `tuple[int, ...]` ou `bytes`.
-        """
-        with self._trava:
-            if self._fechado:
-                raise RuntimeError("IndiceLookupCompartilhadoCPU has already been closed.")
-        seq_norm = self._normalizar_tokens_lookup(tokens, isolar_mutavel=False)
-        return self._ingerir_tupla(seq_norm, id_origem=id_origem)
 
     def registrar_assincrono(
         self, tokens: Sequence[int], *, id_origem: str | int | None = None
@@ -4433,432 +3433,65 @@ class IndiceLookupCompartilhadoCPU:
             self._futuros_pendentes.append(fut)
             return fut
 
-    def aguardar_pendentes(self, timeout: float | None = None) -> None:
-        """Aguarda a conclusão de todas as ingestões assíncronas atualmente enfileiradas.
-
-        @param timeout Tempo máximo de espera em segundos (ou `None` para sem limite).
-        @return None
-        @llmdoc Não é necessário no caminho quente da GPU; útil em testes e encerramento gracioso.
-        """
-        with self._trava:
-            pendentes = list(self._futuros_pendentes)
-        if not pendentes:
-            return
-        concurrent.futures.wait(pendentes, timeout=timeout)
-
-    def _resolver_sufixo_consulta_locked(
+    def consultar_k(
         self,
-        tok_ancora: int | Sequence[int],
-        max_ngram: int,
-        contexto: Sequence[int] | None,
-    ) -> list[int]:
-        """Normaliza `tok_ancora` (sequência de contexto ou inteiro único) no sufixo de consulta.
-
-        @param tok_ancora Sequência de tokens terminando na âncora, ou token âncora inteiro único.
-        @param max_ngram Comprimento máximo do sufixo relevante.
-        @param contexto Histórico opcional anterior quando `tok_ancora` for inteiro único.
-        @return Lista de tokens representando o sufixo `[..., t_{-2}, t_{-1}, ancora]`.
-        @llmdoc Quando `tok_ancora` é inteiro único sem `contexto`, aproveita a cauda mais recente do próprio anel
-                (até encontrar sentinela), preservando compatibilidade com consultas por âncora simples.
-        """
-        if isinstance(tok_ancora, (list, tuple)):
-            seq = [int(x) for x in tok_ancora[-max_ngram:]]
-            return seq
-        if hasattr(tok_ancora, "__len__") and not isinstance(tok_ancora, (str, bytes)):
-            seq_full = [int(x) for x in tok_ancora]
-            return seq_full[-max_ngram:]
-
-        ancora_int = int(tok_ancora)
-        if contexto is not None:
-            hist = [int(x) for x in contexto[-(max_ngram - 1) :]] if max_ngram > 1 else []
-            hist.append(ancora_int)
-            return hist
-
-        # Extrai a cauda contígua (antes de qualquer sentinela) do anel Python.
-        cap = self.max_tokens_anel
-        total = self._total_inseridos
-        pos_min = max(0, total - cap)
-        cauda_rev: list[int] = []
-        limite = max(pos_min, total - (max_ngram - 1))
-        for pos in range(total - 1, limite - 1, -1):
-            tk = self._anel[pos % cap]
-            if tk == LOOKUP_SENTINELA:
-                break
-            cauda_rev.append(tk)
-        cauda_rev.reverse()
-        cauda_rev.append(ancora_int)
-        return cauda_rev
-
-    def _coletar_candidatos_python_locked(
-        self,
-        sufixo: list[int],
-        *,
+        tok_ancora: int,
         max_k: int,
         min_ngram: int,
         max_ngram: int,
-        vocab: int | None,
-    ) -> list[tuple[int, int, int, list[int]]]:
-        """Coleta candidatos `(ngram_match, len_propostas, pos_match, propostas)` em O(1) no anel Python.
-
-        @param sufixo Sufixo de consulta `[..., t_{-2}, t_{-1}, ancora]`.
-        @param max_k Comprimento máximo da continuação extraída.
-        @param min_ngram Comprimento mínimo do casamento aceito.
-        @param max_ngram Comprimento máximo verificado.
-        @param vocab Tamanho opcional do vocabulário para validação `[0, vocab)`.
-        @return Lista de candidatos válidos ainda não deduplicados.
-        @llmdoc Examina no máximo `LOOKUP_MAX_CADEIA = 32` ocorrências recentes do trigrama final, validando
-                limites do anel circular e sentinelas de separação entre conversas.
-        """
-        lq = len(sufixo)
-        if lq < min_ngram or max_k < 1 or self._total_inseridos < min_ngram:
-            return []
-
-        cap = self.max_tokens_anel
-        total = self._total_inseridos
-        pos_min = max(0, total - cap)
-        anel = self._anel
-
-        candidatos: list[tuple[int, int, int, list[int]]] = []
-
-        if lq >= 3 and max_ngram >= 3:
-            t_m2, t_m1, t_0 = sufixo[-3], sufixo[-2], sufixo[-1]
-            dq = self._trigrama_pos.get((t_m2, t_m1, t_0))
-            if dq:
-                for pos in reversed(dq):
-                    if pos < pos_min + 2 or pos >= total:
-                        continue
-                    if (
-                        anel[pos % cap] != t_0
-                        or anel[(pos - 1) % cap] != t_m1
-                        or anel[(pos - 2) % cap] != t_m2
-                    ):
-                        continue
-                    lim_d = min(max_ngram, lq, pos - pos_min + 1)
-                    n = 3
-                    while n < lim_d:
-                        tk_anel = anel[(pos - n) % cap]
-                        if tk_anel == LOOKUP_SENTINELA or tk_anel != sufixo[lq - 1 - n]:
-                            break
-                        n += 1
-                    if n < min_ngram:
-                        continue
-
-                    propostas: list[int] = []
-                    for j in range(1, max_k + 1):
-                        idx = pos + j
-                        if idx >= total:
-                            break
-                        tk = anel[idx % cap]
-                        if tk == LOOKUP_SENTINELA:
-                            break
-                        if vocab is not None and (tk < 0 or tk >= vocab):
-                            break
-                        propostas.append(tk)
-
-                    if propostas:
-                        candidatos.append((n, len(propostas), pos, propostas))
-
-        elif min_ngram == 2 and lq >= 2:
-            t_m1, t_0 = sufixo[-2], sufixo[-1]
-            ini = max(pos_min + 1, total - 4096)
-            for pos in range(total - 2, ini - 1, -1):
-                if anel[pos % cap] == t_0 and anel[(pos - 1) % cap] == t_m1:
-                    propostas = []
-                    for j in range(1, max_k + 1):
-                        idx = pos + j
-                        if idx >= total:
-                            break
-                        tk = anel[idx % cap]
-                        if tk == LOOKUP_SENTINELA:
-                            break
-                        if vocab is not None and (tk < 0 or tk >= vocab):
-                            break
-                        propostas.append(tk)
-                    if propostas:
-                        candidatos.append((2, len(propostas), pos, propostas))
-                        break
-
-        return candidatos
-
-    def consultar_k(
-        self,
-        tok_ancora: int | Sequence[int],
-        max_k: int = 7,
-        min_ngram: int = 5,
-        max_ngram: int = 8,
         *,
-        contexto: Sequence[int] | None = None,
-        vocab: int | None = None,
-        nao_bloqueante: bool = False,
+        contexto: Sequence[int],
+        vocab: int,
     ) -> tuple[list[int], int]:
-        """Consulta O(1) pela melhor continuação de até `max_k` tokens no índice compartilhado.
+        """Busca a melhor continuação de até `max_k` tokens para `contexto + [tok_ancora]`.
 
-        @param tok_ancora Sequência de tokens recentes (terminando na âncora) ou ID inteiro da âncora.
-        @param max_k Quantidade máxima de tokens propostos (padrão `7`).
-        @param min_ngram Comprimento mínimo do casamento de sufixo (padrão `5`).
-        @param max_ngram Comprimento máximo do casamento de sufixo (padrão `8`).
-        @param contexto Histórico opcional anterior quando `tok_ancora` for um inteiro único.
-        @param vocab Tamanho opcional do vocabulário para validação `[0, vocab)`.
-        @param nao_bloqueante Opt-in não-determinístico: quando `False` (padrão recomendado e determinístico),
-               aguarda brevemente a trava curta (<10 us por fatia de ingestão); se `True`, usa
-               `acquire(blocking=False)` e retorna `([], 0)` se a trava estiver ocupada (pode variar drafts sob contenção).
-        @return Tupla `(propostas, ngram_match)`; devolve `([], 0)` em caso de miss ou trava ocupada.
-        @llmdoc Prefere maior `ngram_match`, depois maior quantidade de propostas e posição mais recente.
+        @param tok_ancora ID do último token, ainda fora de `contexto`.
+        @param max_k Máximo de tokens propostos (`1..16`).
+        @param min_ngram Menor casamento de sufixo aceito.
+        @param max_ngram Maior casamento de sufixo procurado (até 32).
+        @param contexto Tokens que antecedem a âncora.
+        @param vocab Tamanho do vocabulário; proposta fora de `[0, vocab)` é descartada.
+        @return Tupla `(propostas, ngram_match)`, ou `([], 0)` quando nada casa.
         """
-        if max_k < 1:
-            return [], 0
-        min_ng = max(2, int(min_ngram))
-        max_ng = max(min_ng, int(max_ngram))
-        if nao_bloqueante:
-            if self._tokens_ingeridos < min_ng:
-                return [], 0
-            if not self._trava.acquire(blocking=False):
-                return [], 0
-        else:
-            self._trava.acquire()
-        t0 = time.perf_counter()
-        try:
-            self._consultas += 1
-            # Fast-path sob trava quando nenhum lote suficiente foi ingerido ainda (pula ctypes e chamada nativa).
-            if self._tokens_ingeridos < min_ng:
-                self._misses += 1
-                self._ultimo_consulta_ms = 0.0
-                return [], 0
-            ancora_sozinha = isinstance(tok_ancora, int) and not isinstance(tok_ancora, bool) and contexto is None
-
-            propostas_melhor: list[int] = []
-            ngram_melhor = 0
-
-            if self._handle_nativo is not None and self._lib_nativa is not None:
-                out_props = self._buf_props_c if max_k <= 16 else (ctypes.c_int32 * max_k)()
-                out_ng = self._buf_ng_c
-                out_ng.value = 0
-                if ancora_sozinha:
-                    qtd = int(
-                        self._lib_nativa.mk_lookup_compartilhado_consultar_k(
-                            self._handle_nativo,
-                            int(tok_ancora),
-                            int(max_k),
-                            min_ng,
-                            max_ng,
-                            out_props,
-                            ctypes.byref(out_ng),
-                        )
-                    )
-                    if qtd > 0:
-                        cand = [int(out_props[i]) for i in range(min(qtd, max_k))]
-                        if vocab is None or all(0 <= tk < vocab for tk in cand):
-                            propostas_melhor = cand
-                            ngram_melhor = int(out_ng.value)
-                else:
-                    sufixo = self._resolver_sufixo_consulta_locked(tok_ancora, max_ng, contexto)
-                    n_suf = len(sufixo)
-                    if n_suf >= min_ng:
-                        if n_suf <= 32:
-                            arr_suf = self._buf_sufixo_c
-                            for i_s, tk_s in enumerate(sufixo):
-                                arr_suf[i_s] = int(tk_s)
-                        else:
-                            arr_suf = (ctypes.c_int32 * n_suf)(*sufixo)
-                        qtd = int(
-                            self._lib_nativa.mk_lookup_compartilhado_consultar_contexto_k(
-                                self._handle_nativo,
-                                arr_suf,
-                                n_suf,
-                                int(max_k),
-                                min_ng,
-                                max_ng,
-                                out_props,
-                                ctypes.byref(out_ng),
-                            )
-                        )
-                        if qtd > 0:
-                            cand = [int(out_props[i]) for i in range(min(qtd, max_k))]
-                            if vocab is None or all(0 <= tk < vocab for tk in cand):
-                                propostas_melhor = cand
-                                ngram_melhor = int(out_ng.value)
-            else:
-                sufixo = self._resolver_sufixo_consulta_locked(tok_ancora, max_ng, contexto)
-                cands = self._coletar_candidatos_python_locked(
-                    sufixo,
-                    max_k=int(max_k),
-                    min_ngram=min_ng,
-                    max_ngram=max_ng,
-                    vocab=vocab,
-                )
-                if cands:
-                    cands.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-                    ngram_melhor, _, _, propostas_melhor = cands[0]
-
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            self._ultimo_consulta_ms = dt_ms
-            if propostas_melhor:
-                self._hits += 1
-            else:
-                self._misses += 1
-            return propostas_melhor, ngram_melhor
-        finally:
-            self._trava.release()
-
-    def consultar_multi_ramo(
-        self,
-        tok_ancora: int | Sequence[int],
-        max_ramos: int = 4,
-        max_prof: int = 6,
-        min_ngram: int = 3,
-        *,
-        max_ngram: int = 16,
-        contexto: Sequence[int] | None = None,
-        vocab: int | None = None,
-    ) -> list[tuple[list[int], int]]:
-        """Consulta multi-ramo O(1) devolvendo até `max_ramos` continuações distintas ordenadas por prioridade.
-
-        @param tok_ancora Sequência de tokens recentes (terminando na âncora) ou ID inteiro da âncora.
-        @param max_ramos Quantidade máxima de ramos distintos (padrão `4`).
-        @param max_prof Profundidade máxima (tokens por ramo, padrão `6`).
-        @param min_ngram Comprimento mínimo do N-gram aceito (padrão `3`).
-        @param max_ngram Comprimento máximo do N-gram verificado (padrão `16`).
-        @param contexto Histórico opcional anterior quando `tok_ancora` for inteiro único.
-        @param vocab Tamanho opcional do vocabulário para validação `[0, vocab)`.
-        @return Lista de tuplas `(propostas, ngram_match)` deduplicadas e ordenadas por
-                `(ngram_match desc, len(propostas) desc, posicao_match desc)`.
-        @llmdoc Garante paridade com `consultar_k`: quando há ramos, `ramos[0]` corresponde ao melhor casamento.
-        """
-        t0 = time.perf_counter()
-        if max_ramos < 1 or max_prof < 1:
-            return []
-        min_ng = max(3, int(min_ngram))
-        max_ng = max(min_ng, int(max_ngram))
-
+        sufixo = [*contexto[-(max_ngram - 1) :], tok_ancora]
+        n_suf = len(sufixo)
         with self._trava:
             self._consultas += 1
-            ancora_sozinha = isinstance(tok_ancora, int) and not isinstance(tok_ancora, bool) and contexto is None
-            ramos_saida: list[tuple[list[int], int]] = []
-
-            if self._handle_nativo is not None and self._lib_nativa is not None:
-                prof_ef = min(int(max_prof), 16)
-                out_num_ramos = ctypes.c_int32(0)
-                out_lens = (ctypes.c_int32 * max_ramos)()
-                out_ngs = (ctypes.c_int32 * max_ramos)()
-                out_props = (ctypes.c_int32 * (max_ramos * prof_ef))()
-                qtd_r = 0
-                usar_ngs_reais = False
-                if ancora_sozinha:
-                    qtd_r = int(
-                        self._lib_nativa.mk_lookup_compartilhado_consultar_multi_ramo(
-                            self._handle_nativo,
-                            int(tok_ancora),
-                            int(max_ramos),
-                            prof_ef,
-                            min_ng,
-                            ctypes.byref(out_num_ramos),
-                            out_lens,
-                            out_props,
-                        )
-                    )
-                else:
-                    sufixo = self._resolver_sufixo_consulta_locked(tok_ancora, max_ng, contexto)
-                    if len(sufixo) >= min_ng:
-                        arr_suf = (ctypes.c_int32 * len(sufixo))(*sufixo)
-                        if hasattr(self._lib_nativa, "mk_lookup_compartilhado_consultar_contexto_multi_ramo_ng"):
-                            qtd_r = int(
-                                self._lib_nativa.mk_lookup_compartilhado_consultar_contexto_multi_ramo_ng(
-                                    self._handle_nativo,
-                                    arr_suf,
-                                    len(sufixo),
-                                    int(max_ramos),
-                                    prof_ef,
-                                    min_ng,
-                                    max_ng,
-                                    ctypes.byref(out_num_ramos),
-                                    out_lens,
-                                    out_ngs,
-                                    out_props,
-                                )
-                            )
-                            usar_ngs_reais = True
-                        else:
-                            qtd_r = int(
-                                self._lib_nativa.mk_lookup_compartilhado_consultar_contexto_multi_ramo(
-                                    self._handle_nativo,
-                                    arr_suf,
-                                    len(sufixo),
-                                    int(max_ramos),
-                                    prof_ef,
-                                    min_ng,
-                                    ctypes.byref(out_num_ramos),
-                                    out_lens,
-                                    out_props,
-                                )
-                            )
-                for r in range(min(max(qtd_r, 0), int(max_ramos))):
-                    comp = min(int(out_lens[r]), prof_ef)
-                    if comp > 0:
-                        base = r * prof_ef
-                        props = [int(out_props[base + j]) for j in range(comp)]
-                        ng_r = int(out_ngs[r]) if usar_ngs_reais else min_ng
-                        if vocab is None or all(0 <= tk < vocab for tk in props):
-                            ramos_saida.append((props, ng_r))
-            else:
-                sufixo = self._resolver_sufixo_consulta_locked(tok_ancora, max_ng, contexto)
-                cands = self._coletar_candidatos_python_locked(
-                    sufixo,
-                    max_k=int(max_prof),
-                    min_ngram=min_ng,
-                    max_ngram=max_ng,
-                    vocab=vocab,
-                )
-                # Deduplica por sequência exata de propostas preservando a melhor pontuação.
-                melhor_por_seq: dict[tuple[int, ...], tuple[int, int, int, list[int]]] = {}
-                for item in cands:
-                    chave_seq = tuple(item[3])
-                    atual = melhor_por_seq.get(chave_seq)
-                    if atual is None or (item[0], item[1], item[2]) > (atual[0], atual[1], atual[2]):
-                        melhor_por_seq[chave_seq] = item
-
-                ordenados = sorted(
-                    melhor_por_seq.values(),
-                    key=lambda item: (item[0], item[1], item[2]),
-                    reverse=True,
-                )
-                for ngram_m, _, _, props in ordenados[: int(max_ramos)]:
-                    ramos_saida.append((props, ngram_m))
-
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            self._ultimo_consulta_ms = dt_ms
-            if ramos_saida:
-                self._hits += 1
-            else:
+            if self._tokens_ingeridos < min_ngram or n_suf < min_ngram:
                 self._misses += 1
-            return ramos_saida
+                return [], 0
+            t0 = time.perf_counter()
+            self._buf_sufixo_c[:n_suf] = sufixo
+            self._buf_ng_c.value = 0
+            qtd = self._lib_nativa.mk_lookup_compartilhado_consultar_contexto_k(
+                self._handle_nativo,
+                self._buf_sufixo_c,
+                n_suf,
+                max_k,
+                min_ngram,
+                max_ngram,
+                self._buf_props_c,
+                ctypes.byref(self._buf_ng_c),
+            )
+            propostas = self._buf_props_c[: min(qtd, max_k)] if qtd > 0 else []
+            self._ultimo_consulta_ms = (time.perf_counter() - t0) * 1000.0
+            if not propostas or not all(0 <= tk < vocab for tk in propostas):
+                self._misses += 1
+                return [], 0
+            self._hits += 1
+            return propostas, self._buf_ng_c.value
 
     def limpar(self) -> None:
         """Esvazia completamente o índice compartilhado preservando o pool ativo.
 
         @return None
-        @throws RuntimeError Se o backend nativo estiver ativo sem exportar `mk_lookup_compartilhado_limpar`
-                (fail-loud antes de alterar qualquer contador local, preservando coerência das métricas).
-        @llmdoc Limpa tanto o backend nativo (se houver) quanto o anel, a tabela de trigramas e os contadores
-                de ingestão (`_tokens_ingeridos`, `_lotes_ingeridos`, `_ultima_origem`) em Python. Caso existam
-                ingestões assíncronas pendentes em segundo plano, o chamador deve drenar antes se quiser
-                garantir que tarefas em voo não voltem a popular o anel após a limpeza.
+        @llmdoc Zera o anel nativo, a tabela de trigramas e os contadores de ingestão. Ingestões ainda pendentes voltam a
+                popular o anel; quem precisar dele vazio deve drená-las antes.
         """
         with self._trava:
-            if self._handle_nativo is not None and self._lib_nativa is not None:
-                if not hasattr(self._lib_nativa, "mk_lookup_compartilhado_limpar"):
-                    raise RuntimeError(
-                        "Native backend does not export mk_lookup_compartilhado_limpar; "
-                        "clear aborted to keep the native ring and metrics consistent."
-                    )
-                self._lib_nativa.mk_lookup_compartilhado_limpar(self._handle_nativo)
-            self._anel = [LOOKUP_SENTINELA] * self.max_tokens_anel
-            self._anel_chaves = [None] * self.max_tokens_anel
-            self._trigrama_pos.clear()
-            self._total_inseridos = 0
-            self._tokens_ativos_python = 0
+            self._lib_nativa.mk_lookup_compartilhado_limpar(self._handle_nativo)
             self._tokens_ingeridos = 0
             self._lotes_ingeridos = 0
-            self._ultima_origem = None
 
     def fechar(self, wait: bool = True) -> None:
         """Encerra o pool de ingestão em segundo plano e libera eventual handle nativo.
@@ -4876,43 +3509,38 @@ class IndiceLookupCompartilhadoCPU:
 
         with self._trava:
             self._futuros_pendentes.clear()
-            if self._handle_nativo is not None and self._lib_nativa is not None:
-                self._lib_nativa.mk_lookup_compartilhado_destruir(self._handle_nativo)
-                self._handle_nativo = None
+            self._lib_nativa.mk_lookup_compartilhado_destruir(self._handle_nativo)
+            self._handle_nativo = None
 
     def metricas(self) -> dict[str, Any]:
         """Retorna telemetria completa do índice compartilhado para `/api/state`.
 
         @return Dicionário com backend ativo, ocupação do anel, trigramas indexados, ingestões, hits/misses e latência.
-        @llmdoc Quando o backend nativo (`spec_arvore_mi300.so`) está ativo e exporta
-                `mk_lookup_compartilhado_estatisticas_anel`, consulta os contadores reais (`tokens_ativos_anel` e
-                `trigramas_indexados`) em O(1) sob trava compartilhada C++; no backend Python, usa os contadores
-                locais do anel.
+        @llmdoc Quando o backend nativo está ativo e exporta `mk_lookup_compartilhado_estatisticas_anel`, consulta os
+                contadores reais (`tokens_ativos_anel` e `trigramas_indexados`) em O(1) sob trava compartilhada C++;
+                no backend Python, usa os contadores locais do anel.
         """
         with self._trava:
-            if self._handle_nativo is not None and self._lib_nativa is not None:
-                c_tokens = ctypes.c_uint64(0)
-                c_trigramas = ctypes.c_uint64(0)
-                c_consultas = ctypes.c_uint64(0)
-                c_hits = ctypes.c_uint64(0)
-                rc = int(
-                    self._lib_nativa.mk_lookup_compartilhado_estatisticas_anel(
-                        self._handle_nativo,
-                        ctypes.byref(c_tokens),
-                        ctypes.byref(c_trigramas),
-                        ctypes.byref(c_consultas),
-                        ctypes.byref(c_hits),
-                    )
+            c_tokens = ctypes.c_uint64(0)
+            c_trigramas = ctypes.c_uint64(0)
+            c_consultas = ctypes.c_uint64(0)
+            c_hits = ctypes.c_uint64(0)
+            # Depois de `fechar` não há anel nativo: a telemetria sai com zero.
+            rc = 0 if self._fechado else int(
+                self._lib_nativa.mk_lookup_compartilhado_estatisticas_anel(
+                    self._handle_nativo,
+                    ctypes.byref(c_tokens),
+                    ctypes.byref(c_trigramas),
+                    ctypes.byref(c_consultas),
+                    ctypes.byref(c_hits),
                 )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"mk_lookup_compartilhado_estatisticas_anel failed with rc={rc}"
-                    )
-                tokens_ativos = int(c_tokens.value)
-                trigramas = int(c_trigramas.value)
-            else:
-                tokens_ativos = self._tokens_ativos_python
-                trigramas = len(self._trigrama_pos)
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"mk_lookup_compartilhado_estatisticas_anel failed with rc={rc}"
+                )
+            tokens_ativos = int(c_tokens.value)
+            trigramas = int(c_trigramas.value)
             return {
                 "backend": self.backend,
                 "max_tokens_anel": self.max_tokens_anel,
@@ -4938,5 +3566,4 @@ __all__ = [
     "CarregadorShardsParalelo",
     "PoolPreprocessamentoCPU",
     "IndiceLookupCompartilhadoCPU",
-    "dividir_texto_em_blocos_seguros",
 ]

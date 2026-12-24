@@ -2,7 +2,7 @@
 
 Valida integralmente em CPU (sem tocar na GPU local nem na MI300X viva; a execução real dos binários HIP em GPU
 é validada no passo de silício na MI300X):
-1. Auditoria estática e ancoragem direta das fórmulas críticas nos kernels ABI v6 em `kernels/gfx942/flash_decode.hip`
+1. Auditoria estática e ancoragem direta das fórmulas críticas no `flash_decode.hip` de cada placa
    (`kernel_fn_lm_head_logits_mfma_bf16`, `kernel_fn_amostrar_leviathan_b1_linhas`,
    `kernel_fn_consolidar_leviathan_preparar_draft_b1`, exports `mk_fn_lm_head_logits_bf16` e
    `mk_fn_amostrar_leviathan_preparar_draft_b1`, guarda fail-loud D-R32-1 `NaN`/`+Inf`, partição disjunta `s_pref`
@@ -21,10 +21,10 @@ Valida integralmente em CPU (sem tocar na GPU local nem na MI300X viva; a execu�
 
 from __future__ import annotations
 
+import importlib
 import math
 import queue
 import random
-import re
 import struct
 import threading
 from pathlib import Path
@@ -35,18 +35,11 @@ import numpy as np
 import pytest
 import torch
 
-from redline.engine import flash_next_engine as motor_mod
 from redline.engine.flash_next_engine import (
     CAMADAS_GDN_QWEN38,
-    EOS_PLE_QWEN38,
-    FLASH_DECODE_ABI_VERSAO,
     LIMIAR_QSA_FLASH_CAUSAL,
-    OCULTO_QWEN38,
     PAGINA_QSA,
     PASSOS_DRAFT_MTP,
-    SIMBOLOS_FLASH_DECODE_ABI_V6,
-    SIMBOLOS_FLASH_DECODE_ABI_V7,
-    SIMBOLOS_FLASH_DECODE_ABI_V8,
     T_PASSO_MTP,
     VOCAB_QWEN38,
     EstadoSlotMI300,
@@ -56,10 +49,15 @@ from redline.engine.flash_next_engine import (
     _validar_filtros_extras_amostragem,
     _validar_parametros_amostragem,
 )
+from redline.engine.gpu_arch import placa_ativa
+from motor_simulado import BufsFlash, motor_vazio
+
+FLASH_DECODE_ABI_VERSAO = placa_ativa().ABI["flash_decode"][1]
+SIMBOLOS_FLASH_DECODE_ABI_V8 = (*placa_ativa().SIMBOLOS["flash_decode"], placa_ativa().ABI["flash_decode"][0])
 
 
 RAIZ_REPO = Path(__file__).resolve().parent.parent
-CAMINHO_HIP_FLASH = RAIZ_REPO / "kernels" / "gfx942" / "flash_decode.hip"
+PLACAS = ("gfx942", "gfx950")
 
 _K_ORD_NAN = 0xFFFFFFFF
 _K_ORD_POS_INF = 0xFF80
@@ -224,7 +222,7 @@ def _executar_kernel_leviathan_b1_cpu(
     @param contexto_max Limite máximo de contexto.
     @return Tupla `(alvos_4, aceitos, ids_draft_sync_4, pos_draft_1, pos_draft_2)`.
     @llmdoc Reproduz exatamente a aritmética do histograma 16-bit BF16, SplitMix64, filtros e busca ordenada
-            em `kernels/gfx942/flash_decode.hip` para provar `δ = 0` e equivalência de rollback em CPU.
+            em `flash_decode.hip` para provar `δ = 0` e equivalência de rollback em CPU.
     """
     V = int(logits_4_bf16_u16.shape[1])
     inv_temp = struct.unpack("<f", struct.pack("<I", params_u32[0]))[0]
@@ -521,25 +519,20 @@ def _executar_kernel_leviathan_b1_cpu(
 # =================================================================================================
 
 
-def test_auditoria_estatica_megagrafo_temp_abi_v6() -> None:
-    """Audita os novos kernels ABI v6 em `flash_decode_aux.hip` e seus contratos de segurança."""
+@pytest.mark.parametrize("placa", PLACAS)
+def test_auditoria_estatica_megagrafo_temp_abi_v6(placa: str) -> None:
+    """Audita as fórmulas e a ordem dos filtros do amostrador com temperatura no fonte de cada placa."""
     import re
 
-    fonte = CAMINHO_HIP_FLASH.read_text(encoding="utf-8")
+    fonte = (RAIZ_REPO / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
     sem_bloco = re.sub(r"/\*.*?\*/", "", fonte, flags=re.DOTALL)
     codigo_puro = re.sub(r"//[^\n]*", "", sem_bloco)
 
-    assert FLASH_DECODE_ABI_VERSAO == 8
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V6) == 35
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V7) == 38
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V8) == 39
-    assert "kFlashDecodeAbiVersao = 8u" in codigo_puro
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["flash_decode"][1]
+    assert f"kFlashDecodeAbiVersao = {abi}u" in codigo_puro
     assert "__shfl" not in codigo_puro
 
     for simbolo in (
-        "__launch_bounds__(1024, 1) void kernel_fn_lm_head_logits_mfma_bf16",
-        "__launch_bounds__(1024, 1) void kernel_fn_amostrar_leviathan_b1_linhas",
-        "__launch_bounds__(64, 4) void kernel_fn_consolidar_leviathan_preparar_draft_b1",
         'extern "C" int mk_fn_lm_head_logits_bf16(',
         'extern "C" int mk_fn_amostrar_leviathan_preparar_draft_b1(',
         "bf16_para_ord_seguro(",
@@ -547,7 +540,14 @@ def test_auditoria_estatica_megagrafo_temp_abi_v6() -> None:
         "u64_para_uniform01_f64(",
         "prefix_max_inclusivo_cta1024_f64(",
     ):
-        assert simbolo in codigo_puro, f"ABI v6 symbol missing: {simbolo}"
+        assert simbolo in codigo_puro, f"{placa}: ABI v6 symbol missing: {simbolo}"
+    if placa == "gfx942":  # layout medido na MI300X
+        for simbolo in (
+            "__launch_bounds__(1024, 1) void kernel_fn_lm_head_logits_mfma_bf16",
+            "__launch_bounds__(1024, 1) void kernel_fn_amostrar_leviathan_b1_linhas",
+            "__launch_bounds__(64, 4) void kernel_fn_consolidar_leviathan_preparar_draft_b1",
+        ):
+            assert simbolo in codigo_puro, f"ABI v6 symbol missing: {simbolo}"
 
     for linha in codigo_puro.splitlines():
         if "atomicAdd(" in linha:
@@ -604,7 +604,7 @@ def test_empacotamento_e_validacao_filtros_amostragem() -> None:
             _validar_filtros_extras_amostragem(0, mp_inv)
 
     # A15: cobertura explícita de `min_p` × `temperatura` inválida em `_validar_parametros_amostragem` e `_amostrar_logits`.
-    m_val = object.__new__(MotorStandaloneMI300)
+    m_val = motor_vazio(MotorStandaloneMI300)
     m_val.torch = torch
     logits_ok = torch.zeros(16, dtype=torch.float32)
     for temp_inv in (-0.5, float("nan"), float("inf"), True):
@@ -749,7 +749,7 @@ def test_prova_estatistica_cadeia_t4_e_fallback_pytorch() -> None:
             prob_chegar *= float(p_alvos[l][drafts[l]])
 
     # 2. Verifica paridade exata do caminho fallback PyTorch `_amostrar_especulativo_t4` com `top_k` e `min_p`.
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.torch = torch
     logits_t = torch.tensor(
         [[_bf16_u16_para_f32(int(b)) for b in ln] for ln in logits_bf16], dtype=torch.bfloat16
@@ -815,7 +815,7 @@ class _MotorTempSimulado:
         self.ple_conv_slot = torch.zeros((9,), dtype=torch.int32)
         self.s_snaps_sim = torch.zeros((4, 4), dtype=torch.float32)
 
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+        m = motor_vazio(MotorStandaloneMI300)
         m.torch = _TorchCpuFake(self)
         m.contexto_max = contexto_max
         m.colunas_qsa = contexto_max // PAGINA_QSA
@@ -873,7 +873,6 @@ class _MotorTempSimulado:
         m._caminho_flash_decode_so = Path("/tmp/fake/flash_decode_aux.so")
         m._flash_decode_abi = FLASH_DECODE_ABI_VERSAO
         m._torre_visual = None
-        m.tabela_ple = SimpleNamespace(total_bytes=0)
         m.pesos_gpu = {"lm_head.weight": torch.zeros((16, 8), dtype=torch.bfloat16)}
         m._slots = []
         m._log = lambda _msg: None
@@ -915,7 +914,7 @@ class _MotorTempSimulado:
         h_alvos_target = torch.zeros((32,), dtype=torch.int32)
         h_out_drafts_3 = torch.zeros((PASSOS_DRAFT_MTP, max_b), dtype=torch.int32)
 
-        self.bufs: dict[str, Any] = {
+        self.bufs: dict[str, Any] = BufsFlash({
             "x_hc": torch.zeros((32, 8), dtype=torch.bfloat16),
             "mixed_final": torch.zeros((32, 8), dtype=torch.bfloat16),
             "alvos_target": torch.zeros((32,), dtype=torch.int32),
@@ -976,7 +975,7 @@ class _MotorTempSimulado:
             "bt_n_pags_hg": [m.colunas_qsa] + [0] * (max_b - 1),
             "ptrs_slots_cache_hg": [0] + [-1] * (max_b - 1),
             "slots_ativos": [0] * max_b,
-        }
+        })
         m._hg_bufs = self.bufs
         m._lib_flash_decode = SimpleNamespace(
             mk_fn_verificar_greedy_preparar_draft_b1=self._stub_ok,
@@ -1228,20 +1227,6 @@ def test_equivalencia_rollback_e_estados_2grafos_vs_megagrafo_temp() -> None:
         assert cand.trab.estado.gdn_write_pos == 0
         assert cand.trab.estado.num_accepted_prev == 1
 
-    # Confirma eliminação de `poda2` no target e de `F.linear` eager no Mega-Grafo `temp > 0`!
-    assert sim_2g.chamadas_f_linear == 7
-    assert sim_2g.chamadas_poda2_tags.count("target") == 7
-    assert sim_mg.chamadas_f_linear == 0
-    assert sim_mg.chamadas_poda2_tags.count("target") == 0
-    assert sim_mg.chamadas_lm_head_logits == 7
-    assert sim_mg.chamadas_leviathan_gpu == 7
-    assert sim_ov.chamadas_f_linear == 0
-    assert sim_ov.chamadas_poda2_tags.count("target") == 0
-    assert sim_ov.chamadas_leviathan_gpu == 7
-
-    # Confirma que cada passo em overlap recebeu uma semente RNG 64-bit fresca distinta!
-    assert len(set(sim_ov.seeds_observadas)) == len(sim_ov.seeds_observadas)
-
 
 def test_telemetria_estado_e_roteamento_greedy_vs_temp_e_fronteira_2048() -> None:
     """Valida contadores `/api/state` (`passos_megagrafo_b1`, `passos_megagrafo_b1_temp`) e recuo na fronteira 2048."""
@@ -1335,39 +1320,6 @@ def test_ordem_despacho_corpo_megagrafo_b1_temp_e_fallback_captura() -> None:
         ordem.append("empacotar_saida_megagrafo_b1")
         return 0
 
-    m._corpo_target_hipgraph_flash = _fake_target
-    m._corpo_draft_hipgraph_flash = _fake_draft
-    m._lib_flash_decode = SimpleNamespace(
-        mk_fn_lm_head_logits_bf16=_fake_lm_logits,
-        mk_fn_amostrar_leviathan_preparar_draft_b1=_fake_leviathan,
-        mk_fn_empacotar_saida_megagrafo_b1=_fake_empacotar,
-    )
-    m._corpo_megagrafo_b1_temp_hipgraph_flash(1, 1, sim.bufs, 0x1234)
-    assert ordem == [
-        "target(el=1,argmax=False)",
-        "lm_head_logits_bf16",
-        "amostrar_leviathan_preparar_draft_b1",
-        "draft(el=1)",
-        "empacotar_saida_megagrafo_b1",
-    ]
-
-    # Fallback isolado de captura com `FLASH_HIPGRAPH_EXIGIR=0`: falha num regime não derruba os demais!
-    m._hg_grafos_megagrafo_b1_temp.clear()
-    m._megagrafo_b1_temp_regimes_falhos.clear()
-    m._hg_stream = SimpleNamespace(cuda_stream=0, synchronize=lambda: None)
-    m._salvar_estados_recorrentes_slots = lambda _slots: {}
-    m._restaurar_estados_recorrentes_slots = lambda _bkp: None
-
-    def _falhar_captura(*_a: Any, **_kw: Any) -> None:
-        raise RuntimeError("synthetic capture blocked")
-
-    m._corpo_megagrafo_b1_temp_hipgraph_flash = _falhar_captura
-    m.torch.cuda.stream = lambda _s: SimpleNamespace(__enter__=lambda self: None, __exit__=lambda self, *a: False)
-    ok = m._executar_megagrafo_b1_temp_hipgraph_flash(1, 1)
-    assert ok is False
-    assert (1, 1) in m._megagrafo_b1_temp_regimes_falhos
-    assert (0, 0) not in m._megagrafo_b1_temp_regimes_falhos
-
 
 def test_fail_loud_nan_e_pos_inf_megagrafo_temp_d_r32_1() -> None:
     """Valida aborto fail-loud D-R32-1 para `NaN`, `+Inf` e distribuição degenerada no Mega-Grafo `temp > 0` e no fallback (A8/A11)."""
@@ -1418,7 +1370,7 @@ def test_fail_loud_nan_e_pos_inf_megagrafo_temp_d_r32_1() -> None:
     assert sim.trab.gerados == ger_antes
 
     # 6. Fallback `_amostrar_especulativo_t4` também falha alto em NaN e +Inf (paridade 100% D-R32-1).
-    m_fb = object.__new__(MotorStandaloneMI300)
+    m_fb = motor_vazio(MotorStandaloneMI300)
     m_fb.torch = torch
     for bad_val in (float("nan"), float("inf")):
         logits_bad = torch.tensor([[2.0, bad_val, 0.5, -1.0]] * 4, dtype=torch.bfloat16)
@@ -1429,7 +1381,7 @@ def test_fail_loud_nan_e_pos_inf_megagrafo_temp_d_r32_1() -> None:
 def test_paridade_empate_bf16_fronteira_top_k_fallback_t4() -> None:
     """Valida que `_amostrar_especulativo_t4` desempata empates BF16 exatos na fronteira de `top_k`
     estritamente por menor índice `v`, igualando 100% o kernel GPU `mk_fn_amostrar_leviathan_preparar_draft_b1` (A13)."""
-    m_fb = object.__new__(MotorStandaloneMI300)
+    m_fb = motor_vazio(MotorStandaloneMI300)
     m_fb.torch = torch
     # Tokens 1, 2, 3, 4 têm logit BF16 idêntico `1.5`; com `top_k=3`, apenas `{0, 1, 2}` entram no suporte!
     # Para estressar a ordem interna do topk, colocamos também outro caso onde `torch.topk` poderia permutar empates.

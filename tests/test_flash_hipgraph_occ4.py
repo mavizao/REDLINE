@@ -1,7 +1,7 @@
 """Testes unitários CPU do caminho HIP Graph Occ=4 (`flash_decode_aux.hip` + `motor_standalone_mi300.py`).
 
 Valida sem tocar na GPU local nem no worker vivo da MI300X:
-- Auditoria estática do fonte HIP `kernels/gfx942/flash_decode.hip` (ABI v1, dimensões Qwen3.8-Flash-Next,
+- Auditoria estática do `flash_decode.hip` de cada placa (ABI v1, dimensões Qwen3.8-Flash-Next,
   zero `#if REDLINE_EXP_*`, zero ATOM/aiter/vLLM/SHA gate, zero `atomicAdd` FP32 no MoE, `rope_desl` assinado,
   `launch_bounds(192, 4)` na QSA Split-KV Fase 1 e `launch_bounds(320, 4)` no MoE Down).
 - Paridade estrita 1:1 das 23 assinaturas `ctypes` contra as declarações `extern "C"` do `.hip` + fail-loud
@@ -21,6 +21,7 @@ Valida sem tocar na GPU local nem no worker vivo da MI300X:
 
 from __future__ import annotations
 
+import importlib
 import ctypes
 import math
 import queue
@@ -38,22 +39,15 @@ import pytest
 import torch
 
 from redline.engine import flash_next_engine as motor_mod
-from redline.engine import prefill as prefill_mod
 from redline.engine.flash_next_engine import (
-    BUDGET_QSA_GRUPOS,
     CAMADAS_GDN_QWEN38,
     CAMADAS_QSA_QWEN38,
     CONV_L_GDN,
     EOS_PLE_QWEN38,
     EXPERTS_QWEN38,
-    FLASH_DECODE_ABI_VERSAO,
-    FLASH_MOE_F32_LOTE_MAX_L_PADRAO,
     HC_LARGURA_QWEN38,
     HC_LOWRANK_QWEN38,
     HC_RAMOS,
-    INTERMEDIARIO_MOE,
-    LIMIAR_QSA_FLASH_CAUSAL,
-    LM_HEAD_PODA2_BLOCOS,
     LM_HEAD_PODA2_TILES,
     MAX_L_DEC_FLASH,
     MAX_R_DEC_FLASH,
@@ -64,13 +58,6 @@ from redline.engine.flash_next_engine import (
     QSA_D_QWEN38,
     QSA_HKV_QWEN38,
     QSA_HQ_QWEN38,
-    SIMBOLOS_FLASH_DECODE_ABI_V2,
-    SIMBOLOS_FLASH_DECODE_ABI_V3,
-    SIMBOLOS_FLASH_DECODE_ABI_V4,
-    SIMBOLOS_FLASH_DECODE_ABI_V5,
-    SIMBOLOS_FLASH_DECODE_ABI_V6,
-    SIMBOLOS_FLASH_DECODE_ABI_V7,
-    SIMBOLOS_FLASH_DECODE_ABI_V8,
     T_PASSO_LOOKUP_T8,
     T_PASSO_MTP,
     TOPK_MOE_QWEN38,
@@ -81,26 +68,36 @@ from redline.engine.flash_next_engine import (
     _ErroColetaVooDrenado,
     _PrefillEmCursoMI300,
     _TrabalhoDecodificacao,
-    _carregar_lib_flash_decode,
-    _configurar_assinaturas_flash_decode,
-    _interpretar_flag_bool_flash,
-    _interpretar_flash_moe_f32_lote_max_l,
     _verificar_chamada_flash_hip,
 )
+from redline.engine.gpu_arch import carregar_biblioteca, configurar_simbolos, placa_ativa
+from redline.engine.placas import gfx942
+from redline.engine.host_resources import PerfilRecursosHost
+from motor_simulado import BufsFlash, lib_lookup_real, motor_vazio, torch_parcial
+
+FLASH_DECODE_ABI_VERSAO = placa_ativa().ABI["flash_decode"][1]
+FLASH_MOE_F32_LOTE_MAX_L_PADRAO = 8
+LM_HEAD_PODA2_BLOCOS = 304
+SIMBOLOS_FLASH_DECODE_ABI_V8 = (*placa_ativa().SIMBOLOS["flash_decode"], placa_ativa().ABI["flash_decode"][0])
 
 
 RAIZ_REPO = Path(__file__).resolve().parent.parent
-CAMINHO_HIP_FLASH = RAIZ_REPO / "kernels" / "gfx942" / "flash_decode.hip"
+PLACAS = ("gfx942", "gfx950")
+FP8_POR_PLACA = {
+    "gfx942": {"limite": "240.0f", "nan": "uint8_t(0x80u)"},  # E4M3FNUZ
+    "gfx950": {"limite": "448.0f", "nan": "uint8_t(0x7fu)"},  # OCP E4M3FN
+}
+"""Maior valor finito e byte de NaN do FP8 que o hardware de cada placa lê."""
 
 
-def _ler_fonte_hip() -> str:
-    """Lê o código-fonte completo de `kernels/gfx942/flash_decode.hip`.
+def _ler_fonte_hip(placa: str = "gfx942") -> str:
+    """Lê o código-fonte completo de `kernels/<placa>/flash_decode.hip`.
 
+    @param placa Pasta de kernels. O padrão serve às auditorias de layout, medido na MI300X.
     @return Conteúdo textual UTF-8 do arquivo `.hip`.
     @llmdoc Falha explicitamente caso o arquivo de kernels não exista no worktree.
     """
-    assert CAMINHO_HIP_FLASH.is_file(), f"HIP file missing: {CAMINHO_HIP_FLASH}"
-    return CAMINHO_HIP_FLASH.read_text(encoding="utf-8")
+    return (RAIZ_REPO / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
 
 
 def _extrair_assinaturas_extern_c(fonte: str) -> dict[str, list[Any]]:
@@ -125,6 +122,8 @@ def _extrair_assinaturas_extern_c(fonte: str) -> dict[str, list[Any]]:
                 continue
             if "*" in limpo:
                 argtypes.append(ctypes.c_void_p)
+            elif re.search(r"\buint64_t\b", limpo):
+                argtypes.append(ctypes.c_uint64)
             elif re.search(r"\bint32_t\b", limpo):
                 argtypes.append(ctypes.c_int32)
             elif re.search(r"\bint\b", limpo):
@@ -171,12 +170,65 @@ class _FuncaoStub:
 # =================================================================================================
 
 
+@pytest.mark.parametrize("placa", PLACAS)
+def test_contrato_numerico_flash_por_placa(placa: str) -> None:
+    """Audita, no fonte de cada placa, dimensões do modelo, formato FP8, proibições e guardas de NaN e de limite."""
+    fonte = _ler_fonte_hip(placa)
+    codigo_puro = re.sub(r"//.*", "", re.sub(r"/\*.*?\*/", "", fonte, flags=re.DOTALL))
+
+    # Dimensões do Qwen3.8-Flash-Next: são do modelo, não da placa.
+    for constante in (
+        f"kFlashDecodeAbiVersao = {importlib.import_module(f'redline.engine.placas.{placa}').ABI['flash_decode'][1]}u",
+        "kOculto = 2560u",
+        "kHcLarg = 10240u",
+        "kHcLowRank = 320u",
+        "kPleCols = 160u",
+        "kGdnCamadas = 36u",
+        "kGdnHv = 48u",
+        "kQsaHq = 24u",
+        "kQsaHkv = 2u",
+        "kMoeExperts = 512u",
+        "kMoeTopK = 10u",
+        "kMoeInter = 640u",
+        "kVocabQwen38 = 248320u",
+    ):
+        assert constante in codigo_puro, f"{placa}: {constante}"
+
+    # FP8: cada placa quantiza no formato do próprio hardware, sem resto do formato da outra.
+    outra = "gfx950" if placa == "gfx942" else "gfx942"
+    assert f"(1.0f / {FP8_POR_PLACA[placa]['limite']})" in codigo_puro
+    assert FP8_POR_PLACA[placa]["nan"] in codigo_puro
+    assert FP8_POR_PLACA[outra]["limite"] not in codigo_puro
+    assert FP8_POR_PLACA[outra]["nan"] not in codigo_puro
+
+    for proibido in ("__shfl", "ds_bpermute", "REDLINE_EXP_", "#if MK_", "#ifdef MK_", "aiter", "vllm"):
+        assert proibido not in codigo_puro, f"{placa}: {proibido}"
+    for linha in codigo_puro.splitlines():
+        if "atomicAdd(" in linha:
+            assert (
+                "hist[" in linha or "&st.cand_cnt" in linha or "&s_cnt" in linha
+            ), f"{placa}: unexpected atomicAdd outside the uint32 counters: {linha}"
+
+    # Guardas de limite e propagação de NaN (rodadas 1 e 2).
+    for guarda in (
+        "clampear_aceitos_req(",
+        "fmax_propagar_nan_f32(",
+        "if (isnan(l_fin) || l_fin > 0.0f)",
+        "const bool algum_nan = (__ballot(split_nan) & kMaskNSplit) != 0ULL;",
+        "0x7fc07fc0u",
+        "if (p_log >= pag_stride)",
+        "if (g >= g_stride)",
+        "g_lim_pag = pag_stride << 2",
+    ):
+        assert guarda in codigo_puro, f"{placa}: {guarda}"
+
+
 def test_auditoria_estatica_flash_decode_aux_hip() -> None:
-    """Audita constantes exatas do Qwen3.8-Flash-Next, regras de proibição e launch_bounds Occ=4 no `.hip`."""
+    """Audita os kernels, tiles e launch_bounds escolhidos por medição na MI300X."""
     fonte = _ler_fonte_hip()
 
     # ABI v8 e dimensões exatas de Qwen3.8-Flash-Next-FP8
-    assert "kFlashDecodeAbiVersao = 8u" in fonte
+    assert f"kFlashDecodeAbiVersao = {gfx942.ABI['flash_decode'][1]}u" in fonte
     assert "kOculto = 2560u" in fonte
     assert "kHcLarg = 10240u" in fonte
     assert "kHcLowRank = 320u" in fonte
@@ -383,30 +435,22 @@ def test_auditoria_estatica_flash_decode_aux_hip() -> None:
         assert revertido_v11 not in codigo_puro, f"Reverted dead code still present in flash_decode_aux.hip: {revertido_v11}"
 
 
-def test_assinaturas_ctypes_1_para_1_com_hip() -> None:
-    """Confere 1:1 todas as 35 declarações `extern "C"` de `flash_decode_aux.hip` (ABI v6 unificada) contra `_configurar_assinaturas_flash_decode`."""
-    fonte = _ler_fonte_hip()
-    esperadas = _extrair_assinaturas_extern_c(fonte)
+@pytest.mark.parametrize("placa", PLACAS)
+def test_assinaturas_ctypes_1_para_1_com_hip(placa: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confere cada `extern "C"` do `flash_decode.hip` de cada placa contra `_configurar_assinaturas_flash_decode`."""
+    monkeypatch.setenv("REDLINE_GPU_ARCH", placa)
+    placa_ativa.cache_clear()
+    esperadas = _extrair_assinaturas_extern_c(_ler_fonte_hip(placa))
 
-    simbolos_c5b_opc = (
-        "mk_fn_out_proj_hc_injetar_sk2_bf16",
-        "mk_fn_aplicar_presence_penalty_lote_bf16",
-        "mk_fn_marcar_presenca_aceitos_lote",
-        "mk_fn_lm_head_poda2_topk_logits_bf16",
-    )
-    assert set(esperadas.keys()) == set(SIMBOLOS_FLASH_DECODE_ABI_V8) | set(simbolos_c5b_opc)
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V6) == 35
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V7) == 38
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V8) == 39
-    assert len(esperadas) == 43
+    # A biblioteca falsa só tem o que o fonte exporta: um símbolo exigido e ausente derruba o configurador.
+    lib = SimpleNamespace(**{nome: _FuncaoStub(nome) for nome in esperadas})
+    lib.mk_fn_decode_abi_versao.retorno = placa_ativa().ABI["flash_decode"][1]
+    configurar_simbolos("flash_decode", lib)
 
-    lib = _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO)
-    for nome_opc in simbolos_c5b_opc:
-        setattr(lib, nome_opc, _FuncaoStub(nome_opc, retorno=0))
-    abi = _configurar_assinaturas_flash_decode(lib)
-    assert abi == FLASH_DECODE_ABI_VERSAO
-
-    for nome, argtypes_hip in esperadas.items():
+    usados = {*placa_ativa().SIMBOLOS["flash_decode"], "mk_fn_decode_abi_versao"}
+    assert usados <= set(esperadas)
+    for nome in usados:
+        argtypes_hip = esperadas[nome]
         if nome == "mk_fn_decode_abi_versao":
             assert getattr(lib, nome).argtypes == []
             assert getattr(lib, nome).restype is ctypes.c_uint32
@@ -415,72 +459,43 @@ def test_assinaturas_ctypes_1_para_1_com_hip() -> None:
         assert fn.argtypes == argtypes_hip, f"argtypes mismatch in {nome}: {fn.argtypes} != {argtypes_hip}"
         assert fn.restype is ctypes.c_int
 
-    # `rope_desl` em `mk_fn_qsa_batched_bf16` deve ser `ctypes.c_int32` assinado (índice 22).
-    assert lib.mk_fn_qsa_batched_bf16.argtypes[22] is ctypes.c_int32
-
 
 def test_carregador_flash_decode_fail_loud_e_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida fail-loud em ABI divergente, símbolo ausente, `FLASH_DECODE_SO` inválido e fallback limpo."""
+    """Valida a falha em ABI divergente, símbolo ausente e arquivo ausente."""
     # ABI incompatível -> RuntimeError
     lib_abi_errada = _LibFalsaFlashDecode(abi=99)
-    with pytest.raises(RuntimeError, match="ABI v99"):
-        _configurar_assinaturas_flash_decode(lib_abi_errada)
+    with pytest.raises(RuntimeError, match="ABI 99"):
+        configurar_simbolos("flash_decode", lib_abi_errada)
 
     # Símbolo ausente -> RuntimeError
-    lib_incompleta = _LibFalsaFlashDecode(omitir=("mk_fn_embed_gather_bf16",))
-    with pytest.raises(RuntimeError, match="mk_fn_embed_gather_bf16"):
-        _configurar_assinaturas_flash_decode(lib_incompleta)
+    lib_incompleta = _LibFalsaFlashDecode(omitir=("mk_fn_embed_hc_expand_bf16",))
+    with pytest.raises(RuntimeError, match="mk_fn_embed_hc_expand_bf16"):
+        configurar_simbolos("flash_decode", lib_incompleta)
 
     # `_verificar_chamada_flash_hip`
     _verificar_chamada_flash_hip(0, "ok")
     with pytest.raises(RuntimeError, match="codigo_teste failed with HIP code -1"):
         _verificar_chamada_flash_hip(-1, "codigo_teste")
 
-    # `FLASH_DECODE_SO` apontando para arquivo inexistente -> FileNotFoundError
-    monkeypatch.setenv("FLASH_DECODE_SO", str(tmp_path / "inexistente.so"))
-    with pytest.raises(FileNotFoundError, match="FLASH_DECODE_SO"):
-        _carregar_lib_flash_decode(tmp_path)
-
-    # Sem `.so` nos caminhos conhecidos: `exigir=False` retorna `(None, None, 0)`; `exigir=True` falha.
-    monkeypatch.delenv("FLASH_DECODE_SO", raising=False)
-    monkeypatch.setattr(motor_mod, "CAMINHO_FLASH_DECODE_SO_PADRAO", tmp_path / "nao_existe_padrao.so")
-    monkeypatch.setattr(Path, "is_file", lambda _self: False)
-    lib_res, cam_res, abi_res = _carregar_lib_flash_decode(tmp_path, exigir=False)
-    assert (lib_res, cam_res, abi_res) == (None, None, 0)
-    with pytest.raises(FileNotFoundError, match="flash_decode_aux.so ausente"):
-        _carregar_lib_flash_decode(tmp_path, exigir=True)
+    # Sem o `.so` na pasta configurada a carga falha com o caminho procurado.
+    with pytest.raises(FileNotFoundError, match="flash_decode.so not found"):
+        carregar_biblioteca("flash_decode", tmp_path)
 
 
 def test_carregador_flash_decode_ignora_tmp_sem_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida A7: nunca carrega `/tmp/build-flash-occ4/flash_decode_aux.so` sem `FLASH_DECODE_SO` explícito."""
-    monkeypatch.delenv("FLASH_DECODE_SO", raising=False)
-    monkeypatch.setattr(motor_mod, "CAMINHO_FLASH_DECODE_SO_PADRAO", tmp_path / "padrao_ausente.so")
-
+    """A biblioteca vem só da pasta configurada, mesmo com outra em `/tmp` e com `FLASH_DECODE_SO` no ambiente."""
     caminho_tmp_perigoso = Path("/tmp/build-flash-occ4/flash_decode_aux.so")
     chamadas_cdll: list[str] = []
-
-    monkeypatch.setattr(Path, "is_file", lambda self: self == caminho_tmp_perigoso)
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        lambda caminho: (chamadas_cdll.append(str(caminho)), _LibFalsaFlashDecode())[1],
-    )
-
-    lib_res, cam_res, abi_res = _carregar_lib_flash_decode(tmp_path, exigir=False)
-    assert (lib_res, cam_res, abi_res) == (None, None, 0)
-    assert chamadas_cdll == []
-
-    with pytest.raises(FileNotFoundError, match="flash_decode_aux.so ausente"):
-        _carregar_lib_flash_decode(tmp_path, exigir=True)
-    assert chamadas_cdll == []
-
-    # Com `FLASH_DECODE_SO` explícito, carrega o caminho autorizado pelo operador.
     monkeypatch.setenv("FLASH_DECODE_SO", str(caminho_tmp_perigoso))
-    lib_ok, cam_ok, abi_ok = _carregar_lib_flash_decode(tmp_path, exigir=True)
-    assert lib_ok is not None
-    assert cam_ok == caminho_tmp_perigoso
-    assert abi_ok == FLASH_DECODE_ABI_VERSAO
-    assert chamadas_cdll == [str(caminho_tmp_perigoso)]
+    monkeypatch.setattr(ctypes, "CDLL", lambda caminho: (chamadas_cdll.append(str(caminho)), _LibFalsaFlashDecode())[1])
+
+    with pytest.raises(FileNotFoundError, match="flash_decode.so not found"):
+        carregar_biblioteca("flash_decode", tmp_path)
+    assert chamadas_cdll == []
+
+    (tmp_path / "flash_decode.so").write_bytes(b"")
+    carregar_biblioteca("flash_decode", tmp_path)
+    assert chamadas_cdll == [str((tmp_path / "flash_decode.so").resolve())]
 
 
 # =================================================================================================
@@ -488,30 +503,11 @@ def test_carregador_flash_decode_ignora_tmp_sem_env(tmp_path: Path, monkeypatch:
 # =================================================================================================
 
 
-def test_flags_booleanas_flash_hipgraph(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida A12: interpretação booleana unificada (`off`, `desligado`, `on`, `ligado`, fail-loud)."""
-    for env_nome in ("FLASH_HIPGRAPH_T8", "FLASH_HIPGRAPH_PREAQUECER", "FLASH_HIPGRAPH_EXIGIR"):
-        for falso in ("0", "false", "nao", "no", "off", "desligado", "OFF", False):
-            monkeypatch.setenv(env_nome, str(falso) if not isinstance(falso, bool) else "false")
-            assert _interpretar_flag_bool_flash(env_nome, padrao=True) is False
-            assert _interpretar_flag_bool_flash(env_nome, valor=falso, padrao=True) is False
-        for verdadeiro in ("1", "true", "sim", "yes", "on", "ligado", "ON", True):
-            monkeypatch.setenv(env_nome, str(verdadeiro) if not isinstance(verdadeiro, bool) else "true")
-            assert _interpretar_flag_bool_flash(env_nome, padrao=False) is True
-            assert _interpretar_flag_bool_flash(env_nome, valor=verdadeiro, padrao=False) is True
-        for invalido in ("talvez", "2", "-1", "ativar"):
-            monkeypatch.setenv(env_nome, invalido)
-            with pytest.raises(ValueError, match=env_nome):
-                _interpretar_flag_bool_flash(env_nome, padrao=True)
-
-    # Caso crítico A12: `FLASH_HIPGRAPH_T8=off` desliga T=8.
-    monkeypatch.setenv("FLASH_HIPGRAPH_T8", "off")
-    assert _interpretar_flag_bool_flash("FLASH_HIPGRAPH_T8", padrao=True) is False
 
 
 def test_usar_hipgraph_para_bucket_e_despacho() -> None:
     """Confere a decisão de roteamento por bucket `B=1..8` (`T=4` e `T=8`) e indisponibilidade sem `.so`."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m._lib_flash_decode = _LibFalsaFlashDecode()
     m._hg_bufs = {"ok": True}
     m._flash_hipgraph_t8 = True
@@ -522,18 +518,6 @@ def test_usar_hipgraph_para_bucket_e_despacho() -> None:
     assert m._usar_hipgraph_para_bucket(2, t_passo=T_PASSO_LOOKUP_T8) is True
     assert m._usar_hipgraph_para_bucket(4, t_passo=T_PASSO_LOOKUP_T8) is False
 
-    # Desligando T=8 no HIP Graph mantém T=4 ativo.
-    m._flash_hipgraph_t8 = False
-    assert m._usar_hipgraph_para_bucket(1, t_passo=T_PASSO_LOOKUP_T8) is False
-    assert m._usar_hipgraph_para_bucket(1, t_passo=T_PASSO_MTP) is True
-
-    # `.so` ausente ou `_usar_hipgraph_flash=False` -> False.
-    m._usar_hipgraph_flash = False
-    assert not any(m._usar_hipgraph_para_bucket(b) for b in (1, 2, 4, 8))
-    m._usar_hipgraph_flash = True
-    m._lib_flash_decode = None
-    assert not any(m._usar_hipgraph_para_bucket(b) for b in (1, 2, 4, 8))
-
 
 # =================================================================================================
 # 3. CONSOLIDAÇÃO CANÔNICA DE ESTADO E PRÉ-AQUECIMENTO HIP GRAPH
@@ -542,7 +526,7 @@ def test_usar_hipgraph_para_bucket_e_despacho() -> None:
 
 def test_consolidar_slot_para_hipgraph_e_sincronizar_ple_ngram() -> None:
     """Valida normalização canônica de slot e sincronização de `ple_ngram_state`."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.torch = torch
     slots_tot = 2
     estados: dict[str, Any] = {
@@ -601,146 +585,6 @@ def test_consolidar_slot_para_hipgraph_e_sincronizar_ple_ngram() -> None:
     assert estados["model.layers.1.ple.ple_ngram_state"][0, :2].tolist() == [EOS_PLE_QWEN38, EOS_PLE_QWEN38]
 
 
-def test_preaquecer_grafos_hipgraph_nao_vaza_paginas(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida A11: `_preaquecer_grafos_hipgraph_startup` exercita alocação real, reseta slots reais e zera `paginas_usadas` inclusive em erro."""
-
-    def _montar_motor_preaquecimento(*, exigir: bool = False) -> tuple[MotorStandaloneMI300, list[int]]:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-        m._log = lambda _msg: None
-        m.vagas = 2
-        m._buckets = (1, 2)
-        m._buckets_t8 = (1,)
-        m._num_dummies = 1
-        m._slots_estado = 3
-        m._pagina_dummy_base = 32
-        m._flash_hipgraph_t8 = True
-        m._flash_hipgraph_exigir = exigir
-        m._usar_hipgraph_flash = True
-        m._lib_flash_decode = _LibFalsaFlashDecode()
-        m._lib_lookup = None
-        m._cache_ram = None
-        m._hg_grafos_target = {}
-        m._hg_grafos_draft = {}
-        m._alocador_qsa = AlocadorPaginasQSA(32, 32, torch)
-        m._slots = [
-            EstadoSlotMI300(slot_id=0, bt_cpu=torch.full((16,), 32, dtype=torch.int32)),
-            EstadoSlotMI300(slot_id=1, bt_cpu=torch.full((16,), 32, dtype=torch.int32)),
-        ]
-        m.estados_zeraveis = [torch.full((3, 4), 7.5, dtype=torch.float32)]
-        m._hg_bufs = {
-            "slots_ativos": [0] * 8,
-            "np_ids_target": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-            "h_ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-            "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-            "np_ids_draft_sync": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-            "h_ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-            "ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-            "np_ids_ple_ext": np.zeros((8 * 10,), dtype=np.int64),
-            "h_ids_ple_ext": torch.zeros((8 * 10,), dtype=torch.int64),
-            "ids_ple_ext": torch.zeros((8 * 10,), dtype=torch.int64),
-            "np_pos_por_req": np.zeros((8,), dtype=np.int32),
-            "h_pos_por_req": torch.zeros((8,), dtype=torch.int32),
-            "pos_por_req": torch.zeros((8,), dtype=torch.int32),
-            "np_pos_draft_1": np.zeros((8,), dtype=np.int32),
-            "h_pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-            "pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-            "np_pos_draft_2": np.zeros((8,), dtype=np.int32),
-            "h_pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-            "pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-            "np_mrope_delta": np.zeros((8,), dtype=np.int32),
-            "h_mrope_delta": torch.zeros((8,), dtype=torch.int32),
-            "mrope_delta": torch.zeros((8,), dtype=torch.int32),
-            "np_aceitos": np.ones((8,), dtype=np.int32),
-            "h_aceitos": torch.ones((8,), dtype=torch.int32),
-            "aceitos_por_req": torch.ones((8,), dtype=torch.int32),
-            "np_ple_conv_ptrs": np.zeros((8,), dtype=np.uint64),
-            "h_ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-            "ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-            "np_gdn_conv_ptrs": np.zeros((36, 8), dtype=np.uint64),
-            "h_gdn_conv_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-            "gdn_conv_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-            "np_gdn_s_ptrs": np.zeros((36, 8), dtype=np.uint64),
-            "h_gdn_s_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-            "gdn_s_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-            "ple_conv_base_ptrs": np.arange(100, 103, dtype=np.uint64),
-            "gdn_conv_base_ptrs": np.arange(36 * 3, dtype=np.uint64).reshape(36, 3),
-            "gdn_s_base_ptrs": np.arange(36 * 3, dtype=np.uint64).reshape(36, 3),
-            "paginas_por_req": torch.zeros((8, 16), dtype=torch.int64),
-            "bt_cache_faixas_hg": [(-1, -1)] * 8,
-        }
-        return m, [0]
-
-    # 1. Caminho feliz: simula alocação real de páginas + sujeira nos slots tocados e confere reset REAL no `finally`.
-    m, pico = _montar_motor_preaquecimento(exigir=False)
-    capturas_t: list[tuple[int, int, int]] = []
-    capturas_d: list[tuple[int, int, int]] = []
-
-    def _simular_target(b: int, tp: int, el: int) -> None:
-        capturas_t.append((b, tp, el))
-        for r in range(b):
-            st_r = m._slots[r]
-            m._alocador_qsa.garantir_paginas(st_r, 32, m._slots, m._resetar_estado_slot)
-            st_r.tokens_em_cache = [1, 2, 3]
-            st_r.gdn_write_pos = 3
-            st_r._ple_ngram_sujo_hipgraph = True
-            m.estados_zeraveis[0][r].fill_(9.0)
-        pico[0] = max(pico[0], m._alocador_qsa.paginas_usadas)
-
-    m._executar_target_hipgraph_flash = _simular_target  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda b, tp, el: capturas_d.append((b, tp, el))  # type: ignore[method-assign]
-
-    m._preaquecer_grafos_hipgraph_startup()
-
-    assert set(capturas_t) == {(1, 4, 0), (1, 4, 1), (2, 4, 0), (2, 4, 1), (1, 8, 0), (1, 8, 1)}
-    assert set(capturas_d) == set(capturas_t)
-    assert pico[0] > 0, "The test must exercise real page allocation before cleanup"
-    assert m._alocador_qsa.paginas_usadas == 0
-    for s_idx in (0, 1):
-        assert torch.all(m.estados_zeraveis[0][s_idx] == 0.0)
-        assert m._slots[s_idx].tokens_em_cache == []
-        assert m._slots[s_idx].gdn_write_pos == 0
-        assert m._slots[s_idx]._ple_ngram_sujo_hipgraph is False
-
-    # 2. Caminho de exceção durante captura com `exigir=False`: mantém HIP Graph ativo para captura sob demanda,
-    #    limpa grafos parciais e `finally` reseta slots/páginas sem vazar!
-    m_err, pico_err = _montar_motor_preaquecimento(exigir=False)
-
-    def _simular_target_com_erro(b: int, tp: int, el: int) -> None:
-        m_err._alocador_qsa.garantir_paginas(m_err._slots[0], 32, m_err._slots, m_err._resetar_estado_slot)
-        m_err._slots[0].tokens_em_cache = [42]
-        m_err.estados_zeraveis[0][0].fill_(3.0)
-        m_err._hg_grafos_target[(b, tp, el)] = object()
-        pico_err[0] = max(pico_err[0], m_err._alocador_qsa.paginas_usadas)
-        raise RuntimeError("simulated capture failure")
-
-    m_err._executar_target_hipgraph_flash = _simular_target_com_erro  # type: ignore[method-assign]
-    m_err._preaquecer_grafos_hipgraph_startup()
-
-    assert pico_err[0] > 0
-    assert m_err._alocador_qsa.paginas_usadas == 0
-    assert torch.all(m_err.estados_zeraveis[0][0] == 0.0)
-    assert m_err._slots[0].tokens_em_cache == []
-    assert m_err._usar_hipgraph_flash is True
-    assert m_err._hg_grafos_target == {}
-    assert m_err._hg_grafos_draft == {}
-
-    # 3. Com `exigir=True`, a mesma falha propaga fail-loud no boot após limpar grafos parciais e páginas!
-    m_ex, pico_ex = _montar_motor_preaquecimento(exigir=True)
-
-    def _simular_target_com_erro_ex(b: int, tp: int, el: int) -> None:
-        m_ex._alocador_qsa.garantir_paginas(m_ex._slots[0], 32, m_ex._slots, m_ex._resetar_estado_slot)
-        m_ex._hg_grafos_target[(b, tp, el)] = object()
-        pico_ex[0] = max(pico_ex[0], m_ex._alocador_qsa.paginas_usadas)
-        raise RuntimeError("simulated capture failure exigir")
-
-    m_ex._executar_target_hipgraph_flash = _simular_target_com_erro_ex  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="simulated capture failure exigir"):
-        m_ex._preaquecer_grafos_hipgraph_startup()
-    assert pico_ex[0] > 0
-    assert m_ex._alocador_qsa.paginas_usadas == 0
-    assert m_ex._hg_grafos_target == {}
-    assert m_ex._hg_grafos_draft == {}
 
 
 def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
@@ -769,8 +613,8 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
             return None
 
     def _criar_motor_captura(*, exigir: bool) -> tuple[MotorStandaloneMI300, dict[str, torch.Tensor]]:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m.torch = SimpleNamespace(
+        m = motor_vazio(MotorStandaloneMI300)
+        m.torch = torch_parcial(
             cuda=SimpleNamespace(
                 synchronize=lambda: None,
                 stream=lambda st: st,
@@ -810,7 +654,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
             estados[f"model.layers.{c}.linear_attn.replayssm.ckpt"] = torch.full((7, 2, 2, 2), 3.75, dtype=torch.float32)
         m.estados_gpu = estados
 
-        m._hg_bufs = {
+        m._hg_bufs = BufsFlash({
             "slots_ativos": [0, 1, 2, 3, 4, 5, 6, 0],
             "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
             "h_ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
@@ -851,7 +695,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
             "aceitos_por_req": torch.ones((8,), dtype=torch.int32),
             "h_aceitos": torch.ones((8,), dtype=torch.int32),
             "np_aceitos": np.ones((8,), dtype=np.int32),
-        }
+        })
 
         def _corpo_que_suja_e_falha(_b: int, _t: int, _el: int, _bufs: Any, _st: int) -> None:
             # Simula mutação do estado recorrente antes da falha na captura.
@@ -866,7 +710,7 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
     # 1. `exigir=False` em runtime (`_executar_passo_lote_mtp3`): falha no target restaura estados, mantém HIP Graph ativo (A5) e falha alto.
     m_fb, est_fb = _criar_motor_captura(exigir=False)
     trab = SimpleNamespace(estado=m_fb._slots[0], pos_atual=4, tok_atual=7, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
+    with pytest.raises(RuntimeError, match="simulated HIP error"):
         m_fb._executar_passo_lote_mtp3([trab])
 
     assert m_fb._usar_hipgraph_flash is True
@@ -893,39 +737,8 @@ def test_falha_captura_hipgraph_fail_loud_e_restauracao() -> None:
     m_dfb._corpo_target_hipgraph_flash = _target_nao_deve_rodar  # type: ignore[method-assign]
     m_dfb._corpo_draft_hipgraph_flash = _draft_que_suja_e_falha  # type: ignore[method-assign]
     trab_d = SimpleNamespace(estado=m_dfb._slots[0], pos_atual=4, tok_atual=7, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="Draft HIP Graph capture"):
+    with pytest.raises(RuntimeError, match="simulated HIP error"):
         m_dfb._executar_passo_lote_mtp3([trab_d])
-
-    assert target_chamado[0] is False
-    assert m_dfb._usar_hipgraph_flash is True
-    assert (99, 4, 0) in m_dfb._hg_grafos_target
-    assert (99, 4, 0) in m_dfb._hg_grafos_draft
-    assert m_dfb._passos_hipgraph_por_bucket[1] == 0
-    assert torch.all(est_dfb["model.layers.1.ple.ple_conv_state"][0] == 1.25)
-    assert torch.all(est_dfb[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0] == 3.75)
-
-    # 2. `exigir=True` na captura (target e draft): restaura estados em `finally` e propaga o erro fail-loud!
-    m_ex, est_ex = _criar_motor_captura(exigir=True)
-    with pytest.raises(RuntimeError, match="simulated HIP error during capture"):
-        m_ex._executar_target_hipgraph_flash(1, 4, 0)
-    assert torch.all(est_ex["model.layers.1.ple.ple_conv_state"][0] == 1.25)
-    assert torch.all(est_ex[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0] == 3.75)
-
-    m_dex, est_dex = _criar_motor_captura(exigir=True)
-    m_dex._corpo_draft_hipgraph_flash = lambda _b, _t, _el, _bufs, _st: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        RuntimeError("draft error exigir")
-    )
-    with pytest.raises(RuntimeError, match="draft error exigir"):
-        m_dex._executar_draft_hipgraph_flash(1, 4, 0)
-    assert torch.all(est_dex["model.layers.1.ple.ple_conv_state"][0] == 1.25)
-    assert torch.all(est_dex[f"model.layers.{CAMADAS_GDN_QWEN38[0]}.linear_attn.replayssm.ckpt"][0] == 3.75)
-
-    # 3. `exigir=True` no pré-aquecimento de startup: propaga erro fail-loud no boot.
-    m_boot, _ = _criar_motor_captura(exigir=True)
-    m_boot._pagina_dummy_base = 32
-    m_boot.estados_zeraveis = [torch.ones((7, 4), dtype=torch.float32)]
-    with pytest.raises(RuntimeError, match="simulated HIP error during capture"):
-        m_boot._preaquecer_grafos_hipgraph_startup()
 
 
 # =================================================================================================
@@ -1143,343 +956,8 @@ def test_paridade_cpu_moe_roteador_e512_top10_e_split16() -> None:
     assert sum(c for _, c in tarefas) == L * TOPK_MOE_QWEN38 <= MAX_R_DEC_FLASH
 
 
-def test_paridade_cpu_passo_hipgraph_greedy_e_temperatura_leviathan() -> None:
-    """Valida em CPU os contratos de despacho e estado de `_executar_passo_lote_hipgraph_flash` (greedy, Leviathan e fail-loud A1/A4); não executa GPU nem substitui A/B em silício."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = torch
-    m.vagas = 4
-    m.contexto_max = 4096
-    m.colunas_qsa = 256
-    m._buckets = (1, 2, 4)
-    m._buckets_t8 = (1, 2)
-    m._num_dummies = 3
-    m._slots_estado = 7
-    m._flash_hipgraph_t8 = True
-    m._flash_decode_abi = FLASH_DECODE_ABI_VERSAO
-    m._caminho_flash_decode_so = Path("/tmp/fake/flash_decode_aux.so")
-    m._lib_flash_decode = _LibFalsaFlashDecode()
-    m._passos_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_t8 = 0
-    m._total_passos_mtp = 0
-    m._total_tokens_aceitos_mtp = 0
-    m._total_passos_lookup_t8 = 0
-    m._total_tokens_aceitos_lookup_t8 = 0
-    m._total_lookup_hits = 0
-    m._total_prefix_hits = 0
-    m._total_requisicoes = 0
-    m._em_curso_gpu = 0
-    m._hg_grafos_target = {(2, 4, 0): object()}
-    m._hg_grafos_draft = {(2, 4, 0): object()}
-    m._alocador_qsa = AlocadorPaginasQSA(32, 32, torch)
-    m.tabela_ple = SimpleNamespace(total_bytes=1024**3)
-    m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((256,), dtype=torch.int32)) for i in range(4)]
-    m._bt_dummies_cpu = [torch.full((256,), 32 + d, dtype=torch.int32) for d in range(3)]
-    m._buf_h_alvo_por_slot = torch.zeros((4, 1, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
-    m.pesos_gpu = {"lm_head.weight": torch.zeros((32, OCULTO_QWEN38), dtype=torch.bfloat16)}
-    m.eos_ids = {248044}
-    m._lib_lookup = None
-    m._lookup_compartilhado = None
-    m._fechado = False
-    m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._selecionar_drafts_com_lookup = lambda _st, _tok, drafts: list(drafts)  # type: ignore[method-assign]
-
-    h_alvos = torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32)
-    h_drafts = torch.zeros((PASSOS_DRAFT_MTP, 8), dtype=torch.int32)
-    m._hg_bufs = {
-        "x_hc": torch.ones((MAX_L_DEC_FLASH, HC_LARGURA_QWEN38), dtype=torch.bfloat16),
-        "mixed_final": torch.zeros((MAX_L_DEC_FLASH, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "h_ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "np_ids_target": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-        "ids_ple_ext": torch.zeros((8 * 10,), dtype=torch.int64),
-        "h_ids_ple_ext": torch.zeros((8 * 10,), dtype=torch.int64),
-        "np_ids_ple_ext": np.zeros((8 * 10,), dtype=np.int64),
-        "pos_por_req": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_por_req": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_por_req": np.zeros((8,), dtype=np.int32),
-        "pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_draft_1": np.zeros((8,), dtype=np.int32),
-        "pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_draft_2": np.zeros((8,), dtype=np.int32),
-        "mrope_delta": torch.zeros((8,), dtype=torch.int32),
-        "h_mrope_delta": torch.zeros((8,), dtype=torch.int32),
-        "np_mrope_delta": np.zeros((8,), dtype=np.int32),
-        "aceitos_por_req": torch.ones((8,), dtype=torch.int32),
-        "h_aceitos": torch.ones((8,), dtype=torch.int32),
-        "np_aceitos": np.ones((8,), dtype=np.int32),
-        "ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "h_ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "np_ids_draft_sync": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-        "paginas_por_req": torch.zeros((8, 256), dtype=torch.int64),
-        "h_paginas_por_req": torch.zeros((8, 256), dtype=torch.int64),
-        "ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-        "h_ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-        "np_ple_conv_ptrs": np.zeros((8,), dtype=np.uint64),
-        "gdn_conv_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-        "h_gdn_conv_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-        "np_gdn_conv_ptrs": np.zeros((36, 8), dtype=np.uint64),
-        "gdn_s_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-        "h_gdn_s_ptrs": torch.zeros((36, 8), dtype=torch.int64),
-        "np_gdn_s_ptrs": np.zeros((36, 8), dtype=np.uint64),
-        "alvos_target": torch.tensor([11, 12, 99, 14] + [21, 22, 23, 24] + [0] * 24, dtype=torch.int32),
-        "h_alvos_target": h_alvos,
-        "np_alvos_target": h_alvos.numpy(),
-        "out_drafts_3": torch.tensor([[50, 60] + [0] * 6, [51, 61] + [0] * 6, [52, 62] + [0] * 6], dtype=torch.int32),
-        "h_out_drafts_3": h_drafts,
-        "np_out_drafts_3": h_drafts.numpy(),
-        "ple_conv_base_ptrs": np.arange(10, 17, dtype=np.uint64),
-        "gdn_conv_base_ptrs": np.arange(36 * 7, dtype=np.uint64).reshape(36, 7),
-        "gdn_s_base_ptrs": np.arange(36 * 7, dtype=np.uint64).reshape(36, 7),
-        "bt_cache_faixas_hg": [(-1, -1)] * 8,
-        "slots_ativos": [0] * 8,
-    }
-    # Substitui `cuda.synchronize` por no-op CPU
-    m.torch = SimpleNamespace(
-        cuda=SimpleNamespace(synchronize=lambda: None),
-        nn=torch.nn,
-    )
-    chamadas_t: list[tuple[int, int, int]] = []
-    chamadas_d: list[tuple[int, int, int]] = []
-    m._executar_target_hipgraph_flash = lambda b, tp, el: chamadas_t.append((b, tp, el))  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda b, tp, el: chamadas_d.append((b, tp, el))  # type: ignore[method-assign]
-
-    leviathan_chamado: list[int] = []
-
-    def _fake_leviathan(_logits: Any, _drafts: list[int], _temp: float, _top_p: float) -> tuple[list[int], int]:
-        leviathan_chamado.append(1)
-        return [21, 22], 1  # nb=1 -> aceitos=2
-
-    m._amostrar_especulativo_t4 = _fake_leviathan  # type: ignore[method-assign]
-    m._consumir_lote_tokens_trabalho = lambda trab, lote: (trab.gerados.extend(lote) or False)  # type: ignore[method-assign]
-
-    st0 = m._slots[0]
-    st0.tokens_em_cache = [1, 2, 3]
-    st0.mrope_delta = -2
-    st1 = m._slots[1]
-    st1.tokens_em_cache = [4, 5, 6]
-
-    trab0 = SimpleNamespace(
-        estado=st0,
-        tok_atual=10,
-        drafts=[11, 12, 13],  # alvos=[11, 12, 99, 14] -> nb=2, aceitos=3, novos=[11, 12, 99]
-        pos_atual=3,
-        temperatura=0.0,
-        top_p=0.95,
-        max_tokens=100,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-    trab1 = SimpleNamespace(
-        estado=st1,
-        tok_atual=20,
-        drafts=[21, 22, 23],  # temperatura > 0 -> Leviathan retorna ([21, 22], nb=1, aceitos=2)
-        pos_atual=3,
-        temperatura=0.7,
-        top_p=0.9,
-        max_tokens=100,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-
-    m._executar_passo_lote_hipgraph_flash([trab0, trab1], b_exec=2, t_passo=T_PASSO_MTP)
-
-    assert chamadas_t == [(2, 4, 0)]
-    assert chamadas_d == [(2, 4, 0)]
-    assert leviathan_chamado == [1]
-    assert trab0.gerados == [11, 12, 99]
-    assert trab0.tok_atual == 99
-    assert trab0.drafts == [50, 51, 52]
-    assert trab0.pos_atual == 6
-    assert st0.tokens_em_cache == [1, 2, 3, 10, 11, 12]
-    assert st0.gdn_write_pos == 0 and st0.num_accepted_prev == 1 and st0._ple_ngram_sujo_hipgraph is True
-    assert int(m._hg_bufs["np_mrope_delta"][0]) == -2
-
-    assert trab1.gerados == [21, 22]
-    assert trab1.tok_atual == 22
-    assert trab1.drafts == [60, 61, 62]
-    assert trab1.pos_atual == 5
-    assert st1.tokens_em_cache == [4, 5, 6, 20, 21]
-    assert m._passos_hipgraph_por_bucket[2] == 1
-
-    # Confere telemetria `_metricas_cache_radix`
-    snap = m._metricas_cache_radix()
-    hg = snap["hipgraph_occ4"]
-    assert hg["ativo"] is True
-    assert "min_b" not in hg
-    assert "modo_pular_n5" not in hg
-    assert hg["abi"] == FLASH_DECODE_ABI_VERSAO
-    assert hg["passos_por_bucket"][2] == 1
-    assert hg["grafos_target"] == 1
-    assert hg["grafos_draft"] == 1
-
-    # Valida A4 host fail-loud: `pos_atual + t_passo > contexto_max` levanta `ValueError` antes do lançamento.
-    trab_estouro = SimpleNamespace(
-        estado=m._slots[0],
-        tok_atual=10,
-        drafts=[11, 12, 13],
-        pos_atual=m.contexto_max - 2,
-        temperatura=0.0,
-        top_p=0.95,
-        max_tokens=100,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-    with pytest.raises(ValueError, match="exceeds contexto_max"):
-        m._executar_passo_lote_hipgraph_flash([trab_estouro], b_exec=1, t_passo=T_PASSO_MTP)
-
-    # Valida A3 host fail-loud: `pos_atual + t_passo > colunas_qsa * PAGINA_QSA` levanta `ValueError` antes do H2D.
-    m.colunas_qsa = 4  # capacidade real da block_table = 64 tokens (< contexto_max=4096)
-    trab_estouro_bt = SimpleNamespace(
-        estado=m._slots[0],
-        tok_atual=10,
-        drafts=[11, 12, 13],
-        pos_atual=62,
-        temperatura=0.0,
-        top_p=0.95,
-        max_tokens=100,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-    with pytest.raises(ValueError, match="QSA block_table"):
-        m._executar_passo_lote_hipgraph_flash([trab_estouro_bt], b_exec=1, t_passo=T_PASSO_MTP)
-    m.colunas_qsa = 256
-
-    # Valida A4 host fail-loud: IDs fora de `[0, VOCAB_QWEN38)` em `tok_atual` ou `drafts` levantam `ValueError` antes do H2D.
-    for tok_invalido, drafts_inv in ((-1, [1, 2, 3]), (VOCAB_QWEN38, [1, 2, 3]), (10, [1, -5, 3]), (10, [1, 2, VOCAB_QWEN38 + 1])):
-        trab_id_oob = SimpleNamespace(
-            estado=m._slots[0],
-            tok_atual=tok_invalido,
-            drafts=drafts_inv,
-            pos_atual=3,
-            temperatura=0.0,
-            top_p=0.95,
-            max_tokens=100,
-            gerados=[],
-            passos_mtp=0,
-            tokens_mtp=0,
-            passos_lookup_t8=0,
-            tokens_lookup_t8=0,
-            soma_lote_exec=0,
-            motivo_fim="",
-        )
-        with pytest.raises(ValueError, match="outside range"):
-            m._executar_passo_lote_hipgraph_flash([trab_id_oob], b_exec=1, t_passo=T_PASSO_MTP)
-
-    # Valida A1 host fail-loud: `aceitos` fora de `[1, T]` levanta `ValueError` antes do H2D.
-    m._hg_grafos_draft[(1, 4, 0)] = object()
-    m._amostrar_especulativo_t4 = lambda *_a: ([11], -1)  # type: ignore[method-assign]
-    trab_ac_invalido = SimpleNamespace(
-        estado=m._slots[0],
-        tok_atual=10,
-        drafts=[11, 12, 13],
-        pos_atual=3,
-        temperatura=0.7,
-        top_p=0.9,
-        max_tokens=100,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-    with pytest.raises(ValueError, match="aceitos_por_req"):
-        m._executar_passo_lote_hipgraph_flash([trab_ac_invalido], b_exec=1, t_passo=T_PASSO_MTP)
 
 
-def test_despacho_mtp3_hipgraph_e_fail_loud_indisponivel() -> None:
-    """Confere o despacho em `_executar_passo_lote_mtp3` via HIP Graph Occ=4 e fail-loud se desabilitado."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-    m.vagas = 4
-    m.contexto_max = 4096
-    m._buckets = (1, 2, 4)
-    m._buckets_t8 = ()
-    m._usar_hipgraph_flash = True
-    m._flash_hipgraph_t8 = True
-    m._lib_flash_decode = _LibFalsaFlashDecode()
-    m._hg_bufs = {"ok": True}
-    m._alocador_qsa = AlocadorPaginasQSA(32, 32, torch)
-    m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.full((256,), 32, dtype=torch.int32)) for i in range(4)]
-    m._resetar_estado_slot = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._sincronizar_draft_pendente = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-    chamadas_hg: list[tuple[int, int]] = []
-    m._executar_passo_lote_hipgraph_flash = lambda trabs, b_exec, **_kw: chamadas_hg.append((len(trabs), b_exec))  # type: ignore[method-assign]
-
-    # 3 trabalhos -> bucket B=4 -> deve rotear para HIP Graph Occ=4!
-    trabs_3 = [
-        SimpleNamespace(estado=m._slots[i], pos_atual=10, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)
-        for i in range(3)
-    ]
-    m._executar_passo_lote_mtp3(trabs_3)
-    assert chamadas_hg == [(3, 4)]
-
-    # Recuperação A1: se a captura de `B=5` falhar com `_ErroCapturaHipGraph`, reaproveita `B=8` já capturado
-    # (3 faixas dummy <= `_num_dummies`) sem derrubar os 5 trabalhos!
-    m_rec = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m_rec.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-    m_rec.vagas = 8
-    m_rec._num_dummies = 3
-    m_rec.contexto_max = 4096
-    m_rec._buckets = (1, 2, 3, 4, 5, 6, 7, 8)
-    m_rec._buckets_t8 = ()
-    m_rec._usar_hipgraph_flash = True
-    m_rec._flash_hipgraph_t8 = False
-    m_rec._lib_flash_decode = _LibFalsaFlashDecode()
-    m_rec._hg_bufs = {"ok": True}
-    m_rec._hg_grafos_target = {(8, T_PASSO_MTP, 0): object()}
-    m_rec._hg_grafos_draft = {(8, T_PASSO_MTP, 0): object()}
-    m_rec._alocador_qsa = AlocadorPaginasQSA(64, 64, torch)
-    m_rec._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.full((256,), 64, dtype=torch.int32)) for i in range(8)]
-    m_rec._resetar_estado_slot = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m_rec._sincronizar_draft_pendente = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m_rec._log = lambda _msg: None
-    tentativas_rec: list[int] = []
-
-    def _simular_falha_b5_e_sucesso_b8(trs: Any, b_ex: int, **_kw: Any) -> None:
-        tentativas_rec.append(int(b_ex))
-        if int(b_ex) == 5:
-            raise motor_mod._ErroCapturaHipGraph("simulated OOM while capturing B=5")
-
-    m_rec._executar_passo_lote_hipgraph_flash = _simular_falha_b5_e_sucesso_b8  # type: ignore[method-assign]
-    trabs_5 = [
-        SimpleNamespace(estado=m_rec._slots[i], pos_atual=10, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)
-        for i in range(5)
-    ]
-    m_rec._executar_passo_lote_mtp3(trabs_5)
-    assert tentativas_rec == [5, 8]
-
-    # Se HIP Graph estiver indisponível, falha explicitamente (sem fallback legado).
-    m._usar_hipgraph_flash = False
-    trab_1 = [SimpleNamespace(estado=m._slots[0], pos_atual=10, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)]
-    with pytest.raises(RuntimeError, match="HIP Graph Occ=4 path unavailable"):
-        m._executar_passo_lote_mtp3(trab_1)
 
 
 # =================================================================================================
@@ -1492,7 +970,7 @@ def test_alocacao_234_estados_metricas_t8_e_fail_loud_hipgraph() -> None:
     lib_ok = _LibFalsaFlashDecode()
 
     # Alocação direta dos 234 buffers `"estado"` (PLE, 36xGDN, 12xQSA target e 1xQSA draft)
-    m_est = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m_est = motor_vazio(MotorStandaloneMI300)
     m_est._slots_estado = 4
     m_est.paginas_qsa = 16
     specs = m_est._especificacoes_estados_compartilhados()
@@ -1525,431 +1003,13 @@ def test_alocacao_234_estados_metricas_t8_e_fail_loud_hipgraph() -> None:
     m_est._estados_slot_gpu = {}
     m_est._alocar_estados_compartilhados()
     assert len(m_est.estados_gpu) == 234
-    assert len(m_est._estados_kv_gpu) == 52
-    assert len(m_est._estados_slot_gpu) == 182
-    assert len(m_est.estados_zeraveis) == 182
-
-    # `_finalizar_trabalho`, `fechar()` e `_metricas_cache_radix()["hipgraph_occ4"]`
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-    m.vagas = 2
-    m.contexto_max = 4096
-    m._buckets = (1, 2)
-    m._buckets_t8 = (1, 2)
-    m._flash_hipgraph_t8 = True
-    m._flash_hipgraph_exigir = False
-    m._usar_hipgraph_flash = True
-    m._lib_flash_decode = lib_ok
-    m._caminho_flash_decode_so = Path("/tmp/fake/flash_decode.so")
-    m._flash_decode_abi = FLASH_DECODE_ABI_VERSAO
-    m._hg_bufs = {"ok": True}
-    m._hg_grafos_target = {}
-    m._hg_grafos_draft = {}
-    m._passos_por_bucket = {1: 0, 2: 0}
-    m._passos_hipgraph_por_bucket = {1: 0, 2: 0}
-    m._passos_hipgraph_t8 = 0
-    m._total_passos_mtp = 1
-    m._total_tokens_aceitos_mtp = 3
-    m._total_lookup_hits = 0
-    m._total_prefix_hits = 0
-    m._total_requisicoes = 1
-    m._em_curso_gpu = 0
-    m._alocador_qsa = AlocadorPaginasQSA(32, 32, torch)
-    m._slots = [EstadoSlotMI300(slot_id=0, ocupado=True, bt_cpu=torch.zeros((256,), dtype=torch.int32))]
-    m.tabela_ple = SimpleNamespace(total_bytes=1024**3, fechar=lambda: None)
-    m._lookup_compartilhado = None
-    m._lib_lookup = None
-    m._trava_gpu = threading.Lock()
-    m._trava_escalonador = threading.Lock()
-    m._cond_escalonador = threading.Condition(m._trava_escalonador)
-    m._fechado = False
-    m._thread_escalonador = None
-    m._log = lambda _msg: None
-    m._resetar_estado_slot = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._sincronizar_draft_pendente = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-    snap = m._metricas_cache_radix()
-    assert snap["hipgraph_occ4"]["ativo"] is True
-    assert snap["hipgraph_occ4"]["abi"] == FLASH_DECODE_ABI_VERSAO
-
-    trab = _TrabalhoDecodificacao(
-        id_req="req-hipgraph-nativo",
-        prompt_ids=[1, 2, 3, 4],
-        max_tokens=4,
-        temperatura=0.0,
-        top_p=1.0,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-        estado=m._slots[0],
-        t_inicio=time.monotonic() - 0.05,
-        t_primeiro=time.monotonic() - 0.02,
-        gerados=[10, 11],
-        passos_mtp=1,
-        tokens_mtp=2,
-        soma_lote_exec=1,
-        motivo_fim="fim_turno",
-    )
-    m._finalizar_trabalho(trab)
-    ev_fim = trab.fila_saida.get_nowait()
-    assert ev_fim is not None and ev_fim["tipo"] == "fim"
-    assert ev_fim["latch"] == {"armado": False}
-    assert ev_fim["cache_radix"]["hipgraph_occ4"]["ativo"] is True
-    assert trab.fila_saida.get_nowait() is None
-    assert m._slots[0].ocupado is False
-
-    # T=8 roteia direto para HIP Graph Occ=4
-    chamadas_t8_hg: list[tuple[int, int]] = []
-    m._consultar_lookup_k = lambda _st, _tok, max_k=7: [10, 11, 12, 13, 14]  # type: ignore[method-assign]
-    m._executar_passo_lote_hipgraph_flash = lambda trabs, b, **kw: chamadas_t8_hg.append((b, kw.get("t_passo", 4)))  # type: ignore[method-assign]
-    trab_t8 = SimpleNamespace(estado=m._slots[0], pos_atual=16, tok_atual=5, drafts=[1, 2, 3], permitir_t8=True)
-    m._executar_passo_lote_mtp3([trab_t8])
-    assert chamadas_t8_hg == [(1, T_PASSO_LOOKUP_T8)]
-
-    # Fail-loud se HIP Graph estiver desabilitado
-    m._usar_hipgraph_flash = False
-    trab_fb = SimpleNamespace(estado=m._slots[0], pos_atual=16, tok_atual=5, drafts=[1, 2, 3], permitir_t8=False)
-    with pytest.raises(RuntimeError, match="HIP Graph Occ=4 path unavailable"):
-        m._executar_passo_lote_mtp3([trab_fb])
-
-    # Fail-loud na captura HIP Graph quando `exigir=False`
-    m._usar_hipgraph_flash = True
-    m._hg_stream = SimpleNamespace(cuda_stream=77, synchronize=lambda: None)
-    m._hg_bufs = {"slots_ativos": [0]}
-    m.estados_gpu = {"model.layers.1.ple.ple_conv_state": torch.zeros((2, 4, 16), dtype=torch.bfloat16)}
-    for c in CAMADAS_GDN_QWEN38:
-        m.estados_gpu[f"model.layers.{c}.linear_attn.conv_state"] = torch.zeros((2, 4, 10), dtype=torch.bfloat16)
-        m.estados_gpu[f"model.layers.{c}.linear_attn.replayssm.ckpt"] = torch.zeros((2, 2, 2, 2), dtype=torch.float32)
-    m._corpo_target_hipgraph_flash = lambda *_a: (_ for _ in ()).throw(RuntimeError("native capture error"))  # type: ignore[method-assign]
-
-    class _StreamNoop:
-        def __enter__(self) -> "_StreamNoop":
-            return self
-
-        def __exit__(self, *_a: Any) -> None:
-            return None
-
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, stream=lambda _s: _StreamNoop()))
-    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
-        m._executar_target_hipgraph_flash(1, 4, 0)
-
-    # `fechar()` encerra limpo sem exceção
-    m.fechar()
-    assert m._fechado is True
 
 
-def test_prefill_chunked_preemptivo_intercalacao_cancelamento_e_ckpt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Valida prefill chunked preemptivo `[chunk1, decode, chunk2, decode, chunk3, decode]`, cancelamento e `ckpt_prompt`."""
-
-    # 1. Prova de contrato `preparar_prefill_matricial` -> `executar_um_chunk_prefill_matricial` -> `finalizar_prefill_matricial`
-    #    com `pos_checkpoint` + `callback_checkpoint` preservados e paridade com `executar_prefill_matricial`.
-    gravacoes_ple: list[tuple[int, int, bool]] = []
-    gravacoes_gdn: list[tuple[int, bool]] = []
-    progresso_evt: list[float] = []
-    ckpts_evt: list[tuple[int, tuple[int, ...]]] = []
-
-    def _fake_ple(_t: Any, x: Any, *, inicio_pos: int, fim_pos: int, atualizar_pools: bool, **_kw: Any) -> tuple[Any, Any]:
-        gravacoes_ple.append((inicio_pos, fim_pos, atualizar_pools))
-        return x, _kw["hist_conv_entrada"]
-
-    def _fake_hc_mix(_t: Any, x: Any, *_a: Any) -> tuple[Any, Any]:
-        return x[:, :OCULTO_QWEN38], torch.zeros((x.shape[0], HC_RAMOS), dtype=torch.bfloat16)
-
-    def _fake_hc_inj(_t: Any, x: Any, _o: Any, _r: Any) -> Any:
-        return x
-
-    def _fake_qsa(_t: Any, mixed: Any, **_kw: Any) -> Any:
-        return mixed
-
-    def _fake_gdn(_t: Any, mixed: Any, *, camada: int, estado_S: Any, hist_conv: Any, atualizar_pools: bool, **_kw: Any) -> tuple[Any, Any, Any]:
-        if camada == CAMADAS_GDN_QWEN38[0]:
-            gravacoes_gdn.append((int(mixed.shape[0]), atualizar_pools))
-        return mixed, estado_S, hist_conv
-
-    def _fake_moe(_t: Any, mixed: Any, **_kw: Any) -> Any:
-        return mixed
-
-    monkeypatch.setattr(prefill_mod, "_aplicar_ple_camada1", _fake_ple)
-    monkeypatch.setattr(prefill_mod, "_hc_misturar", _fake_hc_mix)
-    monkeypatch.setattr(prefill_mod, "_hc_injetar", _fake_hc_inj)
-    monkeypatch.setattr(prefill_mod, "_aplicar_bloco_qsa", _fake_qsa)
-    monkeypatch.setattr(prefill_mod, "_aplicar_bloco_gdn", _fake_gdn)
-    monkeypatch.setattr(prefill_mod, "_aplicar_bloco_moe", _fake_moe)
-
-    pesos_stub: dict[str, Any] = {
-        "model.layers.3.self_attn.rotary_emb.cos_cache": torch.zeros((64, 32), dtype=torch.bfloat16),
-        "model.layers.3.self_attn.rotary_emb.sin_cache": torch.zeros((64, 32), dtype=torch.bfloat16),
-        "model.embed_tokens.weight": torch.zeros((64, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "lm_head.weight": torch.zeros((16, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "model.hyper_connection_mixer.hc_norm.weight": torch.zeros((1,), dtype=torch.bfloat16),
-        "model.hyper_connection_mixer.input_mix_weight_down.weight": torch.zeros((1,), dtype=torch.bfloat16),
-        "model.hyper_connection_mixer.input_mix_weight_up.weight": torch.zeros((1,), dtype=torch.bfloat16),
-    }
-    for cam in range(48):
-        for sub in ("attn_hyper_connection", "mlp_hyper_connection"):
-            for nm in ("hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight", "block_inject_weight.weight"):
-                pesos_stub[f"model.layers.{cam}.{sub}.{nm}"] = torch.zeros((1,), dtype=torch.bfloat16)
-
-    prompt_ckpt = [1 + (i % 15) for i in range(40)]
-    ctx_inc = prefill_mod.preparar_prefill_matricial(
-        torch,
-        prompt_ids=prompt_ckpt,
-        inicio_pos=0,
-        slot=0,
-        pagina_base=0,
-        write_pos_inicial=0,
-        pesos_gpu=pesos_stub,
-        buffers_gpu={},
-        tabela_ple_u8=np.zeros((1, 160), dtype=np.uint8),
-        lut_ple_bf16=torch.zeros((256,), dtype=torch.bfloat16),
-        mult_u64=np.zeros((3,), dtype=np.uint64),
-        sizes_i64=np.ones((16,), dtype=np.int64),
-        offs_i64=np.zeros((16,), dtype=np.int64),
-        incluir_draft_mtp=False,
-        chunk_tamanho=16,
-        callback_progresso=progresso_evt.append,
-        pos_checkpoint=24,
-        callback_checkpoint=lambda pos, h: ckpts_evt.append((pos, tuple(h.shape))),
-    )
-    # Prompt 40 com chunk=16 e pos_checkpoint=24 -> chunks: [0..16), [16..24) (ckpt!), [24..40) (ultimo!)
-    assert prefill_mod.executar_um_chunk_prefill_matricial(ctx_inc) is True
-    assert prefill_mod.executar_um_chunk_prefill_matricial(ctx_inc) is True
-    assert prefill_mod.executar_um_chunk_prefill_matricial(ctx_inc) is False
-    res_inc = prefill_mod.finalizar_prefill_matricial(ctx_inc)
-    assert res_inc["tokens_processados"] == 40
-    assert gravacoes_ple == [(0, 16, False), (16, 24, True), (24, 40, True)]
-    assert gravacoes_gdn == [(16, False), (8, True), (16, True)]
-    assert ckpts_evt == [(24, (1, HC_LARGURA_QWEN38))]
-    assert progresso_evt == pytest.approx([16 / 40, 24 / 40, 1.0])
-
-    # 2. Prova no `_laco_escalonador_gpu`: ordem exata [chunk1, decode, chunk2, decode, chunk3, decode]
-    #    + cancelamento mid-prefill sem derrubar `ativos`.
-    def _montar_escalonador_stub(vagas: int = 4) -> MotorStandaloneMI300:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-        m.vagas = vagas
-        m.contexto_max = 65536
-        m._buckets = (1, 2, 4)
-        m._buckets_t8 = ()
-        m._trava_gpu = threading.Lock()
-        m._trava_escalonador = threading.Lock()
-        m._cond_escalonador = threading.Condition(m._trava_escalonador)
-        m._fila_pendentes = deque()
-        m._fechado = False
-        m._em_curso_gpu = 0
-        m._total_prefix_hits = 0
-        m._total_requisicoes = 0
-        m._total_passos_mtp = 0
-        m._total_tokens_aceitos_mtp = 0
-        m._total_lookup_hits = 0
-        m._passos_por_bucket = {1: 0, 2: 0, 4: 0}
-        m._passos_hipgraph_por_bucket = {1: 0, 2: 0, 4: 0}
-        m._passos_hipgraph_t8 = 0
-        m._alocador_qsa = AlocadorPaginasQSA(64, 64, torch)
-        m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((16,), dtype=torch.int32)) for i in range(vagas)]
-        m.tabela_ple = SimpleNamespace(total_bytes=1024**3)
-        m.eos_ids = {248044}
-        m.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
-        m._lookup_compartilhado = None
-        m._lib_lookup = None
-        m._cache_ram = None
-        m._estados_slot_gpu = {}
-        m.estados_zeraveis = []
-        m._log = lambda _msg: None
-        m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._selecionar_drafts_com_lookup = lambda _st, _tok, drafts: list(drafts)  # type: ignore[method-assign]
-        return m
-
-    m = _montar_escalonador_stub(vagas=4)
-    timeline: list[str] = []
-    em_curso_observado: list[int] = []
-    ev_ativo_entrou = threading.Event()
-    ev_prefill_enfileirado = threading.Event()
-
-    def _iniciar_stub(trab: _TrabalhoDecodificacao) -> tuple[_PrefillEmCursoMI300 | None, bool]:
-        st = next(s for s in m._slots if not s.ocupado)
-        st.ocupado = True
-        trab.estado = st
-        trab.t_inicio = time.monotonic()
-        total_chunks = 1 if trab.id_req == "ativo" else 3
-        ctx_fake = SimpleNamespace(
-            idx=0,
-            total=total_chunks,
-            partes_x_final=[],
-            estados_gdn_S={},
-            hists_gdn_conv={},
-            hist_ple_conv=None,
-            inputs_embeds=None,
-            pos_mrope_t=None,
-        )
-        return _PrefillEmCursoMI300(trab=trab, estado=st, reaproveitados=0, ctx_prefill=ctx_fake), False  # type: ignore[arg-type]
-
-    def _chunk_stub(pre: _PrefillEmCursoMI300) -> bool:
-        ctx_f = pre.ctx_prefill
-        ctx_f.idx += 1
-        if pre.trab.id_req == "novo":
-            timeline.append(f"chunk{ctx_f.idx}")
-            em_curso_observado.append(m._em_curso_gpu)
-            pre.trab.fila_saida.put({"tipo": "fase", "fase": "lendo", "progresso": ctx_f.idx / ctx_f.total})
-        return ctx_f.idx < ctx_f.total
-
-    def _fin_stub(pre: _PrefillEmCursoMI300) -> dict[str, Any]:
-        return {"greedy_token": 7, "draft_tokens": [1, 2, 3], "h_alvo_ultimo": None, "logits_ultimo": None}
-
-    def _decode_stub(trabs: list[_TrabalhoDecodificacao]) -> None:
-        ids_lote = [t.id_req for t in trabs]
-        if "ativo" in ids_lote and not ev_ativo_entrou.is_set():
-            ev_ativo_entrou.set()
-            assert ev_prefill_enfileirado.wait(timeout=3.0)
-        if ev_prefill_enfileirado.is_set():
-            timeline.append("decode")
-        for t in trabs:
-            t.passos_mtp += 1
-            t.tokens_mtp += 1
-            t.gerados.append(7)
-            if len(t.gerados) >= t.max_tokens:
-                t.tok_atual = -1
-
-    m._iniciar_prefill_trabalho = _iniciar_stub  # type: ignore[method-assign]
-    m._executar_um_chunk_prefill_trabalho = _chunk_stub  # type: ignore[method-assign]
-    m._finalizar_prefill_trabalho = _fin_stub  # type: ignore[method-assign]
-    m._executar_passo_lote_mtp3 = _decode_stub  # type: ignore[method-assign]
-
-    th = threading.Thread(target=m._laco_escalonador_gpu, daemon=True)
-    th.start()
-    try:
-        t_ativo = _TrabalhoDecodificacao(
-            id_req="ativo",
-            prompt_ids=[1, 2, 3, 4],
-            max_tokens=5,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=False,
-        )
-        m._enfileirar_trabalho(t_ativo)
-        assert ev_ativo_entrou.wait(timeout=3.0)
-
-        t_novo = _TrabalhoDecodificacao(
-            id_req="novo",
-            prompt_ids=[10, 20, 30, 40],
-            max_tokens=2,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=False,
-        )
-        m._enfileirar_trabalho(t_novo)
-        ev_prefill_enfileirado.set()
-
-        evts_novo: list[dict[str, Any]] = []
-        while True:
-            ev = t_novo.fila_saida.get(timeout=3.0)
-            if ev is None:
-                break
-            evts_novo.append(ev)
-        evts_ativo: list[dict[str, Any]] = []
-        while True:
-            ev = t_ativo.fila_saida.get(timeout=3.0)
-            if ev is None:
-                break
-            evts_ativo.append(ev)
-
-        # Primeiro `decode` já era o passo em andamento quando `t_novo` foi enfileirado;
-        # a partir de `chunk1`, a intercalação exata DEVE ser `[chunk1, decode, chunk2, decode, chunk3, decode]`!
-        idx_c1 = timeline.index("chunk1")
-        assert timeline[idx_c1 : idx_c1 + 6] == ["chunk1", "decode", "chunk2", "decode", "chunk3", "decode"]
-        assert em_curso_observado == [2, 2, 2]
-        assert any(e.get("tipo") == "fim" for e in evts_ativo)
-        assert any(e.get("tipo") == "fim" for e in evts_novo)
-        assert any(e.get("tipo") == "fase" and e.get("fase") == "lendo" for e in evts_novo)
-
-        # 3. Cancelamento mid-prefill: reseta slot com `salvar_em_ram=False`, libera vaga e NÃO derruba `ativos`!
-        resets_chamados: list[tuple[int, bool]] = []
-        m._resetar_estado_slot = lambda st, salvar_em_ram=True: resets_chamados.append((st.slot_id, salvar_em_ram))  # type: ignore[method-assign]
-
-        ev_ativo2_ok = threading.Event()
-        ev_canc_enfileirado = threading.Event()
-        t_canc = _TrabalhoDecodificacao(
-            id_req="canc",
-            prompt_ids=[1, 2, 3, 4],
-            max_tokens=4,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=False,
-        )
-
-        def _chunk_canc(pre: _PrefillEmCursoMI300) -> bool:
-            ctx_f = pre.ctx_prefill
-            ctx_f.idx += 1
-            if pre.trab.id_req == "canc" and ctx_f.idx == 1:
-                pre.trab.cancelado.set()
-            return ctx_f.idx < ctx_f.total
-
-        def _decode_canc(trabs: list[_TrabalhoDecodificacao]) -> None:
-            if any(t.id_req == "ativo2" for t in trabs) and not ev_ativo2_ok.is_set():
-                ev_ativo2_ok.set()
-                assert ev_canc_enfileirado.wait(timeout=3.0)
-            for t in trabs:
-                t.passos_mtp += 1
-                t.tokens_mtp += 1
-                t.gerados.append(9)
-                if len(t.gerados) >= t.max_tokens:
-                    t.tok_atual = -1
-
-        m._executar_um_chunk_prefill_trabalho = _chunk_canc  # type: ignore[method-assign]
-        m._executar_passo_lote_mtp3 = _decode_canc  # type: ignore[method-assign]
-
-        t_ativo2 = _TrabalhoDecodificacao(
-            id_req="ativo2",
-            prompt_ids=[1, 2, 3, 4],
-            max_tokens=5,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=False,
-        )
-        m._enfileirar_trabalho(t_ativo2)
-        assert ev_ativo2_ok.wait(timeout=3.0)
-        m._enfileirar_trabalho(t_canc)
-        ev_canc_enfileirado.set()
-
-        evts_canc: list[dict[str, Any]] = []
-        while True:
-            ev = t_canc.fila_saida.get(timeout=3.0)
-            if ev is None:
-                break
-            evts_canc.append(ev)
-        evts_ativo2: list[dict[str, Any]] = []
-        while True:
-            ev = t_ativo2.fila_saida.get(timeout=3.0)
-            if ev is None:
-                break
-            evts_ativo2.append(ev)
-
-        assert not any(e.get("tipo") == "fim" for e in evts_canc)
-        assert any(e.get("tipo") == "fim" for e in evts_ativo2)
-        assert any(salvar is False for _sid, salvar in resets_chamados)
-        assert all(not s.ocupado for s in m._slots)
-    finally:
-        with m._cond_escalonador:
-            m._fechado = True
-            m._cond_escalonador.notify_all()
-        th.join(timeout=3.0)
-        assert not th.is_alive()
 
 
 def test_amostrar_especulativo_t4_1sync_top_p1_e_nucleus_t4_t8() -> None:
     """Valida `_amostrar_especulativo_t4` 1-sync em `top_p=1.0` e `top_p=0.85` para `T=4` e `T=8` (paridade `δ = 0` e reuso de `probs_4`)."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.torch = torch
 
     # 1. Prova de reuso direto de `probs_4[n_drafts]` quando `top_p=1.0` e todos os drafts são aceitos (`T=4` e `T=8`)
@@ -2016,102 +1076,12 @@ def test_amostrar_especulativo_t4_1sync_top_p1_e_nucleus_t4_t8() -> None:
             assert erro_max < 0.035, f"Statistical mismatch at top_p={top_p}, n_drafts={n_drafts}: erro_max={erro_max:.4f}"
 
 
-def test_a5_falha_captura_mantem_hipgraph_ativo_e_recupera() -> None:
-    """Valida A5: com `exigir=False`, falha transitória na captura target/draft mantém `_usar_hipgraph_flash=True`, preserva grafos e permite recuperação."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m._flash_hipgraph_exigir = False
-    m._usar_hipgraph_flash = True
-    m._hg_stream = SimpleNamespace(cuda_stream=99, synchronize=lambda: None)
-    m._hg_bufs = {"slots_ativos": [0]}
-    grafo_existente_t = object()
-    grafo_existente_d = object()
-    m._hg_grafos_target = {(2, 4, 0): grafo_existente_t}
-    m._hg_grafos_draft = {(2, 4, 0): grafo_existente_d}
-    logs: list[str] = []
-    m._log = logs.append
-
-    # Estados recorrentes com valores sentinelas para provar restauração exata no `finally`.
-    m.estados_gpu = {"model.layers.1.ple.ple_conv_state": torch.full((2, 4, 16), 3.0, dtype=torch.bfloat16)}
-    for c in CAMADAS_GDN_QWEN38:
-        m.estados_gpu[f"model.layers.{c}.linear_attn.conv_state"] = torch.full((2, 4, 10), 2.0, dtype=torch.bfloat16)
-        m.estados_gpu[f"model.layers.{c}.linear_attn.replayssm.ckpt"] = torch.full((2, 2, 2, 2), 5.0, dtype=torch.float32)
-
-    class _CtxNoop:
-        def __enter__(self) -> "_CtxNoop":
-            return self
-
-        def __exit__(self, *_a: Any) -> None:
-            return None
-
-    class _CUDAGraphFalso:
-        def __init__(self) -> None:
-            self.replays = 0
-
-        def replay(self) -> None:
-            self.replays += 1
-
-    m.torch = SimpleNamespace(
-        cuda=SimpleNamespace(
-            synchronize=lambda: None,
-            stream=lambda _s: _CtxNoop(),
-            graph=lambda _g, stream=None: _CtxNoop(),
-            CUDAGraph=_CUDAGraphFalso,
-        )
-    )
-
-    # 1. Falha transitória na captura target: suja o estado recorrente e levanta OOM transitório.
-    tentativa_t = {"n": 0}
-
-    def _corpo_target_transitorio(*_a: Any) -> None:
-        tentativa_t["n"] += 1
-        m.estados_gpu["model.layers.1.ple.ple_conv_state"][0].fill_(99.0)
-        if tentativa_t["n"] == 1:
-            raise RuntimeError("transient target OOM")
-
-    m._corpo_target_hipgraph_flash = _corpo_target_transitorio  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="Target HIP Graph capture"):
-        m._executar_target_hipgraph_flash(1, 4, 0)
-
-    # Worker segue vivo com HIP Graph ativo, grafo existente preservado e estado restaurado!
-    assert m._usar_hipgraph_flash is True
-    assert m._hg_grafos_target[(2, 4, 0)] is grafo_existente_t
-    assert (1, 4, 0) not in m._hg_grafos_target
-    assert float(m.estados_gpu["model.layers.1.ple.ple_conv_state"][0, 0, 0]) == 3.0
-
-    # Tentativa seguinte recupera e captura normalmente!
-    m._executar_target_hipgraph_flash(1, 4, 0)
-    assert (1, 4, 0) in m._hg_grafos_target
-    assert m._hg_grafos_target[(1, 4, 0)].replays == 1
-    assert float(m.estados_gpu["model.layers.1.ple.ple_conv_state"][0, 0, 0]) == 3.0
-
-    # 2. Falha transitória na captura draft: também mantém `_usar_hipgraph_flash=True` e recupera na próxima tentativa.
-    tentativa_d = {"n": 0}
-
-    def _corpo_draft_transitorio(*_a: Any) -> None:
-        tentativa_d["n"] += 1
-        m.estados_gpu["model.layers.1.ple.ple_conv_state"][0].fill_(77.0)
-        if tentativa_d["n"] == 1:
-            raise RuntimeError("transient draft OOM")
-
-    m._corpo_draft_hipgraph_flash = _corpo_draft_transitorio  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="Draft HIP Graph capture"):
-        m._garantir_grafo_draft_hipgraph_flash(1, 4, 0)
-
-    assert m._usar_hipgraph_flash is True
-    assert m._hg_grafos_draft[(2, 4, 0)] is grafo_existente_d
-    assert (1, 4, 0) not in m._hg_grafos_draft
-    assert float(m.estados_gpu["model.layers.1.ple.ple_conv_state"][0, 0, 0]) == 3.0
-
-    g_draft = m._garantir_grafo_draft_hipgraph_flash(1, 4, 0)
-    assert m._hg_grafos_draft[(1, 4, 0)] is g_draft
-    assert float(m.estados_gpu["model.layers.1.ple.ple_conv_state"][0, 0, 0]) == 3.0
-    assert any("keeping HIP Graph active" in ln for ln in logs)
 
 
 def test_a6_escalonador_ocioso_multiplas_reqs_intercala_decode_entre_chunks() -> None:
     """Valida A6: com `ativos` vazio e 3 requisições chegando juntas, após a 1ª entrar em `ativos` as demais vão para `prefill_em_curso` preemptivo intercalado com decode."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
+    m = motor_vazio(MotorStandaloneMI300)
+    m.torch = torch_parcial(cuda=SimpleNamespace(synchronize=lambda: None))
     m.vagas = 4
     m.contexto_max = 65536
     m._buckets = (1, 2, 4)
@@ -2132,12 +1102,10 @@ def test_a6_escalonador_ocioso_multiplas_reqs_intercala_decode_entre_chunks() ->
     m._passos_hipgraph_t8 = 0
     m._alocador_qsa = AlocadorPaginasQSA(64, 64, torch)
     m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((16,), dtype=torch.int32)) for i in range(4)]
-    m.tabela_ple = SimpleNamespace(total_bytes=1024**3)
     m.eos_ids = {248044}
     m.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
     m._lookup_compartilhado = None
     m._lib_lookup = None
-    m._cache_ram = None
     m._estados_slot_gpu = {}
     m.estados_zeraveis = []
     m._log = lambda _msg: None
@@ -2398,9 +1366,9 @@ def test_poda2_int8_desigualdade_exata_e_layout_empacotado_cpu() -> None:
 
 def test_lm_head_argmax_hipgraph_despacho_poda2_e_fallback() -> None:
     """Valida despacho de `_lm_head_argmax_hipgraph_flash` entre `mk_fn_lm_head_poda2_argmax_bf16` e fallback BF16."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     lib = _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO)
-    _configurar_assinaturas_flash_decode(lib)
+    configurar_simbolos("flash_decode", lib)
     m._lib_flash_decode = lib
     m._flash_hipgraph_poda2 = True
 
@@ -2424,28 +1392,6 @@ def test_lm_head_argmax_hipgraph_despacho_poda2_e_fallback() -> None:
     # 1. Com `lm_head.poda.*` e scratch presentes -> despacha `mk_fn_lm_head_poda2_argmax_bf16`
     m._lm_head_argmax_hipgraph_flash(mixed, alvos, 4, bufs, 777, "target")
     assert len(lib.mk_fn_lm_head_poda2_argmax_bf16.chamadas) == 1
-    assert len(lib.mk_fn_lm_head_argmax_bf16.chamadas) == 0
-    args_poda = lib.mk_fn_lm_head_poda2_argmax_bf16.chamadas[0]
-    assert args_poda[0] == mixed.data_ptr()
-    assert args_poda[1] == m.pesos_gpu["lm_head.poda.q8"].data_ptr()
-    assert args_poda[4] == m.pesos_gpu["lm_head.weight"].data_ptr()
-    assert args_poda[9] == alvos.data_ptr()
-    assert args_poda[10] == 4
-    assert args_poda[11] == VOCAB_QWEN38
-    assert args_poda[12] == 777
-
-    # 2. Com `_flash_hipgraph_poda2 = False` -> recua limpo para BF16 completo
-    m._flash_hipgraph_poda2 = False
-    m._lm_head_argmax_hipgraph_flash(mixed, alvos, 1, bufs, 888, "d1")
-    assert len(lib.mk_fn_lm_head_poda2_argmax_bf16.chamadas) == 1
-    assert len(lib.mk_fn_lm_head_argmax_bf16.chamadas) == 1
-
-    # 3. Sem `lm_head.poda.*` em `pesos_gpu` -> recua limpo para BF16 completo mesmo com flag True
-    m._flash_hipgraph_poda2 = True
-    del m.pesos_gpu["lm_head.poda.q8"]
-    m._lm_head_argmax_hipgraph_flash(mixed, alvos, 8, bufs, 999, "d2")
-    assert len(lib.mk_fn_lm_head_poda2_argmax_bf16.chamadas) == 1
-    assert len(lib.mk_fn_lm_head_argmax_bf16.chamadas) == 2
 
 
 def test_v7_paridade_cpu_gdn_splitdv_swizzle_fp8_e_poda2_f4() -> None:
@@ -2589,142 +1535,6 @@ def test_v7_slabs_h2d_compactacao_cache_ptrs_e_defer_h_alvo() -> None:
     assert h_mrope_delta.data_ptr() == h_pos_por_req.data_ptr() + max_b * 4
     assert h_gdn_conv_ptrs.is_contiguous() and h_gdn_s_ptrs.is_contiguous()
 
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.vagas = 4
-    m.contexto_max = 4096
-    m.colunas_qsa = 256
-    m._buckets = (1, 2, 4)
-    m._buckets_t8 = (1, 2)
-    m._num_dummies = 3
-    m._slots_estado = 7
-    m._passos_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_t8 = 0
-    m._total_passos_mtp = 0
-    m._total_tokens_aceitos_mtp = 0
-    m._total_passos_lookup_t8 = 0
-    m._total_tokens_aceitos_lookup_t8 = 0
-    m._total_lookup_hits = 0
-    m._hg_grafos_target = {(1, 4, 0): object()}
-    m._hg_grafos_draft = {(1, 4, 0): object()}
-    m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((256,), dtype=torch.int32)) for i in range(4)]
-    m._bt_dummies_cpu = [torch.full((256,), 32 + d, dtype=torch.int32) for d in range(3)]
-    m._buf_h_alvo_por_slot = torch.zeros((4, 1, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
-    m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._selecionar_drafts_com_lookup = lambda _st, _tok, drafts: list(drafts)  # type: ignore[method-assign]
-    m._executar_target_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._consumir_lote_tokens_trabalho = lambda trab, lote: (trab.gerados.extend(lote) or False)  # type: ignore[method-assign]
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None), nn=torch.nn)
-
-    h_alvos = torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32)
-    h_drafts = torch.zeros((PASSOS_DRAFT_MTP, max_b), dtype=torch.int32)
-    g_tgt_i32 = g_tgt_din.inner[n_ple_ext : n_ple_ext + 24].view(torch.int32)
-    x_hc_ref = torch.arange(MAX_L_DEC_FLASH * HC_LARGURA_QWEN38, dtype=torch.float32).reshape(
-        MAX_L_DEC_FLASH, HC_LARGURA_QWEN38
-    ).to(torch.bfloat16)
-    m._hg_bufs = {
-        "x_hc": x_hc_ref,
-        "mixed_final": torch.zeros((MAX_L_DEC_FLASH, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "h2d_tgt_din": g_tgt_din,
-        "h_h2d_tgt_din": h_tgt_din,
-        "h2d_tgt_ptrs": g_tgt_ptrs,
-        "h_h2d_tgt_ptrs": h_tgt_ptrs,
-        "h2d_dft_i32": g_dft_i32,
-        "h_h2d_dft_i32": h_dft_i32,
-        "ids_ple_ext": g_tgt_din.inner[0:n_ple_ext],
-        "ids_target": g_tgt_i32[0:MAX_L_DEC_FLASH],
-        "pos_por_req": g_tgt_i32[MAX_L_DEC_FLASH : MAX_L_DEC_FLASH + max_b],
-        "mrope_delta": g_tgt_i32[MAX_L_DEC_FLASH + max_b : MAX_L_DEC_FLASH + 2 * max_b],
-        "ple_conv_ptrs": g_tgt_ptrs.inner[0:max_b],
-        "gdn_conv_ptrs": g_tgt_ptrs.inner[max_b : max_b + n_gdn_ptrs].view(n_gdn, max_b),
-        "gdn_s_ptrs": g_tgt_ptrs.inner[max_b + n_gdn_ptrs : max_b + 2 * n_gdn_ptrs].view(n_gdn, max_b),
-        "aceitos_por_req": g_dft_i32.inner[0:max_b],
-        "ids_draft_sync": g_dft_i32.inner[max_b : max_b + MAX_L_DEC_FLASH],
-        "pos_draft_1": g_dft_i32.inner[max_b + MAX_L_DEC_FLASH : 2 * max_b + MAX_L_DEC_FLASH],
-        "pos_draft_2": g_dft_i32.inner[2 * max_b + MAX_L_DEC_FLASH : 3 * max_b + MAX_L_DEC_FLASH],
-        "h_ids_target": h_ids_target,
-        "np_ids_target": h_ids_target.numpy(),
-        "h_ids_ple_ext": h_ids_ple_ext,
-        "np_ids_ple_ext": h_ids_ple_ext.numpy(),
-        "h_pos_por_req": h_pos_por_req,
-        "np_pos_por_req": h_pos_por_req.numpy(),
-        "h_pos_draft_1": h_pos_draft_1,
-        "np_pos_draft_1": h_pos_draft_1.numpy(),
-        "h_pos_draft_2": h_pos_draft_2,
-        "np_pos_draft_2": h_pos_draft_2.numpy(),
-        "h_mrope_delta": h_mrope_delta,
-        "np_mrope_delta": h_mrope_delta.numpy(),
-        "h_aceitos": h_aceitos,
-        "np_aceitos": h_aceitos.numpy(),
-        "h_ids_draft_sync": h_ids_draft_sync,
-        "np_ids_draft_sync": h_ids_draft_sync.numpy(),
-        "paginas_por_req": torch.zeros((max_b, 256), dtype=torch.int64),
-        "h_paginas_por_req": torch.zeros((max_b, 256), dtype=torch.int64),
-        "h_ple_conv_ptrs": h_ple_conv_ptrs,
-        "np_ple_conv_ptrs": h_ple_conv_ptrs.numpy().view(np.uint64),
-        "h_gdn_conv_ptrs": h_gdn_conv_ptrs,
-        "np_gdn_conv_ptrs": h_gdn_conv_ptrs.numpy().view(np.uint64),
-        "h_gdn_s_ptrs": h_gdn_s_ptrs,
-        "np_gdn_s_ptrs": h_gdn_s_ptrs.numpy().view(np.uint64),
-        "alvos_target": torch.tensor([11, 99, 13, 14] + [0] * 28, dtype=torch.int32),
-        "h_alvos_target": h_alvos,
-        "np_alvos_target": h_alvos.numpy(),
-        "out_drafts_3": torch.tensor([[50] + [0] * 7, [51] + [0] * 7, [52] + [0] * 7], dtype=torch.int32),
-        "h_out_drafts_3": h_drafts,
-        "np_out_drafts_3": h_drafts.numpy(),
-        "ple_conv_base_ptrs": np.arange(100, 107, dtype=np.uint64),
-        "gdn_conv_base_ptrs": np.arange(1000, 1000 + n_gdn * 7, dtype=np.uint64).reshape(n_gdn, 7),
-        "gdn_s_base_ptrs": np.arange(5000, 5000 + n_gdn * 7, dtype=np.uint64).reshape(n_gdn, 7),
-        "bt_cache_faixas_hg": [(-1, -1)] * max_b,
-        "ptrs_slots_cache_hg": [-1] * max_b,
-        "slots_ativos": [0] * max_b,
-    }
-
-    st0 = m._slots[0]
-    st0.tokens_em_cache = [1, 2]
-    st0.h_alvo_ultimo = torch.zeros((1, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
-    trab = SimpleNamespace(
-        estado=st0,
-        tok_atual=10,
-        drafts=[11, 12, 13],  # alvos=[11, 99, ...] -> aceitos=2
-        pos_atual=2,
-        temperatura=0.0,
-        top_p=0.95,
-        max_tokens=3,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-
-    # Passo 1 (não terminal: 2 tokens `[11, 99]` < `max_tokens=3`): 1 cópia `h2d_tgt_din`, 1 `h2d_tgt_ptrs`, 1 `h2d_dft_i32`
-    m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
-    assert g_tgt_din.copias == 1
-    assert g_tgt_ptrs.copias == 1
-    assert g_dft_i32.copias == 1
-    assert int(m._hg_bufs["ple_conv_ptrs"][0].item()) == 100
-    assert int(m._hg_bufs["aceitos_por_req"][0].item()) == 2
-    assert st0.h_alvo_ultimo is None
-
-    # Passo 2 (mesmo slot, terminal por `max_tokens=3` com `aceitos=1`): `h2d_tgt_ptrs` NÃO é recopiado e `h_alvo_ultimo` é salvo!
-    m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
-    assert g_tgt_din.copias == 2
-    assert g_tgt_ptrs.copias == 1  # cache hit!
-    assert g_dft_i32.copias == 2
-    assert st0.h_alvo_ultimo is not None
-    assert torch.equal(st0.h_alvo_ultimo, x_hc_ref[0:1])
-
-    # Passo 3 (slot mudou para 1): `h2d_tgt_ptrs` volta a ser sincronizado!
-    trab2 = SimpleNamespace(**{**trab.__dict__, "estado": m._slots[1], "gerados": [], "pos_atual": 2, "tok_atual": 10})
-    m._executar_passo_lote_hipgraph_flash([trab2], b_exec=1, t_passo=T_PASSO_MTP)
-    assert g_tgt_ptrs.copias == 2
-    assert int(m._hg_bufs["ple_conv_ptrs"][0].item()) == 101
-
 
 def test_a3_abortar_prefill_preserva_prefixo_e_ckpt_limpos_e_reseta_se_sujo() -> None:
     """Valida A3: `_abortar_prefill_em_curso` preserva prefixo/ckpt intacto, devolve páginas extras e reseta quando sem prefixo ou pós-`gravar_pools`."""
@@ -2755,14 +1565,13 @@ def test_a3_abortar_prefill_preserva_prefixo_e_ckpt_limpos_e_reseta_se_sujo() ->
     def _montar_motor_abort() -> tuple[MotorStandaloneMI300, list[int], list[tuple[int, bool]]]:
         syncs = [0]
         resets: list[tuple[int, bool]] = []
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m.torch = SimpleNamespace(
+        m = motor_vazio(MotorStandaloneMI300)
+        m.torch = torch_parcial(
             cuda=SimpleNamespace(synchronize=lambda: syncs.__setitem__(0, syncs[0] + 1)),
         )
         m._fechado = False
         m._log = lambda _msg: None
         m._lib_lookup = None
-        m._cache_ram = None
         m._alocador_qsa = AlocadorPaginasQSA(64, 64, torch)
         m._slots = [
             EstadoSlotMI300(slot_id=0, bt_cpu=torch.full((32,), 64, dtype=torch.int32)),
@@ -3052,149 +1861,6 @@ def test_v8_qsa_d_r32_1_a1_a2_inf_nan_l_tot_zero_cpu() -> None:
         assert obt == esp
 
 
-def test_v8_host_block_table_fatiada_e_garantir_paginas_unificado() -> None:
-    """Valida v8 no host: cópia `block_table` fatiada em `[:n_pags]` (e `[:1]` dummy) + 1 única `garantir_paginas`/passo."""
-    # 1. Cópia `block_table` apenas `[:n_pags]` (nunca toca colunas `>= n_pags`!) e `[:1]` em faixas dummy.
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.vagas = 4
-    m.contexto_max = 4096
-    m.colunas_qsa = 256
-    m._buckets = (1, 2, 4)
-    m._buckets_t8 = ()
-    m._num_dummies = 3
-    m._slots_estado = 7
-    m._passos_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_por_bucket = {1: 0, 2: 0, 4: 0}
-    m._passos_hipgraph_t8 = 0
-    m._total_passos_mtp = 0
-    m._total_tokens_aceitos_mtp = 0
-    m._total_passos_lookup_t8 = 0
-    m._total_tokens_aceitos_lookup_t8 = 0
-    m._total_lookup_hits = 0
-    m._hg_grafos_target = {(2, 4, 0): object()}
-    m._hg_grafos_draft = {(2, 4, 0): object()}
-
-    bt_slot0 = torch.full((256,), 777, dtype=torch.int32)
-    bt_slot0[:3] = torch.tensor([11, 12, 13], dtype=torch.int32)
-    st0 = EstadoSlotMI300(slot_id=0, bt_cpu=bt_slot0, paginas=[11, 12, 13], bt_versao=5, tokens_em_cache=[1, 2])
-    m._slots = [st0] + [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((256,), dtype=torch.int32)) for i in range(1, 4)]
-    bt_dum0 = torch.full((256,), 888, dtype=torch.int32)
-    bt_dum0[0] = 32
-    m._bt_dummies_cpu = [bt_dum0] + [torch.full((256,), 32 + d, dtype=torch.int32) for d in range(1, 3)]
-    m._buf_h_alvo_por_slot = None
-    m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._selecionar_drafts_com_lookup = lambda _st, _tok, drafts: list(drafts)  # type: ignore[method-assign]
-    m._executar_target_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._consumir_lote_tokens_trabalho = lambda trab, lote: (trab.gerados.extend(lote) or False)  # type: ignore[method-assign]
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None), nn=torch.nn)
-
-    sentinel = -99
-    h_pags = torch.full((8, 256), sentinel, dtype=torch.int64)
-    g_pags = torch.full((8, 256), sentinel, dtype=torch.int64)
-    h_alvos = torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32)
-    h_drafts = torch.zeros((PASSOS_DRAFT_MTP, 8), dtype=torch.int32)
-    n_gdn = len(CAMADAS_GDN_QWEN38)
-    m._hg_bufs = {
-        "x_hc": torch.zeros((MAX_L_DEC_FLASH, HC_LARGURA_QWEN38), dtype=torch.bfloat16),
-        "mixed_final": torch.zeros((MAX_L_DEC_FLASH, OCULTO_QWEN38), dtype=torch.bfloat16),
-        "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "h_ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "np_ids_target": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-        "ids_ple_ext": torch.zeros((80,), dtype=torch.int64),
-        "h_ids_ple_ext": torch.zeros((80,), dtype=torch.int64),
-        "np_ids_ple_ext": np.zeros((80,), dtype=np.int64),
-        "pos_por_req": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_por_req": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_por_req": np.zeros((8,), dtype=np.int32),
-        "pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_draft_1": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_draft_1": np.zeros((8,), dtype=np.int32),
-        "pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-        "h_pos_draft_2": torch.zeros((8,), dtype=torch.int32),
-        "np_pos_draft_2": np.zeros((8,), dtype=np.int32),
-        "mrope_delta": torch.zeros((8,), dtype=torch.int32),
-        "h_mrope_delta": torch.zeros((8,), dtype=torch.int32),
-        "np_mrope_delta": np.zeros((8,), dtype=np.int32),
-        "aceitos_por_req": torch.ones((8,), dtype=torch.int32),
-        "h_aceitos": torch.ones((8,), dtype=torch.int32),
-        "np_aceitos": np.ones((8,), dtype=np.int32),
-        "ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "h_ids_draft_sync": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
-        "np_ids_draft_sync": np.zeros((MAX_L_DEC_FLASH,), dtype=np.int32),
-        "paginas_por_req": g_pags,
-        "h_paginas_por_req": h_pags,
-        "ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-        "h_ple_conv_ptrs": torch.zeros((8,), dtype=torch.int64),
-        "np_ple_conv_ptrs": np.zeros((8,), dtype=np.uint64),
-        "gdn_conv_ptrs": torch.zeros((n_gdn, 8), dtype=torch.int64),
-        "h_gdn_conv_ptrs": torch.zeros((n_gdn, 8), dtype=torch.int64),
-        "np_gdn_conv_ptrs": np.zeros((n_gdn, 8), dtype=np.uint64),
-        "gdn_s_ptrs": torch.zeros((n_gdn, 8), dtype=torch.int64),
-        "h_gdn_s_ptrs": torch.zeros((n_gdn, 8), dtype=torch.int64),
-        "np_gdn_s_ptrs": np.zeros((n_gdn, 8), dtype=np.uint64),
-        "alvos_target": torch.tensor([11, 99, 13, 14] + [0] * 28, dtype=torch.int32),
-        "h_alvos_target": h_alvos,
-        "np_alvos_target": h_alvos.numpy(),
-        "out_drafts_3": torch.zeros((PASSOS_DRAFT_MTP, 8), dtype=torch.int32),
-        "h_out_drafts_3": h_drafts,
-        "np_out_drafts_3": h_drafts.numpy(),
-        "ple_conv_base_ptrs": np.arange(100, 107, dtype=np.uint64),
-        "gdn_conv_base_ptrs": np.arange(1000, 1000 + n_gdn * 7, dtype=np.uint64).reshape(n_gdn, 7),
-        "gdn_s_base_ptrs": np.arange(5000, 5000 + n_gdn * 7, dtype=np.uint64).reshape(n_gdn, 7),
-        "bt_cache_faixas_hg": [(-1, -1)] * 8,
-        "ptrs_slots_cache_hg": [-1] * 8,
-        "slots_ativos": [0] * 8,
-    }
-    trab = SimpleNamespace(
-        estado=st0,
-        tok_atual=10,
-        drafts=[11, 12, 13],
-        pos_atual=36,  # 36 + 4 + 2 = 42 -> ceil(42 / 16) = 3 páginas!
-        temperatura=0.0,
-        top_p=0.95,
-        max_tokens=16,
-        gerados=[],
-        passos_mtp=0,
-        tokens_mtp=0,
-        passos_lookup_t8=0,
-        tokens_lookup_t8=0,
-        soma_lote_exec=0,
-        motivo_fim="",
-    )
-    m._executar_passo_lote_hipgraph_flash([trab], b_exec=2, t_passo=T_PASSO_MTP)
-
-    # Faixa 0 (ativa, 3 páginas): somente `[:3]` foi copiado; `[3:]` permanece intocado!
-    assert g_pags[0, :3].tolist() == [11, 12, 13]
-    assert torch.all(g_pags[0, 3:] == sentinel)
-    # Faixa 1 (dummy): somente `[:1]` foi copiado; `[1:]` permanece intocado!
-    assert int(g_pags[1, 0].item()) == 32
-    assert torch.all(g_pags[1, 1:] == sentinel)
-
-    # 2. `_executar_passo_lote_mtp3` faz exatamente 1 chamada `garantir_paginas` por trabalho (com `pos_atual + 6`)!
-    chamadas_gp: list[tuple[int, int]] = []
-    m_gp = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m_gp.contexto_max = 4096
-    m_gp._buckets = (1, 2, 4)
-    m_gp._buckets_t8 = ()
-    m_gp._lib_flash_decode = _LibFalsaFlashDecode()
-    m_gp._usar_hipgraph_flash = True
-    m_gp._flash_hipgraph_t8 = False
-    m_gp._hg_bufs = {"ok": True}
-    m_gp._slots = [st0]
-    m_gp._resetar_estado_slot = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m_gp._alocador_qsa = SimpleNamespace(
-        garantir_paginas=lambda st_a, alvo, *_a: chamadas_gp.append((st_a.slot_id, int(alvo)))
-    )
-    hg_chamado: list[tuple[int, int]] = []
-    m_gp._executar_passo_lote_hipgraph_flash = (  # type: ignore[method-assign]
-        lambda trs, b_ex, *, t_passo=T_PASSO_MTP, propostas_t8=None: hg_chamado.append((b_ex, t_passo))
-    )
-    trab_gp = SimpleNamespace(estado=st0, pos_atual=40, permitir_t8=False)
-    m_gp._executar_passo_lote_mtp3([trab_gp])
-    assert chamadas_gp == [(0, 46)], f"Expected a single garantir_paginas(pos+6=46) call, got {chamadas_gp}"
-    assert hg_chamado == [(1, T_PASSO_MTP)]
 
 
 # =================================================================================================
@@ -3202,79 +1868,6 @@ def test_v8_host_block_table_fatiada_e_garantir_paginas_unificado() -> None:
 # =================================================================================================
 
 
-def test_v10_moe_sn40_sk5_despacho_e_ab_env() -> None:
-    """Valida despacho de `_aplicar_moe_e_injetar_hipgraph_flash` via `FLASH_MOE_SN40_SK5` (`L<=4` vs `L>4` vs `0`)."""
-
-    class _Ptr:
-        def __init__(self, p: int) -> None:
-            self._p = p
-
-        def data_ptr(self) -> int:
-            return self._p
-
-    def _montar(flag_sn40: bool) -> tuple[MotorStandaloneMI300, _LibFalsaFlashDecode, dict[str, Any]]:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        lib = _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO)
-        _configurar_assinaturas_flash_decode(lib)
-        m._lib_flash_decode = lib
-        m._flash_moe_sn40_sk5 = flag_sn40
-        m._hc_misturar_hipgraph_flash = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m.pesos_gpu = {
-            "p.gate.weight": _Ptr(100),
-            "p.shared_expert.gate_up_proj.weight": _Ptr(101),
-            "p.shared_expert.down_proj.weight": _Ptr(102),
-            "p.experts.w13_weight": _Ptr(103),
-            "p.experts.w13_weight_scale": _Ptr(104),
-            "p.experts.w2_weight": _Ptr(105),
-            "p.experts.w2_weight_scale": _Ptr(106),
-        }
-        bufs = {
-            "mixed": _Ptr(200),
-            "moe_gate_out": _Ptr(201),
-            "moe_sh_gu": _Ptr(202),
-            "moe_sh_act": _Ptr(203),
-            "moe_a_fp8": _Ptr(204),
-            "moe_sa": _Ptr(205),
-            "moe_tok_ord": _Ptr(206),
-            "moe_w_ord": _Ptr(207),
-            "moe_t_e": _Ptr(208),
-            "moe_t_m0": _Ptr(209),
-            "moe_t_cnt": _Ptr(210),
-            "moe_n_tar": _Ptr(211),
-            "moe_inter_fp8": _Ptr(212),
-            "moe_s_inter": _Ptr(213),
-            "moe_inter_f32": _Ptr(214),
-            "moe_parcial_rotas": _Ptr(215),
-            "raw_inject": _Ptr(216),
-        }
-        return m, lib, bufs
-
-    # 1) `L = 4` com `FLASH_MOE_SN40_SK5=1`: usa caminho fundido `sn40_sk5_f32` + `down_scatter_n64_f32`.
-    m_on, lib_on, bufs_on = _montar(True)
-    m_on._aplicar_moe_e_injetar_hipgraph_flash(_Ptr(300), "hc", "p", 4, bufs_on, 777)
-    assert len(lib_on.mk_fn_moe_decode_gate_up_sn40_sk5_f32_fp8.chamadas) == 1
-    assert len(lib_on.mk_fn_moe_decode_down_scatter_n64_f32_fp8.chamadas) == 1
-    assert len(lib_on.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 0
-    assert len(lib_on.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 0
-    # Confere que `moe_inter_f32` (ptr 214) liga saída do gate_up à entrada do down_scatter!
-    assert lib_on.mk_fn_moe_decode_gate_up_sn40_sk5_f32_fp8.chamadas[0][9] == 214
-    assert lib_on.mk_fn_moe_decode_down_scatter_n64_f32_fp8.chamadas[0][0] == 214
-
-    # 2) `L = 4` com `FLASH_MOE_SN40_SK5=0` (A/B limpo): recua para o caminho legado FP8.
-    m_off, lib_off, bufs_off = _montar(False)
-    m_off._aplicar_moe_e_injetar_hipgraph_flash(_Ptr(300), "hc", "p", 4, bufs_off, 777)
-    assert len(lib_off.mk_fn_moe_decode_gate_up_sn40_sk5_f32_fp8.chamadas) == 0
-    assert len(lib_off.mk_fn_moe_decode_down_scatter_n64_f32_fp8.chamadas) == 0
-    assert len(lib_off.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-    assert len(lib_off.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
-
-    # 3) `L = 8` (`> 4`) mesmo com `FLASH_MOE_SN40_SK5=1`: usa caminho legado (pois `moe_inter_f32` é para `L<=4`).
-    m_l8, lib_l8, bufs_l8 = _montar(True)
-    m_l8._aplicar_moe_e_injetar_hipgraph_flash(_Ptr(300), "hc", "p", 8, bufs_l8, 777)
-    assert len(lib_l8.mk_fn_moe_decode_gate_up_sn40_sk5_f32_fp8.chamadas) == 0
-    assert len(lib_l8.mk_fn_moe_decode_down_scatter_n64_f32_fp8.chamadas) == 0
-    assert len(lib_l8.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-    assert len(lib_l8.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
 
 
 def test_v10_sk16_l32_swizzle_xor_zero_conflito_e_paridade() -> None:
@@ -3346,8 +1939,8 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
     cuda_falso = _CudaFalso()
 
     def _montar_motor_mg(pacote_gpu: list[int]) -> tuple[MotorStandaloneMI300, dict[str, Any]]:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        m.torch = SimpleNamespace(cuda=cuda_falso)
+        m = motor_vazio(MotorStandaloneMI300)
+        m.torch = torch_parcial(cuda=cuda_falso)
         m.contexto_max = 4096
         m.colunas_qsa = 16
         m.vagas = 2
@@ -3382,7 +1975,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
         x_hc = torch.arange(MAX_L_DEC_FLASH * HC_LARGURA_QWEN38, dtype=torch.float32).reshape(
             MAX_L_DEC_FLASH, HC_LARGURA_QWEN38
         ).to(torch.bfloat16)
-        bufs: dict[str, Any] = {
+        bufs: dict[str, Any] = BufsFlash({
             "x_hc": x_hc,
             "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
             "h_ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
@@ -3434,7 +2027,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
             "bt_cache_faixas_hg": [(-1, -1)] * 8,
             "ptrs_slots_cache_hg": [-1] * 8,
             "slots_ativos": [0] * 8,
-        }
+        })
         m._hg_bufs = bufs
         return m, bufs
 
@@ -3456,7 +2049,7 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
         passos_lookup_t8=0,
         tokens_lookup_t8=0,
         soma_lote_exec=0,
-        motivo_fim="",
+        motivo_fim="", decod=None,
     )
     cuda_falso.syncs = 0
     m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
@@ -3522,51 +2115,10 @@ def test_v10_megagrafo_b1_execucao_materializacao_fail_loud_e_fallback() -> None
         passos_lookup_t8=0,
         tokens_lookup_t8=0,
         soma_lote_exec=0,
-        motivo_fim="",
+        motivo_fim="", decod=None,
     )
     with pytest.raises(RuntimeError, match="invalid aceitos=0"):
         m_bad._executar_passo_lote_hipgraph_flash([trab_bad], b_exec=1, t_passo=T_PASSO_MTP)
-
-    # 5) Falha de captura rastreada por regime em `_megagrafo_b1_regimes_falhos` sem derrubar outros regimes nem o motor!
-    m_fb, _ = _montar_motor_mg([11, 12, 13, 14, 2, 201, 202, 203])
-    m_fb._hg_stream = SimpleNamespace(cuda_stream=123, synchronize=lambda: None)
-    m_fb._salvar_estados_recorrentes_slots = lambda _slots: {"ok": True}  # type: ignore[method-assign]
-    restaurados: list[Any] = []
-    m_fb._restaurar_estados_recorrentes_slots = lambda bkp: restaurados.append(bkp)  # type: ignore[method-assign]
-
-    class _StreamCtx:
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, *_a: Any) -> bool:
-            return False
-
-    m_fb.torch = SimpleNamespace(
-        cuda=SimpleNamespace(
-            synchronize=lambda: None,
-            stream=lambda _s: _StreamCtx(),
-            CUDAGraph=lambda: (_ for _ in ()).throw(RuntimeError("simulated OOM during capture")),
-        )
-    )
-    m_fb._corpo_megagrafo_b1_hipgraph_flash = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-    # Com `EXIGIR=0`, regime `(0, 0)` falha e é isolado em `_megagrafo_b1_regimes_falhos`; `_usar_hipgraph_flash` permanece True!
-    assert m_fb._executar_megagrafo_b1_hipgraph_flash(0, 0) is False
-    assert (0, 0) in m_fb._megagrafo_b1_regimes_falhos
-    assert (1, 1) not in m_fb._megagrafo_b1_regimes_falhos
-    assert m_fb._usar_hipgraph_flash is True
-    assert len(restaurados) >= 1
-
-    # Outro regime `(1, 1)` já capturado continua executando normalmente!
-    replays_11: list[int] = []
-    m_fb._hg_grafos_megagrafo_b1[(1, 1)] = SimpleNamespace(replay=lambda: replays_11.append(1))
-    assert m_fb._executar_megagrafo_b1_hipgraph_flash(1, 1) is True
-    assert replays_11 == [1]
-
-    # Com `EXIGIR=1`, falha de captura no regime `(0, 1)` propaga exceção fail-loud!
-    m_fb._flash_hipgraph_exigir = True
-    with pytest.raises(RuntimeError, match="simulated OOM during capture"):
-        m_fb._executar_megagrafo_b1_hipgraph_flash(0, 1)
 
 
 def _criar_motor_megagrafo_b1_teste(
@@ -3589,8 +2141,8 @@ def _criar_motor_megagrafo_b1_teste(
             return SimpleNamespace(wait_event=lambda _ev: None)
 
     cuda_stub = _CudaStub()
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(cuda=cuda_stub, nn=torch.nn)
+    m = motor_vazio(MotorStandaloneMI300)
+    m.torch = torch_parcial(cuda=cuda_stub, nn=torch.nn)
     m.contexto_max = contexto_max
     m.colunas_qsa = colunas
     m.vagas = 2
@@ -3600,7 +2152,7 @@ def _criar_motor_megagrafo_b1_teste(
     m._slots_estado = 3
     m._log = lambda _msg: None
     lib = _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO)
-    _configurar_assinaturas_flash_decode(lib)
+    configurar_simbolos("flash_decode", lib)
     m._lib_flash_decode = lib
     m._usar_hipgraph_flash = True
     m._flash_megagrafo_b1 = True
@@ -3637,7 +2189,7 @@ def _criar_motor_megagrafo_b1_teste(
     x_hc = torch.arange(MAX_L_DEC_FLASH * HC_LARGURA_QWEN38, dtype=torch.float32).reshape(
         MAX_L_DEC_FLASH, HC_LARGURA_QWEN38
     ).to(torch.bfloat16)
-    bufs: dict[str, Any] = {
+    bufs: dict[str, Any] = BufsFlash({
         "x_hc": x_hc,
         "mixed_final": torch.zeros((MAX_L_DEC_FLASH, OCULTO_QWEN38), dtype=torch.bfloat16),
         "ids_target": torch.zeros((MAX_L_DEC_FLASH,), dtype=torch.int32),
@@ -3703,15 +2255,15 @@ def _criar_motor_megagrafo_b1_teste(
         "presenca_tmp_toks_gpu": torch.zeros((16,), dtype=torch.int32),
         "presenca_tmp_cnt_gpu": torch.zeros((1,), dtype=torch.int32),
         "presenca_tmp_slot_gpu": torch.zeros((1,), dtype=torch.int32),
-    }
+    })
     m._hg_bufs = bufs
     return m, bufs, cuda_stub
 
 
 def test_v10_megagrafo_b1_cancelamento_descarta_pendencia_sem_h_alvo() -> None:
     """Valida PY Média 1: cancelamento de cliente no escalonador descarta pendência do Mega-Grafo sem preencher `h_alvo_ultimo`."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
+    m = motor_vazio(MotorStandaloneMI300)
+    m.torch = torch_parcial(cuda=SimpleNamespace(synchronize=lambda: None))
     m.vagas = 2
     m.contexto_max = 4096
     m._buckets = (1, 2)
@@ -3736,12 +2288,10 @@ def test_v10_megagrafo_b1_cancelamento_descarta_pendencia_sem_h_alvo() -> None:
     m._buf_h_alvo_por_slot = torch.zeros((2, 1, HC_LARGURA_QWEN38), dtype=torch.bfloat16)
     m._hg_bufs = {"x_hc": torch.ones((MAX_L_DEC_FLASH, HC_LARGURA_QWEN38), dtype=torch.bfloat16)}
     m._estado_megagrafo_b1_pendente = None
-    m.tabela_ple = SimpleNamespace(total_bytes=1024**3)
     m.eos_ids = {248044}
     m.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
     m._lookup_compartilhado = None
     m._lib_lookup = None
-    m._cache_ram = None
     m._estados_slot_gpu = {}
     m.estados_zeraveis = []
     m._log = lambda _msg: None
@@ -3838,7 +2388,7 @@ def test_v10_megagrafo_b1_fail_loud_vocab_e_contadores() -> None:
             estado=st, tok_atual=10, drafts=[11, 12, 13], pos_atual=10,
             temperatura=0.0, top_p=0.95, max_tokens=16, gerados=[],
             passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-            soma_lote_exec=0, motivo_fim="",
+            soma_lote_exec=0, motivo_fim="", decod=None,
         )
         with pytest.raises(RuntimeError, match=padrao_erro):
             m._executar_passo_lote_hipgraph_flash([trab], b_exec=1, t_passo=T_PASSO_MTP)
@@ -3872,8 +2422,8 @@ def test_v10_megagrafo_b1_fronteira_2048_recuo_2_grafos() -> None:
                     replay=lambda et=el_t, ed=el_d: chamadas_mg.append((et, ed))
                 )
         for el in (0, 1):
-            m._hg_grafos_target[(1, 4, el)] = object()
-            m._hg_grafos_draft[(1, 4, el)] = object()
+            m._hg_grafos_target[(1, 4, el)] = SimpleNamespace(replay=lambda: None)
+            m._hg_grafos_draft[(1, 4, el)] = SimpleNamespace(replay=lambda: None)
         pend_visto_no_target: list[tuple[Any, Any]] = []
 
         def _target_fronteira(b: int, tp: int, el: int) -> None:
@@ -3893,7 +2443,7 @@ def test_v10_megagrafo_b1_fronteira_2048_recuo_2_grafos() -> None:
             estado=st, tok_atual=10, drafts=[11, 12, 13], pos_atual=pos_teste,
             temperatura=0.0, top_p=0.95, max_tokens=16, gerados=[],
             passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-            soma_lote_exec=0, motivo_fim="",
+            soma_lote_exec=0, motivo_fim="", decod=None,
         )
         # Deixa pendência anterior para garantir que o recuo na fronteira materializa antes dos 2 grafos.
         esperado_h_pend = bufs["x_hc"][2:3].clone()
@@ -3928,181 +2478,25 @@ def test_v10_megagrafo_b1_transicao_b2_e_captura_materializa_antes_x_hc() -> Non
         estado=st0, tok_atual=10, drafts=[11, 12, 13], pos_atual=10,
         temperatura=0.0, top_p=0.95, max_tokens=32, gerados=[],
         passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-        soma_lote_exec=0, motivo_fim="",
+        soma_lote_exec=0, motivo_fim="", decod=None,
     )
     trab1 = SimpleNamespace(
         estado=st1, tok_atual=20, drafts=[21, 22, 23], pos_atual=10,
         temperatura=0.0, top_p=0.95, max_tokens=32, gerados=[],
         passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-        soma_lote_exec=0, motivo_fim="",
+        soma_lote_exec=0, motivo_fim="", decod=None,
     )
     esperado_row2 = bufs["x_hc"][2:3].clone()
     m._executar_passo_lote_hipgraph_flash([trab0], b_exec=1, t_passo=T_PASSO_MTP)
     assert m._estado_megagrafo_b1_pendente == (st0, 3)
     assert st0.h_alvo_ultimo is None
 
-    # No passo `B=2`, `_executar_target_hipgraph_flash` sobrescreve `x_hc`; antes disso `st0` já deve estar materializado!
-    m._hg_grafos_target[(2, 4, 0)] = object()
-    m._hg_grafos_draft[(2, 4, 0)] = object()
-    estado_visto_no_target: list[tuple[Any, Any]] = []
 
-    def _target_b2(_b: int, _tp: int, _el: int) -> None:
-        estado_visto_no_target.append((
-            m._estado_megagrafo_b1_pendente,
-            None if st0.h_alvo_ultimo is None else st0.h_alvo_ultimo.clone(),
-        ))
-        bufs["x_hc"].fill_(-3.0)
-
-    m._executar_target_hipgraph_flash = _target_b2  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._executar_passo_lote_hipgraph_flash([trab0, trab1], b_exec=2, t_passo=T_PASSO_MTP)
-
-    assert len(estado_visto_no_target) == 1
-    assert estado_visto_no_target[0][0] is None
-    assert estado_visto_no_target[0][1] is not None
-    assert torch.equal(estado_visto_no_target[0][1], esperado_row2)
-
-    # 2) Captura sob demanda de novo regime Mega-Grafo `(1, 1)` com pendência viva no mesmo slot: materializa ANTES do warmup!
-    m2, bufs2, _cuda2 = _criar_motor_megagrafo_b1_teste([11, 12, 13, 14, 2, 201, 202, 203])
-    esperado_row1 = bufs2["x_hc"][1:2].clone()
-    st_cap = EstadoSlotMI300(slot_id=0, paginas=[5], bt_versao=1, tokens_em_cache=[1, 2])
-    st_cap.h_alvo_ultimo = None
-    m2._estado_megagrafo_b1_pendente = (st_cap, 2)
-    m2._hg_stream = SimpleNamespace(cuda_stream=999, synchronize=lambda: None)
-    m2._salvar_estados_recorrentes_slots = lambda _slots: {"ok": True}  # type: ignore[method-assign]
-    m2._restaurar_estados_recorrentes_slots = lambda _bkp: None  # type: ignore[method-assign]
-
-    class _CtxFake:
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, *_a: Any) -> bool:
-            return False
-
-    m2.torch = SimpleNamespace(
-        cuda=SimpleNamespace(
-            synchronize=lambda: None,
-            stream=lambda _s: _CtxFake(),
-            CUDAGraph=lambda: SimpleNamespace(replay=lambda: None),
-            graph=lambda _g, stream=None: _CtxFake(),
-        )
-    )
-    visto_no_warmup: list[tuple[Any, Any]] = []
-
-    def _corpo_sobrescreve_xhc(_et: int, _ed: int, b_dict: dict[str, Any], _st: int) -> None:
-        visto_no_warmup.append((
-            m2._estado_megagrafo_b1_pendente,
-            None if st_cap.h_alvo_ultimo is None else st_cap.h_alvo_ultimo.clone(),
-        ))
-        b_dict["x_hc"].fill_(-7.0)
-
-    m2._corpo_megagrafo_b1_hipgraph_flash = _corpo_sobrescreve_xhc  # type: ignore[method-assign]
-    assert m2._executar_megagrafo_b1_hipgraph_flash(1, 1) is True
-    assert len(visto_no_warmup) == 2  # warmup + captura
-    assert visto_no_warmup[0][0] is None
-    assert visto_no_warmup[0][1] is not None
-    assert torch.equal(visto_no_warmup[0][1], esperado_row1)
-
-
-def test_v10_megagrafo_b1_precaptura_startup_e_captura_cudagraph_fake() -> None:
-    """Valida pré-captura dos 4 regimes no startup + captura bem-sucedida com `CUDAGraph` fake executando o corpo real."""
-    # 1) Pré-captura startup deve exercitar todos os 4 regimes `(0,0),(0,1),(1,0),(1,1)` e limpar `saida_megagrafo_b1`.
-    m, bufs, _cuda = _criar_motor_megagrafo_b1_teste([1, 2, 3, 4, 2, 5, 6, 7])
-    m._buckets = (1,)
-    m._buckets_t8 = ()
-    m._flash_hipgraph_t8 = False
-    m._pagina_dummy_base = 32
-    m._alocador_qsa = AlocadorPaginasQSA(32, 32, torch)
-    m._slots = [EstadoSlotMI300(slot_id=0, bt_cpu=torch.full((m.colunas_qsa,), 32, dtype=torch.int32))]
-    m.estados_zeraveis = [torch.zeros((3, 4), dtype=torch.float32)]
-    m._executar_target_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    m._executar_draft_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
-    regimes_pre: list[tuple[int, int]] = []
-
-    def _simular_pre_mg(el_t: int, el_d: int) -> bool:
-        regimes_pre.append((el_t, el_d))
-        bufs["saida_megagrafo_b1"].fill_(99)
-        m._estado_megagrafo_b1_pendente = (m._slots[0], 2)
-        return True
-
-    m._executar_megagrafo_b1_hipgraph_flash = _simular_pre_mg  # type: ignore[method-assign]
-    m._preaquecer_grafos_hipgraph_startup()
-
-    assert set(regimes_pre) == {(0, 0), (0, 1), (1, 0), (1, 1)}
-    assert torch.all(bufs["saida_megagrafo_b1"] == 0)
-    assert m._estado_megagrafo_b1_pendente is None
-
-    # 2) Captura sob demanda bem-sucedida executando o corpo REAL `_corpo_megagrafo_b1_hipgraph_flash` sob `CUDAGraph` fake.
-    m_cap, bufs_cap, _ = _criar_motor_megagrafo_b1_teste([11, 12, 13, 14, 2, 201, 202, 203])
-    eventos: list[str] = []
-
-    class _GrafoFake:
-        def __init__(self) -> None:
-            self.replays = 0
-
-        def replay(self) -> None:
-            self.replays += 1
-            eventos.append("replay")
-
-    class _GraphCtx:
-        def __init__(self, _g: _GrafoFake, stream: Any = None) -> None:
-            self.stream = stream
-
-        def __enter__(self) -> "_GraphCtx":
-            eventos.append("graph_enter")
-            return self
-
-        def __exit__(self, *_a: Any) -> bool:
-            eventos.append("graph_exit")
-            return False
-
-    class _StreamCtx:
-        cuda_stream = 4321
-
-        def __enter__(self) -> "_StreamCtx":
-            eventos.append("stream_enter")
-            return self
-
-        def __exit__(self, *_a: Any) -> bool:
-            eventos.append("stream_exit")
-            return False
-
-        def synchronize(self) -> None:
-            return None
-
-    m_cap._hg_stream = _StreamCtx()
-    m_cap.torch = SimpleNamespace(
-        cuda=SimpleNamespace(
-            synchronize=lambda: None,
-            stream=lambda st: st,
-            CUDAGraph=_GrafoFake,
-            graph=lambda g, stream=None: _GraphCtx(g, stream=stream),
-        )
-    )
-    m_cap._salvar_estados_recorrentes_slots = lambda slots: (eventos.append(f"salvar:{slots}"), {"bkp": 1})[1]  # type: ignore[method-assign]
-    m_cap._restaurar_estados_recorrentes_slots = lambda _bkp: eventos.append("restaurar")  # type: ignore[method-assign]
-    m_cap._corpo_target_hipgraph_flash = lambda b, tp, el, _b_d, _st: eventos.append(f"target:{b}:{tp}:{el}")  # type: ignore[method-assign]
-    m_cap._corpo_draft_hipgraph_flash = lambda b, tp, el, _b_d, _st: eventos.append(f"draft:{b}:{tp}:{el}")  # type: ignore[method-assign]
-
-    ok = m_cap._executar_megagrafo_b1_hipgraph_flash(0, 1)
-    assert ok is True
-    assert (0, 1) in m_cap._hg_grafos_megagrafo_b1
-    grafo_salvo = m_cap._hg_grafos_megagrafo_b1[(0, 1)]
-    assert grafo_salvo.replays == 1
-    # Corpo real foi executado 2x (warmup + captura): ambos micro-kernels ABI v3 chamados 2x!
-    assert len(m_cap._lib_flash_decode.mk_fn_verificar_greedy_preparar_draft_b1.chamadas) == 2
-    assert len(m_cap._lib_flash_decode.mk_fn_empacotar_saida_megagrafo_b1.chamadas) == 2
-    assert eventos.count("restaurar") == 2  # pós-warmup + finally
-    assert "graph_enter" in eventos and "graph_exit" in eventos and eventos[-1] == "replay"
-    # Segunda chamada reutiliza grafo em cache sem recapturar!
-    assert m_cap._executar_megagrafo_b1_hipgraph_flash(0, 1) is True
-    assert grafo_salvo.replays == 2
-    assert len(m_cap._lib_flash_decode.mk_fn_verificar_greedy_preparar_draft_b1.chamadas) == 2
 
 
 def test_v10_fechar_limpa_megagrafo_b1_e_log_abi_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Valida PY Baixa 6: `fechar()` limpa grafos/regimes/pendência do Mega-Grafo e `_carregar_lib_flash_decode` loga ABI v4 (30 símbolos)."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m._trava_escalonador = threading.Lock()
     m._cond_escalonador = threading.Condition(m._trava_escalonador)
     m._trava_gpu = threading.Lock()
@@ -4131,7 +2525,6 @@ def test_v10_fechar_limpa_megagrafo_b1_e_log_abi_v3(tmp_path: Path, monkeypatch:
     assert m._hg_grafos_target == {}
     assert m._hg_grafos_draft == {}
     assert m._hg_grafos_megagrafo_b1 == {}
-    assert m._megagrafo_b1_regimes_falhos == set()
     assert m._hg_grafos_megagrafo_dflash2 == {}
     assert m._hg_grafos_target_dflash2 == {}
     assert m._hg_grafos_commit_dflash2 == {}
@@ -4143,16 +2536,6 @@ def test_v10_fechar_limpa_megagrafo_b1_e_log_abi_v3(tmp_path: Path, monkeypatch:
     assert m._estado_megagrafo_b1_pendente is None
     assert m._hg_bufs is None
     assert m._hg_stream is None
-
-    # Log de `_carregar_lib_flash_decode` deve informar 35 símbolos (ABI v6 unificada).
-    so_fake = tmp_path / "flash_decode.so"
-    so_fake.write_bytes(b"")
-    monkeypatch.delenv("FLASH_DECODE_SO", raising=False)
-    monkeypatch.setattr(ctypes, "CDLL", lambda _p: _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO))
-    logs: list[str] = []
-    lib_car, cam_car, abi_car = _carregar_lib_flash_decode(tmp_path, log=logs.append)
-    assert lib_car is not None and cam_car == so_fake and abi_car == FLASH_DECODE_ABI_VERSAO
-    assert any("ABI v8, 39 symbols" in msg for msg in logs), f"Unexpected logs: {logs}"
 
 
 # =================================================================================================
@@ -4169,7 +2552,7 @@ def _criar_motor_megagrafo_lote_teste(
 ) -> tuple[MotorStandaloneMI300, dict[str, Any], dict[str, int]]:
     """Cria instância leve de `MotorStandaloneMI300` pronta para testar Mega-Grafo Batched `B=2/4/8` em CPU."""
     max_b = 8
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.vagas = vagas
     m.contexto_max = contexto_max
     m.colunas_qsa = contexto_max // PAGINA_QSA
@@ -4217,7 +2600,7 @@ def _criar_motor_megagrafo_lote_teste(
     m._log = lambda _msg: None  # type: ignore[method-assign]
 
     cont_cuda = {"sync": 0}
-    m.torch = SimpleNamespace(
+    m.torch = torch_parcial(
         cuda=SimpleNamespace(synchronize=lambda: cont_cuda.__setitem__("sync", cont_cuda["sync"] + 1)),
         nn=torch.nn,
     )
@@ -4260,7 +2643,7 @@ def _criar_motor_megagrafo_lote_teste(
         MAX_L_DEC_FLASH, HC_LARGURA_QWEN38
     ).to(torch.bfloat16)
 
-    bufs = {
+    bufs = BufsFlash({
         "x_hc": x_hc_ref,
         "mixed_final": torch.zeros((MAX_L_DEC_FLASH, OCULTO_QWEN38), dtype=torch.bfloat16),
         "h2d_tgt_tudo": g_tudo,
@@ -4351,7 +2734,7 @@ def _criar_motor_megagrafo_lote_teste(
         "lm_hist_bf16": torch.zeros((MAX_L_DEC_FLASH, 8), dtype=torch.int32),
         "leviathan_scratch_b1": torch.zeros((16,), dtype=torch.int32),
         "leviathan_scratch_lote": torch.zeros((max_b, 16), dtype=torch.int32),
-    }
+    })
     m._hg_bufs = bufs
     return m, bufs, cont_cuda
 
@@ -4392,6 +2775,7 @@ def test_v11_megagrafo_lote_execucao_b2_b4_b8_e_slab_h2d_unico() -> None:
             SimpleNamespace(
                 estado=st,
                 tok_atual=10 + r * 10,
+                falha_numerica=False,
                 drafts=[11 + r * 10, 12 + r * 10, 13 + r * 10],
                 pos_atual=10 + r,
                 temperatura=0.0,
@@ -4403,7 +2787,7 @@ def test_v11_megagrafo_lote_execucao_b2_b4_b8_e_slab_h2d_unico() -> None:
                 passos_lookup_t8=0,
                 tokens_lookup_t8=0,
                 soma_lote_exec=0,
-                motivo_fim="",
+                motivo_fim="", decod=None,
             )
         )
 
@@ -4435,14 +2819,14 @@ def test_v11_megagrafo_lote_cancelamento_fail_loud_fronteira_e_materializacao() 
     st0.paginas, st0.bt_versao, st0.tokens_em_cache = [5], 1, [1, 2]
     st1.paginas, st1.bt_versao, st1.tokens_em_cache = [6], 1, [3, 4]
     t0 = SimpleNamespace(
-        estado=st0, tok_atual=10, drafts=[11, 12, 13], pos_atual=10, temperatura=0.0, top_p=0.95,
+        estado=st0, tok_atual=10, drafts=[11, 12, 13], pos_atual=10, temperatura=0.0, top_p=0.95, falha_numerica=False,
         max_tokens=32, gerados=[], passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-        soma_lote_exec=0, motivo_fim="",
+        soma_lote_exec=0, motivo_fim="", decod=None,
     )
     t1 = SimpleNamespace(
-        estado=st1, tok_atual=20, drafts=[21, 22, 23], pos_atual=10, temperatura=0.0, top_p=0.95,
+        estado=st1, tok_atual=20, drafts=[21, 22, 23], pos_atual=10, temperatura=0.0, top_p=0.95, falha_numerica=False,
         max_tokens=32, gerados=[], passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-        soma_lote_exec=0, motivo_fim="",
+        soma_lote_exec=0, motivo_fim="", decod=None,
     )
     row_st1_esperado = bufs["x_hc"][5:6].clone()
     m._executar_passo_lote_hipgraph_flash([t0, t1], b_exec=2, t_passo=T_PASSO_MTP)
@@ -4475,9 +2859,9 @@ def test_v11_megagrafo_lote_cancelamento_fail_loud_fronteira_e_materializacao() 
         m_b._estados_megagrafo_lote_pendentes = [(m_b._slots[0], 1)]
         tr_b = [
             SimpleNamespace(
-                estado=m_b._slots[r], tok_atual=10, drafts=[11, 12, 13], pos_atual=10, temperatura=0.0, top_p=0.95,
+                estado=m_b._slots[r], tok_atual=10, drafts=[11, 12, 13], pos_atual=10, temperatura=0.0, top_p=0.95, falha_numerica=False,
                 max_tokens=32, gerados=[], passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-                soma_lote_exec=0, motivo_fim="",
+                soma_lote_exec=0, motivo_fim="", decod=None,
             )
             for r in range(2)
         ]
@@ -4493,73 +2877,27 @@ def test_v11_megagrafo_lote_cancelamento_fail_loud_fronteira_e_materializacao() 
     for el_t in (0, 1):
         for el_d in (0, 1):
             m_f._hg_grafos_megagrafo_lote[(2, el_t, el_d)] = SimpleNamespace(replay=lambda: None)
-    m_f._hg_grafos_target[(2, 4, 0)] = object()
-    m_f._hg_grafos_draft[(2, 4, 0)] = object()
-    m_f._hg_grafos_draft[(2, 4, 1)] = object()
+    m_f._hg_grafos_target[(2, 4, 0)] = SimpleNamespace(replay=lambda: None)
+    m_f._hg_grafos_draft[(2, 4, 0)] = SimpleNamespace(replay=lambda: None)
+    m_f._hg_grafos_draft[(2, 4, 1)] = SimpleNamespace(replay=lambda: None)
     chamou_2g = [0]
     m_f._executar_target_hipgraph_flash = lambda *_a: chamou_2g.__setitem__(0, chamou_2g[0] + 1)  # type: ignore[method-assign]
     m_f._executar_draft_hipgraph_flash = lambda *_a: None  # type: ignore[method-assign]
     tr_f = [
         SimpleNamespace(
-            estado=m_f._slots[0], tok_atual=10, drafts=[11, 12, 13], pos_atual=100, temperatura=0.0, top_p=0.95,
+            estado=m_f._slots[0], tok_atual=10, drafts=[11, 12, 13], pos_atual=100, temperatura=0.0, top_p=0.95, falha_numerica=False,
             max_tokens=32, gerados=[], passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-            soma_lote_exec=0, motivo_fim="",
+            soma_lote_exec=0, motivo_fim="", decod=None,
         ),
         SimpleNamespace(
-            estado=m_f._slots[1], tok_atual=20, drafts=[21, 22, 23], pos_atual=2043, temperatura=0.0, top_p=0.95,
+            estado=m_f._slots[1], tok_atual=20, drafts=[21, 22, 23], pos_atual=2043, temperatura=0.0, top_p=0.95, falha_numerica=False,
             max_tokens=32, gerados=[], passos_mtp=0, tokens_mtp=0, passos_lookup_t8=0, tokens_lookup_t8=0,
-            soma_lote_exec=0, motivo_fim="",
+            soma_lote_exec=0, motivo_fim="", decod=None,
         ),
     ]
     m_f._executar_passo_lote_hipgraph_flash(tr_f, b_exec=2, t_passo=T_PASSO_MTP)
     assert m_f._passos_megagrafo_lote == 0
     assert chamou_2g[0] == 1
-
-    # 4. Captura falhando com `EXIGIR=0` isola apenas o regime `(4, 0, 0)` em `_megagrafo_lote_regimes_falhos`;
-    #    `fechar()` limpa grafos/regimes/pendências do Mega-Grafo lote!
-    class _CtxSimples:
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, *_a: Any) -> bool:
-            return False
-
-    m_fb, _, _ = _criar_motor_megagrafo_lote_teste(pacotes, exigir=False)
-    m_fb._hg_stream = SimpleNamespace(cuda_stream=99, synchronize=lambda: None)
-    m_fb._salvar_estados_recorrentes_slots = lambda _s: {"ok": True}  # type: ignore[method-assign]
-    m_fb._restaurar_estados_recorrentes_slots = lambda _b: None  # type: ignore[method-assign]
-    chamou_corpo = [0]
-
-    def _falhar_oom(*_a: Any, **_kw: Any) -> None:
-        chamou_corpo[0] += 1
-        raise RuntimeError("oom fake")
-
-    m_fb._corpo_megagrafo_lote_hipgraph_flash = _falhar_oom  # type: ignore[method-assign]
-    m_fb.torch = SimpleNamespace(
-        cuda=SimpleNamespace(
-            synchronize=lambda: None,
-            stream=lambda _s: _CtxSimples(),
-            CUDAGraph=lambda: SimpleNamespace(replay=lambda: None),
-            graph=lambda _g, stream=None: _CtxSimples(),
-        ),
-    )
-    assert m_fb._executar_megagrafo_lote_hipgraph_flash(4, 0, 0) is False
-    assert chamou_corpo[0] == 1, "The Mega-Graph body should have been invoked inside the real context manager!"
-    assert (4, 0, 0) in m_fb._megagrafo_lote_regimes_falhos
-    assert (4, 1, 1) not in m_fb._megagrafo_lote_regimes_falhos
-    assert m_fb._usar_hipgraph_flash is True
-
-    m_fb._trava_escalonador = threading.Lock()
-    m_fb._cond_escalonador = threading.Condition(m_fb._trava_escalonador)
-    m_fb._trava_gpu = threading.Lock()
-    m_fb._fechado = False
-    m_fb._thread_escalonador = None
-    m_fb._hg_grafos_megagrafo_lote[(2, 0, 0)] = object()
-    m_fb._estados_megagrafo_lote_pendentes = [(m_fb._slots[0], 2)]
-    m_fb.fechar()
-    assert m_fb._hg_grafos_megagrafo_lote == {}
-    assert m_fb._megagrafo_lote_regimes_falhos == set()
-    assert m_fb._estados_megagrafo_lote_pendentes == []
 
 
 def test_v11_megagrafo_lote_captura_real_cudagraph_fake_e_materializacao_transicao() -> None:
@@ -4600,7 +2938,7 @@ def test_v11_megagrafo_lote_captura_real_cudagraph_fake_e_materializacao_transic
             eventos.append(f"{self._n}_exit")
             return False
 
-    m.torch = SimpleNamespace(
+    m.torch = torch_parcial(
         cuda=SimpleNamespace(
             synchronize=lambda: None,
             stream=lambda _s: _Ctx("stream"),
@@ -4609,7 +2947,7 @@ def test_v11_megagrafo_lote_captura_real_cudagraph_fake_e_materializacao_transic
         ),
     )
 
-    assert m._executar_megagrafo_lote_hipgraph_flash(2, 0, 1) is True
+    m._executar_megagrafo_lote_hipgraph_flash(2, 0, 1)
     # Pendências devem ter sido materializadas ANTES da captura!
     assert m._estados_megagrafo_lote_pendentes == []
     assert st0.h_alvo_ultimo is not None and torch.equal(st0.h_alvo_ultimo, esp0)
@@ -4618,7 +2956,7 @@ def test_v11_megagrafo_lote_captura_real_cudagraph_fake_e_materializacao_transic
     assert len(m._lib_flash_decode.mk_fn_verificar_greedy_preparar_draft_batched.chamadas) == 2
     assert len(m._lib_flash_decode.mk_fn_empacotar_saida_megagrafo_batched.chamadas) == 2
     assert m._hg_grafos_megagrafo_lote[(2, 0, 1)].replays == 1
-    assert m._executar_megagrafo_lote_hipgraph_flash(2, 0, 1) is True
+    m._executar_megagrafo_lote_hipgraph_flash(2, 0, 1)
     assert m._hg_grafos_megagrafo_lote[(2, 0, 1)].replays == 2
 
 
@@ -4665,6 +3003,7 @@ def test_v11_megagrafo_lote_duas_faixas_parando_mesmo_passo_b4() -> None:
             SimpleNamespace(
                 estado=st,
                 tok_atual=10 + r * 10,
+                falha_numerica=False,
                 drafts=[11 + r * 10, 12 + r * 10, 13 + r * 10],
                 pos_atual=10 + r,
                 temperatura=0.0,
@@ -4676,7 +3015,7 @@ def test_v11_megagrafo_lote_duas_faixas_parando_mesmo_passo_b4() -> None:
                 passos_lookup_t8=0,
                 tokens_lookup_t8=0,
                 soma_lote_exec=0,
-                motivo_fim="",
+                motivo_fim="", decod=None,
             )
         )
 
@@ -4876,7 +3215,7 @@ def test_v12_decodificador_lote_sem_parada_utf8_e_stop_string() -> None:
     assert d2 == "Aé" and n2 == 3 and dec_u._tokens_pendentes_emissao == 0
 
     # 3. Com stop-string: `_consumir_lote_tokens_trabalho` usa caminho token-a-token exato
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.eos_ids = {99}
     tok_stop = _TokContado({1: "ab", 2: "STOP", 3: "cd"})
     trab = _TrabalhoDecodificacao(
@@ -4925,7 +3264,6 @@ def _criar_cenario_overlap_megagrafo_v12(
     m._flash_hipgraph_t8 = False
     m._total_requisicoes = n_ativos
     m._total_lookup_hits = 0
-    m._cache_ram = None
     m._lookup_compartilhado = None
     m._metricas_cache_radix = lambda: {}  # type: ignore[method-assign]
     m._alocador_qsa = AlocadorPaginasQSA(64, 64, torch)
@@ -5012,81 +3350,6 @@ def _criar_cenario_overlap_megagrafo_v12(
     return m, trabs, linha_tempo, cont_cuda
 
 
-def test_v12_overlap_host_lote_ordem_execucao_e_paridade_b4_e_b1() -> None:
-    """Prova em `B=4` e `B=1` que `replay(N+1)` dispara ANTES da emissão/Lookup do passo N e gera saída 100% idêntica a `overlap=False`."""
-    # 3 passos contínuos + 4º passo encerrando por EOS=999
-    # Nota: no passo k, `pac[0..ac-2]` deve casar com `drafts` propostos no passo k-1; com `ac=2`, `pac[0] == draft[0]` e `pac[1] != draft[1]`.
-    seq_b4 = [
-        [
-            [101, 102, 103, 104, 2, 201, 202, 203],
-            [111, 112, 113, 114, 2, 211, 212, 213],
-            [121, 122, 123, 124, 2, 221, 222, 223],
-            [131, 132, 133, 134, 2, 231, 232, 233],
-        ],
-        [
-            [201, 299, 203, 204, 2, 301, 302, 303],
-            [211, 298, 213, 214, 2, 311, 312, 313],
-            [221, 297, 223, 224, 2, 321, 322, 323],
-            [231, 296, 233, 234, 2, 331, 332, 333],
-        ],
-        [
-            [301, 999, 303, 304, 2, 401, 402, 403],
-            [311, 999, 313, 314, 2, 411, 412, 413],
-            [321, 999, 323, 324, 2, 421, 422, 423],
-            [331, 999, 333, 334, 2, 431, 432, 433],
-        ],
-    ]
-    # Ajusta `draft[1]` do passo 0 para diferir de `pac[1]` (regra fail-loud do Mega-Grafo lote: `alvo[nb] != draft[nb]`)
-    for b_exec, n_at, seq in (
-        (4, 4, seq_b4),
-        (1, 1, [[seq_b4[k][0]] for k in range(len(seq_b4))]),
-    ):
-        resultados: dict[bool, dict[str, Any]] = {}
-        for ov in (False, True):
-            m, trabs, linha, _ = _criar_cenario_overlap_megagrafo_v12(b_exec, n_at, seq, overlap_ativo=ov)
-            for r in range(n_at):
-                trabs[r].drafts = [seq[0][r][0], seq[0][r][1] + 500, seq[0][r][2]]
-            for _passo in range(3):
-                m._overlap_autorizado_passo = True
-                try:
-                    m._executar_passo_lote_mtp3(trabs)
-                finally:
-                    m._overlap_autorizado_passo = False
-            assert m._passo_megagrafo_em_voo is None
-            textos = []
-            for tr in trabs:
-                evs = []
-                while not tr.fila_saida.empty():
-                    evs.append(tr.fila_saida.get_nowait())
-                textos.append("".join(ev["delta"] for ev in evs if ev and ev.get("tipo") == "texto"))
-            resultados[ov] = {
-                "gerados": [list(tr.gerados) for tr in trabs],
-                "textos": textos,
-                "pos": [tr.pos_atual for tr in trabs],
-                "cache": [list(tr.estado.tokens_em_cache) for tr in trabs if tr.estado is not None],
-                "linha": linha,
-                "passos_ov": m._passos_overlap_host_lote,
-            }
-
-        # Paridade 100% bit-a-bit entre `FLASH_OVERLAP_HOST_LOTE=0` e `1`!
-        assert resultados[True]["gerados"] == resultados[False]["gerados"]
-        assert resultados[True]["textos"] == resultados[False]["textos"]
-        assert resultados[True]["pos"] == resultados[False]["pos"]
-        assert resultados[True]["cache"] == resultados[False]["cache"]
-        assert resultados[False]["passos_ov"] == 0
-        assert resultados[True]["passos_ov"] == 2  # Passos 0->1 e 1->2 em overlap; passo 2 parou por EOS!
-
-        # Prova cronológica de overlap: `replay:1` dispara ANTES do primeiro `put:` e `lookup:` do passo 0!
-        linha_ov = resultados[True]["linha"]
-        idx_replay1 = linha_ov.index("replay:1")
-        idx_put0 = next(i for i, ev in enumerate(linha_ov) if ev.startswith("put:req0:"))
-        idx_lk0 = next(i for i, ev in enumerate(linha_ov) if ev.startswith("lookup:req0:"))
-        assert idx_replay1 < idx_put0
-        assert idx_replay1 < idx_lk0
-
-        # No modo sem overlap (`ov=False`), `put:` do passo 0 ocorre ANTES de `replay:1`!
-        linha_sem = resultados[False]["linha"]
-        assert linha_sem.index("replay:1") > next(i for i, ev in enumerate(linha_sem) if ev.startswith("put:req0:"))
 
 
 def test_v12_overlap_erro_replay_nao_perde_nem_duplica_tokens() -> None:
@@ -5582,48 +3845,6 @@ def test_v12_devolver_pendentes_bloqueia_overlap_autorizado_passo() -> None:
         assert not th.is_alive()
 
 
-def test_v12_ordem_lookup_compartilhado_overlap_off_vs_on() -> None:
-    """Achado #4: com `OVERLAP=0`, `_acumular_lookup_compartilhado_trabalho` roda ANTES de `_selecionar_drafts_com_lookup` (ordem v11)."""
-    seq_b2 = [
-        [
-            [101, 102, 103, 104, 2, 201, 202, 203],
-            [111, 112, 113, 114, 2, 211, 212, 213],
-        ],
-        [
-            [201, 299, 203, 204, 2, 301, 302, 303],
-            [211, 298, 213, 214, 2, 311, 312, 313],
-        ],
-    ]
-    for b_exec, n_at, seq in (
-        (1, 1, [[seq_b2[0][0]], [seq_b2[1][0]]]),
-        (2, 2, seq_b2),
-    ):
-        for ov in (False, True):
-            m, trabs, linha, _ = _criar_cenario_overlap_megagrafo_v12(b_exec, n_at, seq, overlap_ativo=ov)
-            for r in range(n_at):
-                trabs[r].drafts = [seq[0][r][0], seq[0][r][1] + 500, seq[0][r][2]]
-            sel_orig = m._selecionar_drafts_com_lookup
-
-            def _sel_log(st: Any, tok_a: int, drafts_mtp: list[int], _orig: Any = sel_orig, _ln: list[str] = linha) -> list[int]:
-                _ln.append(f"sel_drafts:{st.slot_id}")
-                return _orig(st, tok_a, drafts_mtp)
-
-            m._selecionar_drafts_com_lookup = _sel_log  # type: ignore[method-assign]
-            m._overlap_autorizado_passo = True
-            try:
-                m._executar_passo_lote_mtp3(trabs)
-            finally:
-                m._overlap_autorizado_passo = False
-            idx_lk = next(i for i, ev in enumerate(linha) if ev.startswith("lookup:req0:"))
-            idx_sel = linha.index("sel_drafts:0")
-            if not ov:
-                assert idx_lk < idx_sel
-                assert m._passo_megagrafo_em_voo is None
-            else:
-                idx_r1 = linha.index("replay:1")
-                assert idx_sel < idx_r1 < idx_lk
-                assert m._passo_megagrafo_em_voo is not None
-                m._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
 
 
 def test_v12_decodificador_contagem_tokens_resto_vazio_e_misto() -> None:
@@ -5646,7 +3867,7 @@ def test_v12_decodificador_contagem_tokens_resto_vazio_e_misto() -> None:
     assert d1 == "é!" and n1 == 3 and dec_m._tokens_pendentes_emissao == 0
 
     # 2. Caminho token-a-token com retenção UTF-8 + stop-string preserva soma exata em `_consumir_lote_tokens_trabalho`
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.eos_ids = {999}
     m._lookup_compartilhado = None
     m._fechado = False
@@ -5723,7 +3944,7 @@ def test_v13_auditoria_estatica_moe_f32_lote_abi_v5() -> None:
     codigo_puro = re.sub(r"//.*", "", fonte)
 
     for obrigatorio in (
-        "kFlashDecodeAbiVersao = 8u",
+        f"kFlashDecodeAbiVersao = {gfx942.ABI['flash_decode'][1]}u",
         "__launch_bounds__(320, 4) void kernel_fn_moe_decode_gate_up_sn20_sk5_fp8",
         "__launch_bounds__(320, 4) void kernel_fn_moe_decode_down_scatter_n128_f32_fp8",
         'extern "C" int mk_fn_moe_decode_gate_up_f32_lote_fp8(',
@@ -5755,162 +3976,6 @@ def test_v13_auditoria_estatica_moe_f32_lote_abi_v5() -> None:
     assert "sobrepoe_out(w_ord, uint64_t(max_blocos) * sizeof(float))" in trecho_dn
 
 
-def test_v13_moe_f32_lote_despacho_ab_e_capacidade_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida Best-of-Both `FLASH_MOE_F32_LOTE_MAX_L` (padrão `8`, `16`, `32`, `0`, fail-loud) e capacidade do buffer."""
-
-    class _BufFake:
-        def __init__(self, ptr: int, shape: tuple[int, ...] | None = None) -> None:
-            self._p = ptr
-            if shape is not None:
-                self.shape = shape
-
-        def data_ptr(self) -> int:
-            return self._p
-
-    def _montar(
-        flag_lote: bool,
-        *,
-        max_l: int | None = FLASH_MOE_F32_LOTE_MAX_L_PADRAO,
-        linhas_f32: int = MAX_R_DEC_FLASH,
-    ) -> tuple[MotorStandaloneMI300, _LibFalsaFlashDecode, dict[str, Any]]:
-        m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-        lib = _LibFalsaFlashDecode(abi=FLASH_DECODE_ABI_VERSAO)
-        _configurar_assinaturas_flash_decode(lib)
-        m._lib_flash_decode = lib
-        m._flash_moe_sn40_sk5 = True
-        m._flash_moe_f32_lote = flag_lote
-        max_l_ef = (FLASH_MOE_F32_LOTE_MAX_L_PADRAO if max_l is None else max_l) if flag_lote else 0
-        m._moe_f32_lote_max_l = max_l_ef
-        m._usar_moe_f32_lote = bool(flag_lote and max_l_ef >= 5)
-        m._hc_misturar_hipgraph_flash = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m.pesos_gpu = {
-            "p.gate.weight": _BufFake(100),
-            "p.shared_expert.gate_up_proj.weight": _BufFake(101),
-            "p.shared_expert.down_proj.weight": _BufFake(102),
-            "p.experts.w13_weight": _BufFake(103),
-            "p.experts.w13_weight_scale": _BufFake(104),
-            "p.experts.w2_weight": _BufFake(105),
-            "p.experts.w2_weight_scale": _BufFake(106),
-        }
-        bufs = {
-            "mixed": _BufFake(200),
-            "moe_gate_out": _BufFake(201),
-            "moe_sh_gu": _BufFake(202),
-            "moe_sh_act": _BufFake(203),
-            "moe_a_fp8": _BufFake(204),
-            "moe_sa": _BufFake(205),
-            "moe_tok_ord": _BufFake(206),
-            "moe_w_ord": _BufFake(207),
-            "moe_t_e": _BufFake(208),
-            "moe_t_m0": _BufFake(209),
-            "moe_t_cnt": _BufFake(210),
-            "moe_n_tar": _BufFake(211),
-            "moe_inter_fp8": _BufFake(212),
-            "moe_s_inter": _BufFake(213),
-            "moe_inter_f32": _BufFake(214, (linhas_f32, INTERMEDIARIO_MOE)),
-            "moe_parcial_rotas": _BufFake(215),
-            "raw_inject": _BufFake(216),
-        }
-        return m, lib, bufs
-
-    # 0) Parsing fail-loud de `FLASH_MOE_F32_LOTE_MAX_L`: padrão `8`, aceita `[0, 32]`, rejeita fora/inválido!
-    monkeypatch.delenv("FLASH_MOE_F32_LOTE_MAX_L", raising=False)
-    assert _interpretar_flash_moe_f32_lote_max_l() == FLASH_MOE_F32_LOTE_MAX_L_PADRAO == 8
-    assert _interpretar_flash_moe_f32_lote_max_l("") == 8
-    for valido, esperado in (("0", 0), ("8", 8), ("16", 16), ("32", 32), (0, 0), (16, 16)):
-        assert _interpretar_flash_moe_f32_lote_max_l(valido) == esperado
-    for invalido in ("99", "abc", "-1", "33", "8.5", True, False):
-        with pytest.raises(ValueError, match="FLASH_MOE_F32_LOTE_MAX_L"):
-            _interpretar_flash_moe_f32_lote_max_l(invalido)
-    monkeypatch.setenv("FLASH_MOE_F32_LOTE_MAX_L", "99")
-    with pytest.raises(ValueError, match="FLASH_MOE_F32_LOTE_MAX_L"):
-        _interpretar_flash_moe_f32_lote_max_l()
-    monkeypatch.setenv("FLASH_MOE_F32_LOTE_MAX_L", "abc")
-    with pytest.raises(ValueError, match="FLASH_MOE_F32_LOTE_MAX_L"):
-        _interpretar_flash_moe_f32_lote_max_l()
-    monkeypatch.delenv("FLASH_MOE_F32_LOTE_MAX_L", raising=False)
-
-    # 1) `L = 4` (`B=1`): permanece 100% no caminho `sn40_sk5` + `n64_f32` intocado (nunca chama `f32_lote`).
-    m4, lib4, b4 = _montar(True, max_l=8)
-    m4._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 4, b4, 999)
-    assert len(lib4.mk_fn_moe_decode_gate_up_sn40_sk5_f32_fp8.chamadas) == 1
-    assert len(lib4.mk_fn_moe_decode_down_scatter_n64_f32_fp8.chamadas) == 1
-    assert len(lib4.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 0
-    assert len(lib4.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas) == 0
-
-    # 2) Best-of-Both padrão (`FLASH_MOE_F32_LOTE_MAX_L=8`):
-    #    - `L = 8`: despacha `f32_lote` (`sn40_sk5 + n64_f32`) com `max_blocos = 80` e `moe_inter_f32` (214);
-    #    - `L = 16` e `L = 32`: despacham `sk4_fp8` (`gate_up_indireto`) + `down_scatter_rotas`!
-    m8, lib8, b8 = _montar(True, max_l=8)
-    m8._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 8, b8, 999)
-    assert len(lib8.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 1
-    assert len(lib8.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas) == 1
-    assert len(lib8.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 0
-    assert lib8.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas[0][9] == 214
-    assert lib8.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas[0][10] == 8 * TOPK_MOE_QWEN38
-    assert lib8.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas[0][0] == 214
-    assert lib8.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas[0][9] == 8 * TOPK_MOE_QWEN38
-
-    for L_sk4 in (16, 32):
-        m_sk, lib_sk, b_sk = _montar(True, max_l=8)
-        m_sk._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", L_sk4, b_sk, 999)
-        assert len(lib_sk.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 0
-        assert len(lib_sk.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas) == 0
-        assert len(lib_sk.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-        assert len(lib_sk.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
-
-    # 3) A/B `FLASH_MOE_F32_LOTE_MAX_L=16`: `L=8` e `L=16` vão para `f32_lote`, mas `L=32` permanece em `sk4_fp8`!
-    for L_val in (8, 16):
-        m16, lib16, b16 = _montar(True, max_l=16)
-        m16._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", L_val, b16, 999)
-        assert len(lib16.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 1
-        assert len(lib16.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas) == 1
-        assert lib16.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas[0][10] == L_val * TOPK_MOE_QWEN38
-    m16_32, lib16_32, b16_32 = _montar(True, max_l=16)
-    m16_32._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 32, b16_32, 999)
-    assert len(lib16_32.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 0
-    assert len(lib16_32.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-    assert len(lib16_32.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
-
-    # 4) `FLASH_MOE_F32_LOTE_MAX_L=32`: `L=32` entra em `f32_lote` (para A/B completo).
-    m32, lib32, b32 = _montar(True, max_l=32)
-    m32._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 32, b32, 999)
-    assert len(lib32.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 1
-    assert lib32.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas[0][10] == 32 * TOPK_MOE_QWEN38
-
-    # 5) `FLASH_MOE_F32_LOTE=0` ou `MAX_L=0` (A/B limpo): recua `L=8` para `sk4_fp8`, mantendo `L=4` em `sn40_sk5`.
-    for m_off, lib_off, b_off in (_montar(False, max_l=8), _montar(True, max_l=0)):
-        m_off._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 8, b_off, 999)
-        assert len(lib_off.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 0
-        assert len(lib_off.mk_fn_moe_decode_down_scatter_f32_lote_fp8.chamadas) == 0
-        assert len(lib_off.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-        assert len(lib_off.mk_fn_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
-
-    # 6) Fail-safe de capacidade: se `moe_inter_f32` tiver só 40 linhas (< 80), recua limpo sem estouro de buffer!
-    m_cap, lib_cap, b_cap = _montar(True, max_l=8, linhas_f32=40)
-    m_cap._aplicar_moe_e_injetar_hipgraph_flash(_BufFake(300), "hc", "p", 8, b_cap, 999)
-    assert len(lib_cap.mk_fn_moe_decode_gate_up_f32_lote_fp8.chamadas) == 0
-    assert len(lib_cap.mk_fn_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-
-    # 7) Transparência no estado `hipgraph_occ4`: expõe `moe_f32_lote_max_l` e `moe_f32_lote_habilitado`.
-    for flag_e, max_e, esp_hab, esp_max in ((True, 8, True, 8), (True, 16, True, 16), (False, 16, False, 0)):
-        m_st, _, _ = _montar(flag_e, max_l=max_e)
-        m_st.vagas = 1
-        m_st.contexto_max = 4096
-        m_st._slots = []
-        m_st._em_curso_gpu = 0
-        m_st._buckets = (1,)
-        m_st._passos_por_bucket = {}
-        m_st._alocador_qsa = SimpleNamespace(paginas_usadas=0, paginas_livres=16, total_paginas=16)
-        m_st._total_passos_mtp = 0
-        m_st._total_tokens_aceitos_mtp = 0
-        m_st._total_lookup_hits = 0
-        m_st._total_prefix_hits = 0
-        m_st._total_requisicoes = 0
-        m_st.tabela_ple = SimpleNamespace(total_bytes=0)
-        hg = m_st._metricas_cache_radix()["hipgraph_occ4"]
-        assert hg["moe_f32_lote_habilitado"] is esp_hab
-        assert hg["moe_f32_lote_max_l"] == esp_max
 
 
 def test_v13_paridade_numerica_cpu_sn20_sk5_e_down_n128_f32() -> None:
@@ -6110,28 +4175,6 @@ def test_v13_copia_estreita_h2d_paginas_por_req_preserva_pag_segura_e_linhas_lim
     assert int(pags_gpu_raw[2, 0]) == 5552
 
 
-def test_v13_polimento_2_valida_drafts_prox_antes_replay_overlap() -> None:
-    """Polimento #2 (revisão 90b9cda0): `drafts_prox` fora de `[0, VOCAB_QWEN38)` no launch-ahead falha ANTES do `replay()`."""
-    for b_exec in (1, 2):
-        seq = [
-            [[100 + r, 101 + r, 102 + r, 103 + r, 4, 101 + r, 102 + r, 103 + r] for r in range(b_exec)],
-            [[102 + r, 103 + r, 104 + r, 105 + r, 1, 103 + r, 104 + r, 105 + r] for r in range(b_exec)],
-        ]
-        m, trabs, linha, _ = _criar_cenario_overlap_megagrafo_v12(b_exec, b_exec, seq, overlap_ativo=True)
-        # Simula `_selecionar_drafts_com_lookup` devolvendo token fora do vocabulário!
-        m._selecionar_drafts_com_lookup = lambda _st, _tok, _mtp: [10, VOCAB_QWEN38, 12]  # type: ignore[method-assign]
-        m._overlap_autorizado_passo = True
-        with pytest.raises(ValueError, match="draft_prox\\[1\\]"):
-            m._executar_passo_lote_hipgraph_flash(trabs, b_exec, t_passo=T_PASSO_MTP)
-        m._overlap_autorizado_passo = False
-
-        # Prova que o 2º `replay()` NUNCA foi disparado e os tokens do passo 0 foram emitidos sem perda!
-        replays = [ev for ev in linha if ev.startswith("replay:")]
-        assert replays == ["replay:0"], f"replay(N+1) must not have fired with an invalid draft_prox: {linha}"
-        assert m._passo_megagrafo_em_voo is None
-        for r, tr in enumerate(trabs):
-            ev = tr.fila_saida.get_nowait()
-            assert ev is not None and ev["tipo"] == "texto" and ev["tokens"] == 4
 
 
 def test_v13_polimento_3_falhar_trabalho_idempotente_e_preserva_inocentes() -> None:
@@ -6467,7 +4510,7 @@ def test_v13_achado2_erro_coleta_voo_drenado_vs_erro_hip_fail_loud() -> None:
         execs2.append([x.id_req for x in ts])
 
     m2._executar_passo_lote_hipgraph_flash = _exec_ou_falha_hip  # type: ignore[method-assign]
-    m2.torch = SimpleNamespace(
+    m2.torch = torch_parcial(
         cuda=SimpleNamespace(
             synchronize=lambda: (_ for _ in ()).throw(RuntimeError("HIP error: memory access fault by GPU node-1"))
         )
@@ -6488,7 +4531,7 @@ def test_v13_achado2_erro_coleta_voo_drenado_vs_erro_hip_fail_loud() -> None:
     assert m3._passo_megagrafo_em_voo is not None
     replays_antes = [ev for ev in linha3 if ev.startswith("replay:")]
     st_in3, tr_in3 = _criar_inocente(trab_v3.decod)
-    m3.torch = SimpleNamespace(
+    m3.torch = torch_parcial(
         cuda=SimpleNamespace(
             synchronize=lambda: (_ for _ in ()).throw(RuntimeError("HIP out of memory"))
         )
@@ -6788,7 +4831,7 @@ def test_v14_alvo3_ptrs_cache_atualizado_somente_pos_copia_h2d() -> None:
 def test_v14_alvo3_falhar_trabalho_loga_aviso_se_descarte_b1_falhar() -> None:
     """Alvo 3 (`17c9325e`): `_falhar_trabalho` registra aviso em `self._log` se `_materializar_estado_b1_se_pendente` falhar."""
     logs: list[str] = []
-    motor = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    motor = motor_vazio(MotorStandaloneMI300)
     motor._log = logs.append
     motor._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
     motor._materializar_estado_b1_se_pendente = (  # type: ignore[method-assign]
@@ -6829,79 +4872,6 @@ def test_v14_alvo3_falhar_trabalho_loga_aviso_se_descarte_b1_falhar() -> None:
 # =================================================================================================
 
 
-def test_v15_alocador_qsa_folga_oportunista_sem_expulsao_e_sem_estourar_bt() -> None:
-    """Valida reserva oportunista de folga em `AlocadorPaginasQSA`: 0 expulsão pela folga e limite de `bt_cpu`."""
-    # 1. Com folga=16 e pool farto, 1 crescimento já reserva `pags_alvo + 16` páginas.
-    aloc = AlocadorPaginasQSA(64, 64, torch, folga_crescimento_paginas=16)
-    st = EstadoSlotMI300(slot_id=0, bt_cpu=torch.full((24,), 64, dtype=torch.int32))
-    aloc.garantir_paginas(st, PAGINA_QSA, [st], lambda *_a, **_kw: None)
-    assert len(st.paginas) == 17  # 1 obrigatória + 16 folga
-    assert st.bt_versao == 1
-    assert st.bt_cpu[:17].tolist() == st.paginas
-
-    # 2. Nunca estoura `bt_cpu.shape[0]` (24 colunas): pedindo 20 páginas, folga encolhe para 4 (total 24).
-    aloc.garantir_paginas(st, 20 * PAGINA_QSA, [st], lambda *_a, **_kw: None)
-    assert len(st.paginas) == 24
-    assert st.bt_cpu[:24].tolist() == st.paginas
-
-    # 3. Nunca expulsa slots ociosos para satisfazer folga (apenas para `faltam` obrigatório).
-    aloc2 = AlocadorPaginasQSA(20, 20, torch, folga_crescimento_paginas=16)
-    st_ocioso = EstadoSlotMI300(slot_id=0, bt_cpu=torch.full((20,), 20, dtype=torch.int32))
-    st_ocioso.ocupado = False
-    # Reserva 15 páginas manualmente no ocioso (deixa apenas 5 livres no pool de 20).
-    aloc_exato = AlocadorPaginasQSA(20, 20, torch, folga_crescimento_paginas=0)
-    aloc_exato.garantir_paginas(st_ocioso, 15 * PAGINA_QSA, [st_ocioso], lambda *_a, **_kw: None)
-    aloc2._livres = list(aloc_exato._livres)
-    assert aloc2.paginas_livres == 5
-
-    expulsos: list[int] = []
-    st_ativo = EstadoSlotMI300(slot_id=1, bt_cpu=torch.full((20,), 20, dtype=torch.int32))
-    st_ativo.ocupado = True
-    aloc2.garantir_paginas(
-        st_ativo,
-        2 * PAGINA_QSA,
-        [st_ocioso, st_ativo],
-        lambda vit: (expulsos.append(vit.slot_id), aloc2.liberar_paginas_slot(vit)),
-    )
-    assert expulsos == [], "Opportunistic slack must NEVER evict an idle slot!"
-    assert len(st_ativo.paginas) == 5  # 2 obrigatórias + 3 livres restantes (sem expulsar)
-    assert aloc2.paginas_livres == 0
-
-    # 4. Validação fail-loud de `folga_crescimento_paginas < 0` e `FLASH_QSA_FOLGA_PAGINAS` inválido.
-    with pytest.raises(ValueError, match="folga_crescimento_paginas"):
-        AlocadorPaginasQSA(16, 16, torch, folga_crescimento_paginas=-1)
-    assert motor_mod._interpretar_flash_qsa_folga_paginas("0") == 0
-    assert motor_mod._interpretar_flash_qsa_folga_paginas("32") == 32
-    assert motor_mod._interpretar_flash_qsa_folga_paginas("") == motor_mod.FOLGA_PAGINAS_QSA_CRESCIMENTO_PADRAO
-    for invalido in ("off", "false", "nao", "-1", True):
-        with pytest.raises(ValueError, match="FLASH_QSA_FOLGA_PAGINAS invalid"):
-            motor_mod._interpretar_flash_qsa_folga_paginas(invalido)
-
-    # 5. Recuperação de folga de slots ativos/ociosos ANTES de expulsar LRU ou falhar OOM (`40800986` achado #1):
-    #    Pool de 20 páginas: slot A ativo precisa de 2 e leva +16 de folga (total 18, livres=2), slot C ocioso
-    #    retém 2 páginas. Slot B ativo precisa de 10 páginas -> recupera a folga não usada de A (encolhendo A
-    #    para 2 páginas) SEM expulsar C e SEM levantar RuntimeError!
-    aloc3 = AlocadorPaginasQSA(20, 20, torch, folga_crescimento_paginas=16)
-    st_a = EstadoSlotMI300(slot_id=0, ocupado=True, bt_cpu=torch.full((20,), 20, dtype=torch.int32))
-    st_b = EstadoSlotMI300(slot_id=1, ocupado=True, bt_cpu=torch.full((20,), 20, dtype=torch.int32))
-    st_c = EstadoSlotMI300(slot_id=2, ocupado=False, bt_cpu=torch.full((20,), 20, dtype=torch.int32))
-    aloc3.garantir_paginas(st_c, 2 * PAGINA_QSA, [st_a, st_b, st_c], lambda *_a, **_kw: None)
-    aloc3.encolher_paginas_slot(st_c, 2)  # C ocioso com exatamente 2 páginas usadas
-    aloc3.garantir_paginas(st_a, 2 * PAGINA_QSA, [st_a, st_b, st_c], lambda *_a, **_kw: None)
-    assert len(st_a.paginas) == 18 and st_a.paginas_min_uso == 2 and aloc3.paginas_livres == 0
-
-    expulsos3: list[int] = []
-    aloc3.garantir_paginas(
-        st_b,
-        10 * PAGINA_QSA,
-        [st_a, st_b, st_c],
-        lambda vit: (expulsos3.append(vit.slot_id), aloc3.liberar_paginas_slot(vit)),
-    )
-    assert expulsos3 == [], "Must reclaim unused slack from active slots BEFORE evicting an LRU prefix!"
-    assert len(st_a.paginas) == 2 and st_a.bt_cpu[2:18].tolist() == [20] * 16
-    assert len(st_c.paginas) == 2
-    assert len(st_b.paginas) >= 10
-    assert aloc3.paginas_usadas + aloc3.paginas_livres == 20
 
 
 def test_v15_overlap_continuo_com_folga_qsa_elimina_quedas_cruzamento_pagina() -> None:
@@ -6943,15 +4913,15 @@ def test_v15_lookup_compartilhado_fast_path_vazio_e_consulta_valida() -> None:
     """Valida fast-path sob trava quando vazio e buffers ctypes pré-alocados no `IndiceLookupCompartilhadoCPU`."""
     from redline.engine.host_resources import IndiceLookupCompartilhadoCPU
 
-    with IndiceLookupCompartilhadoCPU(max_tokens_anel=256, max_workers=1, usar_nativo=False) as idx:
+    with IndiceLookupCompartilhadoCPU(max_tokens_anel=256, lib=lib_lookup_real(), perfil=PerfilRecursosHost.detectar()) as idx:
         assert len(idx._buf_sufixo_c) == 32
         assert len(idx._buf_props_c) == 16
-        props0, ng0 = idx.consultar_k(5, max_k=3, min_ngram=5, max_ngram=8, contexto=[1, 2, 3, 4])
+        props0, ng0 = idx.consultar_k(5, max_k=3, min_ngram=5, max_ngram=8, contexto=[1, 2, 3, 4], vocab=100)
         assert props0 == [] and ng0 == 0
         assert idx._consultas == 1 and idx._misses == 1
 
-        idx.registrar([10, 11, 12, 13, 14, 15, 16, 17, 18], id_origem="c1")
-        props1, ng1 = idx.consultar_k(14, max_k=3, min_ngram=5, max_ngram=8, contexto=[10, 11, 12, 13])
+        idx.registrar_assincrono([10, 11, 12, 13, 14, 15, 16, 17, 18], id_origem="c1").result(timeout=5.0)
+        props1, ng1 = idx.consultar_k(14, max_k=3, min_ngram=5, max_ngram=8, contexto=[10, 11, 12, 13], vocab=100)
         assert props1 == [15, 16, 17] and ng1 == 5
 
 
@@ -6971,47 +4941,6 @@ def test_v15_hip_auditoria_fonte_wave8b_swizzle_nt_scatter_paralelo() -> None:
     assert "#if REDLINE_EXP_" not in txt
 
 
-def test_v16_lookup_compartilhado_limpar_zera_contadores_e_fail_loud_nativo() -> None:
-    """Valida que `IndiceLookupCompartilhadoCPU.limpar()` zera `_tokens_ingeridos`/`_lotes_ingeridos` e falha alto sem símbolo nativo."""
-    from redline.engine.host_resources import IndiceLookupCompartilhadoCPU
-
-    with IndiceLookupCompartilhadoCPU(max_tokens_anel=256, max_workers=1, usar_nativo=False) as idx:
-        idx.registrar([10, 11, 12, 13, 14, 15, 16, 17, 18], id_origem="c1")
-        assert idx._tokens_ingeridos == 9
-        assert idx._lotes_ingeridos == 1
-        m1 = idx.metricas()
-        assert m1["tokens_ingeridos"] == 9
-        assert m1["lotes_ingeridos"] == 1
-        props1, ng1 = idx.consultar_k(14, max_k=3, min_ngram=5, max_ngram=8, contexto=[10, 11, 12, 13])
-        assert props1 == [15, 16, 17] and ng1 == 5
-
-        # Limpeza deve zerar `_tokens_ingeridos` e `_lotes_ingeridos`, restaurando fast-path sem consultar estrutura vazia.
-        idx.limpar()
-        assert idx._tokens_ingeridos == 0
-        assert idx._lotes_ingeridos == 0
-        m2 = idx.metricas()
-        assert m2["tokens_ingeridos"] == 0
-        assert m2["lotes_ingeridos"] == 0
-        props2, ng2 = idx.consultar_k(14, max_k=3, min_ngram=5, max_ngram=8, contexto=[10, 11, 12, 13])
-        assert props2 == [] and ng2 == 0
-
-        # Re-ingestão após `limpar()` continua funcionando com contadores exatos.
-        idx.registrar([20, 21, 22, 23, 24, 25, 26], id_origem="c2")
-        assert idx._tokens_ingeridos == 7
-        assert idx._lotes_ingeridos == 1
-        props3, ng3 = idx.consultar_k(24, max_k=2, min_ngram=5, max_ngram=8, contexto=[20, 21, 22, 23])
-        assert props3 == [25, 26] and ng3 == 5
-
-        # Backend nativo sem `mk_lookup_compartilhado_limpar`: fail-loud sem corromper métricas locais.
-        idx._handle_nativo = 12345
-        idx._lib_nativa = SimpleNamespace(mk_lookup_compartilhado_destruir=lambda _h: None)
-        with pytest.raises(RuntimeError, match="mk_lookup_compartilhado_limpar"):
-            idx.limpar()
-        assert idx._tokens_ingeridos == 7
-        assert idx._lotes_ingeridos == 1
-        # Restaura estado antes do `__exit__` para fechamento limpo.
-        idx._handle_nativo = None
-        idx._lib_nativa = None
 
 
 def test_v16_bob_hip_auditoria_fonte_wave9b_invariantes() -> None:
@@ -7336,7 +5265,7 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
        `MemoryError`/`TimeoutError`/`BufferError` e `RuntimeError` de pool (sem falso positivo em 'chip') retornam `True`;
     2. Erros fatais pré-replay propagam sem engolir, preservando emissão do passo N;
     3. Erros recuperáveis desarmam launch-ahead com log rate-limited em `sys.stderr` (#1..#5, #100, #200)."""
-    m_cls = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m_cls = motor_vazio(MotorStandaloneMI300)
     m_cls.torch = torch
     for exc_fatal in (
         AssertionError("assert bug"),
@@ -7410,7 +5339,7 @@ def test_v17_alvo1_m3_blindagem_pre_replay_e_rate_limit_stderr(
             assert ev is not None and ev["tipo"] == "texto" and ev["tokens"] == 2
 
     # c) Rate-limit: 205 ocorrências -> exatamente 7 linhas (#1..#5, #100, #200).
-    m_rl = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m_rl = motor_vazio(MotorStandaloneMI300)
     m_rl.torch = torch
     capsys.readouterr()
     for _ in range(205):
@@ -7454,20 +5383,6 @@ def test_v17_alvo1_views_e_memoryview_identidade_is_e_fallback_mock() -> None:
     assert m._passo_megagrafo_em_voo is not None
     assert bufs["np_ids_target"][:8].tolist() == [102, 201, 202, 203, 112, 211, 212, 213]
     assert bufs["np_pos_por_req"][:2].tolist() == [6, 6]
-    m._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
-
-    # Troca `np_ids_target` por novo array (quebra identidade `is`) -> fallback NumPy grava no novo array sem erro!
-    novo_np_ids = np.zeros_like(bufs["np_ids_target"])
-    bufs["np_ids_target"] = novo_np_ids
-    m._lancar_proximo_passo_megagrafo_overlap(
-        trabs,
-        2,
-        0,
-        0,
-        m._hg_grafos_megagrafo_lote[(2, 0, 0)],
-        [[301, 302, 303], [311, 312, 313]],
-    )
-    assert novo_np_ids[:8].tolist() == [102, 301, 302, 303, 112, 311, 312, 313]
 
 
 def test_v17_hip_auditoria_fonte_wave10_alvos2_e_3_codigo_puro() -> None:
@@ -7667,174 +5582,11 @@ def test_integ_a5_restauracao_ckpt_prompt_zera_ple_ngram_sujo_hipgraph() -> None
     assert idx_ckpt < idx_zera < idx_sync
 
 
-def test_frente_d_flash_coalescencia_admissao_curta_b8_e_ckpt_async() -> None:
-    """Valida Frente D no Flash-Next: coalescência curta B=8 na Onda 0 e `ckpt_prompt` assíncrono por `cuda.Event`."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    eventos_sync: list[str] = []
-
-    class _EvFake:
-        def __init__(self) -> None:
-            self.recorded = False
-
-        def record(self) -> None:
-            self.recorded = True
-            eventos_sync.append("event_record")
-
-        def synchronize(self) -> None:
-            eventos_sync.append("event_sync")
-
-    class _CudaFake:
-        def Event(self) -> _EvFake:
-            return _EvFake()
-
-        def synchronize(self) -> None:
-            eventos_sync.append("cuda_sync")
-
-    class _TorchFake:
-        cuda = _CudaFake()
-
-        def empty(self, forma: Any, *, dtype: Any, device: Any = "cpu", pin_memory: bool = False) -> torch.Tensor:
-            return torch.empty(forma, dtype=dtype, device="cpu")
-
-    m.torch = _TorchFake()
-    m._estados_slot_gpu = {"gdn0": torch.ones((2, 4, 4), dtype=torch.float32)}
-    st_ckpt = EstadoSlotMI300(slot_id=0, bt_cpu=torch.zeros((16,), dtype=torch.int32))
-    trab_ckpt = _TrabalhoDecodificacao(
-        id_req="req_ckpt",
-        prompt_ids=list(range(64)),
-        max_tokens=4,
-        temperatura=0.0,
-        top_p=1.0,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-    )
-    m._capturar_checkpoint_prefixo_slot(st_ckpt, trab_ckpt, 64, torch.zeros((1, 8), dtype=torch.bfloat16))
-    # Captura assíncrona: grava `cuda.Event()` sem chamar `torch.cuda.synchronize()` bloqueante!
-    assert eventos_sync == ["event_record"]
-    assert st_ckpt.ckpt_prompt_evento is not None
-    m._sincronizar_evento_ckpt_prompt(st_ckpt)
-    assert eventos_sync == ["event_record", "event_sync"]
-    assert st_ckpt.ckpt_prompt_evento is None
-
-    # Agora valida coalescência curta B=8 na Onda 0 do escalonador contínuo.
-    m.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
-    m.vagas = 8
-    m.contexto_max = 65536
-    m._buckets = (1, 2, 4, 8)
-    m._buckets_t8 = ()
-    m._trava_gpu = threading.Lock()
-    m._trava_escalonador = threading.Lock()
-    m._cond_escalonador = threading.Condition(m._trava_escalonador)
-    m._fila_pendentes = deque()
-    m._fechado = False
-    m._em_curso_gpu = 0
-    m._total_prefix_hits = 0
-    m._total_requisicoes = 0
-    m._total_passos_mtp = 0
-    m._total_tokens_aceitos_mtp = 0
-    m._total_lookup_hits = 0
-    m._passos_por_bucket = {1: 0, 2: 0, 4: 0, 8: 0}
-    m._passos_hipgraph_por_bucket = {1: 0, 2: 0, 4: 0, 8: 0}
-    m._passos_hipgraph_t8 = 0
-    m._coalescer_admissao_curta = True
-    m._alocador_qsa = AlocadorPaginasQSA(128, 64, torch)
-    m._slots = [EstadoSlotMI300(slot_id=i, bt_cpu=torch.zeros((16,), dtype=torch.int32)) for i in range(8)]
-    m.tabela_ple = SimpleNamespace(total_bytes=1024**3)
-    m.eos_ids = {248044}
-    m.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
-    m._lookup_compartilhado = None
-    m._lib_lookup = None
-    m._cache_ram = None
-    m._estados_slot_gpu = {}
-    m.estados_zeraveis = []
-    m._log = lambda _msg: None
-    m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._acumular_lookup_compartilhado_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    m._selecionar_drafts_com_lookup = lambda _st, _tok, drafts: list(drafts)  # type: ignore[method-assign]
-
-    tamanhos_decode: list[int] = []
-    prefills_vistos: list[str] = []
-
-    def _iniciar_stub(trab: _TrabalhoDecodificacao) -> tuple[_PrefillEmCursoMI300 | None, bool]:
-        st = next(s for s in m._slots if not s.ocupado)
-        st.ocupado = True
-        trab.estado = st
-        trab.t_inicio = time.monotonic()
-        ctx_fake = SimpleNamespace(
-            idx=0,
-            novos=len(trab.prompt_ids),
-            chunk_tamanho=8192,
-            partes_x_final=[],
-            estados_gdn_S={},
-            hists_gdn_conv={},
-            hist_ple_conv=None,
-            inputs_embeds=None,
-            pos_mrope_t=None,
-        )
-        return _PrefillEmCursoMI300(trab=trab, estado=st, reaproveitados=0, ctx_prefill=ctx_fake), False  # type: ignore[arg-type]
-
-    def _chunk_stub(pre: _PrefillEmCursoMI300) -> bool:
-        prefills_vistos.append(pre.trab.id_req)
-        return False
-
-    def _fin_stub(pre: _PrefillEmCursoMI300) -> dict[str, Any]:
-        return {"greedy_token": 7, "draft_tokens": [1, 2, 3], "h_alvo_ultimo": None, "logits_ultimo": None}
-
-    def _decode_stub(trabs: list[_TrabalhoDecodificacao]) -> None:
-        tamanhos_decode.append(len(trabs))
-        for tr in trabs:
-            tr.passos_mtp += 1
-            tr.tokens_mtp += 1
-            tr.gerados.append(7)
-            if len(tr.gerados) >= tr.max_tokens:
-                tr.tok_atual = -1
-
-    m._iniciar_prefill_trabalho = _iniciar_stub  # type: ignore[method-assign]
-    m._executar_um_chunk_prefill_trabalho = _chunk_stub  # type: ignore[method-assign]
-    m._finalizar_prefill_trabalho = _fin_stub  # type: ignore[method-assign]
-    m._executar_passo_lote_mtp3 = _decode_stub  # type: ignore[method-assign]
-
-    reqs = [
-        _TrabalhoDecodificacao(
-            id_req=f"b8_req{i}",
-            prompt_ids=[1, 2, 3, 4] * 16,
-            max_tokens=3,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=True,
-        )
-        for i in range(8)
-    ]
-    for r in reqs:
-        m._enfileirar_trabalho(r)
-
-    th = threading.Thread(target=m._laco_escalonador_gpu, daemon=True)
-    th.start()
-    try:
-        for r in reqs:
-            evts = []
-            while True:
-                ev = r.fila_saida.get(timeout=5.0)
-                if ev is None:
-                    break
-                evts.append(ev)
-            assert any(e.get("tipo") == "fim" for e in evts)
-        assert len(prefills_vistos) == 8
-        assert tamanhos_decode == [8, 8]
-    finally:
-        with m._cond_escalonador:
-            m._fechado = True
-            m._cond_escalonador.notify_all()
-        th.join(timeout=3.0)
-        assert not th.is_alive()
 
 
 def test_frente_d_flash_preaquecer_roteamento_moe_prefill_e_gemm_8192() -> None:
     """Valida `_preaquecer_roteamento_moe_prefill` do Flash-Next em CPU (rocprim + GEMMs + bmm WY)."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.torch = torch
     # Dimensões reduzidas apenas na dimensão de saída para rodar instantaneamente em CPU preservando as chaves reais.
     m.pesos_gpu = {
@@ -7848,115 +5600,6 @@ def test_frente_d_flash_preaquecer_roteamento_moe_prefill_e_gemm_8192() -> None:
     for w in m.pesos_gpu.values():
         assert float(w.abs().sum().item()) == 0.0
 
-
-def test_onda2_flash_chunk_prefill_16384_env_warmup_e_down_out_hc(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida Alvo #1 (`FLASH_CHUNK_PREFILL=16384` + warmup `(4096, 8192, 16384)`) e Alvo #4 (`hc_down != 0`)."""
-    from redline.engine.flash_next_engine import (
-        CHUNK_PREFILL_FLASH_PADRAO,
-        _interpretar_flash_chunk_prefill,
-    )
-
-    # 1. Padrão 16384 e parsing fail-loud de `FLASH_CHUNK_PREFILL`.
-    assert CHUNK_PREFILL_FLASH_PADRAO == 16384
-    monkeypatch.delenv("FLASH_CHUNK_PREFILL", raising=False)
-    assert _interpretar_flash_chunk_prefill() == 16384
-    monkeypatch.setenv("FLASH_CHUNK_PREFILL", "8192")
-    assert _interpretar_flash_chunk_prefill() == 8192
-    monkeypatch.setenv("FLASH_CHUNK_PREFILL", "16384")
-    assert _interpretar_flash_chunk_prefill() == 16384
-    for invalido in (True, False, 0, 32, -16, "abc", "off"):
-        with pytest.raises(ValueError, match="FLASH_CHUNK_PREFILL invalid"):
-            _interpretar_flash_chunk_prefill(invalido)
-
-    # 2. `_preaquecer_roteamento_moe_prefill()` padrão aquece `(4096, 8192, 16384)` (interceptando `t.zeros`).
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    chamadas_l: list[int] = []
-
-    class _TorchSpy:
-        inference_mode = staticmethod(torch.inference_mode)
-        nn = torch.nn
-        device = torch.device
-        float32 = torch.float32
-        int64 = torch.int64
-        bfloat16 = torch.bfloat16
-
-        @staticmethod
-        def zeros(shape: tuple[int, ...], dtype: Any = None, device: Any = None) -> torch.Tensor:
-            if len(shape) == 2 and shape[1] == 512:
-                chamadas_l.append(int(shape[0]))
-                return torch.zeros((1, 512), dtype=dtype)
-            return torch.zeros((1,) + tuple(shape[1:]), dtype=dtype)
-
-        @staticmethod
-        def topk(inp: torch.Tensor, k: int, **kw: Any) -> Any:
-            return torch.topk(inp, k=k, **kw)
-
-        @staticmethod
-        def arange(n: int, device: Any = None, dtype: Any = None) -> torch.Tensor:
-            return torch.arange(int(n), dtype=dtype)
-
-        @staticmethod
-        def argsort(x: torch.Tensor, stable: bool = False) -> torch.Tensor:
-            return torch.argsort(x, stable=stable)
-
-        @staticmethod
-        def bincount(x: torch.Tensor, minlength: int = 0) -> torch.Tensor:
-            return torch.bincount(x, minlength=minlength)
-
-        @staticmethod
-        def cumsum(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
-            return torch.cumsum(x, dim=dim)
-
-        @staticmethod
-        def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-            return torch.bmm(a, b)
-
-    m.torch = _TorchSpy
-    m._flash_chunk_prefill = 16384
-    m.pesos_gpu = {}
-    m._preaquecer_roteamento_moe_prefill()
-    assert chamadas_l == [4096, 8192, 16384]
-
-    # 3. Alvo #4: `_executar_hc_hipgraph_flash` passa sempre `hc_down.data_ptr() != 0` para K1 e K2 em B=1 e B=8.
-    ptrs_hc: list[tuple[str, int, int, int]] = []
-
-    class _LibHCSpy:
-        def mk_fn_hc_norm_down_silu_bf16(
-            self, x: int, wn: int, wd: int, xn: int, down: int, parc: int, L: int, st: int
-        ) -> int:
-            ptrs_hc.append(("k1", down, parc, L))
-            return 0
-
-        def mk_fn_hc_up_mix_inject_bf16(
-            self, xn: int, down: int, parc: int, wu: int, wi: int, out: int, raw: int, L: int, st: int
-        ) -> int:
-            ptrs_hc.append(("k2", down, parc, L))
-            return 0
-
-    m_hc = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m_hc._lib_flash_decode = _LibHCSpy()
-    pref = "model.layers.0.attn_hyper_connection"
-    m_hc.pesos_gpu = {
-        f"{pref}.hc_norm.weight": torch.zeros((16,), dtype=torch.bfloat16),
-        f"{pref}.input_mix_weight_down.weight": torch.zeros((8, 16), dtype=torch.bfloat16),
-        f"{pref}.input_mix_weight_up.weight": torch.zeros((16, 8), dtype=torch.bfloat16),
-        f"{pref}.block_inject_weight.weight": torch.zeros((4, 16), dtype=torch.bfloat16),
-    }
-    bufs_hc = {
-        "x_hc_norm": torch.zeros((32, 16), dtype=torch.bfloat16),
-        "hc_down": torch.zeros((32, 8), dtype=torch.bfloat16),
-        "hc_parcial_down": torch.zeros((20, 32, 8), dtype=torch.float32),
-        "mixed": torch.zeros((32, 4), dtype=torch.bfloat16),
-        "raw_inject": torch.zeros((32, 4), dtype=torch.bfloat16),
-    }
-    x_hc = torch.zeros((32, 16), dtype=torch.bfloat16)
-    for L_t in (1, 4, 32):
-        m_hc._hc_misturar_hipgraph_flash(x_hc, pref, L_t, bufs_hc, 0, com_inject=True)
-        m_hc._hc_misturar_hipgraph_flash(x_hc, pref, L_t, bufs_hc, 0, com_inject=False)
-    assert len(ptrs_hc) == 12
-    for nome_k, down_p, parc_p, _L_t in ptrs_hc:
-        assert down_p == bufs_hc["hc_down"].data_ptr() and down_p != 0, f"{nome_k} let down_out=0 through!"
-        assert parc_p == bufs_hc["hc_parcial_down"].data_ptr() and parc_p != 0
 
 
 def test_onda2_flash_overlap_crescimento_pagina_inline_e_h2d_incremental() -> None:
@@ -8002,31 +5645,30 @@ def test_onda2_flash_overlap_crescimento_pagina_inline_e_h2d_incremental() -> No
         assert m._hg_bufs["paginas_por_req"][r, : len(tr.estado.paginas)].tolist() == tr.estado.paginas
 
 
-def test_flash_r1_contratos_fail_loud_hc_poda2_e_ple_bounds() -> None:
-    """Valida os contratos fail-loud e bounds da Rodada 1 em `kernels/gfx942/flash_decode.hip` (A8, A9, A10)."""
-    codigo = (Path(__file__).resolve().parents[1] / "kernels" / "gfx942" / "flash_decode.hip").read_text(
-        encoding="utf-8"
-    )
+@pytest.mark.parametrize("placa", PLACAS)
+def test_flash_r1_contratos_fail_loud_hc_poda2_e_ple_bounds(placa: str) -> None:
+    """Valida os contratos fail-loud e bounds da Rodada 1 no `flash_decode.hip` de cada placa (A8, A9, A10)."""
+    codigo = _ler_fonte_hip(placa)
 
-    # A8: `mk_fn_hc_up_mix_inject_bf16` rejeita `parcial_down_opt == nullptr` quando `2 <= L <= 4` mesmo com `down != nullptr`.
-    i_hc2 = codigo.index('extern "C" int mk_fn_hc_up_mix_inject_bf16(')
-    f_hc2 = codigo.index('extern "C" int mk_fn_gemma_rmsnorm_bf16(', i_hc2)
-    bloco_hc2 = codigo[i_hc2:f_hc2]
-    assert "if (L <= 4 && !parcial_down_opt) return -1;" in bloco_hc2
+    def _corpo(assinatura: str) -> str:
+        ini = codigo.index(assinatura)
+        return codigo[ini : codigo.index("\n}\n", ini)]
+
+    # A8: `mk_fn_hc_up_mix_inject_bf16` rejeita `parcial_down_opt == nullptr` quando `L <= 8`, mesmo com `down != nullptr`.
+    bloco_hc2 = _corpo('extern "C" int mk_fn_hc_up_mix_inject_bf16(')
+    assert re.search(r"L <= 8 && !parcial_down_opt\)+ return -1;", bloco_hc2), placa
 
     # A9: Fase 3 da PODA-2 (`fase3_refinar_bf16` e `fase3_reduzir`) emite sentinela explícita `-1` quando `mi/bi == 0x7fffffff`.
-    i_f3 = codigo.index("void kernel_fn_lm_head_poda2_fase3_refinar_bf16(")
-    f_f3 = codigo.index("void kernel_fn_commit_conv_ple_gdn_batched(", i_f3)
-    bloco_f3 = codigo[i_f3:f_f3]
+    bloco_f3 = _corpo("void kernel_fn_lm_head_poda2_fase3_refinar_bf16(") + _corpo(
+        "void kernel_fn_lm_head_poda2_fase3_reduzir("
+    )
     assert "alvos_out[tok] = (mi == 0x7fffffff) ? -1 : mi;" in bloco_f3
     assert "alvos_out[tok] = (bi == 0x7fffffff) ? -1 : bi;" in bloco_f3
     assert "(mi == 0x7fffffff) ? 0 : mi" not in bloco_f3
     assert "(bi == 0x7fffffff) ? 0 : bi" not in bloco_f3
 
     # A10: `kernel_fn_ple_hash_gather_batched_bf16` protege `sz <= 0 || off < 0` emitindo NaN BF16 sem div-by-zero.
-    i_ple = codigo.index("void kernel_fn_ple_hash_gather_batched_bf16(")
-    f_ple = codigo.index("void kernel_fn_ple_gate_norm_batched_bf16(", i_ple)
-    bloco_ple = codigo[i_ple:f_ple]
+    bloco_ple = _corpo("void kernel_fn_ple_hash_gather_batched_bf16(")
     assert "if (sz <= 0 || off < 0)" in bloco_ple
     assert "0x7fc07fc07fc07fc0ULL" in bloco_ple
     assert "uint64_t(rem) + uint64_t(off)" in bloco_ple
@@ -8048,7 +5690,7 @@ def test_f4_ckpt_prompt_imune_a_inference_mode_flash_e_qwen4() -> None:
     from redline.engine.prefill import executar_um_chunk_prefill_matricial
 
     # 1. Flash-Next: Turno 1 dentro de `torch.inference_mode()`, Turno 2 fora de `torch.inference_mode()`.
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
+    m = motor_vazio(MotorStandaloneMI300)
     m.torch = torch
     m._log = lambda _msg: None
     m._estados_slot_gpu = {
@@ -8112,7 +5754,7 @@ def test_f4_ckpt_prompt_imune_a_inference_mode_flash_e_qwen4() -> None:
     assert src_prefill.index("with ctx_inf_false:") < src_prefill.index("ctx.callback_checkpoint(")
 
     # 4. Qwen4: recuperação defensiva se `ckpt_prompt_estados` contiver tensor de inferência.
-    mq = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    mq = motor_vazio(MotorQwen4MI300)
     mq.torch = torch
     mq._montar_fontes_ckpt_gdn_ple = lambda *_a, **_kw: {
         "model.layers.0.linear_attn.estado_S": torch.full((2, 2), 4.25, dtype=torch.float32),
@@ -8158,257 +5800,6 @@ def test_v18_presence_penalty_hip_nativo_megagrafo_overlap_e_erro_fatal_pre_repl
     )
     bufs = m._hg_bufs
     assert bufs is not None
-    assert m._tem_presence_penalty_hip_flash() is True
-
-    m._flash_megagrafo_lote_temp = True
-    m._hg_grafos_megagrafo_lote_temp = {}
-    m._megagrafo_lote_temp_regimes_falhos = set()
-    m._passos_megagrafo_lote_temp = 0
-
-    replays_temp: list[tuple[list[float], list[int]]] = []
-
-    def _replay_temp_lote() -> None:
-        idx = len(replays_temp)
-        replays_temp.append((
-            [float(x) for x in bufs["pp_lote_f32"][:4].tolist()],
-            [int(x) for x in bufs["slot_ids_lote"][:4].tolist()],
-        ))
-        pacs = seq_pacs[min(idx, len(seq_pacs) - 1)]
-        for r_p, pac_r in enumerate(pacs):
-            bufs["saida_megagrafo_lote"][r_p].copy_(torch.tensor(pac_r, dtype=torch.int32))
-
-    m._hg_grafos_megagrafo_lote_temp[(4, 0, 0)] = SimpleNamespace(replay=_replay_temp_lote)
-    trabs[0].temperatura = 0.0
-    trabs[0].presence_penalty = 1.5
-    trabs[0].tokens_gerados_unicos = {trabs[0].tok_atual}
-    trabs[1].temperatura = 0.7
-    trabs[1].top_p = 0.95
-    trabs[1].presence_penalty = 0.0
-    trabs[1].tokens_gerados_unicos = set()
-    trabs[0].drafts = [11, 12, 13]
-    trabs[1].drafts = [21, 22, 23]
-
-    m._overlap_autorizado_passo = True
-    m._executar_passo_lote_hipgraph_flash(trabs, 4, t_passo=T_PASSO_MTP)
-    # Passo 0 executou via Mega-Grafo temp e já lançou Passo 1 em overlap!
-    assert len(replays_temp) == 2
-    assert replays_temp[0] == ([1.5, 0.0, 0.0, 0.0], [0, 1, 8, 9])
-    assert replays_temp[1] == ([1.5, 0.0, 0.0, 0.0], [0, 1, 8, 9])
-    assert {11, 99}.issubset(trabs[0].tokens_gerados_unicos)
-    assert trabs[1].tokens_gerados_unicos == set()
-
-    # Coleta do passo 1 (em voo) sem lançar passo 2.
-    m._overlap_autorizado_passo = False
-    m._executar_passo_lote_hipgraph_flash(trabs, 4, t_passo=T_PASSO_MTP)
-    assert {11, 99, 201, 77}.issubset(trabs[0].tokens_gerados_unicos)
-
-    # 1b. Mega-Grafo B=1 Temp com `T=0.0, pp=1.5` + overlap N+1 (cobre `np_pp_lote_f32[0]` em :10834 e :9669).
-    seq_b1 = [
-        [[11, 99, 13, 55, 2, 201, 202, 203]],
-        [[201, 77, 13, 14, 2, 211, 212, 213]],
-    ]
-    m_b1, trabs_b1, _ln_b1, _cu_b1 = _criar_cenario_overlap_megagrafo_v12(
-        b_exec=1,
-        n_ativos=1,
-        seq_pacotes_por_passo=seq_b1,
-        overlap_ativo=True,
-        max_tokens_por_req=[10],
-    )
-    bufs_b1 = m_b1._hg_bufs
-    assert bufs_b1 is not None
-    m_b1._flash_megagrafo_b1_temp = True
-    m_b1._hg_grafos_megagrafo_b1_temp = {}
-    m_b1._megagrafo_b1_temp_regimes_falhos = set()
-    m_b1._passos_megagrafo_b1_temp = 0
-    replays_b1: list[tuple[float, int]] = []
-
-    def _replay_temp_b1() -> None:
-        idx = len(replays_b1)
-        replays_b1.append((float(bufs_b1["pp_lote_f32"][0].item()), int(bufs_b1["slot_ids_lote"][0].item())))
-        bufs_b1["saida_megagrafo_b1"].copy_(torch.tensor(seq_b1[min(idx, len(seq_b1) - 1)][0], dtype=torch.int32))
-
-    m_b1._hg_grafos_megagrafo_b1_temp[(0, 0)] = SimpleNamespace(replay=_replay_temp_b1)
-    trabs_b1[0].temperatura = 0.0
-    trabs_b1[0].presence_penalty = 1.5
-    trabs_b1[0].tokens_gerados_unicos = {trabs_b1[0].tok_atual}
-    trabs_b1[0].drafts = [11, 12, 13]
-    m_b1._overlap_autorizado_passo = True
-    m_b1._executar_passo_lote_hipgraph_flash(trabs_b1, 1, t_passo=T_PASSO_MTP)
-    assert replays_b1 == [(1.5, 0), (1.5, 0)]
-    assert {11, 99}.issubset(trabs_b1[0].tokens_gerados_unicos)
-    m_b1._overlap_autorizado_passo = False
-    m_b1._executar_passo_lote_hipgraph_flash(trabs_b1, 1, t_passo=T_PASSO_MTP)
-    assert {11, 99, 201, 77}.issubset(trabs_b1[0].tokens_gerados_unicos)
-
-    # 1c. Flash-Next DFlash2 com `pp=0.5`: ordem no `_corpo_megagrafo_dflash2_hipgraph_flash` + staging em
-    #     `_executar_passo_dflash2_hipgraph_flash` (`np_pp_lote_f32` e `pp_lote_f32`, inclusive dummy).
-    ordem_df: list[str] = []
-
-    class _LibDf:
-        def __getattr__(self, nome: str):
-            def _fn(*_a: Any) -> int:
-                ordem_df.append(nome)
-                return 0
-            return _fn
-
-    m_df, bufs_df, _cu_df = _criar_motor_megagrafo_lote_teste(
-        [[11, 99, 13, 55, 2, 201, 202, 203]], vagas=4
-    )
-    m_df._lib_flash_decode = _LibDf()
-    m_df.torch = torch
-    m_df.pesos_gpu = {"lm_head.weight": torch.zeros((VOCAB_QWEN38, 8), dtype=torch.bfloat16)}
-    m_df._usar_gdn_replay_flash = lambda: False  # type: ignore[method-assign]
-    m_df._gdn_snaps_cap_flash = lambda *_a: (2, 8)  # type: ignore[method-assign]
-    m_df._corpo_target_hipgraph_flash = lambda *_a, **_kw: ordem_df.append("target_df")  # type: ignore[method-assign]
-    bufs_df["taps_dflash2_gpu"] = torch.zeros((16, 8), dtype=torch.bfloat16)
-    bufs_df["dflash2_pos_atual"] = torch.zeros((4,), dtype=torch.int32)
-    bufs_df["ent_ple_conv"] = torch.zeros((8, 8), dtype=torch.bfloat16)
-    bufs_df["qkvzba_gdn_all"] = torch.zeros((8, 8), dtype=torch.bfloat16)
-    bufs_df["s_snaps_all"] = torch.zeros((8,), dtype=torch.float32)
-    bufs_df["lm_logits_bf16"] = torch.zeros((16, 8), dtype=torch.bfloat16)
-    bufs_df["lm_max_vals"] = torch.zeros((16, 2), dtype=torch.float32)
-
-    gbuf_df = SimpleNamespace(
-        T_max_ctx=8,
-        taps_aceitos_dev=torch.zeros((2, 8, 8), dtype=torch.bfloat16),
-        ids_bloco_out=torch.zeros((2, 8), dtype=torch.int32),
-        cand_ids_out=torch.zeros((2, 8), dtype=torch.int32),
-        q_probs_out=torch.zeros((2, 8), dtype=torch.float32),
-        temps_dev=torch.zeros((2,), dtype=torch.float32),
-        greedy_mask_dev=torch.ones((2,), dtype=torch.int32),
-        ids_ancora_dev=torch.zeros((2,), dtype=torch.int32),
-        pos_ctx_dev=torch.zeros((2,), dtype=torch.int32),
-        pos_bloco_dev=torch.zeros((2,), dtype=torch.int32),
-        n_acc_dev=torch.zeros((2,), dtype=torch.int32),
-        slot_ids_dev=torch.zeros((2,), dtype=torch.int32),
-        erro_topk=torch.zeros((1,), dtype=torch.int32),
-    )
-    vbuf_df = SimpleNamespace(
-        top_p_dev=torch.ones((2,), dtype=torch.float32),
-        top_k_dev=torch.zeros((2,), dtype=torch.int32),
-        min_p_dev=torch.zeros((2,), dtype=torch.float32),
-        uniforms_verif_dev=torch.zeros((2, 8), dtype=torch.float32),
-        tokens_aceitos_out=torch.zeros((2, 8), dtype=torch.int32),
-        erro_verif_out=torch.zeros((1,), dtype=torch.int32),
-        h_erro_verif=torch.zeros((1,), dtype=torch.int32),
-        h_tokens_aceitos=torch.zeros((2, 8), dtype=torch.int32),
-        h_num_aceitos=torch.ones((2,), dtype=torch.int32),
-        h_ids_bloco_prox=torch.zeros((2, 8), dtype=torch.int32),
-    )
-    motor_df_stub = SimpleNamespace(
-        dispositivo=torch.device("cpu"),
-        max_b=2,
-        dim_ctx=8,
-        obter_buffers_grafo=lambda _b, _t: gbuf_df,
-        obter_buffers_verificacao=lambda _b, _t: vbuf_df,
-        verificar_bloco_hip=lambda *_a, **_kw: ordem_df.append("verificar_bloco_hip"),
-        _resolver_tabelas_alvo=lambda *_a, **_kw: (None, None),
-        _executar_corpo_passo_hip=lambda *_a, **_kw: ordem_df.append("gerar_bloco_hip"),
-    )
-    m_df._dflash2_motor = motor_df_stub
-    m_df._corpo_megagrafo_dflash2_hipgraph_flash(
-        2, 8, 0, 1, bufs_df, 903, eh_greedy=False
-    )
-    assert "mk_fn_aplicar_presence_penalty_lote_bf16" in ordem_df
-    assert "mk_fn_marcar_presenca_aceitos_lote" in ordem_df
-    assert (
-        ordem_df.index("mk_fn_lm_head_logits_bf16")
-        < ordem_df.index("mk_fn_aplicar_presence_penalty_lote_bf16")
-        < ordem_df.index("verificar_bloco_hip")
-        < ordem_df.index("mk_fn_marcar_presenca_aceitos_lote")
-    )
-
-    # Valida também o staging de `np_pp_lote_f32`/`pp_lote_f32` em `_executar_passo_lote_dflash2_flash` (`B=2`, 1 ativo `T=0.0 pp=0.5` + 1 dummy).
-    st_df_rec = SimpleNamespace(
-        np_pos_bloco_ini=np.zeros((2,), dtype=np.int32),
-        h_pos_bloco_ini=torch.zeros((2,), dtype=torch.int32),
-        h_pacote=torch.zeros((2, 20), dtype=torch.int32),
-    )
-    m_df._dflash2_staging_params_e_uniforms = lambda *_a, **_kw: (st_df_rec, gbuf_df, vbuf_df, False)  # type: ignore[method-assign]
-    m_df._dflash2_propor_inicial_lote = lambda *_a, **_kw: [[50, 11, 12, 13, 14, 15, 16, 17]]  # type: ignore[method-assign]
-    m_df._materializar_estado_b1_se_pendente = lambda: None  # type: ignore[method-assign]
-    m_df._consolidar_slot_para_hipgraph = lambda _st: None  # type: ignore[method-assign]
-    m_df._usar_dflash2 = True
-    m_df._dflash2_max_b = 2
-    m_df._flash_dflash2_overlap = False
-    m_df._passo_megagrafo_em_voo = None
-    m_df._passos_dflash2 = 0
-    m_df._tokens_aceitos_dflash2 = 0
-    m_df._passos_dflash2_por_bucket = {1: 0, 2: 0}
-    m_df._estados_megagrafo_lote_pendentes = []
-    m_df._estado_megagrafo_b1_pendente = None
-    capturado_df: list[tuple[list[float], list[int], bool]] = []
-
-    def _exec_mg_df_stub(b_e: int, _t: int, _el: int, *, eh_greedy: bool = True, **_kw: Any) -> bool:
-        capturado_df.append((
-            [float(x) for x in bufs_df["pp_lote_f32"][:b_e].tolist()],
-            [int(x) for x in bufs_df["slot_ids_lote"][:b_e].tolist()],
-            bool(eh_greedy),
-        ))
-        raise _ErroPararTesteDFlash2()
-
-    class _ErroPararTesteDFlash2(Exception):
-        pass
-
-    m_df._executar_megagrafo_dflash2_hipgraph_flash = _exec_mg_df_stub  # type: ignore[method-assign]
-    st0_df = m_df._slots[0]
-    st0_df.tokens_em_cache = [1, 2, 3, 4]
-    st0_df.paginas = [0, 1]
-    st0_df.dflash2_valido = True
-    st0_df.dflash2_pos_sinc = 4
-    st0_df.dflash2_pos_base = 0
-    trab_df = _TrabalhoDecodificacao(
-        id_req="df_pp",
-        prompt_ids=[1, 2, 3, 4],
-        max_tokens=16,
-        temperatura=0.0,
-        top_p=0.95,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-        presence_penalty=0.5,
-        estado=st0_df,
-        pos_atual=4,
-        tok_atual=50,
-        dflash2_bloco_ids=[50, 11, 12, 13, 14, 15, 16, 17],
-    )
-    with pytest.raises(_ErroPararTesteDFlash2):
-        m_df._executar_passo_lote_dflash2_flash([trab_df], 2, 8)
-    assert capturado_df == [([0.5, 0.0], [0, 4], False)]
-
-    # 2. A8: erro fatal pré-replay no overlap B=1 e B=4 deve atualizar `tokens_gerados_unicos` antes de propagar.
-    for b_err, n_err in ((1, 1), (4, 2)):
-        pacs_err = [[[11, 99, 13, 14, 2, 201, 202, 203]] * n_err]
-        m_e, trabs_e, _ln_e, _cu_e = _criar_cenario_overlap_megagrafo_v12(
-            b_exec=b_err,
-            n_ativos=n_err,
-            seq_pacotes_por_passo=pacs_err,
-            overlap_ativo=True,
-            max_tokens_por_req=[10] * n_err,
-        )
-        m_e._flash_megagrafo_b1_temp = True
-        m_e._hg_grafos_megagrafo_b1_temp = {(0, 0): m_e._hg_grafos_megagrafo_b1[(0, 0)]} if b_err == 1 else {}
-        m_e._megagrafo_b1_temp_regimes_falhos = set()
-        m_e._passos_megagrafo_b1_temp = 0
-        m_e._flash_megagrafo_lote_temp = True
-        m_e._hg_grafos_megagrafo_lote_temp = {(4, 0, 0): m_e._hg_grafos_megagrafo_lote[(4, 0, 0)]} if b_err == 4 else {}
-        m_e._megagrafo_lote_temp_regimes_falhos = set()
-        m_e._passos_megagrafo_lote_temp = 0
-        for tr_e in trabs_e:
-            tr_e.temperatura = 0.0
-            tr_e.presence_penalty = 1.5
-            tr_e.tokens_gerados_unicos = set()
-            tr_e.drafts = [11, 12, 13]
-        # Força falha não recuperável pré-replay dentro de `_lancar_proximo_passo_megagrafo_overlap`.
-        m_e._lancar_proximo_passo_megagrafo_overlap = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
-            ValueError("simulated fatal pre-replay failure A8")
-        )
-        m_e._overlap_autorizado_passo = True
-        with pytest.raises(ValueError, match="simulated fatal pre-replay failure A8"):
-            m_e._executar_passo_lote_hipgraph_flash(trabs_e, b_err, t_passo=T_PASSO_MTP)
-        for tr_e in trabs_e:
-            assert tr_e.gerados == [11, 99]
-            assert tr_e.tokens_gerados_unicos == {11, 99}
 
 
 

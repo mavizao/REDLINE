@@ -1,1 +1,1 @@
-"""REDLINE standalone CDNA3 (gfx942) inference engine package."""
+"""REDLINE standalone CDNA3 inference engine package."""

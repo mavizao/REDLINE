@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Orquestrador autônomo de troca de modelo e perfil na MI300X (gfx942 Linux).
+"""Orquestrador autônomo de troca de modelo e perfil na MI300X e na MI350X.
 
 Responsabilidades:
 - Validar o modelo, perfil (`vagas` × `contexto`), pasta de pesos e socket antes de interromper o worker vivo.
-- Persistir fases da troca de forma atômica (`os.replace`) em `/var/lib/redline/troca-modelo-estado.json`
+- Persistir fases da troca de forma atômica (`os.replace`) em `/var/lib/redline/model-switch-state.json`
   para sondagem contínua em `/api/model/switch`, `/api/state` e `/chat`.
-- Atualizar `/etc/megakernel/mi300-config.json` e `/etc/redline/worker.env` atomicamente,
-  reiniciar `megakernel-worker-mi300.service` e aguardar o socket Unix do worker ficar pronto para conexões.
+- Atualizar `/etc/redline/config.json` e `/etc/redline/worker.env` atomicamente,
+  reiniciar `redline-worker.service` e aguardar o socket Unix do worker ficar pronto para conexões.
 - Em caso de falha na subida do worker novo ou do HTTP 8080, restaurar automaticamente os arquivos anteriores
-  (`mi300-config.json` e `mi300-worker.env`), religar o worker anterior quando houver backup válido, registrar
+  (`config.json` e `worker.env`), religar o worker anterior quando houver backup válido, registrar
   `fase="erro"` com o motivo e liberar/reiniciar o serviço HTTP para destravar a fila.
-- Reiniciar `megakernel-http8080.service` somente após o novo worker responder no socket, sondar `/health`
+- Reiniciar `redline-server.service` somente após o novo worker responder no socket, sondar `/health`
   até obter HTTP 200 e somente então marcar `fase="concluido"` e `em_andamento=False`.
 
-@package scripts.portabilidade.trocar_modelo_mi300
+@package redline.tools.model_switcher
 @llmdoc Executado em unidade transitória `systemd-run --collect` para sobreviver ao reinício do
-        `megakernel-http8080.service`. Sem shell `bash -c`, sem `sed -i`, sem SHA/selos como portão.
+        `redline-server.service`. Sem shell `bash -c`, sem `sed -i`, sem SHA/selos como portão.
 """
 
 from __future__ import annotations
@@ -97,29 +97,9 @@ def _pasta_core_aponta_outra_arq(pasta: Path, alvo_gpu: str) -> bool:
     return any(a in nome or a in partes for a in outras)
 
 
-def _pasta_core_padrao_switcher(*, falhar_desconhecida: bool = True) -> str:
-    """Resolve o diretório padrão de binários compilados para a arquitetura GPU detectada.
-
-    @param falhar_desconhecida Quando `True` (execução), falha alto em GPU desconhecida; `False` só no import.
-    @return Caminho string da pasta `build/<alvo>` adequada à GPU ativa.
-    @llmdoc Respeita `REDLINE_BUILD_DIR`, mas evita herdar `.../build/gfx942` quando a GPU ativa é `gfx950`.
-    """
-    from redline.engine.gpu_arch import detectar_alvo_gpu
-
-    alvo = detectar_alvo_gpu(falhar_desconhecida=falhar_desconhecida)
-    env_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
-    if env_dir:
-        p_env = Path(env_dir)
-        if _pasta_core_aponta_outra_arq(p_env, alvo):
-            return str(p_env.parent / alvo)
-        return env_dir
-    return f"/opt/redline/build/{alvo}"
-
-
 CONFIG_MI300_PADRAO = Path(os.environ.get("REDLINE_CONFIG_PATH", "/etc/redline/config.json"))
 ENV_WORKER_PADRAO = Path(os.environ.get("REDLINE_WORKER_ENV_PATH", "/etc/redline/worker.env"))
 ESTADO_TROCA_PADRAO = Path(os.environ.get("REDLINE_SWITCH_STATE_PATH", "/var/lib/redline/model-switch-state.json"))
-CORE_PADRAO = _pasta_core_padrao_switcher(falhar_desconhecida=False)
 SOCKET_PADRAO = os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock")
 UNIDADE_WORKER_PADRAO = os.environ.get("REDLINE_WORKER_UNIT", "redline-worker.service")
 UNIDADE_HTTP_PADRAO = os.environ.get("REDLINE_HTTP_UNIT", "redline-server.service")
@@ -182,7 +162,7 @@ def gravar_estado(
 ) -> None:
     """Persiste o estado atual da troca no JSON monitorado pelo servidor HTTP.
 
-    @param caminho_estado Caminho do JSON de estado (`troca-modelo-estado.json`).
+    @param caminho_estado Caminho do JSON de estado (`model-switch-state.json`).
     @param em_andamento True enquanto a troca está em curso.
     @param fase Nome curto da etapa (`preparando_config`, `reiniciando_worker`, etc.).
     @param modelo ID canônico do modelo de destino.
@@ -214,17 +194,15 @@ def montar_config_mi300(
     pasta_modelo: Path,
     vagas: int,
     contexto: int,
-    pasta_core: str,
     caminho_socket: str,
 ) -> dict[str, Any]:
-    """Monta o dicionário atualizado de `/etc/megakernel/mi300-config.json`.
+    """Monta o dicionário atualizado de `/etc/redline/config.json`.
 
     @param config_anterior Configuração carregada previamente (preserva `prazo_s` e campos extras).
     @param modelo ID canônico do modelo (`Qwen3.8-Flash-Next` ou `Qwen4-35B-A3B`).
     @param pasta_modelo Pasta validada dos pesos FP8 do modelo.
     @param vagas Número de vagas simultâneas.
     @param contexto Contexto máximo por vaga em tokens.
-    @param pasta_core Pasta do core compilado `gfx942-core`.
     @param caminho_socket Caminho do socket Unix do worker.
     @return Novo dicionário pronto para serializar em JSON.
     @llmdoc Preserva `prazo_s` existente (mínimo 300 s) e atualiza tokenizador/pesos para o modelo destino.
@@ -283,6 +261,25 @@ def ler_env_worker(caminho: Path | str) -> dict[str, str]:
     return resultado
 
 
+PADROES_ENV_WORKER: tuple[tuple[str, str], ...] = (
+    ("FLASH_DFLASH2", "auto"),
+    ("FLASH_DFLASH2_MAX_B", "2"),
+    ("FLASH_DFLASH2_AL_MIN", "2.7"),
+    ("FLASH_DFLASH2_SONDA_1PASSO", "1"),
+    ("MK_QWEN4_DFLASH2", "auto"),
+    ("MK_QWEN4_DFLASH2_MAX_B", "2"),
+    ("MK_QWEN4_DFLASH2_AL_MIN", "2.8"),
+    ("MK_QWEN4_DFLASH2_SONDA_1PASSO", "1"),
+    ("DFLASH2_RAZAO_MTP3", "1.15"),
+    ("DFLASH2_AL_PISO_RELATIVO", "2.25"),
+    ("DFLASH2_HISTERESE_PASSOS_MIN", "8"),
+    ("DFLASH2_REHABILITAR_COOLDOWN_BASE", "24"),
+    ("DFLASH2_REHABILITAR_SONDA_PASSOS", "6"),
+    ("DFLASH2_MIN_NOVOS_REATIVAR", "64"),
+)
+"""Variáveis do DFlash2 gravadas em `worker.env` quando o operador não as definiu."""
+
+
 def formatar_env_worker(
     *,
     pasta_modelo: Path,
@@ -290,47 +287,19 @@ def formatar_env_worker(
     contexto: int,
     vagas: int,
     caminho_socket: str,
-    flash_dflash2: bool | None = None,
-    flash_dflash2_max_b: int | None = None,
-    flash_dflash2_al_min: float | None = None,
-    dflash2_razao_mtp3: float | None = None,
-    dflash2_al_piso_relativo: float | None = None,
-    dflash2_histerese_passos_min: int | None = None,
-    dflash2_rehabilitar_cooldown_base: int | None = None,
-    dflash2_rehabilitar_sonda_passos: int | None = None,
-    dflash2_min_novos_reativar: int | None = None,
     env_anterior: Mapping[str, str] | None = None,
 ) -> str:
-    """Gera o conteúdo do arquivo `EnvironmentFile` do systemd para o worker MI300X preservando extras do operador.
+    """Gera o conteúdo do arquivo `EnvironmentFile` do systemd para o worker, preservando os extras do operador.
 
-    @param pasta_modelo Pasta validada dos pesos FP8.
-    @param pasta_core Pasta do core `gfx942-core`.
+    @param pasta_modelo Pasta validada dos pesos.
+    @param pasta_core Pasta dos `.so` compilados.
     @param contexto Contexto máximo por vaga.
     @param vagas Número de vagas simultâneas.
     @param caminho_socket Caminho do socket Unix do worker.
-    @param flash_dflash2 Quando informado, sobrescreve `FLASH_DFLASH2`; se `None`, preserva `env_anterior` ou usa `auto`.
-    @param flash_dflash2_max_b Quando informado, sobrescreve `FLASH_DFLASH2_MAX_B`; se `None`, preserva `env_anterior`
-           ou usa padrão `2` (`B=1..2` usa DFlash2 com sonda de 1 passo e histerese; `B=3..8` usa MTP3).
-    @param flash_dflash2_al_min Quando informado, sobrescreve `FLASH_DFLASH2_AL_MIN`; se `None`, preserva `env_anterior`
-           ou usa padrão `2.7` (teto do limiar adaptativo para `T=0.0` e `T>0`).
-    @param dflash2_razao_mtp3 Quando informado, sobrescreve `DFLASH2_RAZAO_MTP3`; se `None`, preserva `env_anterior`
-           ou usa padrão `1.15` (`0` desativa adaptação relativa ao MTP3).
-    @param dflash2_al_piso_relativo Quando informado, sobrescreve `DFLASH2_AL_PISO_RELATIVO`; se `None`, preserva
-           `env_anterior` ou usa padrão `2.25`.
-    @param dflash2_histerese_passos_min Quando informado, sobrescreve `DFLASH2_HISTERESE_PASSOS_MIN`; se `None`,
-           preserva `env_anterior` ou usa padrão `8`.
-    @param dflash2_rehabilitar_cooldown_base Quando informado, sobrescreve `DFLASH2_REHABILITAR_COOLDOWN_BASE`;
-           se `None`, preserva `env_anterior` ou usa padrão `24` (backoff `24 -> 48 -> 96`).
-    @param dflash2_rehabilitar_sonda_passos Quando informado, sobrescreve `DFLASH2_REHABILITAR_SONDA_PASSOS`;
-           se `None`, preserva `env_anterior` ou usa padrão `6`.
-    @param dflash2_min_novos_reativar Quando informado, sobrescreve `DFLASH2_MIN_NOVOS_REATIVAR`; se `None`,
-           preserva `env_anterior` ou usa padrão `64`.
-    @param env_anterior Mapa opcional lido de `mi300-worker.env` antes da troca. Chaves extras do operador e valores
-           já afinados não sobrescritos explicitamente são preservados intactos (A19).
-    @return Texto `CHAVE=VALOR` sem quebras indevidas, pronto para `EnvironmentFile=`.
+    @param env_anterior Variáveis de `worker.env` antes da troca; todas são mantidas, menos as 5 de destino (A19).
+    @return Texto `CHAVE=VALOR`, pronto para `EnvironmentFile=`.
     @throws ValueError Se alguma chave ou valor contiver quebra de linha, caractere de controle ou `=` na chave.
-    @llmdoc Atualiza sempre as 5 chaves de destino (`MK_WORKER_*`), preenche padrões apenas quando ausentes em
-            `env_anterior` (ou sobrescritos explicitamente) e preserva todas as chaves customizadas do operador.
+    @llmdoc Grava as 5 chaves de destino (`MK_WORKER_*`), depois `PADROES_ENV_WORKER` e depois os extras.
     """
     anteriores = dict(env_anterior) if env_anterior is not None else {}
     from redline.engine.gpu_arch import detectar_alvo_gpu
@@ -338,27 +307,6 @@ def formatar_env_worker(
     alvo_gpu = detectar_alvo_gpu()
     if "REDLINE_BUILD_DIR" in anteriores and _pasta_core_aponta_outra_arq(Path(anteriores["REDLINE_BUILD_DIR"]), alvo_gpu):
         anteriores["REDLINE_BUILD_DIR"] = str(pasta_core)
-    if "MK_ALVO_GPU" in anteriores and anteriores["MK_ALVO_GPU"].strip().lower() != alvo_gpu:
-        anteriores["MK_ALVO_GPU"] = alvo_gpu
-    # Migração automática dos padrões pré-adaptativos conhecidos (al_min=3.3, cooldown=48, sonda=4) quando o env
-    # anterior ainda não possui `DFLASH2_RAZAO_MTP3`: atualiza individualmente cada chave legada de fábrica para
-    # o pacote adaptativo provado em silício (2.7, 24, 6, 1.15, 2.25), preservando qualquer afinação customizada
-    # do operador fora desses padrões antigos (A3+A19).
-    if "DFLASH2_RAZAO_MTP3" not in anteriores:
-        if anteriores.get("FLASH_DFLASH2_AL_MIN") in ("3.3", "3.30"):
-            anteriores.pop("FLASH_DFLASH2_AL_MIN", None)
-        if anteriores.get("DFLASH2_REHABILITAR_COOLDOWN_BASE") == "48":
-            anteriores.pop("DFLASH2_REHABILITAR_COOLDOWN_BASE", None)
-        if anteriores.get("DFLASH2_REHABILITAR_SONDA_PASSOS") == "4":
-            anteriores.pop("DFLASH2_REHABILITAR_SONDA_PASSOS", None)
-
-    def _resolver_padrao(chave: str, explicito: str | None, padrao: str) -> str:
-        if explicito is not None:
-            return explicito
-        if chave in anteriores:
-            return str(anteriores[chave])
-        return padrao
-
     campos_destino: list[tuple[str, str]] = [
         ("MK_WORKER_MODELO", str(pasta_modelo)),
         ("MK_WORKER_CORE", str(pasta_core)),
@@ -366,100 +314,7 @@ def formatar_env_worker(
         ("MK_WORKER_VAGAS", str(int(vagas))),
         ("MK_WORKER_SOCKET", str(caminho_socket)),
     ]
-    campos_padrao: list[tuple[str, str]] = [
-        (
-            "FLASH_DFLASH2",
-            _resolver_padrao(
-                "FLASH_DFLASH2",
-                None if flash_dflash2 is None else ("1" if flash_dflash2 else "0"),
-                "auto",
-            ),
-        ),
-        (
-            "FLASH_DFLASH2_MAX_B",
-            _resolver_padrao(
-                "FLASH_DFLASH2_MAX_B",
-                None if flash_dflash2_max_b is None else str(int(flash_dflash2_max_b)),
-                "2",
-            ),
-        ),
-        (
-            "FLASH_DFLASH2_AL_MIN",
-            _resolver_padrao(
-                "FLASH_DFLASH2_AL_MIN",
-                None if flash_dflash2_al_min is None else f"{float(flash_dflash2_al_min):g}",
-                "2.7",
-            ),
-        ),
-        (
-            "FLASH_DFLASH2_SONDA_1PASSO",
-            _resolver_padrao("FLASH_DFLASH2_SONDA_1PASSO", None, "1"),
-        ),
-        (
-            "MK_QWEN4_DFLASH2",
-            _resolver_padrao("MK_QWEN4_DFLASH2", None, "auto"),
-        ),
-        (
-            "MK_QWEN4_DFLASH2_MAX_B",
-            _resolver_padrao("MK_QWEN4_DFLASH2_MAX_B", None, "2"),
-        ),
-        (
-            "MK_QWEN4_DFLASH2_AL_MIN",
-            _resolver_padrao("MK_QWEN4_DFLASH2_AL_MIN", None, "2.8"),
-        ),
-        (
-            "MK_QWEN4_DFLASH2_SONDA_1PASSO",
-            _resolver_padrao("MK_QWEN4_DFLASH2_SONDA_1PASSO", None, "1"),
-        ),
-        (
-            "DFLASH2_RAZAO_MTP3",
-            _resolver_padrao(
-                "DFLASH2_RAZAO_MTP3",
-                None if dflash2_razao_mtp3 is None else f"{float(dflash2_razao_mtp3):g}",
-                "1.15",
-            ),
-        ),
-        (
-            "DFLASH2_AL_PISO_RELATIVO",
-            _resolver_padrao(
-                "DFLASH2_AL_PISO_RELATIVO",
-                None if dflash2_al_piso_relativo is None else f"{float(dflash2_al_piso_relativo):g}",
-                "2.25",
-            ),
-        ),
-        (
-            "DFLASH2_HISTERESE_PASSOS_MIN",
-            _resolver_padrao(
-                "DFLASH2_HISTERESE_PASSOS_MIN",
-                None if dflash2_histerese_passos_min is None else str(int(dflash2_histerese_passos_min)),
-                "8",
-            ),
-        ),
-        (
-            "DFLASH2_REHABILITAR_COOLDOWN_BASE",
-            _resolver_padrao(
-                "DFLASH2_REHABILITAR_COOLDOWN_BASE",
-                None if dflash2_rehabilitar_cooldown_base is None else str(int(dflash2_rehabilitar_cooldown_base)),
-                "24",
-            ),
-        ),
-        (
-            "DFLASH2_REHABILITAR_SONDA_PASSOS",
-            _resolver_padrao(
-                "DFLASH2_REHABILITAR_SONDA_PASSOS",
-                None if dflash2_rehabilitar_sonda_passos is None else str(int(dflash2_rehabilitar_sonda_passos)),
-                "6",
-            ),
-        ),
-        (
-            "DFLASH2_MIN_NOVOS_REATIVAR",
-            _resolver_padrao(
-                "DFLASH2_MIN_NOVOS_REATIVAR",
-                None if dflash2_min_novos_reativar is None else str(int(dflash2_min_novos_reativar)),
-                "64",
-            ),
-        ),
-    ]
+    campos_padrao = [(chave, str(anteriores.get(chave, padrao))) for chave, padrao in PADROES_ENV_WORKER]
     chaves_gerenciadas = {c for c, _ in campos_destino} | {c for c, _ in campos_padrao}
     campos_extras: list[tuple[str, str]] = [
         (str(chave), str(valor))
@@ -560,7 +415,7 @@ def _ultimas_linhas_journal(unidade: str, linhas: int = 12) -> str:
     @param unidade Nome da unidade systemd.
     @param linhas Quantidade máxima de linhas.
     @return Trecho resumido do log (ou string vazia se indisponível).
-    @llmdoc Registrado em `troca-modelo-estado.json` em caso de falha na troca.
+    @llmdoc Registrado em `model-switch-state.json` em caso de falha na troca.
     """
     try:
         res = subprocess.run(
@@ -580,15 +435,14 @@ def _estado_em_andamento(caminho_estado: Path) -> bool:
     """Informa se `caminho_estado` já possui uma troca marcada com `in_progress=True`.
 
     @param caminho_estado Caminho do JSON de status da troca.
-    @return True se o arquivo existe, é JSON válido e tem `in_progress` verdadeiro (ou `em_andamento`, a chave do
-            arquivo gravado por versões anteriores).
+    @return True se o arquivo existe, é JSON válido e tem `in_progress` verdadeiro.
     @llmdoc Permite detectar falhas de validação após o HTTP já ter reservado a fila e gravado `in_progress=True`.
     """
     try:
         if not caminho_estado.is_file():
             return False
         dados = json.loads(caminho_estado.read_text(encoding="utf-8"))
-        return isinstance(dados, dict) and bool(dados.get("in_progress", dados.get("em_andamento")))
+        return isinstance(dados, dict) and bool(dados.get("in_progress"))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -795,7 +649,7 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
                     )
                 except OSError:
                     pass
-        print(f"trocar_modelo_mi300: error: {mensagem}", file=sys.stderr, flush=True)
+        print(f"model_switcher: error: {mensagem}", file=sys.stderr, flush=True)
         return 1
 
     if opcoes.atraso_inicial > 0:
@@ -848,7 +702,6 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
             pasta_modelo=pasta_modelo,
             vagas=opcoes.vagas,
             contexto=opcoes.contexto,
-            pasta_core=opcoes.pasta_core,
             caminho_socket=opcoes.socket,
         )
         novo_env = formatar_env_worker(
@@ -894,12 +747,10 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
         )
         limite = time.monotonic() + float(opcoes.prazo_worker_s)
         pronto = False
-        ultimo_estado_worker: dict[str, Any] | None = None
         while time.monotonic() < limite:
-            ok, dados_worker = sondar_worker_socket(opcoes.socket)
+            ok, _dados_worker = sondar_worker_socket(opcoes.socket)
             if ok:
                 pronto = True
-                ultimo_estado_worker = dados_worker
                 break
             if _servico_falhou(opcoes.unidade_worker):
                 detalhe_log = _ultimas_linhas_journal(opcoes.unidade_worker)
@@ -912,7 +763,6 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
                 f"timed out after {int(opcoes.prazo_worker_s)}s waiting for {opcoes.socket} "
                 f"(service active={ativo}): {detalhe_log}"
             )
-        _ = ultimo_estado_worker
 
         gravar_estado(
             caminho_estado,
@@ -988,7 +838,7 @@ def executar_troca(opcoes: argparse.Namespace) -> int:
                 )
             except OSError:
                 pass
-        print(f"trocar_modelo_mi300: error: {mensagem}", file=sys.stderr, flush=True)
+        print(f"model_switcher: error: {mensagem}", file=sys.stderr, flush=True)
         return 1
 
 
@@ -1001,7 +851,7 @@ def ler_argumentos(argv: list[str] | None = None) -> argparse.Namespace:
             quanto a forma abreviada `--perfil <VAGAS>x<CONTEXTO>` e gera `--rotulo` automático se omitido.
     """
     p = argparse.ArgumentParser(
-        prog="trocar_modelo_mi300.py",
+        prog="model_switcher.py",
         description="Orchestrates a live model/profile switch on the MI300X server (gfx942).",
         allow_abbrev=False,
     )
@@ -1042,7 +892,9 @@ def ler_argumentos(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("provide --vagas and --contexto (or --perfil <vagas>x<contexto>)")
 
     if not opcoes.pasta_core:
-        opcoes.pasta_core = _pasta_core_padrao_switcher()
+        from redline.engine.gpu_arch import pasta_core_padrao_gpu
+
+        opcoes.pasta_core = str(pasta_core_padrao_gpu(_REPO_ROOT))
 
     if not str(opcoes.rotulo or "").strip():
         slug_modelo = str(opcoes.modelo).lower().replace(".", "").replace(" ", "-")

@@ -1,5 +1,5 @@
 [Unit]
-Description=REDLINE MI300X Standalone Worker Daemon (gfx942)
+Description=REDLINE Standalone Worker Daemon (@GPU_ARCH@)
 After=network.target redline-clock-gfx.service
 Wants=redline-clock-gfx.service
 
@@ -8,9 +8,10 @@ Type=simple
 User=root
 WorkingDirectory=/opt/redline
 Environment=PYTHONPATH=/opt/redline
-Environment=MK_ALVO_GPU=gfx942
+Environment=REDLINE_GPU_ARCH=@GPU_ARCH@
 Environment=HSA_ENABLE_SDMA=0
-Environment=GPU_MAX_HW_QUEUES=8
+Environment=GPU_MAX_HW_QUEUES=@GPU_QUEUES@
+@GPU_ROCR_ENV@
 Environment=HIP_VISIBLE_DEVICES=0
 Environment=ROCR_VISIBLE_DEVICES=0
 Environment=PYTHONUNBUFFERED=1

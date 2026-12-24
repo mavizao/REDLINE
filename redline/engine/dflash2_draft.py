@@ -1,34 +1,9 @@
-"""Protótipo modular 100% lossless do rascunho paralelo **DFlash2** para MI300X (`Qwen4-35B-A3B` e `Qwen3.8-Flash-Next`).
+"""Rascunhador DFlash2 do Qwen4 e do Flash-Next: configuração, carga do checkpoint e execução nos kernels nativos.
 
-Responsabilidades:
-- Carregar a configuração `config.json` (`ConfigDFlash2`) e os 81 tensores BF16 de `model.safetensors`
-  (`CarregadorDFlash2`) diretamente do disco, sem depender de `transformers`, `vLLM`, `SGLang`, `ATOM` ou `aiter`,
-  validando rigorosamente nomes, shapes e dtypes (fail-loud em qualquer divergência ou ausência).
-- Implementar os blocos exatos da arquitetura upstream `z-lab/dflash` (DFlash2):
-  - Projeção incremental de contexto alvo `hidden_norm(fc(target_hidden))` e gravação no cache KV circular
-    SWA-2048 (`CacheKVCircularDFlash2`, layout `[5, B, W=2048, n_kv, hd]`, com wrap circular exato).
-  - `ConvolucaoDinamicaCausalAgrupada` (`GroupedDynamicCausalConv`, 2-tap `k=2, g=16`) envolvendo atenção e MLP
-    sem nunca cruzar fronteiras de bloco.
-  - `AtencaoDFlash2` GQA com `q_norm`/`k_norm`, RoPE NeoX (`rope_theta` configurável: `10_000_000` em Qwen4 e
-    `10_000` em Flash-Next), máscara exata de janela deslizante `W=2048` e modo causal (`is_causal=True` em Qwen4,
-    suportando truncamento adaptativo `T=4`/`T=8`) ou bidirecional no bloco (`is_causal=False` em Flash-Next).
-  - `SeletorCandidatosDFlash2` (`CandidateSelector`, rank `256`, `top_k=16`): projeção `hidden_projection`,
-    gather top-16 em `predecessor_codebook`/`successor_codebook`, pontuação `U_t(b) + <A(a) * H(h_t), B(b)>`
-    e caminhada sequencial de `T - 1` passos retornando tanto os tokens propostos quanto as distribuições
-    esparsas `q_t` top-16 exatas.
-  - `ModeloRascunhoDFlash2`: orquestração completa compartilhando `embed_tokens` e `lm_head` do modelo alvo.
-- Fornecer verificadores **100% lossless (`δ = 0`)**:
-  - `verificar_bloco_greedy_dflash2`: verificação greedy bit-exata;
-  - `verificar_bloco_leviathan_dflash2`: amostragem especulativa por rejeição exata (Leviathan et al., 2023)
-    com suporte nativo à distribuição esparsa top-16 `q_t` do seletor (e densa opcional) em `temperatura > 0`,
-    `top_p` e `top_k`;
-  - `verificar_bloco_conjunto_dflash2`: Block Verification conjunto exato (Sun et al., 2024, Algoritmo 2, `δ = 0`)
-    com redução `O(K=16)` sobre os candidatos esparsos para maximizar `AL` mantendo a distribuição alvo idêntica.
+O passo inteiro roda em `dflash2_draft.so` e entra no HIP Graph do modelo alvo. O modelo de referência em PyTorch, usado
+nos testes de paridade, está em `tests/referencia_dflash2.py`.
 
-@package megakernel.runtime
-@llmdoc Implementação modular e isolada do drafter DFlash2 em PyTorch puro (CPU e GPU ROCm/HIP), 100% pt-BR,
-        zero dependências de frameworks externos e compatível com `Qwen4-35B-A3B-Dflash2` (`RadixArk` e `incoai`)
-        e `Qwen3.8-Flash-Next-DFlash2` (`incoai`).
+@package redline.engine.dflash2_draft
 """
 
 from __future__ import annotations
@@ -37,137 +12,25 @@ from contextlib import contextmanager
 import ctypes
 import json
 import math
-import mmap
 import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-try:
-    import torch as _torch_real
+import torch
+from torch import Tensor
+from safetensors.torch import load_file as _carregar_safetensors_lib
 
-    if hasattr(_torch_real, "Tensor") and hasattr(_torch_real, "bfloat16"):
-        _TEM_TORCH = True
-        torch: Any = _torch_real
-        from torch import Tensor, nn
-        from torch.nn import functional as F
-    else:  # pragma: no cover - pacote namespace vazio em estação CPU sem PyTorch
-        raise ImportError("Incomplete torch package without Tensor/bfloat16.")
-except ImportError:  # pragma: no cover - estação CPU sem PyTorch instalado
-    _TEM_TORCH = False
-
-    class _ContextoSemGradStub:
-        """Context manager e decorador no-op substituto de `torch.no_grad()` quando PyTorch não está instalado."""
-
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-            return False
-
-        def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-            return fn
-
-    class _StubTorchAusente:
-        """Stub leve que permite importar `dflash2_draft` e usar helpers CPU/NumPy/ctypes sem PyTorch instalado."""
-
-        bfloat16 = "bfloat16"
-        float16 = "float16"
-        float32 = "float32"
-        float64 = "float64"
-        int64 = "int64"
-        long = "int64"
-        int32 = "int32"
-        int16 = "int16"
-        int8 = "int8"
-        uint8 = "uint8"
-        bool = "bool"
-
-        @staticmethod
-        def no_grad() -> _ContextoSemGradStub:
-            return _ContextoSemGradStub()
-
-        def __getattr__(self, nome: str) -> Any:
-            raise RuntimeError(
-                f"Operation 'torch.{nome}' unavailable: PyTorch is not installed in this CPU environment. "
-                "Use the CPU/NumPy/ctypes helpers or run on a ROCm/MI300X station with PyTorch."
-            )
-
-    class _StubNN:
-        """Stub de `torch.nn` para permitir definição das classes `nn.Module` sem PyTorch instalado."""
-
-        class Module:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                raise RuntimeError(
-                    "Instantiating a PyTorch module requires 'torch' to be installed in the environment."
-                )
-
-    torch = _StubTorchAusente()
-    Tensor = Any  # type: ignore[misc,assignment]
-    nn = _StubNN()  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
-
-if _TEM_TORCH:
-    try:
-        from safetensors.torch import load_file as _carregar_safetensors_lib
-    except ImportError:  # pragma: no cover - fallback puro em stdlib + PyTorch
-        _carregar_safetensors_lib = None
-else:
-    _carregar_safetensors_lib = None
+from redline.engine.gpu_arch import placa_ativa
 
 
-CAMINHOS_CHECKPOINTS_DFLASH2_MI300: dict[str, Path] = {
-    "qwen4_radixark": Path("./models/dflash2/qwen4-35b-a3b-radixark"),
-    "qwen4_incoai": Path("./models/dflash2/qwen4-35b-a3b-incoai"),
-    "flash_next_incoai": Path("./models/dflash2/qwen38-flash-next-incoai"),
-}
-
-ABI_VERSAO_DFLASH2_HIP: int = 6
 MAX_M_SKINNY_DFLASH2_HIP: int = 32
-MAX_M_LM_HEAD_DFLASH2_HIP: int = 64
 MAX_M_PODA2_DFLASH2_HIP: int = 16
 MAX_BLKS_LM_HEAD_DFLASH2_HIP: int = 304
 MAX_SPLITS_ATTN_DFLASH2_HIP: int = 32
-CAMINHO_SO_DFLASH2_PADRAO: Path = Path(
-    os.environ.get("REDLINE_BUILD_DIR", "./build/gfx942")
-) / "dflash2_draft.so"
 MODOS_TAP_DFLASH2_VALIDOS: tuple[str, ...] = ("mixed_a", "hc_mean", "hc_stream0", "hc_sum")
 VERIFICADORES_DFLASH2_VALIDOS: tuple[str, ...] = ("bloco", "leviathan")
-SIMBOLOS_ABI_DFLASH2_HIP_V1: tuple[str, ...] = (
-    "mk_dflash2_abi_versao",
-    "mk_dflash2_extrair_hc_mean_bf16",
-    "mk_dflash2_copiar_tap_bf16",
-    "mk_dflash2_rmsnorm_bf16",
-    "mk_dflash2_conv_pre_bf16",
-    "mk_dflash2_conv_pos_add_rmsnorm_bf16",
-    "mk_dflash2_kv_ctx_norm_rope_scatter_dev_bf16",
-    "mk_dflash2_qkv_norm_rope_dev_bf16",
-    "mk_dflash2_attn_swa_dev_bf16",
-    "mk_dflash2_swiglu_bf16",
-    "mk_dflash2_topk16_bf16",
-    "mk_dflash2_seletor_walk_dev",
-    "mk_dflash2_preparar_entrada_bloco_dev",
-)
-SIMBOLOS_ABI_DFLASH2_HIP_V2: tuple[str, ...] = SIMBOLOS_ABI_DFLASH2_HIP_V1 + (
-    "mk_dflash2_gemm_skinny_bf16",
-    "mk_dflash2_gemm_gate_up_swiglu_bf16",
-    "mk_dflash2_lm_head_topk16_bf16",
-)
-SIMBOLOS_ABI_DFLASH2_HIP_V3: tuple[str, ...] = SIMBOLOS_ABI_DFLASH2_HIP_V2 + (
-    "mk_dflash2_verificar_bloco_dev",
-)
-SIMBOLOS_ABI_DFLASH2_HIP_V4: tuple[str, ...] = SIMBOLOS_ABI_DFLASH2_HIP_V3 + (
-    "mk_dflash2_verificar_greedy_dev",
-    "mk_dflash2_empacotar_d2h_dev",
-)
-SIMBOLOS_ABI_DFLASH2_HIP_V5: tuple[str, ...] = SIMBOLOS_ABI_DFLASH2_HIP_V4 + (
-    "mk_dflash2_attn_swa_splitkv_dev_bf16",
-)
-SIMBOLOS_ABI_DFLASH2_HIP_V6: tuple[str, ...] = SIMBOLOS_ABI_DFLASH2_HIP_V5 + (
-    "mk_dflash2_lm_head_poda2_topk16_bf16",
-)
-
 _MAPA_DTYPE_SAFETENSORS: dict[str, tuple[torch.dtype, int]] = {
     "BF16": (torch.bfloat16, 2),
     "F16": (torch.float16, 2),
@@ -204,19 +67,15 @@ _ALIASES_CHAVES_SELETOR: dict[str, str] = {
 class ConfigDFlash2:
     """Configuração estrutural imutável de um checkpoint `DFlash2DraftModel`.
 
-    @llmdoc Unifica o formato de `config.json` de `Qwen4-35B-A3B-Dflash2` (`RadixArk`/`incoai`,
-            `H=2048, I=6144, 16Q/2KV, hd=128, is_causal=True, rope_theta=10_000_000, taps=(19,23,27,31,35)`)
-            e `Qwen3.8-Flash-Next-DFlash2` (`incoai`, `H=2560, I=7680, 32Q/8KV, hd=128, is_causal=False,
+    @llmdoc Unifica o formato de `config.json` de `Qwen4-35B-A3B-Dflash2` (`RadixArk`/`incoai`, `H=2048, I=6144,
+            16Q/2KV, hd=128, is_causal=True, rope_theta=10_000_000, taps=(19,23,27,31,35)`) e
+            `Qwen3.8-Flash-Next-DFlash2` (`incoai`, `H=2560, I=7680, 32Q/8KV, hd=128, is_causal=False,
             rope_theta=10_000, taps=(5,15,25,35,45)`). Valida todas as invariantes no `__post_init__`.
-            Offsets de captura confirmados em silício MI300X:
             - Qwen4 (`eh_qwen4=True`, `modo_tap_padrao="mixed_a"`): captura `mixed_a` (saída de
-              `attn_hyper_connection.mix`, já `[N, H]`) com offset `+1` em `camadas_captura_efetivas(True)`
-              -> `(20, 24, 28, 32, 36)` (equivalente à saída pós-MLP das camadas `19, 23, 27, 31, 35`;
-              validado em silício com `AL=3.114` / `codigo=3.859` / `raciocinio=4.021` vs `1.766` em
-              `[19..35]` e `2.15` em `hc_mean`).
-            - Flash-Next (`eh_qwen4=False`, `modo_tap_padrao="hc_mean"`): captura pós-camada com média
-              FP32 dos 4 ramos HC (`offset=0`) em `camadas_captura_efetivas(False)` -> `(5, 15, 25, 35, 45)`
-              (validado em silício com `AL=2.991` / `codigo=4.356`).
+              `attn_hyper_connection.mix`, já `[N, H]`) com offset `+1` em `camadas_captura_efetivas(True)` -> `(20,
+              24, 28, 32, 36)`.
+            - Flash-Next (`eh_qwen4=False`, `modo_tap_padrao="hc_mean"`): captura pós-camada com média FP32 dos 4
+              ramos HC (`offset=0`) em `camadas_captura_efetivas(False)` -> `(5, 15, 25, 35, 45)`.
     """
 
     hidden_size: int
@@ -321,32 +180,9 @@ class ConfigDFlash2:
         return self.hidden_size // self.conv_group_size
 
     @property
-    def num_grupos_gqa(self) -> int:
-        """Razão de cabeças Q por cabeça KV (`num_attention_heads // num_key_value_heads`)."""
-        return self.num_attention_heads // self.num_key_value_heads
-
-    @property
     def dim_contexto_alvo(self) -> int:
         """Largura de entrada da projeção `fc` (`len(target_layer_ids) * hidden_size`)."""
         return len(self.target_layer_ids) * self.hidden_size
-
-    @property
-    def dtype_torch(self) -> torch.dtype:
-        """Converte `dtype_nome` para `torch.dtype` (padrão `torch.bfloat16`)."""
-        chave = self.dtype_nome.lower()
-        if chave not in _MAPA_DTYPE_CONFIG:
-            raise ValueError(f"Unsupported dtype in config.json: {self.dtype_nome!r}.")
-        return _MAPA_DTYPE_CONFIG[chave]
-
-    @property
-    def modo_tap_padrao(self) -> str:
-        """Modo de captura padrão confirmado em silício para esta arquitetura (`mixed_a` em Qwen4, `hc_mean` em Flash-Next).
-
-        @llmdoc Em Qwen4 (`is_causal=True`), `mixed_a` nas camadas `target_layer_ids + 1` (`[20,24,28,32,36]`)
-                alcança `AL=3.114` / `codigo=3.859` / `raciocinio=4.021`. Em Flash-Next (`is_causal=False`),
-                `hc_mean` em `[5,15,25,35,45]` alcança `AL=2.991` / `codigo=4.356`.
-        """
-        return "mixed_a" if self.is_causal else "hc_mean"
 
     def camadas_captura_efetivas(
         self,
@@ -388,14 +224,6 @@ class ConfigDFlash2:
         if self.is_causal and tamanho_lote >= 3:
             return min(4, self.block_size)
         return min(8, self.block_size)
-
-    def janela_camada(self, indice_camada: int) -> int | None:
-        """Retorna a janela deslizante efetiva para a camada `indice_camada`."""
-        if not self.use_sliding_window or self.sliding_window is None:
-            return None
-        if self.layer_types and self.layer_types[indice_camada] != "sliding_attention":
-            return None
-        return self.sliding_window
 
     def tensores_esperados(self) -> dict[str, tuple[int, ...]]:
         """Retorna o mapa completo de nomes canônicos e shapes exatos esperados em `model.safetensors`.
@@ -581,40 +409,6 @@ def _ler_cabecalho_safetensors(caminho_safetensors: Path) -> tuple[dict[str, dic
     return cabecalho, metadados, 8 + tam_cabecalho
 
 
-def _carregar_safetensors_puro(caminho_safetensors: Path) -> dict[str, Tensor]:
-    """Carrega tensores de um `.safetensors` usando apenas `mmap` + `torch.frombuffer` (zero dependência extra)."""
-    cabecalho, _, inicio_dados = _ler_cabecalho_safetensors(caminho_safetensors)
-    tensores: dict[str, Tensor] = {}
-    with caminho_safetensors.open("rb") as arq:
-        tam_arq = caminho_safetensors.stat().st_size
-        with mmap.mmap(arq.fileno(), 0, access=mmap.ACCESS_READ) as mapa:
-            for nome, info in cabecalho.items():
-                dtype_str = str(info["dtype"])
-                if dtype_str not in _MAPA_DTYPE_SAFETENSORS:
-                    raise ValueError(f"Unsupported safetensors dtype for {nome!r}: {dtype_str!r}.")
-                dtype_t, tam_elem = _MAPA_DTYPE_SAFETENSORS[dtype_str]
-                shape = tuple(int(d) for d in info["shape"])
-                ini, fim = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-                abs_ini = inicio_dados + ini
-                abs_fim = inicio_dados + fim
-                if abs_ini < inicio_dados or abs_fim > tam_arq or abs_fim < abs_ini:
-                    raise ValueError(
-                        f"Offsets out of bounds for {nome!r}: [{ini}, {fim}) in a {tam_arq}-byte file."
-                    )
-                esperado_bytes = math.prod(shape) * tam_elem if shape else tam_elem
-                if (fim - ini) != esperado_bytes:
-                    raise ValueError(
-                        f"Incompatible byte size for {nome!r}: "
-                        f"expected {esperado_bytes}, file has {fim - ini}."
-                    )
-                if esperado_bytes == 0:
-                    tensores[nome] = torch.empty(shape, dtype=dtype_t)
-                else:
-                    visao = memoryview(mapa)[abs_ini:abs_fim]
-                    tensores[nome] = torch.frombuffer(bytearray(visao), dtype=dtype_t).reshape(shape).clone()
-    return tensores
-
-
 class CarregadorDFlash2:
     """Carregador autocontido e fail-loud de checkpoints DFlash2 (`config.json` + `model.safetensors`).
 
@@ -698,12 +492,7 @@ class CarregadorDFlash2:
         arq_pesos = pasta / "model.safetensors"
 
         disp_alvo = torch.device(dispositivo)
-        if _carregar_safetensors_lib is not None:
-            brutos = _carregar_safetensors_lib(str(arq_pesos), device=str(disp_alvo))
-        else:
-            brutos = _carregar_safetensors_puro(arq_pesos)
-            if disp_alvo.type != "cpu":
-                brutos = {k: v.to(device=disp_alvo) for k, v in brutos.items()}
+        brutos = _carregar_safetensors_lib(str(arq_pesos), device=str(disp_alvo))
 
         esperados = config.tensores_esperados()
         pesos: dict[str, Tensor] = {}
@@ -727,240 +516,9 @@ class CarregadorDFlash2:
             raise ValueError(f"Tensors missing after loading {arq_pesos}: {faltando[:10]}.")
         return config, pesos
 
-    @classmethod
-    def carregar_modelo(
-        cls,
-        pasta_checkpoint: str | Path,
-        *,
-        dispositivo: str | torch.device = "cpu",
-        dtype: torch.dtype | None = None,
-        validar_finitude: bool = False,
-    ) -> ModeloRascunhoDFlash2:
-        """Carrega checkpoint completo e devolve `ModeloRascunhoDFlash2` em modo `eval()`."""
-        config, pesos = cls.carregar_pesos(
-            pasta_checkpoint,
-            dispositivo=dispositivo,
-            dtype=dtype,
-            validar_finitude=validar_finitude,
-        )
-        dtype_efetivo = dtype if dtype is not None else config.dtype_torch
-        modelo = ModeloRascunhoDFlash2(config, dispositivo=dispositivo, dtype=dtype_efetivo)
-        modelo.carregar_pesos_validados(pesos)
-        modelo.eval()
-        return modelo
-
-
 # ---------------------------------------------------------------------------
 # Primitivas matemáticas puras (RMSNorm, RoPE, extração de taps e amostragem)
 # ---------------------------------------------------------------------------
-
-
-def rmsnorm_dflash2(
-    x: Tensor,
-    peso: Tensor,
-    eps: float,
-    *,
-    usar_gemma_norm: bool = False,
-) -> Tensor:
-    """Aplica `Qwen3RMSNorm` (ou Gemma `1 + peso`) com acumulação em FP32 e retorno no dtype de entrada."""
-    dtype_orig = x.dtype
-    x_f32 = x.to(torch.float32)
-    variancia = x_f32.pow(2).mean(dim=-1, keepdim=True)
-    normalizado = (x_f32 * torch.rsqrt(variancia + eps)).to(dtype_orig)
-    escala = (1.0 + peso.to(dtype_orig)) if usar_gemma_norm else peso.to(dtype_orig)
-    return normalizado * escala
-
-
-def rotacionar_metade(x: Tensor) -> Tensor:
-    """Rotação NeoX (`rotate_half`): concatena `(-x_segunda_metade, x_primeira_metade)`."""
-    meio = x.shape[-1] // 2
-    return torch.cat((-x[..., meio:], x[..., :meio]), dim=-1)
-
-
-def calcular_cos_sin_rope(
-    posicoes: Tensor,
-    head_dim: int,
-    rope_theta: float,
-    dtype: torch.dtype,
-    *,
-    partial_rotary_factor: float = 1.0,
-) -> tuple[Tensor, Tensor]:
-    """Calcula `(cos, sin)` NeoX idêntico ao `Qwen3RotaryEmbedding` em FP32 convertido para `dtype`.
-
-    @param posicoes Tensor inteiro `[B, L]` ou `[L]` de posições absolutas.
-    @return Par `(cos, sin)` no formato `[B, L, dim_rot]` (ou `[1, L, dim_rot]` se `posicoes` for 1D).
-    """
-    pos = posicoes.unsqueeze(0) if posicoes.ndim == 1 else posicoes
-    dim_rot = int(round(head_dim * partial_rotary_factor))
-    inv_freq = 1.0 / (
-        float(rope_theta) ** (torch.arange(0, dim_rot, 2, dtype=torch.float32, device=pos.device) / dim_rot)
-    )
-    freqs = pos.to(torch.float32).unsqueeze(-1) * inv_freq.view(1, 1, -1)
-    emb = torch.cat((freqs, freqs), dim=-1)
-    return emb.cos().to(dtype), emb.sin().to(dtype)
-
-
-def aplicar_rope_parcial(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    """Aplica RoPE NeoX sobre tensor `[B, n_cabecas, L, head_dim]` com `cos/sin` `[B, L, dim_rot]`."""
-    dim_rot = cos.shape[-1]
-    cos_b = cos.unsqueeze(1)
-    sin_b = sin.unsqueeze(1)
-    if dim_rot == x.shape[-1]:
-        return (x * cos_b) + (rotacionar_metade(x) * sin_b)
-    x_rot = x[..., :dim_rot]
-    x_pass = x[..., dim_rot:]
-    y_rot = (x_rot * cos_b) + (rotacionar_metade(x_rot) * sin_b)
-    return torch.cat((y_rot, x_pass), dim=-1)
-
-
-def extrair_caracteristicas_alvo(
-    estados_camadas: Sequence[Tensor],
-    *,
-    modo_tap: str = "hc_mean",
-    hc_ramos: int = 4,
-    hidden_size: int | None = None,
-) -> Tensor:
-    """Combina os estados capturados das 5 camadas alvo (`target_layer_ids`) para entrada do `fc` do DFlash2.
-
-    @param estados_camadas Sequência de 5 tensores `[B, L, H]` (`mixed_a`), `[L, H]`, ou `[B, L, 4*H]` (`hc_*`).
-    @param modo_tap Estratégia de captura/redução dos ramos Hyper-Connections:
-                    - `"mixed_a"` (padrão validado em silício para Qwen4 em `[20, 24, 28, 32, 36]`):
-                      estados já misturados por `attn_hyper_connection.mix` com largura exata `H`,
-                      concatenados diretamente sem redução por `hc_ramos`;
-                    - `"hc_mean"` (padrão validado em silício para Flash-Next em `[5, 15, 25, 35, 45]`):
-                      média nos 4 ramos (`unflatten(-1, (4, H)).mean(-2)`);
-                    - `"hc_stream0"`: ramo 0 apenas (diagnóstico comparativo em silício);
-                    - `"hc_sum"`: soma nos 4 ramos (diagnóstico comparativo em silício).
-    @param hc_ramos Número de ramos Hyper-Connections (padrão `4`; ignorado em `modo_tap="mixed_a"`).
-    @param hidden_size Dimensão oculta alvo `H` (opcional; inferida automaticamente quando omitida).
-    @return Tensor `[B, L, len(estados_camadas) * H]` pronto para `ModeloRascunhoDFlash2.atualizar_contexto`
-            ou `MotorRascunhoDFlash2HIP.atualizar_contexto_prefill`.
-    @llmdoc Em Qwen4 (`40` camadas, `H=2048`), o modo nativo `mixed_a` captura `attn_hyper_connection.mix`
-            nas camadas `[20, 24, 28, 32, 36]` (`AL=3.114` / `codigo=3.859` / `raciocinio=4.021`).
-            Em Flash-Next (`48` camadas, `H=2560`), `hc_mean` captura a média dos 4 streams HC nas
-            camadas `[5, 15, 25, 35, 45]` (`AL=2.991` / `codigo=4.356`).
-    """
-    if len(estados_camadas) == 0:
-        raise ValueError("estados_camadas cannot be empty.")
-    if modo_tap not in MODOS_TAP_DFLASH2_VALIDOS:
-        raise ValueError(
-            f"Invalid modo_tap: {modo_tap!r}. Use one of {MODOS_TAP_DFLASH2_VALIDOS}."
-        )
-
-    reduzidos: list[Tensor] = []
-    for t in estados_camadas:
-        x = t.unsqueeze(0) if t.ndim == 2 else t
-        if x.ndim != 3:
-            raise ValueError(f"Each layer state must be 2D [L, D] or 3D [B, L, D]; got {tuple(t.shape)}.")
-        largura = int(x.shape[-1])
-        if modo_tap == "mixed_a":
-            if hidden_size is not None and largura != hidden_size:
-                raise ValueError(
-                    f"Incompatible width in tap 'mixed_a': got {largura}, expected {hidden_size}."
-                )
-            reduzidos.append(x)
-            continue
-
-        if hidden_size is not None:
-            if largura == hc_ramos * hidden_size and hc_ramos > 1:
-                precisa_reduzir = True
-            elif largura == hidden_size:
-                precisa_reduzir = False
-            else:
-                raise ValueError(
-                    f"Incompatible width in target tap: got {largura}, expected {hidden_size} or {hc_ramos * hidden_size}."
-                )
-        elif hc_ramos <= 1:
-            precisa_reduzir = False
-        elif largura in (hc_ramos * 2048, hc_ramos * 2560):
-            precisa_reduzir = True
-        elif largura in (2048, 2560):
-            precisa_reduzir = False
-        else:
-            raise ValueError(
-                f"Ambiguous width ({largura}) for modo_tap={modo_tap!r} with hc_ramos={hc_ramos} and no explicit hidden_size; "
-                "provide hidden_size."
-            )
-
-        if precisa_reduzir:
-            h_ramo = largura // hc_ramos
-            ramos = x.unflatten(-1, (hc_ramos, h_ramo))
-            if modo_tap == "hc_mean":
-                x = ramos.mean(dim=-2)
-            elif modo_tap == "hc_stream0":
-                x = ramos[..., 0, :]
-            else:
-                x = ramos.sum(dim=-2)
-        reduzidos.append(x)
-    return torch.cat(reduzidos, dim=-1)
-
-
-def _validar_amostragem(temperatura: float, top_p: float, top_k: int, min_p: float = 0.0) -> None:
-    if temperatura < 0.0:
-        raise ValueError(f"temperatura must be >= 0, got {temperatura}.")
-    if not (0.0 < top_p <= 1.0):
-        raise ValueError(f"top_p must be in (0, 1], got {top_p}.")
-    if top_k < 0:
-        raise ValueError(f"top_k must be >= 0, got {top_k}.")
-    if not (0.0 <= min_p < 1.0):
-        raise ValueError(f"min_p must be in [0, 1), got {min_p}.")
-
-
-def probabilidades_amostragem(
-    logits: Tensor,
-    temperatura: float,
-    top_p: float = 1.0,
-    top_k: int = 0,
-    min_p: float = 0.0,
-) -> Tensor:
-    """Converte logits em distribuição de probabilidade FP32 exata com `temperatura`, `top_k`, `min_p` e `top_p`.
-
-    @llmdoc Equivalente exato a `_sampling_probs` de `z-lab/dflash`: escala por `1 / temperatura`, aplica `top_k`
-            (quando `0 < top_k < V`), aplica `softmax`, filtra opcionalmente por `min_p` e núcleo `top_p`
-            preservando ao menos o token de maior massa e renormaliza em FP32.
-    """
-    _validar_amostragem(temperatura, top_p, top_k, min_p)
-    if temperatura <= 0.0:
-        raise ValueError("probabilidades_amostragem requer temperatura > 0.")
-
-    escores = logits.to(torch.float32) / float(temperatura)
-    tam_vocab = escores.shape[-1]
-    indices: Tensor | None = None
-    if 0 < top_k < tam_vocab:
-        escores, indices = torch.topk(escores, top_k, dim=-1)
-
-    probs = torch.softmax(escores, dim=-1)
-    if min_p > 0.0:
-        p_max = probs.max(dim=-1, keepdim=True).values
-        manter_mp = (probs >= (p_max * float(min_p))) | (probs >= p_max)
-        probs = probs * manter_mp
-        soma_mp = probs.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-        probs = probs / soma_mp
-    if top_p < 1.0:
-        probs_ord, ordem = probs.sort(dim=-1, descending=True)
-        manter = (probs_ord.cumsum(dim=-1) - probs_ord) < float(top_p)
-        manter[..., 0] = True
-        probs_ord = probs_ord * manter
-        probs = torch.zeros_like(probs).scatter(-1, ordem, probs_ord)
-        soma = probs.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-        probs = probs / soma
-
-    if indices is not None:
-        probs_cheio = torch.zeros(logits.shape, dtype=torch.float32, device=logits.device)
-        probs_cheio.scatter_(-1, indices, probs)
-        return probs_cheio
-    return probs
-
-
-def amostrar_de_probabilidades(probs: Tensor, *, gerador: torch.Generator | None = None) -> Tensor:
-    """Amostra 1 índice por linha do último eixo de `probs`, preservando o shape de prefixo."""
-    shape_prefixo = probs.shape[:-1]
-    amostra = torch.multinomial(
-        probs.reshape(-1, probs.shape[-1]),
-        num_samples=1,
-        generator=gerador,
-    )
-    return amostra.reshape(shape_prefixo)
 
 
 # ---------------------------------------------------------------------------
@@ -968,218 +526,9 @@ def amostrar_de_probabilidades(probs: Tensor, *, gerador: torch.Generator | None
 # ---------------------------------------------------------------------------
 
 
-def convolucao_dinamica_agrupada(
-    oculto: Tensor,
-    dinamico: Tensor,
-    base: Tensor,
-    tamanho_grupo: int,
-) -> Tensor:
-    """Executa a convolução causal dinâmica agrupada 2-tap dentro do bloco de rascunho.
-
-    @param oculto Tensor `[B, L, H]` de estados ocultos do bloco atual.
-    @param dinamico Tensor `[B, L, k, grupos]` de correções dinâmicas projetadas do estado de entrada.
-    @param base Tensor `[k, H]` do kernel estático base (`base_kernel[0]` pré ou `base_kernel[1]` pós).
-    @param tamanho_grupo Número de canais por grupo (`g = 16`).
-    @return Tensor `[B, L, H]` após convolução estritamente causal dentro do bloco (zero-pad à esquerda).
-    @llmdoc Reproduz exatamente `_grouped_dynamic_convolve` de `z-lab/dflash`:
-            `y[t] = sum_{d=0}^{min(k, L)-1} (base[d] + dinamico[t, d]) * x[t - d]`,
-            usando `addcmul` e nunca cruzando fronteiras entre blocos consecutivos.
-    """
-    lote, comp, tam_oculto = oculto.shape
-    grupos = tam_oculto // tamanho_grupo
-    k = base.shape[0]
-    blocos = oculto.view(lote, comp, grupos, tamanho_grupo)
-    din = dinamico.view(lote, comp, k, grupos, 1).to(oculto.dtype)
-    saida = torch.zeros_like(blocos)
-    for desl in range(min(k, comp)):
-        if desl == 0:
-            vals = blocos
-        else:
-            vals = F.pad(blocos[:, :-desl], (0, 0, 0, 0, desl, 0))
-        kernel = base[desl].view(1, 1, grupos, tamanho_grupo).to(oculto.dtype)
-        saida = saida + kernel * vals
-        saida = torch.addcmul(saida, din[:, :, desl], vals)
-    return saida.view_as(oculto)
-
-
-class ConvolucaoDinamicaCausalAgrupada(nn.Module):
-    """Módulo 2-tap `GroupedDynamicCausalConv` aplicado antes (`preparar`) e depois (`finalizar`) de atenção/MLP.
-
-    @llmdoc Contém `base_kernel [2, k, H]` e `kernel_projection [2 * k * (H // g), H]` sem bias.
-            Uma única projeção linear sobre a entrada normalizada gera tanto o kernel dinâmico de entrada
-            (`indice 0`) quanto o kernel dinâmico de saída (`indice 1`), preservando causalidade local no bloco.
-    """
-
-    def __init__(
-        self,
-        hidden_size: int,
-        tamanho_kernel: int = 2,
-        tamanho_grupo: int = 16,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        super().__init__()
-        if hidden_size % tamanho_grupo != 0:
-            raise ValueError(f"hidden_size ({hidden_size}) must be a multiple of tamanho_grupo ({tamanho_grupo}).")
-        self.hidden_size = hidden_size
-        self.tamanho_kernel = tamanho_kernel
-        self.tamanho_grupo = tamanho_grupo
-        self.num_grupos = hidden_size // tamanho_grupo
-        self.base_kernel = nn.Parameter(
-            torch.empty(2, tamanho_kernel, hidden_size, device=dispositivo, dtype=dtype),
-            requires_grad=False,
-        )
-        self.kernel_projection = nn.Linear(
-            hidden_size,
-            2 * tamanho_kernel * self.num_grupos,
-            bias=False,
-            device=dispositivo,
-            dtype=dtype,
-        )
-
-    def preparar(self, oculto: Tensor) -> tuple[Tensor, Tensor]:
-        """Aplica a convolução pré-subcamada e devolve `(oculto_pre, dinamico_pos)`."""
-        dinamico = self.kernel_projection(oculto).view(
-            *oculto.shape[:-1], 2, self.tamanho_kernel, self.num_grupos
-        )
-        oculto_pre = convolucao_dinamica_agrupada(
-            oculto, dinamico[..., 0, :, :], self.base_kernel[0], self.tamanho_grupo
-        )
-        return oculto_pre, dinamico[..., 1, :, :]
-
-    def finalizar(self, oculto: Tensor, dinamico_pos: Tensor) -> Tensor:
-        """Aplica a convolução pós-subcamada usando `dinamico_pos` produzido por `preparar`."""
-        return convolucao_dinamica_agrupada(
-            oculto, dinamico_pos, self.base_kernel[1], self.tamanho_grupo
-        )
-
-
 # ---------------------------------------------------------------------------
 # Cache KV circular SWA-2048 (`[5, B, W=2048, n_kv, hd]`)
 # ---------------------------------------------------------------------------
-
-
-class CacheKVCircularDFlash2:
-    """Cache KV circular em janela deslizante (`W = 2048`) para as 5 camadas do rascunho DFlash2.
-
-    @llmdoc Mantém exclusivamente o contexto alvo aceito (`k_ctx`, `v_ctx`) no layout contíguo
-            `[num_camadas, B, W, n_kv, hd]`. Os pares `(k_ruido, v_ruido)` do bloco especulativo
-            nunca são gravados no cache, eliminando a necessidade de crop pós-forward.
-            Quando `tamanho_logico` excede `W`, o índice físico faz wrap circular exato (`pos % W`),
-            mantendo sempre os últimos `W` tokens cronológicos disponíveis para atenção SWA.
-    """
-
-    def __init__(
-        self,
-        num_camadas: int,
-        tamanho_lote: int,
-        capacidade_janela: int,
-        num_cabecas_kv: int,
-        head_dim: int,
-        *,
-        dispositivo: str | torch.device = "cpu",
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        if capacidade_janela <= 0:
-            raise ValueError(f"capacidade_janela must be positive, got {capacidade_janela}.")
-        self.num_camadas = num_camadas
-        self.tamanho_lote = tamanho_lote
-        self.capacidade_janela = capacidade_janela
-        self.num_cabecas_kv = num_cabecas_kv
-        self.head_dim = head_dim
-        self.chaves = torch.zeros(
-            (num_camadas, tamanho_lote, capacidade_janela, num_cabecas_kv, head_dim),
-            device=dispositivo,
-            dtype=dtype,
-        )
-        self.valores = torch.zeros(
-            (num_camadas, tamanho_lote, capacidade_janela, num_cabecas_kv, head_dim),
-            device=dispositivo,
-            dtype=dtype,
-        )
-        self.tamanho_logico: int = 0
-
-    def reiniciar(self) -> None:
-        """Zera o ponteiro lógico do cache (sem realocar buffers)."""
-        self.tamanho_logico = 0
-
-    def bytes_alocados(self) -> int:
-        """Retorna o total de bytes ocupados por `chaves` + `valores`."""
-        return int(self.chaves.numel() * self.chaves.element_size() + self.valores.numel() * self.valores.element_size())
-
-    def gravar_camada(
-        self,
-        indice_camada: int,
-        k_novo: Tensor,
-        v_novo: Tensor,
-        pos_inicial: int,
-    ) -> None:
-        """Grava `(k_novo, v_novo)` de shape `[B, n_tokens, n_kv, hd]` nos slots circulares `(pos % W)`."""
-        n_tokens = int(k_novo.shape[1])
-        if n_tokens == 0:
-            return
-        w = self.capacidade_janela
-        if n_tokens > w:
-            descarte = n_tokens - w
-            k_novo = k_novo[:, descarte:]
-            v_novo = v_novo[:, descarte:]
-            pos_inicial = pos_inicial + descarte
-            n_tokens = w
-
-        ini_fis = pos_inicial % w
-        fim_fis = ini_fis + n_tokens
-        if fim_fis <= w:
-            self.chaves[indice_camada, :, ini_fis:fim_fis].copy_(k_novo)
-            self.valores[indice_camada, :, ini_fis:fim_fis].copy_(v_novo)
-        else:
-            parte1 = w - ini_fis
-            parte2 = n_tokens - parte1
-            self.chaves[indice_camada, :, ini_fis:w].copy_(k_novo[:, :parte1])
-            self.valores[indice_camada, :, ini_fis:w].copy_(v_novo[:, :parte1])
-            self.chaves[indice_camada, :, :parte2].copy_(k_novo[:, parte1:])
-            self.valores[indice_camada, :, :parte2].copy_(v_novo[:, parte1:])
-
-    def avancar(self, n_tokens: int) -> None:
-        """Avança `tamanho_logico` após gravar todas as camadas."""
-        if n_tokens < 0:
-            raise ValueError(f"n_tokens cannot be negative: {n_tokens}.")
-        self.tamanho_logico += int(n_tokens)
-
-    def obter_contexto_ordenado(
-        self,
-        indice_camada: int,
-        limite_janela: int | None = None,
-    ) -> tuple[Tensor, Tensor, int]:
-        """Recupera `(k_ctx, v_ctx, pos_inicio_ctx)` em ordem cronológica crescente `[B, n_validos, n_kv, hd]`."""
-        total = self.tamanho_logico
-        w = self.capacidade_janela
-        n_validos = min(total, w)
-        if limite_janela is not None:
-            n_validos = min(n_validos, int(limite_janela))
-        if n_validos == 0:
-            vazio_k = self.chaves[indice_camada, :, :0]
-            vazio_v = self.valores[indice_camada, :, :0]
-            return vazio_k, vazio_v, total
-
-        pos_inicio = total - n_validos
-        ini_fis = pos_inicio % w
-        fim_fis = ini_fis + n_validos
-        if fim_fis <= w:
-            k_ord = self.chaves[indice_camada, :, ini_fis:fim_fis]
-            v_ord = self.valores[indice_camada, :, ini_fis:fim_fis]
-        else:
-            parte1 = w - ini_fis
-            parte2 = n_validos - parte1
-            k_ord = torch.cat(
-                (self.chaves[indice_camada, :, ini_fis:w], self.chaves[indice_camada, :, :parte2]),
-                dim=1,
-            )
-            v_ord = torch.cat(
-                (self.valores[indice_camada, :, ini_fis:w], self.valores[indice_camada, :, :parte2]),
-                dim=1,
-            )
-        return k_ord, v_ord, pos_inicio
 
 
 # ---------------------------------------------------------------------------
@@ -1187,373 +536,9 @@ class CacheKVCircularDFlash2:
 # ---------------------------------------------------------------------------
 
 
-def construir_mascara_atencao_dflash2(
-    pos_queries: Tensor,
-    pos_chaves: Tensor,
-    *,
-    is_causal: bool,
-    sliding_window: int | None,
-) -> Tensor:
-    """Constrói máscara booleana exata `[1, 1, L_q, L_k]` de visibilidade SWA + causalidade.
-
-    @llmdoc Reproduz exatamente `_attention_mask` de `z-lab/dflash`:
-            - Se `is_causal`: `pos_k <= pos_q` e, havendo `sliding_window = W`, `(pos_q - pos_k) < W`;
-            - Se `not is_causal`: havendo `W`, `|pos_q - pos_k| < W` (atenção bidirecional dentro do bloco).
-    """
-    q_pos = pos_queries.view(-1, 1)
-    k_pos = pos_chaves.view(1, -1)
-    visivel = torch.ones((q_pos.shape[0], k_pos.shape[1]), dtype=torch.bool, device=pos_queries.device)
-    if is_causal:
-        visivel &= k_pos <= q_pos
-    if sliding_window is not None:
-        visivel &= (q_pos - k_pos) < int(sliding_window)
-        if not is_causal:
-            visivel &= (k_pos - q_pos) < int(sliding_window)
-    return visivel.unsqueeze(0).unsqueeze(0)
-
-
-class AtencaoDFlash2(nn.Module):
-    """Atenção GQA do DFlash2 com `q_norm`/`k_norm`, RoPE NeoX e integração ao `CacheKVCircularDFlash2`."""
-
-    def __init__(
-        self,
-        config: ConfigDFlash2,
-        indice_camada: int,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        super().__init__()
-        self.config = config
-        self.indice_camada = indice_camada
-        self.head_dim = config.head_dim
-        self.num_cabecas_q = config.num_attention_heads
-        self.num_cabecas_kv = config.num_key_value_heads
-        self.num_grupos_gqa = config.num_grupos_gqa
-        self.escala = float(self.head_dim) ** -0.5
-        self.is_causal = config.is_causal
-        self.sliding_window = config.janela_camada(indice_camada)
-
-        self.q_proj = nn.Linear(
-            config.hidden_size, self.num_cabecas_q * self.head_dim, bias=config.attention_bias, device=dispositivo, dtype=dtype
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size, self.num_cabecas_kv * self.head_dim, bias=config.attention_bias, device=dispositivo, dtype=dtype
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size, self.num_cabecas_kv * self.head_dim, bias=config.attention_bias, device=dispositivo, dtype=dtype
-        )
-        self.o_proj = nn.Linear(
-            self.num_cabecas_q * self.head_dim, config.hidden_size, bias=config.attention_bias, device=dispositivo, dtype=dtype
-        )
-        self.q_norm_peso = nn.Parameter(
-            torch.ones(self.head_dim, device=dispositivo, dtype=dtype), requires_grad=False
-        )
-        self.k_norm_peso = nn.Parameter(
-            torch.ones(self.head_dim, device=dispositivo, dtype=dtype), requires_grad=False
-        )
-
-    def projetar_kv_contexto(
-        self,
-        alvo_projetado: Tensor,
-        cos_ctx: Tensor,
-        sin_ctx: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Projeta `(k_ctx, v_ctx)` dos tokens aceitos (`[B, n_acc, H]`) retornando `[B, n_acc, n_kv, hd]`."""
-        lote, comp, _ = alvo_projetado.shape
-        k_ctx = self.k_proj(alvo_projetado).view(lote, comp, self.num_cabecas_kv, self.head_dim)
-        k_ctx = rmsnorm_dflash2(
-            k_ctx, self.k_norm_peso, self.config.rms_norm_eps, usar_gemma_norm=self.config.use_gemma_norm
-        )
-        k_ctx = aplicar_rope_parcial(k_ctx.transpose(1, 2), cos_ctx, sin_ctx).transpose(1, 2)
-        v_ctx = self.v_proj(alvo_projetado).view(lote, comp, self.num_cabecas_kv, self.head_dim)
-        return k_ctx, v_ctx
-
-    def forward(
-        self,
-        oculto: Tensor,
-        cos_ruido: Tensor,
-        sin_ruido: Tensor,
-        cache_kv: CacheKVCircularDFlash2 | None,
-        pos_inicio_bloco: int,
-        *,
-        mascara_atencao: Tensor | None = None,
-    ) -> Tensor:
-        """Executa atenção do bloco de ruído `[B, T, H]` sobre o cache circular + próprio bloco."""
-        lote, comp_q, _ = oculto.shape
-
-        q = self.q_proj(oculto).view(lote, comp_q, self.num_cabecas_q, self.head_dim)
-        q = rmsnorm_dflash2(
-            q, self.q_norm_peso, self.config.rms_norm_eps, usar_gemma_norm=self.config.use_gemma_norm
-        ).transpose(1, 2)
-        q = aplicar_rope_parcial(q, cos_ruido, sin_ruido)
-
-        k_ruido = self.k_proj(oculto).view(lote, comp_q, self.num_cabecas_kv, self.head_dim)
-        k_ruido = rmsnorm_dflash2(
-            k_ruido, self.k_norm_peso, self.config.rms_norm_eps, usar_gemma_norm=self.config.use_gemma_norm
-        ).transpose(1, 2)
-        k_ruido = aplicar_rope_parcial(k_ruido, cos_ruido, sin_ruido)
-
-        v_ruido = self.v_proj(oculto).view(lote, comp_q, self.num_cabecas_kv, self.head_dim).transpose(1, 2)
-
-        if cache_kv is not None and cache_kv.tamanho_logico > 0:
-            limite = self.sliding_window if self.sliding_window is not None else cache_kv.capacidade_janela
-            k_ctx, v_ctx, pos_inicio_ctx = cache_kv.obter_contexto_ordenado(
-                self.indice_camada, limite_janela=limite
-            )
-            k_total = torch.cat((k_ctx.transpose(1, 2), k_ruido), dim=2)
-            v_total = torch.cat((v_ctx.transpose(1, 2), v_ruido), dim=2)
-            n_ctx = int(k_ctx.shape[1])
-            pos_k_ctx = torch.arange(pos_inicio_ctx, pos_inicio_ctx + n_ctx, device=oculto.device, dtype=torch.long)
-            pos_q = torch.arange(pos_inicio_bloco, pos_inicio_bloco + comp_q, device=oculto.device, dtype=torch.long)
-            pos_k = torch.cat((pos_k_ctx, pos_q), dim=0)
-        else:
-            k_total = k_ruido
-            v_total = v_ruido
-            pos_q = torch.arange(pos_inicio_bloco, pos_inicio_bloco + comp_q, device=oculto.device, dtype=torch.long)
-            pos_k = pos_q
-
-        if mascara_atencao is None and (self.is_causal or self.sliding_window is not None):
-            mascara_atencao = construir_mascara_atencao_dflash2(
-                pos_q,
-                pos_k,
-                is_causal=self.is_causal,
-                sliding_window=self.sliding_window,
-            )
-
-        if self.num_grupos_gqa > 1:
-            k_exp = k_total.repeat_interleave(self.num_grupos_gqa, dim=1)
-            v_exp = v_total.repeat_interleave(self.num_grupos_gqa, dim=1)
-        else:
-            k_exp = k_total
-            v_exp = v_total
-
-        saida_attn = F.scaled_dot_product_attention(
-            q,
-            k_exp,
-            v_exp,
-            attn_mask=mascara_atencao,
-            dropout_p=0.0,
-            is_causal=False,
-            scale=self.escala,
-        )
-        saida_attn = saida_attn.transpose(1, 2).contiguous().view(lote, comp_q, self.num_cabecas_q * self.head_dim)
-        return self.o_proj(saida_attn)
-
-
-class MLPDFlash2(nn.Module):
-    """MLP SwiGLU padrão Qwen3 (`down_proj(silu(gate_proj(x)) * up_proj(x))`)."""
-
-    def __init__(
-        self,
-        config: ConfigDFlash2,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        super().__init__()
-        self.gate_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False, device=dispositivo, dtype=dtype
-        )
-        self.up_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False, device=dispositivo, dtype=dtype
-        )
-        self.down_proj = nn.Linear(
-            config.intermediate_size, config.hidden_size, bias=False, device=dispositivo, dtype=dtype
-        )
-
-    def forward(self, x: Tensor) -> Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-
-class CamadaDecodificadorDFlash2(nn.Module):
-    """Uma camada decodificadora DFlash2 com conv dinâmica pré/pós atenção e pré/pós MLP."""
-
-    def __init__(
-        self,
-        config: ConfigDFlash2,
-        indice_camada: int,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        super().__init__()
-        self.config = config
-        self.indice_camada = indice_camada
-        self.input_layernorm_peso = nn.Parameter(
-            torch.ones(config.hidden_size, device=dispositivo, dtype=dtype), requires_grad=False
-        )
-        self.post_attention_layernorm_peso = nn.Parameter(
-            torch.ones(config.hidden_size, device=dispositivo, dtype=dtype), requires_grad=False
-        )
-        self.attention_conv = ConvolucaoDinamicaCausalAgrupada(
-            config.hidden_size,
-            tamanho_kernel=config.conv_kernel_size,
-            tamanho_grupo=config.conv_group_size,
-            dispositivo=dispositivo,
-            dtype=dtype,
-        )
-        self.self_attn = AtencaoDFlash2(config, indice_camada, dispositivo=dispositivo, dtype=dtype)
-        self.mlp_conv = ConvolucaoDinamicaCausalAgrupada(
-            config.hidden_size,
-            tamanho_kernel=config.conv_kernel_size,
-            tamanho_grupo=config.conv_group_size,
-            dispositivo=dispositivo,
-            dtype=dtype,
-        )
-        self.mlp = MLPDFlash2(config, dispositivo=dispositivo, dtype=dtype)
-
-    def forward(
-        self,
-        oculto: Tensor,
-        cos_ruido: Tensor,
-        sin_ruido: Tensor,
-        cache_kv: CacheKVCircularDFlash2 | None,
-        pos_inicio_bloco: int,
-        *,
-        mascara_atencao: Tensor | None = None,
-    ) -> Tensor:
-        residual = oculto
-        h = rmsnorm_dflash2(
-            oculto, self.input_layernorm_peso, self.config.rms_norm_eps, usar_gemma_norm=self.config.use_gemma_norm
-        )
-        h, din_attn_pos = self.attention_conv.preparar(h)
-        h = self.self_attn(
-            h,
-            cos_ruido,
-            sin_ruido,
-            cache_kv,
-            pos_inicio_bloco,
-            mascara_atencao=mascara_atencao,
-        )
-        h = self.attention_conv.finalizar(h, din_attn_pos)
-        oculto = residual + h
-
-        residual = oculto
-        h = rmsnorm_dflash2(
-            oculto,
-            self.post_attention_layernorm_peso,
-            self.config.rms_norm_eps,
-            usar_gemma_norm=self.config.use_gemma_norm,
-        )
-        h, din_mlp_pos = self.mlp_conv.preparar(h)
-        h = self.mlp(h)
-        h = self.mlp_conv.finalizar(h, din_mlp_pos)
-        return residual + h
-
-
 # ---------------------------------------------------------------------------
 # Seletor de candidatos pareados (`CandidateSelector`)
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ResultadoSelecaoDFlash2:
-    """Saída da caminhada sequencial do `SeletorCandidatosDFlash2` sobre `T - 1` posições."""
-
-    tokens_rascunho: Tensor
-    indices_candidatos: Tensor
-    probs_rascunho: Tensor | None
-    escores_finais: Tensor
-
-
-class SeletorCandidatosDFlash2(nn.Module):
-    """Seletor bilinear de baixa ordem (`CandidateSelector`) com caminhada sequencial sobre top-`K`.
-
-    @llmdoc Mantém `hidden_projection [rank, H]`, `predecessor_codebook [V, rank]` e
-            `successor_codebook [V, rank]`. A partir dos logits unários `[B, T-1, V]`, extrai top-`K`
-            (`K = 16`), projeta o estado oculto `H(h_t)` e pontua cada candidato `b` dado o predecessor `a`:
-            `escore(b | a, h_t) = U_t(b) + <A(a) * H(h_t), B(b)>`.
-            Em `temperatura > 0`, retorna a distribuição esparsa exata `q_t` sobre os `K=16` candidatos
-            (usada diretamente pelos verificadores lossless Leviathan e Block Verification).
-    """
-
-    def __init__(
-        self,
-        config: ConfigDFlash2,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        super().__init__()
-        self.vocab_size = config.vocab_size
-        self.rank = config.selector_rank
-        self.top_k = config.selector_top_k
-        self.hidden_projection = nn.Linear(
-            config.hidden_size, config.selector_rank, bias=False, device=dispositivo, dtype=dtype
-        )
-        self.predecessor_codebook = nn.Parameter(
-            torch.empty(config.vocab_size, config.selector_rank, device=dispositivo, dtype=dtype),
-            requires_grad=False,
-        )
-        self.successor_codebook = nn.Parameter(
-            torch.empty(config.vocab_size, config.selector_rank, device=dispositivo, dtype=dtype),
-            requires_grad=False,
-        )
-
-    @torch.no_grad()
-    def selecionar(
-        self,
-        oculto_mascaras: Tensor,
-        logits_unarios: Tensor,
-        ids_ancora: Tensor,
-        *,
-        temperatura: float = 0.0,
-        gerador: torch.Generator | None = None,
-    ) -> ResultadoSelecaoDFlash2:
-        """Executa o walk sequencial de `T - 1` passos selecionando tokens coerentes e `q_t` top-16."""
-        if temperatura < 0.0:
-            raise ValueError(f"temperatura must be >= 0, got {temperatura}.")
-        if oculto_mascaras.ndim != 3 or logits_unarios.ndim != 3:
-            raise ValueError(
-                f"oculto_mascaras and logits_unarios must be 3D; got "
-                f"{tuple(oculto_mascaras.shape)} and {tuple(logits_unarios.shape)}."
-            )
-        lote, gamma, _ = oculto_mascaras.shape
-        if ids_ancora.ndim != 1 or int(ids_ancora.shape[0]) != lote:
-            raise ValueError(
-                f"ids_ancora must have shape [{lote}], got {tuple(ids_ancora.shape)}."
-            )
-
-        unario, candidatos = torch.topk(logits_unarios, self.top_k, dim=-1, sorted=False)
-        h_proj = self.hidden_projection(oculto_mascaras)
-        predecessor = ids_ancora.to(dtype=torch.long)
-
-        caminho: list[Tensor] = []
-        linhas_q: list[Tensor] = []
-        linhas_escores: list[Tensor] = []
-
-        for pos in range(gamma):
-            emb_pred = F.embedding(predecessor, self.predecessor_codebook)
-            emb_suc = F.embedding(candidatos[:, pos], self.successor_codebook)
-            porta = (emb_pred * h_proj[:, pos]).to(torch.float32)
-            transicao = torch.einsum("br,bkr->bk", porta, emb_suc.to(torch.float32))
-            escores = unario[:, pos].to(torch.float32) + transicao
-            linhas_escores.append(escores)
-
-            if temperatura > 0.0:
-                q_t = torch.softmax(escores / float(temperatura), dim=-1)
-                idx_local = amostrar_de_probabilidades(q_t, gerador=gerador)
-                linhas_q.append(q_t)
-            else:
-                idx_local = torch.argmax(escores, dim=-1)
-
-            predecessor = candidatos[:, pos].gather(-1, idx_local.unsqueeze(-1)).squeeze(-1)
-            caminho.append(predecessor)
-
-        tokens_rascunho = torch.stack(caminho, dim=1) if caminho else torch.empty(
-            (lote, 0), dtype=torch.long, device=oculto_mascaras.device
-        )
-        probs_rascunho = torch.stack(linhas_q, dim=1) if linhas_q else None
-        escores_finais = torch.stack(linhas_escores, dim=1) if linhas_escores else torch.empty(
-            (lote, 0, self.top_k), dtype=torch.float32, device=oculto_mascaras.device
-        )
-        return ResultadoSelecaoDFlash2(
-            tokens_rascunho=tokens_rascunho,
-            indices_candidatos=candidatos,
-            probs_rascunho=probs_rascunho,
-            escores_finais=escores_finais,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1561,693 +546,9 @@ class SeletorCandidatosDFlash2(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class ResultadoPropostaDFlash2:
-    """Resultado de um passo completo de proposta DFlash2 para um bloco de largura `T`."""
-
-    ids_bloco: Tensor
-    tokens_rascunho: Tensor
-    indices_candidatos: Tensor
-    probs_rascunho: Tensor | None
-    escores_finais: Tensor
-    oculto_mascaras: Tensor
-
-
-class ModeloRascunhoDFlash2(nn.Module):
-    """Modelo rascunho paralelo DFlash2 completo (5 camadas + seletor + cache SWA-2048).
-
-    @llmdoc Compartilha `embed_tokens` e `lm_head` do modelo alvo (`Qwen4-35B-A3B` ou `Qwen3.8-Flash-Next`)
-            sem duplicar tabelas de vocabulário. Suporta `T=4` e `T=8` (truncamento adaptativo exato quando
-            `config.is_causal=True`), atualização incremental do cache KV circular SWA-2048 e geração das
-            distribuições esparsas `q_t` top-16 para verificação 100% lossless (`δ = 0`).
-    """
-
-    def __init__(
-        self,
-        config: ConfigDFlash2,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> None:
-        super().__init__()
-        self.config = config
-        dtype_efetivo = dtype if dtype is not None else config.dtype_torch
-        self.fc = nn.Linear(
-            config.dim_contexto_alvo, config.hidden_size, bias=False, device=dispositivo, dtype=dtype_efetivo
-        )
-        self.hidden_norm_peso = nn.Parameter(
-            torch.ones(config.hidden_size, device=dispositivo, dtype=dtype_efetivo), requires_grad=False
-        )
-        self.layers = nn.ModuleList(
-            [
-                CamadaDecodificadorDFlash2(config, idx, dispositivo=dispositivo, dtype=dtype_efetivo)
-                for idx in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm_peso = nn.Parameter(
-            torch.ones(config.hidden_size, device=dispositivo, dtype=dtype_efetivo), requires_grad=False
-        )
-        self.seletor_candidatos = SeletorCandidatosDFlash2(config, dispositivo=dispositivo, dtype=dtype_efetivo)
-        self.requires_grad_(False)
-
-    @property
-    def dispositivo(self) -> torch.device:
-        return self.fc.weight.device
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.fc.weight.dtype
-
-    def carregar_pesos_validados(self, pesos: Mapping[str, Tensor]) -> None:
-        """Copia o dicionário validado de tensores canônicos diretamente para os módulos internos."""
-        esperados = self.config.tensores_esperados()
-        faltando = sorted(set(esperados.keys()) - set(pesos.keys()))
-        if faltando:
-            raise ValueError(f"Tensors missing in carregar_pesos_validados: {faltando[:10]}.")
-
-        with torch.no_grad():
-            self.fc.weight.copy_(pesos["fc.weight"])
-            self.hidden_norm_peso.copy_(pesos["hidden_norm.weight"])
-            self.norm_peso.copy_(pesos["norm.weight"])
-            self.seletor_candidatos.hidden_projection.weight.copy_(
-                pesos["candidate_selector.hidden_projection.weight"]
-            )
-            self.seletor_candidatos.predecessor_codebook.copy_(
-                pesos["candidate_selector.predecessor_codebook"]
-            )
-            self.seletor_candidatos.successor_codebook.copy_(
-                pesos["candidate_selector.successor_codebook"]
-            )
-            for idx, camada in enumerate(self.layers):
-                p = f"layers.{idx}"
-                camada.input_layernorm_peso.copy_(pesos[f"{p}.input_layernorm.weight"])
-                camada.post_attention_layernorm_peso.copy_(pesos[f"{p}.post_attention_layernorm.weight"])
-                camada.attention_conv.base_kernel.copy_(pesos[f"{p}.attention_conv.base_kernel"])
-                camada.attention_conv.kernel_projection.weight.copy_(
-                    pesos[f"{p}.attention_conv.kernel_projection.weight"]
-                )
-                camada.mlp_conv.base_kernel.copy_(pesos[f"{p}.mlp_conv.base_kernel"])
-                camada.mlp_conv.kernel_projection.weight.copy_(
-                    pesos[f"{p}.mlp_conv.kernel_projection.weight"]
-                )
-                camada.self_attn.q_proj.weight.copy_(pesos[f"{p}.self_attn.q_proj.weight"])
-                camada.self_attn.k_proj.weight.copy_(pesos[f"{p}.self_attn.k_proj.weight"])
-                camada.self_attn.v_proj.weight.copy_(pesos[f"{p}.self_attn.v_proj.weight"])
-                camada.self_attn.o_proj.weight.copy_(pesos[f"{p}.self_attn.o_proj.weight"])
-                camada.self_attn.q_norm_peso.copy_(pesos[f"{p}.self_attn.q_norm.weight"])
-                camada.self_attn.k_norm_peso.copy_(pesos[f"{p}.self_attn.k_norm.weight"])
-                camada.mlp.gate_proj.weight.copy_(pesos[f"{p}.mlp.gate_proj.weight"])
-                camada.mlp.up_proj.weight.copy_(pesos[f"{p}.mlp.up_proj.weight"])
-                camada.mlp.down_proj.weight.copy_(pesos[f"{p}.mlp.down_proj.weight"])
-
-    def criar_cache_kv(
-        self,
-        tamanho_lote: int = 1,
-        *,
-        dispositivo: str | torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> CacheKVCircularDFlash2:
-        """Aloca `CacheKVCircularDFlash2` com janela `W = config.sliding_window` (padrão `2048`)."""
-        janela = self.config.sliding_window if self.config.sliding_window is not None else 2048
-        return CacheKVCircularDFlash2(
-            num_camadas=self.config.num_hidden_layers,
-            tamanho_lote=tamanho_lote,
-            capacidade_janela=janela,
-            num_cabecas_kv=self.config.num_key_value_heads,
-            head_dim=self.config.head_dim,
-            dispositivo=dispositivo if dispositivo is not None else self.dispositivo,
-            dtype=dtype if dtype is not None else self.dtype,
-        )
-
-    @torch.no_grad()
-    def atualizar_contexto(
-        self,
-        target_hidden: Tensor,
-        cache_kv: CacheKVCircularDFlash2,
-    ) -> Tensor:
-        """Projeta incrementalmente os `n_acc` tokens aceitos e grava `(k_ctx, v_ctx)` no `cache_kv`.
-
-        @param target_hidden Tensor `[B, n_acc, len(taps) * H]` com as características dos tokens aceitos.
-        @param cache_kv Cache circular SWA-2048 cujo `tamanho_logico` indica a posição inicial dos novos tokens.
-        @return Tensor projetado e normalizado `[B, min(n_acc, W), H]` efetivamente gravado no cache.
-        @llmdoc Como `fc`, `hidden_norm`, `k_proj` e `v_proj` são estritamente ponto-a-ponto (sem convolução),
-                em prefills longos (`n_acc > W`) projetamos apenas os últimos `W` tokens que sobrevivem na
-                janela deslizante circular, obtendo resultado bit-exato com menor custo computacional.
-        """
-        if target_hidden.ndim != 3:
-            raise ValueError(f"target_hidden must be 3D [B, n_acc, D_ctx], got {tuple(target_hidden.shape)}.")
-        lote, n_acc, dim_ctx = target_hidden.shape
-        if dim_ctx != self.config.dim_contexto_alvo:
-            raise ValueError(
-                f"Last dimension of target_hidden ({dim_ctx}) differs from the expected ({self.config.dim_contexto_alvo})."
-            )
-        if lote != cache_kv.tamanho_lote:
-            raise ValueError(f"Batch of target_hidden ({lote}) differs from cache_kv ({cache_kv.tamanho_lote}).")
-        if n_acc == 0:
-            return torch.empty((lote, 0, self.config.hidden_size), device=self.dispositivo, dtype=self.dtype)
-
-        pos_inicial = cache_kv.tamanho_logico
-        w = cache_kv.capacidade_janela
-        if n_acc > w:
-            descarte = n_acc - w
-            fatia = target_hidden[:, descarte:]
-            pos_gravar = pos_inicial + descarte
-        else:
-            fatia = target_hidden
-            pos_gravar = pos_inicial
-
-        fatia = fatia.to(device=self.dispositivo, dtype=self.dtype)
-        alvo_proj = rmsnorm_dflash2(
-            self.fc(fatia),
-            self.hidden_norm_peso,
-            self.config.rms_norm_eps,
-            usar_gemma_norm=self.config.use_gemma_norm,
-        )
-        n_gravar = int(alvo_proj.shape[1])
-        pos_ctx = torch.arange(pos_gravar, pos_gravar + n_gravar, device=self.dispositivo, dtype=torch.long)
-        cos_ctx, sin_ctx = calcular_cos_sin_rope(
-            pos_ctx,
-            self.config.head_dim,
-            self.config.rope_theta,
-            self.dtype,
-            partial_rotary_factor=self.config.partial_rotary_factor,
-        )
-
-        for idx, camada in enumerate(self.layers):
-            k_ctx, v_ctx = camada.self_attn.projetar_kv_contexto(alvo_proj, cos_ctx, sin_ctx)
-            cache_kv.gravar_camada(idx, k_ctx, v_ctx, pos_inicial=pos_gravar)
-
-        cache_kv.avancar(n_acc)
-        return alvo_proj
-
-    @torch.no_grad()
-    def avancar_bloco(
-        self,
-        embeddings_ruido: Tensor,
-        cache_kv: CacheKVCircularDFlash2 | None,
-        *,
-        pos_inicio_bloco: int | None = None,
-    ) -> Tensor:
-        """Executa o forward paralelo das 5 camadas DFlash2 sobre o bloco `[B, T, H]` sem poluir o cache.
-
-        @param embeddings_ruido Tensor `[B, T, H]` correspondente a `[ancora, MASK, ..., MASK]`.
-        @param cache_kv Cache circular SWA-2048 contendo os tokens aceitos `[0 .. pos_inicio_bloco - 1]`.
-        @param pos_inicio_bloco Posição absoluta do token âncora (padrão `cache_kv.tamanho_logico`).
-        @return Tensor `[B, T, H]` normalizado pela `norm` final.
-        """
-        if embeddings_ruido.ndim != 3:
-            raise ValueError(
-                f"embeddings_ruido must be 3D [B, T, H], got {tuple(embeddings_ruido.shape)}."
-            )
-        _, comp_t, tam_h = embeddings_ruido.shape
-        if tam_h != self.config.hidden_size:
-            raise ValueError(
-                f"Hidden size of embeddings_ruido ({tam_h}) differs from the expected ({self.config.hidden_size})."
-            )
-        if pos_inicio_bloco is None:
-            pos_inicio_bloco = cache_kv.tamanho_logico if cache_kv is not None else 0
-
-        oculto = embeddings_ruido.to(device=self.dispositivo, dtype=self.dtype)
-        pos_ruido = torch.arange(pos_inicio_bloco, pos_inicio_bloco + comp_t, device=self.dispositivo, dtype=torch.long)
-        cos_ruido, sin_ruido = calcular_cos_sin_rope(
-            pos_ruido,
-            self.config.head_dim,
-            self.config.rope_theta,
-            self.dtype,
-            partial_rotary_factor=self.config.partial_rotary_factor,
-        )
-
-        for camada in self.layers:
-            oculto = camada(
-                oculto,
-                cos_ruido,
-                sin_ruido,
-                cache_kv,
-                pos_inicio_bloco,
-            )
-
-        return rmsnorm_dflash2(
-            oculto,
-            self.norm_peso,
-            self.config.rms_norm_eps,
-            usar_gemma_norm=self.config.use_gemma_norm,
-        )
-
-    @torch.no_grad()
-    def calcular_logits(self, oculto: Tensor, peso_lm_head: Tensor) -> Tensor:
-        """Projeta `oculto` `[B, L, H]` usando `lm_head.weight` `[V, H]` compartilhado do modelo alvo."""
-        logits = F.linear(oculto.to(dtype=peso_lm_head.dtype), peso_lm_head)
-        if self.config.output_multiplier != 1.0:
-            logits = logits * float(self.config.output_multiplier)
-        softcap = self.config.final_logit_softcapping
-        if softcap is not None and softcap > 0.0:
-            logits = torch.tanh(logits / float(softcap)) * float(softcap)
-        return logits
-
-    @torch.no_grad()
-    def propor_bloco(
-        self,
-        ids_ancora: Tensor,
-        peso_embed_tokens: Tensor,
-        peso_lm_head: Tensor,
-        cache_kv: CacheKVCircularDFlash2,
-        *,
-        tamanho_bloco: int | None = None,
-        temperatura: float = 0.0,
-        gerador: torch.Generator | None = None,
-        target_hidden_novo: Tensor | None = None,
-    ) -> ResultadoPropostaDFlash2:
-        """Executa atualização incremental opcional + forward paralelo de largura `T` + seletor top-16.
-
-        @param ids_ancora Tensor inteiro `[B]` com o token âncora na posição `cache_kv.tamanho_logico`.
-        @param peso_embed_tokens Peso `embed_tokens.weight` `[V, H]` compartilhado do modelo alvo.
-        @param peso_lm_head Peso `lm_head.weight` `[V, H]` compartilhado do modelo alvo.
-        @param cache_kv Cache circular SWA-2048.
-        @param tamanho_bloco Largura do bloco `T` (ex.: `4` ou `8`; padrão `config.block_size`).
-        @param temperatura `0.0` para greedy determinístico ou `> 0.0` para amostragem com retorno de `q_t` top-16.
-        @param gerador `torch.Generator` opcional para reprodutibilidade.
-        @param target_hidden_novo Opcional `[B, n_acc, len(taps) * H]` para atualizar o cache antes de propor.
-        @return `ResultadoPropostaDFlash2` contendo `ids_bloco` `[B, T]`, `tokens_rascunho` `[B, T-1]`,
-                `indices_candidatos` `[B, T-1, 16]` e `probs_rascunho` `[B, T-1, 16] | None`.
-        """
-        t_bloco = self.config.block_size if tamanho_bloco is None else int(tamanho_bloco)
-        if t_bloco < 2:
-            raise ValueError(f"tamanho_bloco must be >= 2, got {t_bloco}.")
-
-        if target_hidden_novo is not None:
-            self.atualizar_contexto(target_hidden_novo, cache_kv)
-
-        ancora = ids_ancora.to(device=self.dispositivo, dtype=torch.long)
-        if ancora.ndim == 0:
-            ancora = ancora.unsqueeze(0)
-        lote = int(ancora.shape[0])
-
-        ids_entrada = torch.full(
-            (lote, t_bloco),
-            self.config.mask_token_id,
-            dtype=torch.long,
-            device=self.dispositivo,
-        )
-        ids_entrada[:, 0] = ancora
-
-        emb_ruido = F.embedding(ids_entrada.to(device=peso_embed_tokens.device), peso_embed_tokens)
-        if self.config.input_embedding_scale != 1.0:
-            emb_ruido = emb_ruido * float(self.config.input_embedding_scale)
-
-        oculto_bloco = self.avancar_bloco(emb_ruido, cache_kv)
-        oculto_mascaras = oculto_bloco[:, 1:, :]
-        logits = self.calcular_logits(oculto_mascaras, peso_lm_head)
-        sel = self.seletor_candidatos.selecionar(
-            oculto_mascaras,
-            logits,
-            ancora,
-            temperatura=temperatura,
-            gerador=gerador,
-        )
-        ids_bloco = torch.cat((ancora.unsqueeze(1), sel.tokens_rascunho), dim=1)
-        return ResultadoPropostaDFlash2(
-            ids_bloco=ids_bloco,
-            tokens_rascunho=sel.tokens_rascunho,
-            indices_candidatos=sel.indices_candidatos,
-            probs_rascunho=sel.probs_rascunho,
-            escores_finais=sel.escores_finais,
-            oculto_mascaras=oculto_mascaras,
-        )
-
-
 # ---------------------------------------------------------------------------
 # Verificadores 100% Lossless (`δ = 0`): Greedy, Leviathan e Block Verification
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ResultadoVerificacaoDFlash2:
-    """Resultado lossless da verificação de um bloco `[ancora, x_1, ..., x_gamma]` contra o alvo."""
-
-    n_aceitos: Tensor
-    tokens_bonus: Tensor
-    tokens_emitidos: tuple[tuple[int, ...], ...]
-
-    @property
-    def comprimento_aceitacao_medio(self) -> float:
-        """Comprimento médio de aceitação `AL = mean(n_aceitos + 1)` neste passo."""
-        return float((self.n_aceitos.to(torch.float32) + 1.0).mean().item())
-
-
-def _garantir_lote_verificacao(
-    tokens_rascunho: Tensor,
-    alvo_tensor: Tensor,
-) -> tuple[Tensor, Tensor, bool]:
-    """Padroniza entradas 1D/2D (`B=1`) para 2D/3D com eixo de lote explícito."""
-    era_sem_lote = tokens_rascunho.ndim == 1
-    if era_sem_lote:
-        tokens_rascunho = tokens_rascunho.unsqueeze(0)
-    if alvo_tensor.ndim == 2:
-        alvo_tensor = alvo_tensor.unsqueeze(0)
-    if tokens_rascunho.ndim != 2 or alvo_tensor.ndim != 3:
-        raise ValueError(
-            f"Invalid shapes in verification: tokens_rascunho={tuple(tokens_rascunho.shape)}, "
-            f"alvo={tuple(alvo_tensor.shape)}."
-        )
-    lote, gamma = tokens_rascunho.shape
-    if int(alvo_tensor.shape[0]) != lote or int(alvo_tensor.shape[1]) != gamma + 1:
-        raise ValueError(
-            f"Expected alvo with shape [{lote}, {gamma + 1}, V], got {tuple(alvo_tensor.shape)}."
-        )
-    return tokens_rascunho.to(torch.long), alvo_tensor, era_sem_lote
-
-
-def _avaliar_q_no_token(
-    tokens_rascunho: Tensor,
-    probs_rascunho: Tensor,
-    indices_rascunho: Tensor | None,
-) -> Tensor:
-    """Obtém `q_t(x_t)` de shape `[B, gamma]` a partir de `probs_rascunho` esparso top-`K` ou denso."""
-    if indices_rascunho is None:
-        return probs_rascunho.gather(-1, tokens_rascunho.unsqueeze(-1)).squeeze(-1)
-    mascara = indices_rascunho == tokens_rascunho.unsqueeze(-1)
-    return (probs_rascunho * mascara.to(probs_rascunho.dtype)).sum(dim=-1)
-
-
-def _montar_residuo_normalizado(
-    p_alvo_pos: Tensor,
-    probs_rascunho_pos: Tensor,
-    indices_rascunho_pos: Tensor | None,
-    escala_alvo: float = 1.0,
-) -> Tensor:
-    """Calcula a distribuição residual `norm(max(escala_alvo * p_alvo - q_rascunho, 0))` em FP32."""
-    residuo = p_alvo_pos.to(torch.float32) * float(escala_alvo)
-    if indices_rascunho_pos is None:
-        residuo = residuo - probs_rascunho_pos.to(torch.float32)
-    else:
-        residuo = residuo.clone()
-        residuo.scatter_add_(0, indices_rascunho_pos.to(torch.long), -probs_rascunho_pos.to(torch.float32))
-    residuo.clamp_min_(0.0)
-    total = residuo.sum()
-    if float(total.item()) > 0.0:
-        return residuo / total
-    p_norm = p_alvo_pos.to(torch.float32).clamp_min(0.0)
-    soma_p = p_norm.sum()
-    return p_norm / soma_p.clamp_min(torch.finfo(torch.float32).tiny)
-
-
-def verificar_bloco_greedy_dflash2(
-    tokens_rascunho: Tensor,
-    logits_alvo: Tensor,
-) -> ResultadoVerificacaoDFlash2:
-    """Verificador greedy bit-exato (`δ = 0`) para bloco `[ancora, x_1, ..., x_gamma]`.
-
-    @param tokens_rascunho Tensor inteiro `[B, gamma]` (ou `[gamma]`) com os `T - 1` tokens propostos.
-    @param logits_alvo Tensor `[B, gamma + 1, V]` (ou `[gamma + 1, V]`) com logits do alvo em `0..gamma`.
-    @return `ResultadoVerificacaoDFlash2` com `n_aceitos` em `[0, gamma]`, `tokens_bonus` e `tokens_emitidos`.
-    """
-    rascunhos, logits, _ = _garantir_lote_verificacao(tokens_rascunho, logits_alvo)
-    lote, gamma = rascunhos.shape
-    posterior = torch.argmax(logits, dim=-1)
-    if gamma > 0:
-        acertos = (rascunhos == posterior[:, :-1]).to(torch.int64)
-        n_aceitos = acertos.cumprod(dim=-1).sum(dim=-1)
-    else:
-        n_aceitos = torch.zeros(lote, dtype=torch.int64, device=rascunhos.device)
-
-    idx_lote = torch.arange(lote, device=rascunhos.device)
-    tokens_bonus = posterior[idx_lote, n_aceitos]
-
-    emitidos: list[tuple[int, ...]] = []
-    for b in range(lote):
-        na = int(n_aceitos[b].item())
-        seq = [int(v) for v in rascunhos[b, :na].tolist()]
-        seq.append(int(tokens_bonus[b].item()))
-        emitidos.append(tuple(seq))
-
-    return ResultadoVerificacaoDFlash2(
-        n_aceitos=n_aceitos,
-        tokens_bonus=tokens_bonus,
-        tokens_emitidos=tuple(emitidos),
-    )
-
-
-def verificar_bloco_leviathan_dflash2(
-    tokens_rascunho: Tensor,
-    logits_alvo: Tensor | None,
-    probs_rascunho: Tensor,
-    *,
-    indices_rascunho: Tensor | None = None,
-    temperatura: float = 1.0,
-    top_p: float = 1.0,
-    top_k: int = 0,
-    probs_alvo: Tensor | None = None,
-    gerador: torch.Generator | None = None,
-) -> ResultadoVerificacaoDFlash2:
-    """Amostragem especulativa por rejeição exata (Leviathan et al., 2023, `δ = 0`) com `q_t` esparso top-16.
-
-    @param tokens_rascunho Tokens propostos `[B, gamma]` (ou `[gamma]`) amostrados sequencialmente de `q_t`.
-    @param logits_alvo Logits do alvo `[B, gamma + 1, V]` (opcional se `probs_alvo` for fornecido).
-    @param probs_rascunho Distribuições `q_t` `[B, gamma, K]` (esparsa com `indices_rascunho`) ou `[B, gamma, V]`.
-    @param indices_rascunho Índices de vocabulário `[B, gamma, K]` dos candidatos top-`K` (`None` se denso).
-    @param temperatura Temperatura do alvo (`> 0`).
-    @param top_p Corte nucleus `top_p` do alvo em `(0, 1]`.
-    @param top_k Corte `top_k` do alvo (`0` desliga).
-    @param probs_alvo Distribuição alvo pré-calculada `[B, gamma + 1, V]` (opcional).
-    @param gerador `torch.Generator` opcional para amostragem determinística.
-    @return `ResultadoVerificacaoDFlash2` cuja distribuição marginal/conjunta é idêntica à do modelo alvo (`δ = 0`).
-    """
-    if probs_alvo is None:
-        if logits_alvo is None:
-            raise ValueError("Provide logits_alvo or probs_alvo to verificar_bloco_leviathan_dflash2.")
-        probs_alvo_t = probabilidades_amostragem(logits_alvo, temperatura, top_p=top_p, top_k=top_k)
-    else:
-        probs_alvo_t = probs_alvo.to(torch.float32)
-
-    rascunhos, p_alvo, _ = _garantir_lote_verificacao(tokens_rascunho, probs_alvo_t)
-    q_rasc = probs_rascunho.unsqueeze(0) if probs_rascunho.ndim == 2 else probs_rascunho
-    q_rasc = q_rasc.to(device=p_alvo.device, dtype=torch.float32)
-    idx_rasc = (
-        indices_rascunho.unsqueeze(0)
-        if (indices_rascunho is not None and indices_rascunho.ndim == 2)
-        else indices_rascunho
-    )
-    if idx_rasc is not None:
-        idx_rasc = idx_rasc.to(device=p_alvo.device, dtype=torch.long)
-
-    lote, gamma = rascunhos.shape
-    p_tok = p_alvo[:, :gamma].gather(-1, rascunhos.unsqueeze(-1)).squeeze(-1)
-    q_tok = _avaliar_q_no_token(rascunhos, q_rasc, idx_rasc)
-    uniformes = torch.rand((lote, gamma), dtype=torch.float32, device=p_alvo.device, generator=gerador)
-    aceito_pos = (uniformes * q_tok < p_tok).to(torch.int64)
-    n_aceitos = aceito_pos.cumprod(dim=-1).sum(dim=-1) if gamma > 0 else torch.zeros(
-        lote, dtype=torch.int64, device=p_alvo.device
-    )
-
-    tokens_bonus_lista: list[int] = []
-    emitidos: list[tuple[int, ...]] = []
-    for b in range(lote):
-        na = int(n_aceitos[b].item())
-        if na == gamma:
-            bonus_t = amostrar_de_probabilidades(p_alvo[b, gamma].unsqueeze(0), gerador=gerador)[0]
-        else:
-            residuo = _montar_residuo_normalizado(
-                p_alvo[b, na],
-                q_rasc[b, na],
-                idx_rasc[b, na] if idx_rasc is not None else None,
-                escala_alvo=1.0,
-            )
-            bonus_t = amostrar_de_probabilidades(residuo.unsqueeze(0), gerador=gerador)[0]
-        bonus_id = int(bonus_t.item())
-        tokens_bonus_lista.append(bonus_id)
-        seq = [int(v) for v in rascunhos[b, :na].tolist()]
-        seq.append(bonus_id)
-        emitidos.append(tuple(seq))
-
-    return ResultadoVerificacaoDFlash2(
-        n_aceitos=n_aceitos,
-        tokens_bonus=torch.tensor(tokens_bonus_lista, dtype=torch.long, device=p_alvo.device),
-        tokens_emitidos=tuple(emitidos),
-    )
-
-
-def verificar_bloco_conjunto_dflash2(
-    tokens_rascunho: Tensor,
-    logits_alvo: Tensor | None,
-    probs_rascunho: Tensor,
-    *,
-    indices_rascunho: Tensor | None = None,
-    temperatura: float = 1.0,
-    top_p: float = 1.0,
-    top_k: int = 0,
-    probs_alvo: Tensor | None = None,
-    gerador: torch.Generator | None = None,
-) -> ResultadoVerificacaoDFlash2:
-    """Block Verification conjunto exato (Sun et al., 2024, Algoritmo 2, `δ = 0`) sobre `q_t` esparso top-16.
-
-    @llmdoc Implementa fielmente o Algoritmo 2 + Equações (3) e (4) de Sun et al. (arXiv:2403.10444):
-            - Mantém `rho_0 = 1`, `rho_i = min(rho_{i-1} * p(X_i) / q(X_i), 1)` para `i = 1..gamma`;
-            - Calcula `h_gamma = rho_gamma` e, para `i < gamma`, `h_i = S_i / (S_i + 1 - rho_i)` onde
-              `S_i = sum_x max(rho_i * p_i(x) - q_i(x), 0)`;
-            - Para `q_i` esparso top-`K` (`K=16`), usa a identidade exata `O(K)`:
-              `S_i = rho_i * sum_x p_i(x) - sum_{k=0}^{K-1} min(rho_i * p_i(c_k), q_i(k))`;
-            - Avalia TODOS os sub-blocos `i = 1..gamma` (sem interromper na primeira rejeição), escolhendo
-              o maior `tau` aceito (`eta_i < h_i`), e amostra o token bônus de `p_gamma` (se `tau == gamma`)
-              ou de `norm(max(rho_tau * p_tau - q_tau, 0))` (se `tau < gamma`).
-            Acopla o bloco inteiro obtendo `E[AL] >= E[AL_leviathan]` com `δ = 0` exato.
-    """
-    if probs_alvo is None:
-        if logits_alvo is None:
-            raise ValueError("Provide logits_alvo or probs_alvo to verificar_bloco_conjunto_dflash2.")
-        probs_alvo_t = probabilidades_amostragem(logits_alvo, temperatura, top_p=top_p, top_k=top_k)
-    else:
-        probs_alvo_t = probs_alvo.to(torch.float32)
-
-    rascunhos, p_alvo, _ = _garantir_lote_verificacao(tokens_rascunho, probs_alvo_t)
-    q_rasc = probs_rascunho.unsqueeze(0) if probs_rascunho.ndim == 2 else probs_rascunho
-    q_rasc = q_rasc.to(device=p_alvo.device, dtype=torch.float32)
-    idx_rasc = (
-        indices_rascunho.unsqueeze(0)
-        if (indices_rascunho is not None and indices_rascunho.ndim == 2)
-        else indices_rascunho
-    )
-    if idx_rasc is not None:
-        idx_rasc = idx_rasc.to(device=p_alvo.device, dtype=torch.long)
-
-    lote, gamma = rascunhos.shape
-    p_tok = p_alvo[:, :gamma].gather(-1, rascunhos.unsqueeze(-1)).squeeze(-1)
-    q_tok = _avaliar_q_no_token(rascunhos, q_rasc, idx_rasc)
-    etas = torch.rand((lote, gamma), dtype=torch.float32, device=p_alvo.device, generator=gerador)
-
-    n_aceitos_lista: list[int] = []
-    tokens_bonus_lista: list[int] = []
-    emitidos: list[tuple[int, ...]] = []
-
-    for b in range(lote):
-        tau = 0
-        rhos = [1.0] * (gamma + 1)
-        for i in range(1, gamma + 1):
-            p_val = float(p_tok[b, i - 1].item())
-            q_val = float(q_tok[b, i - 1].item())
-            rho_ant = rhos[i - 1]
-            if q_val > 0.0:
-                rho_i = min(rho_ant * (p_val / q_val), 1.0)
-            else:
-                rho_i = 1.0 if (rho_ant * p_val) > 0.0 else 0.0
-            rhos[i] = rho_i
-
-            if i == gamma:
-                h_i = rho_i
-            else:
-                if idx_rasc is not None:
-                    p_cand = p_alvo[b, i].gather(0, idx_rasc[b, i])
-                    q_cand = q_rasc[b, i]
-                    soma_p = float(p_alvo[b, i].sum().item())
-                    overlap = float(torch.minimum(rho_i * p_cand, q_cand).sum().item())
-                    s_i = max(rho_i * soma_p - overlap, 0.0)
-                else:
-                    s_i = float(torch.clamp(rho_i * p_alvo[b, i] - q_rasc[b, i], min=0.0).sum().item())
-                denom = s_i + (1.0 - rho_i)
-                h_i = (s_i / denom) if denom > 0.0 else 0.0
-
-            if float(etas[b, i - 1].item()) < h_i:
-                tau = i
-
-        n_aceitos_lista.append(tau)
-        if tau == gamma:
-            bonus_t = amostrar_de_probabilidades(p_alvo[b, gamma].unsqueeze(0), gerador=gerador)[0]
-        else:
-            residuo = _montar_residuo_normalizado(
-                p_alvo[b, tau],
-                q_rasc[b, tau],
-                idx_rasc[b, tau] if idx_rasc is not None else None,
-                escala_alvo=rhos[tau],
-            )
-            bonus_t = amostrar_de_probabilidades(residuo.unsqueeze(0), gerador=gerador)[0]
-
-        bonus_id = int(bonus_t.item())
-        tokens_bonus_lista.append(bonus_id)
-        seq = [int(v) for v in rascunhos[b, :tau].tolist()]
-        seq.append(bonus_id)
-        emitidos.append(tuple(seq))
-
-    return ResultadoVerificacaoDFlash2(
-        n_aceitos=torch.tensor(n_aceitos_lista, dtype=torch.int64, device=p_alvo.device),
-        tokens_bonus=torch.tensor(tokens_bonus_lista, dtype=torch.long, device=p_alvo.device),
-        tokens_emitidos=tuple(emitidos),
-    )
-
-
-def resolver_verificador_dflash2(valor: str | None = None) -> str:
-    """Resolve e valida o verificador lossless DFlash2 (`bloco` Sun et al. ou `leviathan`, `δ = 0`).
-
-    @param valor Valor explícito; quando `None`, lê `MK_DFLASH2_VERIFICADOR` (padrão `"bloco"`).
-    @return `"bloco"` ou `"leviathan"`.
-    @throws ValueError Se o valor informado não estiver em `VERIFICADORES_DFLASH2_VALIDOS`.
-    @llmdoc Fail-loud na configuração para impedir fallback silencioso em A/B ou produção.
-    """
-    bruto = os.environ.get("MK_DFLASH2_VERIFICADOR", "bloco") if valor is None else valor
-    norm = str(bruto).strip().lower()
-    if norm not in VERIFICADORES_DFLASH2_VALIDOS:
-        raise ValueError(
-            f"Invalid MK_DFLASH2_VERIFICADOR: {bruto!r}. "
-            f"Accepted values: {', '.join(VERIFICADORES_DFLASH2_VALIDOS)}."
-        )
-    return norm
-
-
-def verificar_bloco_dflash2(
-    tokens_rascunho: Tensor,
-    logits_alvo: Tensor,
-    probs_rascunho: Tensor | None = None,
-    *,
-    indices_rascunho: Tensor | None = None,
-    temperatura: float = 0.0,
-    top_p: float = 1.0,
-    top_k: int = 0,
-    min_p: float = 0.0,
-    verificador: str | None = None,
-    gerador: torch.Generator | None = None,
-) -> ResultadoVerificacaoDFlash2:
-    """Despacha a verificação 100% lossless (`δ = 0`) de um bloco DFlash2 (`greedy`, `bloco` ou `leviathan`).
-
-    @param tokens_rascunho Tokens propostos `[B, gamma]` ou `[gamma]` (`gamma = T - 1`).
-    @param logits_alvo Logits do modelo alvo `[B, gamma + 1, V]` ou `[gamma + 1, V]`.
-    @param probs_rascunho Distribuição `q_t` `[B, gamma, K]` (obrigatória quando `temperatura > 0` e `top_p > 0`).
-    @param indices_rascunho Índices top-`K` `[B, gamma, K]` correspondentes a `probs_rascunho`.
-    @param temperatura Temperatura da requisição (`<= 0` usa greedy).
-    @param top_p Nucleus sampling (`<= 0` usa greedy).
-    @param top_k Limite `top_k` (`0` desabilitado).
-    @param min_p Piso relativo `min_p` em `[0, 1)`.
-    @param verificador `"bloco"` (Sun et al., padrão) ou `"leviathan"` (Leviathan et al.).
-    @param gerador `torch.Generator` opcional para amostragem determinística.
-    @return `ResultadoVerificacaoDFlash2` com `n_aceitos`, `tokens_bonus` e `tokens_emitidos`.
-    @llmdoc Ponto único compartilhado por `MotorQwen4MI300` e `MotorStandaloneMI300` garantindo `δ = 0`.
-    """
-    if temperatura <= 0.0 or top_p <= 0.0:
-        return verificar_bloco_greedy_dflash2(tokens_rascunho, logits_alvo)
-    if probs_rascunho is None:
-        raise ValueError("probs_rascunho is required when temperatura > 0 and top_p > 0.")
-    modo = resolver_verificador_dflash2(verificador)
-    probs_alvo = probabilidades_amostragem(
-        logits_alvo,
-        float(temperatura),
-        top_p=float(top_p),
-        top_k=int(top_k),
-        min_p=float(min_p),
-    )
-    if modo == "bloco":
-        return verificar_bloco_conjunto_dflash2(
-            tokens_rascunho,
-            None,
-            probs_rascunho,
-            indices_rascunho=indices_rascunho,
-            probs_alvo=probs_alvo,
-            gerador=gerador,
-        )
-    return verificar_bloco_leviathan_dflash2(
-        tokens_rascunho,
-        None,
-        probs_rascunho,
-        indices_rascunho=indices_rascunho,
-        probs_alvo=probs_alvo,
-        gerador=gerador,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2334,223 +635,6 @@ def resolver_caminho_checkpoint_dflash2(
     )
 
 
-def resolver_caminho_so_dflash2(
-    *,
-    pasta_core: str | Path | None = None,
-    caminho_so: str | Path | None = None,
-) -> Path:
-    """Resolve o caminho de `dflash2_draft.so` seguindo a precedência oficial (fail-loud se ausente).
-
-    @param pasta_core Diretório de build core opcional (`pasta_core / "dflash2_draft.so"`).
-    @param caminho_so Caminho explícito opcional (prioridade máxima quando fornecido).
-    @return `Path` existente de `dflash2_draft.so`.
-    @llmdoc Precedência oficial:
-            1) `caminho_so` explícito;
-            2) variável de ambiente `MK_DFLASH2_SO`;
-            3) `pasta_core / "dflash2_draft.so"`;
-            4) `CAMINHO_SO_DFLASH2_PADRAO` (`<REDLINE_BUILD_DIR>/dflash2_draft.so` ou `./build/gfx942/dflash2_draft.so`).
-    """
-    tentados: list[Path] = []
-    if caminho_so is not None:
-        p = Path(caminho_so)
-        if not p.is_file():
-            raise FileNotFoundError(f"DFlash2 HIP library not found at caminho_so={p}.")
-        return p
-
-    env_so = os.environ.get("MK_DFLASH2_SO", "").strip()
-    if env_so:
-        p_env = Path(env_so)
-        if not p_env.is_file():
-            raise FileNotFoundError(f"DFlash2 HIP library not found at MK_DFLASH2_SO={p_env}.")
-        return p_env
-
-    if pasta_core is not None:
-        p_core = Path(pasta_core) / "dflash2_draft.so"
-        tentados.append(p_core)
-        if p_core.is_file():
-            return p_core
-
-    tentados.append(CAMINHO_SO_DFLASH2_PADRAO)
-    if CAMINHO_SO_DFLASH2_PADRAO.is_file():
-        return CAMINHO_SO_DFLASH2_PADRAO
-
-    lista = ", ".join(str(x) for x in tentados)
-    raise FileNotFoundError(
-        f"Native library dflash2_draft.so not found. Paths checked (besides MK_DFLASH2_SO): {lista}."
-    )
-
-
-def configurar_assinaturas_dflash2_hip(
-    lib: Any,
-    *,
-    aceitar_abi_legada: bool = False,
-) -> Any:
-    """Valida ABI v6 (`mk_dflash2_abi_versao() == 6`) e os 18 símbolos antes de configurar `argtypes`/`restype`.
-
-    @param lib Objeto `ctypes.CDLL` (ou biblioteca compatível) carregado de `dflash2_draft.so`.
-    @param aceitar_abi_legada Quando `True`, permite configurar bibliotecas `v1..v5` retrocompatíveis.
-    @return O próprio objeto `lib` configurado.
-    @throws RuntimeError Se `mk_dflash2_abi_versao` estiver ausente, retornar versão incompatível com
-            `ABI_VERSAO_DFLASH2_HIP` (`6`) ou se algum símbolo exigido pela versão faltar.
-    @llmdoc Cada assinatura espelha rigorosamente os `extern "C"` de `kernels/gfx942/dflash2_draft.hip`
-            (ABI v6, preservando 100% dos 18 símbolos `v1..v6`).
-    """
-    vp = ctypes.c_void_p
-    ci = ctypes.c_int
-    cf = ctypes.c_float
-    cu32 = ctypes.c_uint32
-    eh_cdll = isinstance(lib, ctypes.CDLL)
-
-    mapa_simbolos_por_versao: dict[int, tuple[str, ...]] = {
-        1: SIMBOLOS_ABI_DFLASH2_HIP_V1,
-        2: SIMBOLOS_ABI_DFLASH2_HIP_V2,
-        3: SIMBOLOS_ABI_DFLASH2_HIP_V3,
-        4: SIMBOLOS_ABI_DFLASH2_HIP_V4,
-        5: SIMBOLOS_ABI_DFLASH2_HIP_V5,
-        6: SIMBOLOS_ABI_DFLASH2_HIP_V6,
-    }
-
-    faltando_alvo = [simb for simb in SIMBOLOS_ABI_DFLASH2_HIP_V6 if not hasattr(lib, simb)]
-    if not hasattr(lib, "mk_dflash2_abi_versao"):
-        raise RuntimeError(
-            f"Incompatible DFlash2 HIP library: required symbol 'mk_dflash2_abi_versao' missing "
-            f"(expected ABI version {ABI_VERSAO_DFLASH2_HIP}; "
-            f"missing ABI v{ABI_VERSAO_DFLASH2_HIP} symbols: {faltando_alvo})."
-        )
-
-    fn_abi = getattr(lib, "mk_dflash2_abi_versao")
-    if eh_cdll or hasattr(fn_abi, "argtypes"):
-        fn_abi.argtypes = []
-        fn_abi.restype = cu32
-
-    versao = int(fn_abi())
-    if aceitar_abi_legada:
-        if versao not in mapa_simbolos_por_versao:
-            raise RuntimeError(
-                f"Incompatible ABI version in the DFlash2 HIP library: got {versao}, "
-                f"supported 1..{ABI_VERSAO_DFLASH2_HIP}."
-            )
-        simbolos_exigidos = mapa_simbolos_por_versao[versao]
-    else:
-        if versao != ABI_VERSAO_DFLASH2_HIP:
-            detalhe_faltando = (
-                f"; missing ABI v{ABI_VERSAO_DFLASH2_HIP} symbols: {faltando_alvo}"
-                if faltando_alvo
-                else ""
-            )
-            raise RuntimeError(
-                f"Incompatible ABI version in the DFlash2 HIP library: got {versao}, "
-                f"expected {ABI_VERSAO_DFLASH2_HIP}{detalhe_faltando}."
-            )
-        simbolos_exigidos = SIMBOLOS_ABI_DFLASH2_HIP_V6
-
-    faltando = [simb for simb in simbolos_exigidos if not hasattr(lib, simb)]
-    if faltando:
-        raise RuntimeError(
-            f"Incomplete DFlash2 HIP library (ABI version {versao}; "
-            f"missing ABI v{versao} symbols): {faltando}."
-        )
-
-    todas_assinaturas: dict[str, tuple[list[Any], Any]] = {
-        "mk_dflash2_abi_versao": ([], cu32),
-        "mk_dflash2_extrair_hc_mean_bf16": ([vp, vp, ci, ci, ci, ci, ci, vp], ci),
-        "mk_dflash2_copiar_tap_bf16": ([vp, vp, ci, ci, ci, ci, vp], ci),
-        "mk_dflash2_rmsnorm_bf16": ([vp, vp, vp, ci, ci, cf, vp], ci),
-        "mk_dflash2_conv_pre_bf16": ([vp, vp, vp, vp, ci, ci, ci, vp], ci),
-        "mk_dflash2_conv_pos_add_rmsnorm_bf16": ([vp, vp, vp, vp, vp, vp, ci, ci, ci, cf, vp], ci),
-        "mk_dflash2_kv_ctx_norm_rope_scatter_dev_bf16": (
-            [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, cf, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_qkv_norm_rope_dev_bf16": (
-            [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, cf, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_attn_swa_dev_bf16": (
-            [vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, ci, ci, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_attn_swa_splitkv_dev_bf16": (
-            [vp] * 10 + [ci] * 9 + [cf, vp],
-            ci,
-        ),
-        "mk_dflash2_swiglu_bf16": ([vp, vp, ci, ci, vp], ci),
-        "mk_dflash2_topk16_bf16": ([vp, vp, vp, vp, ci, ci, vp], ci),
-        "mk_dflash2_seletor_walk_dev": (
-            [vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp],
-            ci,
-        ),
-        "mk_dflash2_preparar_entrada_bloco_dev": (
-            [vp, vp, vp, vp, ci, ci, ci, ci, ci, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_gemm_skinny_bf16": ([vp, vp, vp, ci, ci, ci, vp], ci),
-        "mk_dflash2_gemm_gate_up_swiglu_bf16": ([vp, vp, vp, ci, ci, ci, vp], ci),
-        "mk_dflash2_lm_head_topk16_bf16": (
-            [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, cf, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_lm_head_poda2_topk16_bf16": (
-            [vp] * 14 + [ci] * 6 + [cf, cf, vp],
-            ci,
-        ),
-        "mk_dflash2_verificar_bloco_dev": (
-            [vp] * 22 + [ci, ci, ci, ci, ci, vp],
-            ci,
-        ),
-        "mk_dflash2_verificar_greedy_dev": (
-            [vp] * 10 + [ci, ci, ci, vp],
-            ci,
-        ),
-        "mk_dflash2_empacotar_d2h_dev": (
-            [vp] * 6 + [ci, ci, vp],
-            ci,
-        ),
-    }
-
-    for nome in simbolos_exigidos:
-        argtypes, restype = todas_assinaturas[nome]
-        fn = getattr(lib, nome)
-        if eh_cdll or hasattr(fn, "argtypes"):
-            fn.argtypes = argtypes
-            fn.restype = restype
-    return lib
-
-
-def carregar_biblioteca_dflash2_hip(
-    *,
-    pasta_core: str | Path | None = None,
-    caminho_so: str | Path | None = None,
-    lib_hip: Any | None = None,
-) -> tuple[Any, Path | None]:
-    """Carrega e valida `dflash2_draft.so` (ABI v6, `mk_dflash2_abi_versao() == 6`).
-
-    @param pasta_core Diretório de build core opcional.
-    @param caminho_so Caminho explícito de `dflash2_draft.so` (opcional).
-    @param lib_hip Biblioteca já carregada ou mock injetado para testes CPU (opcional).
-    @return Tupla `(lib, caminho_resolvido)`.
-    @llmdoc Encaminha `pasta_core`/`caminho_so` para `resolver_caminho_so_dflash2` e valida os 18 símbolos ABI v6.
-    """
-    if lib_hip is not None:
-        configurar_assinaturas_dflash2_hip(lib_hip)
-        versao = int(lib_hip.mk_dflash2_abi_versao())
-        if versao != ABI_VERSAO_DFLASH2_HIP:
-            raise RuntimeError(
-                f"Incompatible ABI version in lib_hip: got {versao}, expected {ABI_VERSAO_DFLASH2_HIP}."
-            )
-        return lib_hip, None
-
-    caminho = resolver_caminho_so_dflash2(pasta_core=pasta_core, caminho_so=caminho_so)
-    lib = ctypes.CDLL(str(caminho))
-    configurar_assinaturas_dflash2_hip(lib)
-    versao = int(lib.mk_dflash2_abi_versao())
-    if versao != ABI_VERSAO_DFLASH2_HIP:
-        raise RuntimeError(
-            f"Incompatible ABI version in {caminho}: got {versao}, expected {ABI_VERSAO_DFLASH2_HIP}."
-        )
-    return lib, caminho
-
-
 def _ptr_void(tensor: Tensor | None) -> ctypes.c_void_p:
     """Retorna ponteiro `ctypes.c_void_p` do `data_ptr()` de `tensor` (ou ponteiro nulo se `None`)."""
     if tensor is None:
@@ -2564,10 +648,9 @@ def _identidade_tensor_poda2(t: Tensor) -> tuple[int, int, tuple[int, ...], int 
     @param t Tensor PyTorch de entrada (normal ou criado sob `torch.inference_mode()`).
     @return Tupla `(id(t), data_ptr, shape, versao)`, onde `versao` é `int` para tensores normais e `None`
             para tensores de inferência (`torch.inference_mode()` não rastreia `_version`).
-    @llmdoc Tensores criados sob `torch.inference_mode()` levantam `RuntimeError` ao acessar `._version`,
-            e mutações in-place dentro de `inference_mode()` não são detectáveis por `_version`. Por isso,
-            este helper devolve `versao=None` sem falhar no bind/replay, e o despacho `poda2` exige
-            `versao is not None` (mesma política conservadora de `_versao_tensor_segura` em `prefill_mi300.py`).
+    @llmdoc Tensores criados sob `torch.inference_mode()` levantam `RuntimeError` ao acessar `._version`, e mutações
+            in-place dentro de `inference_mode()` não são detectáveis por `_version`. Por isso, este helper devolve
+            `versao=None` sem falhar no bind/replay, e o despacho `poda2` exige `versao is not None`.
     """
     try:
         versao: int | None = int(getattr(t, "_version", 0))
@@ -2607,9 +690,6 @@ def _na_stream_hip(
     @param stream_ptr Ponteiro de stream HIP (`int`, `ctypes.c_void_p` ou `None`).
     @param is_cuda Opcional; quando `False`, executa no-op imediato sem tocar `torch.cuda`.
                    Quando `None`, consulta `torch.cuda.is_available()`.
-    @llmdoc Mantém todas as ops PyTorch (`fill_`, `copy_`, `torch.mm` e alocações temporárias)
-            alinhadas à mesma stream `s_ptr` passada aos kernels HIP, com fallback seguro em CPU/mocks
-            quando `ExternalStream` não existir ou não houver contexto CUDA/HIP ativo.
     """
     ptr_int = _valor_stream_ptr(stream_ptr)
     if ptr_int == 0:
@@ -2701,10 +781,8 @@ class BuffersGrafoDFlash2HIP:
     v_ruido: Tensor
     attn_out: Tensor
     sub_out: Tensor
-    gate_up: Tensor
     mlp_mid: Tensor
     oculto_mascaras: Tensor
-    logits: Tensor
     lm_topk_chaves: Tensor
     lm_topk_erro_blks: Tensor
     max_blks_lm: int
@@ -2715,17 +793,16 @@ class BuffersGrafoDFlash2HIP:
     # Saídas device fixas
     ids_bloco_out: Tensor
     q_probs_out: Tensor
-    normed_mascaras_b1: Tensor | None = None
     # Scratch Split-KV da atenção SWA-2048 MFMA (ABI v5, ~2–4 MiB por bucket)
-    attn_split_o: Tensor | None = None
-    attn_split_ml: Tensor | None = None
-    attn_max_splits: int = 1
+    attn_split_o: Tensor
+    attn_split_ml: Tensor
+    attn_max_splits: int
     # Scratch CABECA-PODA (`poda2` INT8 exata Top-16, ABI v6, ~1–2,2 MiB para `n_mask <= 16`)
-    lm_poda_tile_sup: Tensor | None = None
-    lm_poda_blk_ltop16: Tensor | None = None
-    lm_poda_cand_tiles: Tensor | None = None
-    lm_poda_cand_cnt: Tensor | None = None
-    lm_poda_cap_tiles: int = 0
+    lm_poda_tile_sup: Tensor
+    lm_poda_blk_ltop16: Tensor
+    lm_poda_cand_tiles: Tensor
+    lm_poda_cand_cnt: Tensor
+    lm_poda_cap_tiles: int
 
     @property
     def cand_ids_out(self) -> Tensor:
@@ -2795,14 +872,7 @@ class ResultadoVerificacaoDFlash2HIP:
 
 
 class MotorRascunhoDFlash2HIP:
-    """Motor de inferência HIP + HIP Graph 100% capturável para o drafter **DFlash2** na MI300X (`gfx942`).
-
-    @llmdoc Empacota os pesos BF16 do checkpoint para o menor número possível de GEMMs por camada
-            (`w_qkv`, `w_kv_ctx` como fatia contígua sem duplicação, `w_gate_up`), mantém o pool circular
-            KV SWA-2048 `[num_camadas, max_vagas, W=2048, n_kv, 128]` e pré-aloca buffers estáticos fora
-            de `torch.inference_mode()` para captura e replay de `torch.cuda.CUDAGraph` por `(B, T)`.
-            100% pt-BR, zero ATOM/aiter/SHA gate, zero sincronização de host no passo de rascunho.
-    """
+    """Motor de inferência HIP + HIP Graph 100% capturável para o drafter **DFlash2** na MI300X."""
 
     def __init__(
         self,
@@ -2812,9 +882,7 @@ class MotorRascunhoDFlash2HIP:
         max_vagas: int = 8,
         max_taps_passo: int | None = None,
         dispositivo: str | torch.device = "cuda:0",
-        pasta_core: str | Path | None = None,
-        caminho_so: str | Path | None = None,
-        lib_hip: Any | None = None,
+        lib: Any,
         peso_embed_tokens: Tensor | None = None,
         peso_lm_head: Tensor | None = None,
         poda2_pesos: Mapping[str, Any] | None = None,
@@ -2851,11 +919,7 @@ class MotorRascunhoDFlash2HIP:
         self.selector_rank = int(config.selector_rank)
         self.selector_top_k = int(config.selector_top_k)
 
-        self.lib_hip, self.caminho_so = carregar_biblioteca_dflash2_hip(
-            pasta_core=pasta_core,
-            caminho_so=caminho_so,
-            lib_hip=lib_hip,
-        )
+        self.lib_hip = lib
         self._fabrica_grafo = fabrica_grafo
 
         # Guarda crítica (lição F4): toda alocação persistente ocorre fora de `inference_mode()`.
@@ -3043,9 +1107,7 @@ class MotorRascunhoDFlash2HIP:
         max_vagas: int = 8,
         max_taps_passo: int | None = None,
         dispositivo: str | torch.device = "cuda:0",
-        pasta_core: str | Path | None = None,
-        caminho_so: str | Path | None = None,
-        lib_hip: Any | None = None,
+        lib: Any,
         peso_embed_tokens: Tensor | None = None,
         peso_lm_head: Tensor | None = None,
         poda2_pesos: Mapping[str, Any] | None = None,
@@ -3065,85 +1127,12 @@ class MotorRascunhoDFlash2HIP:
             max_vagas=max_vagas,
             max_taps_passo=max_taps_passo,
             dispositivo=dispositivo,
-            pasta_core=pasta_core,
-            caminho_so=caminho_so,
-            lib_hip=lib_hip,
+            lib=lib,
             peso_embed_tokens=peso_embed_tokens,
             peso_lm_head=peso_lm_head,
             poda2_pesos=poda2_pesos,
             fabrica_grafo=fabrica_grafo,
         )
-
-    @classmethod
-    def de_modelo_referencia(
-        cls,
-        modelo_ref: ModeloRascunhoDFlash2,
-        *,
-        max_vagas: int = 8,
-        max_taps_passo: int | None = None,
-        dispositivo: str | torch.device | None = None,
-        pasta_core: str | Path | None = None,
-        caminho_so: str | Path | None = None,
-        lib_hip: Any | None = None,
-        peso_embed_tokens: Tensor | None = None,
-        peso_lm_head: Tensor | None = None,
-        poda2_pesos: Mapping[str, Any] | None = None,
-        fabrica_grafo: Callable[[], Any] | None = None,
-    ) -> MotorRascunhoDFlash2HIP:
-        """Constrói `MotorRascunhoDFlash2HIP` a partir de um `ModeloRascunhoDFlash2` já carregado."""
-        pesos: dict[str, Tensor] = {
-            "fc.weight": modelo_ref.fc.weight,
-            "hidden_norm.weight": modelo_ref.hidden_norm_peso,
-            "norm.weight": modelo_ref.norm_peso,
-            "candidate_selector.hidden_projection.weight": modelo_ref.seletor_candidatos.hidden_projection.weight,
-            "candidate_selector.predecessor_codebook": modelo_ref.seletor_candidatos.predecessor_codebook,
-            "candidate_selector.successor_codebook": modelo_ref.seletor_candidatos.successor_codebook,
-        }
-        for i, camada in enumerate(modelo_ref.layers):
-            p = f"layers.{i}"
-            pesos[f"{p}.input_layernorm.weight"] = camada.input_layernorm_peso
-            pesos[f"{p}.post_attention_layernorm.weight"] = camada.post_attention_layernorm_peso
-            pesos[f"{p}.attention_conv.base_kernel"] = camada.attention_conv.base_kernel
-            pesos[f"{p}.attention_conv.kernel_projection.weight"] = camada.attention_conv.kernel_projection.weight
-            pesos[f"{p}.mlp_conv.base_kernel"] = camada.mlp_conv.base_kernel
-            pesos[f"{p}.mlp_conv.kernel_projection.weight"] = camada.mlp_conv.kernel_projection.weight
-            pesos[f"{p}.self_attn.q_proj.weight"] = camada.self_attn.q_proj.weight
-            pesos[f"{p}.self_attn.k_proj.weight"] = camada.self_attn.k_proj.weight
-            pesos[f"{p}.self_attn.v_proj.weight"] = camada.self_attn.v_proj.weight
-            pesos[f"{p}.self_attn.o_proj.weight"] = camada.self_attn.o_proj.weight
-            pesos[f"{p}.self_attn.q_norm.weight"] = camada.self_attn.q_norm_peso
-            pesos[f"{p}.self_attn.k_norm.weight"] = camada.self_attn.k_norm_peso
-            pesos[f"{p}.mlp.gate_proj.weight"] = camada.mlp.gate_proj.weight
-            pesos[f"{p}.mlp.up_proj.weight"] = camada.mlp.up_proj.weight
-            pesos[f"{p}.mlp.down_proj.weight"] = camada.mlp.down_proj.weight
-
-        disp = modelo_ref.dispositivo if dispositivo is None else dispositivo
-        return cls(
-            modelo_ref.config,
-            pesos,
-            max_vagas=max_vagas,
-            max_taps_passo=max_taps_passo,
-            dispositivo=disp,
-            pasta_core=pasta_core,
-            caminho_so=caminho_so,
-            lib_hip=lib_hip,
-            peso_embed_tokens=peso_embed_tokens,
-            peso_lm_head=peso_lm_head,
-            poda2_pesos=poda2_pesos,
-            fabrica_grafo=fabrica_grafo,
-        )
-
-    @property
-    def poda2_vinculado(self) -> tuple[Tensor, Tensor, Tensor, int] | None:
-        """Retorna `(w_q8, w_escala, w_cota, layout_q8)` vinculados para `CABECA-PODA`, ou `None`."""
-        if (
-            self._poda2_w_q8 is None
-            or self._poda2_w_escala is None
-            or self._poda2_w_cota is None
-            or self._poda2_layout_q8 is None
-        ):
-            return None
-        return (self._poda2_w_q8, self._poda2_w_escala, self._poda2_w_cota, int(self._poda2_layout_q8))
 
     def _vincular_poda2_de_dict(
         self,
@@ -3311,24 +1300,6 @@ class MotorRascunhoDFlash2HIP:
         self._poda2_lm_head_obj = lm_ref
         self._poda2_lm_head_id = lm_id_atual
 
-    def desvincular_poda2_lm_head(self) -> None:
-        """Desvincula a `CABECA-PODA` INT8 ativa e limpa grafos capturados, voltando ao `lm_head` BF16 denso.
-
-        @return None
-        @llmdoc Garante que desligar `_usar_lm_head_poda2` / `_flash_hipgraph_poda2` em um motor injetado
-                que já possuía `poda2` vinculada efetivamente remove o cache e invalida os HIP Graphs antigos.
-        """
-        tinha_poda2 = self._poda2_w_q8 is not None or self._poda2_lm_head_obj is not None
-        self._poda2_w_q8 = None
-        self._poda2_w_escala = None
-        self._poda2_w_cota = None
-        self._poda2_layout_q8 = None
-        self._poda2_lm_head_obj = None
-        self._poda2_lm_head_id = None
-        if tinha_poda2:
-            self._grafos_capturados.clear()
-            self._ptrs_tabelas_capturadas.clear()
-
     def vincular_tabelas_alvo(self, peso_embed_tokens: Tensor, peso_lm_head: Tensor) -> None:
         """Vincula e valida `embed_tokens` e `lm_head` compartilhados do modelo alvo (`[V, H]` BF16 contíguos).
 
@@ -3466,11 +1437,6 @@ class MotorRascunhoDFlash2HIP:
     def bytes_cache_kv(self) -> int:
         """Retorna o total de bytes ocupados pelo pool circular KV SWA-2048 (`k_cache + v_cache`)."""
         return int(self.k_cache.numel() * self.k_cache.element_size() + self.v_cache.numel() * self.v_cache.element_size())
-
-    def tamanho_logico_vaga(self, slot_id: int) -> int:
-        """Retorna a posição lógica registrada para `slot_id`."""
-        self._validar_slot_id(slot_id)
-        return self._tamanhos_logicos[slot_id]
 
     def reiniciar_vaga(self, slot_id: int, *, zerar_memoria: bool = False) -> None:
         """Reinicia o contador lógico de uma vaga (e zera o cache físico opcionalmente)."""
@@ -3678,7 +1644,9 @@ class MotorRascunhoDFlash2HIP:
         if not (1 <= B <= self.max_vagas):
             raise ValueError(f"B ({B}) out of range [1, {self.max_vagas}].")
         if not (2 <= T <= 8):
-            raise ValueError(f"T ({T}) outside the range supported by ABI v1 [2, 8].")
+            raise ValueError(f"T ({T}) outside [2, 8].")
+        if B * T > MAX_M_PODA2_DFLASH2_HIP:
+            raise ValueError(f"B * T ({B} * {T}) above the {MAX_M_PODA2_DFLASH2_HIP} rows the DFlash2 kernels take.")
 
     def obter_buffers_grafo(self, B: int, T: int) -> BuffersGrafoDFlash2HIP:
         """Aloca (uma única vez, fora de `inference_mode()`) e devolve os buffers estáticos do bucket `(B, T)`."""
@@ -3696,7 +1664,6 @@ class MotorRascunhoDFlash2HIP:
         n_mask = B * (T - 1)
         max_blks_lm = min(MAX_BLKS_LM_HEAD_DFLASH2_HIP, (self.V + 15) // 16)
         n_tiles_lm = (self.V + 15) // 16
-        alocar_poda2 = n_mask <= MAX_M_PODA2_DFLASH2_HIP
         gqa = self.n_q // self.n_kv
         n_m_blks_attn = (gqa * int(T) + 31) // 32
         base_ctas_attn = max(1, n_m_blks_attn * int(B) * self.n_kv)
@@ -3738,14 +1705,12 @@ class MotorRascunhoDFlash2HIP:
                 v_ruido=torch.empty((n_bt, self.n_kv, self.head_dim), device=disp, dtype=dt),
                 attn_out=torch.empty((n_bt, self.n_q * self.head_dim), device=disp, dtype=dt),
                 sub_out=torch.empty((n_bt, self.H), device=disp, dtype=dt),
-                gate_up=torch.empty((n_bt, 2 * self.I), device=disp, dtype=dt),
                 mlp_mid=torch.empty((n_bt, self.I), device=disp, dtype=dt),
                 oculto_mascaras=(
                     normed_buf[1:]
                     if int(B) == 1
                     else torch.empty((n_mask, self.H), device=disp, dtype=dt)
                 ),
-                logits=torch.empty((n_mask, self.V), device=disp, dtype=dt),
                 lm_topk_chaves=torch.empty((n_mask, max_blks_lm, self.selector_top_k), device=disp, dtype=torch.int64),
                 lm_topk_erro_blks=torch.empty((max_blks_lm,), device=disp, dtype=torch.int32),
                 max_blks_lm=int(max_blks_lm),
@@ -3755,7 +1720,6 @@ class MotorRascunhoDFlash2HIP:
                 erro_topk=torch.zeros((1,), device=disp, dtype=torch.int32),
                 ids_bloco_out=torch.empty((B, T), device=disp, dtype=torch.int32),
                 q_probs_out=torch.empty((B, T - 1, self.selector_top_k), device=disp, dtype=torch.float32),
-                normed_mascaras_b1=(normed_buf[1:] if int(B) == 1 else None),
                 attn_split_o=torch.empty(
                     (int(B), int(T), self.n_q, attn_max_splits, self.head_dim),
                     device=disp,
@@ -3767,21 +1731,11 @@ class MotorRascunhoDFlash2HIP:
                     dtype=torch.float32,
                 ),
                 attn_max_splits=int(attn_max_splits),
-                lm_poda_tile_sup=(
-                    torch.empty((n_mask, n_tiles_lm), device=disp, dtype=torch.float32) if alocar_poda2 else None
-                ),
-                lm_poda_blk_ltop16=(
-                    torch.empty((n_mask, max_blks_lm, self.selector_top_k), device=disp, dtype=torch.float32)
-                    if alocar_poda2
-                    else None
-                ),
-                lm_poda_cand_tiles=(
-                    torch.empty((n_mask, n_tiles_lm), device=disp, dtype=torch.int32) if alocar_poda2 else None
-                ),
-                lm_poda_cand_cnt=(
-                    torch.empty((n_mask,), device=disp, dtype=torch.int32) if alocar_poda2 else None
-                ),
-                lm_poda_cap_tiles=int(n_tiles_lm) if alocar_poda2 else 0,
+                lm_poda_tile_sup=torch.empty((n_mask, n_tiles_lm), device=disp, dtype=torch.float32),
+                lm_poda_blk_ltop16=torch.empty((n_mask, max_blks_lm, self.selector_top_k), device=disp, dtype=torch.float32),
+                lm_poda_cand_tiles=torch.empty((n_mask, n_tiles_lm), device=disp, dtype=torch.int32),
+                lm_poda_cand_cnt=torch.empty((n_mask,), device=disp, dtype=torch.int32),
+                lm_poda_cap_tiles=int(n_tiles_lm),
             )
         self._buffers_grafos[chave] = buf
         return buf
@@ -3952,53 +1906,30 @@ class MotorRascunhoDFlash2HIP:
                 )
                 self._checar_rc("mk_dflash2_qkv_norm_rope_dev_bf16", rc)
 
-                if buf.attn_split_o is not None and buf.attn_split_ml is not None:
-                    rc = lib.mk_dflash2_attn_swa_splitkv_dev_bf16(
-                        _ptr_void(buf.q),
-                        _ptr_void(buf.k_ruido),
-                        _ptr_void(buf.v_ruido),
-                        _ptr_void(self.k_cache[idx_camada]),
-                        _ptr_void(self.v_cache[idx_camada]),
-                        _ptr_void(buf.attn_out),
-                        _ptr_void(buf.attn_split_o),
-                        _ptr_void(buf.attn_split_ml),
-                        _ptr_void(buf.pos_bloco_dev),
-                        _ptr_void(buf.slot_ids_dev),
-                        int(B),
-                        int(self.max_vagas),
-                        int(T),
-                        int(self.janela_swa),
-                        int(self.n_q),
-                        int(self.n_kv),
-                        int(self.head_dim),
-                        int(self.is_causal_int),
-                        int(buf.attn_max_splits),
-                        float(self.escala_attn),
-                        s_ptr,
-                    )
-                    self._checar_rc("mk_dflash2_attn_swa_splitkv_dev_bf16", rc)
-                else:
-                    rc = lib.mk_dflash2_attn_swa_dev_bf16(
-                        _ptr_void(buf.q),
-                        _ptr_void(buf.k_ruido),
-                        _ptr_void(buf.v_ruido),
-                        _ptr_void(self.k_cache[idx_camada]),
-                        _ptr_void(self.v_cache[idx_camada]),
-                        _ptr_void(buf.attn_out),
-                        _ptr_void(buf.pos_bloco_dev),
-                        _ptr_void(buf.slot_ids_dev),
-                        int(B),
-                        int(self.max_vagas),
-                        int(T),
-                        int(self.janela_swa),
-                        int(self.n_q),
-                        int(self.n_kv),
-                        int(self.head_dim),
-                        int(self.is_causal_int),
-                        float(self.escala_attn),
-                        s_ptr,
-                    )
-                    self._checar_rc("mk_dflash2_attn_swa_dev_bf16", rc)
+                rc = lib.mk_dflash2_attn_swa_splitkv_dev_bf16(
+                    _ptr_void(buf.q),
+                    _ptr_void(buf.k_ruido),
+                    _ptr_void(buf.v_ruido),
+                    _ptr_void(self.k_cache[idx_camada]),
+                    _ptr_void(self.v_cache[idx_camada]),
+                    _ptr_void(buf.attn_out),
+                    _ptr_void(buf.attn_split_o),
+                    _ptr_void(buf.attn_split_ml),
+                    _ptr_void(buf.pos_bloco_dev),
+                    _ptr_void(buf.slot_ids_dev),
+                    int(B),
+                    int(self.max_vagas),
+                    int(T),
+                    int(self.janela_swa),
+                    int(self.n_q),
+                    int(self.n_kv),
+                    int(self.head_dim),
+                    int(self.is_causal_int),
+                    int(buf.attn_max_splits),
+                    float(self.escala_attn),
+                    s_ptr,
+                )
+                self._checar_rc("mk_dflash2_attn_swa_splitkv_dev_bf16", rc)
 
                 self._gemm_bf16(buf.attn_out, camada.w_o, buf.sub_out, s_ptr)
                 rc = lib.mk_dflash2_conv_pos_add_rmsnorm_bf16(
@@ -4030,27 +1961,16 @@ class MotorRascunhoDFlash2HIP:
                 )
                 self._checar_rc("mk_dflash2_conv_pre_bf16", rc)
 
-                if 1 <= n_bt <= MAX_M_SKINNY_DFLASH2_HIP and self.H >= 16 and (self.H % 16) == 0:
-                    rc = lib.mk_dflash2_gemm_gate_up_swiglu_bf16(
-                        _ptr_void(buf.conv_pre_out),
-                        _ptr_void(camada.w_gate_up),
-                        _ptr_void(buf.mlp_mid),
-                        int(n_bt),
-                        int(self.I),
-                        int(self.H),
-                        s_ptr,
-                    )
-                    self._checar_rc("mk_dflash2_gemm_gate_up_swiglu_bf16", rc)
-                else:
-                    torch.mm(buf.conv_pre_out, camada.w_gate_up.t(), out=buf.gate_up)
-                    rc = lib.mk_dflash2_swiglu_bf16(
-                        _ptr_void(buf.gate_up),
-                        _ptr_void(buf.mlp_mid),
-                        int(n_bt),
-                        int(self.I),
-                        s_ptr,
-                    )
-                    self._checar_rc("mk_dflash2_swiglu_bf16", rc)
+                rc = lib.mk_dflash2_gemm_gate_up_swiglu_bf16(
+                    _ptr_void(buf.conv_pre_out),
+                    _ptr_void(camada.w_gate_up),
+                    _ptr_void(buf.mlp_mid),
+                    int(n_bt),
+                    int(self.I),
+                    int(self.H),
+                    s_ptr,
+                )
+                self._checar_rc("mk_dflash2_gemm_gate_up_swiglu_bf16", rc)
 
                 self._gemm_bf16(buf.mlp_mid, camada.w_down, buf.sub_out, s_ptr)
                 prox_norm = (
@@ -4082,111 +2002,34 @@ class MotorRascunhoDFlash2HIP:
             softcap_f = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
             out_mult_f = float(self.config.output_multiplier)
 
-            lm_id_passo = _identidade_tensor_poda2(peso_lm_head)
-            poda2_sem_versao = (
-                self._poda2_w_q8 is not None
-                and self._poda2_lm_head_obj is not None
-                and peso_lm_head is self._poda2_lm_head_obj
-                and self._poda2_lm_head_id is not None
-                and (self._poda2_lm_head_id[3] is None or lm_id_passo[3] is None)
+            if self._poda2_lm_head_obj is None or _identidade_tensor_poda2(peso_lm_head) != self._poda2_lm_head_id:
+                raise RuntimeError("DFlash2 lm_head does not match its poda2 tables; call vincular_poda2_lm_head with this lm_head.")
+            rc = lib.mk_dflash2_lm_head_poda2_topk16_bf16(
+                _ptr_void(oculto_m),
+                _ptr_void(peso_lm_head),
+                _ptr_void(self._poda2_w_q8),
+                _ptr_void(self._poda2_w_escala),
+                _ptr_void(self._poda2_w_cota),
+                _ptr_void(buf.lm_poda_tile_sup),
+                _ptr_void(buf.lm_poda_blk_ltop16),
+                _ptr_void(buf.lm_poda_cand_tiles),
+                _ptr_void(buf.lm_poda_cand_cnt),
+                _ptr_void(buf.lm_topk_chaves),
+                _ptr_void(buf.lm_topk_erro_blks),
+                _ptr_void(buf.cand_ids),
+                _ptr_void(buf.cand_vals),
+                _ptr_void(buf.erro_topk),
+                int(n_mask),
+                int(self.V),
+                int(self.H),
+                int(buf.max_blks_lm),
+                int(buf.lm_poda_cap_tiles),
+                int(self._poda2_layout_q8),
+                out_mult_f,
+                softcap_f,
+                s_ptr,
             )
-            if poda2_sem_versao:
-                self._poda2_ignorado_inference_mode = int(getattr(self, "_poda2_ignorado_inference_mode", 0)) + 1
-                if self._poda2_ignorado_inference_mode == 1:
-                    import warnings
-
-                    warnings.warn(
-                        "CABECA-PODA DFlash2 skipped because peso_lm_head is an inference_mode tensor without _version; "
-                        "using dense BF16 fallback to preserve the guard against in-place mutation.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-
-            usar_poda2 = (
-                self._poda2_w_q8 is not None
-                and self._poda2_w_escala is not None
-                and self._poda2_w_cota is not None
-                and self._poda2_layout_q8 is not None
-                and self._poda2_lm_head_obj is not None
-                and peso_lm_head is self._poda2_lm_head_obj
-                and self._poda2_lm_head_id is not None
-                and self._poda2_lm_head_id[3] is not None
-                and lm_id_passo == self._poda2_lm_head_id
-                and buf.lm_poda_tile_sup is not None
-                and buf.lm_poda_blk_ltop16 is not None
-                and buf.lm_poda_cand_tiles is not None
-                and buf.lm_poda_cand_cnt is not None
-                and buf.lm_poda_cap_tiles >= ((self.V + 15) // 16)
-                and 1 <= n_mask <= MAX_M_PODA2_DFLASH2_HIP
-                and out_mult_f > 0.0
-                and (
-                    (self.H == 2560 and self._poda2_layout_q8 == 1 and (self.V % 16) == 0)
-                    or (self.H == 2048 and self._poda2_layout_q8 == 0)
-                )
-            )
-
-            if usar_poda2:
-                rc = lib.mk_dflash2_lm_head_poda2_topk16_bf16(
-                    _ptr_void(oculto_m),
-                    _ptr_void(peso_lm_head),
-                    _ptr_void(self._poda2_w_q8),
-                    _ptr_void(self._poda2_w_escala),
-                    _ptr_void(self._poda2_w_cota),
-                    _ptr_void(buf.lm_poda_tile_sup),
-                    _ptr_void(buf.lm_poda_blk_ltop16),
-                    _ptr_void(buf.lm_poda_cand_tiles),
-                    _ptr_void(buf.lm_poda_cand_cnt),
-                    _ptr_void(buf.lm_topk_chaves),
-                    _ptr_void(buf.lm_topk_erro_blks),
-                    _ptr_void(buf.cand_ids),
-                    _ptr_void(buf.cand_vals),
-                    _ptr_void(buf.erro_topk),
-                    int(n_mask),
-                    int(self.V),
-                    int(self.H),
-                    int(buf.max_blks_lm),
-                    int(buf.lm_poda_cap_tiles),
-                    int(self._poda2_layout_q8),
-                    out_mult_f,
-                    softcap_f,
-                    s_ptr,
-                )
-                self._checar_rc("mk_dflash2_lm_head_poda2_topk16_bf16", rc)
-            elif 1 <= n_mask <= MAX_M_LM_HEAD_DFLASH2_HIP and self.H >= 64 and (self.H % 64) == 0:
-                rc = lib.mk_dflash2_lm_head_topk16_bf16(
-                    _ptr_void(oculto_m),
-                    _ptr_void(peso_lm_head),
-                    _ptr_void(buf.lm_topk_chaves),
-                    _ptr_void(buf.lm_topk_erro_blks),
-                    _ptr_void(buf.cand_ids),
-                    _ptr_void(buf.cand_vals),
-                    _ptr_void(buf.erro_topk),
-                    int(n_mask),
-                    int(self.V),
-                    int(self.H),
-                    int(buf.max_blks_lm),
-                    out_mult_f,
-                    softcap_f,
-                    s_ptr,
-                )
-                self._checar_rc("mk_dflash2_lm_head_topk16_bf16", rc)
-            else:
-                torch.mm(oculto_m, peso_lm_head.t(), out=buf.logits)
-                if out_mult_f != 1.0:
-                    buf.logits.mul_(out_mult_f)
-                if softcap_f > 0.0:
-                    buf.logits.div_(softcap_f).tanh_().mul_(softcap_f)
-                buf.erro_topk.zero_()
-                rc = lib.mk_dflash2_topk16_bf16(
-                    _ptr_void(buf.logits),
-                    _ptr_void(buf.cand_ids),
-                    _ptr_void(buf.cand_vals),
-                    _ptr_void(buf.erro_topk),
-                    int(n_mask),
-                    int(self.V),
-                    s_ptr,
-                )
-                self._checar_rc("mk_dflash2_topk16_bf16", rc)
+            self._checar_rc("mk_dflash2_lm_head_poda2_topk16_bf16", rc)
 
             self._gemm_bf16(oculto_m, self.w_hidden_proj, buf.h_proj, s_ptr)
             rc = lib.mk_dflash2_seletor_walk_dev(
@@ -4285,49 +2128,6 @@ class MotorRascunhoDFlash2HIP:
         self._grafos_capturados[chave] = grafo
         self._ptrs_tabelas_capturadas[chave] = (_identidade_tensor_poda2(emb), _identidade_tensor_poda2(lm))
         return grafo
-
-    def preaquecer_grafos(
-        self,
-        buckets: Sequence[int] = (1, 2, 3, 4, 5, 6, 7, 8),
-        blocos: Sequence[int] = (4, 8),
-        *,
-        apenas_adaptativo: bool = False,
-        peso_embed_tokens: Tensor | None = None,
-        peso_lm_head: Tensor | None = None,
-        passos_warmup: int = 2,
-    ) -> list[tuple[int, int]]:
-        """Captura HIP Graphs para todos os pares `(B, T)` solicitados (ou apenas o perfil adaptativo por `B`).
-
-        @param buckets Tamanhos de lote `B` a pré-aquecer (padrão `1..8`, respeitando `<= max_vagas`).
-        @param blocos Larguras de bloco `T` a pré-aquecer quando `apenas_adaptativo=False` (padrão `(4, 8)`).
-        @param apenas_adaptativo Quando `True`, captura apenas `(B, config.tamanho_bloco_adaptativo(B))`:
-                                 `T=8` em `B<=2` e `T=4` em `B>=3` para Qwen4 (`is_causal=True`),
-                                 e `T=8` para Flash-Next (`is_causal=False`).
-        @return Lista ordenada dos pares `(B, T)` efetivamente capturados.
-        """
-        if peso_embed_tokens is not None or peso_lm_head is not None:
-            if peso_embed_tokens is None or peso_lm_head is None:
-                raise ValueError("Informe peso_embed_tokens e peso_lm_head juntos.")
-            self.vincular_tabelas_alvo(peso_embed_tokens, peso_lm_head)
-
-        pares: list[tuple[int, int]] = []
-        for b_raw in buckets:
-            b = int(b_raw)
-            if b > self.max_vagas:
-                continue
-            ts = (self.config.tamanho_bloco_adaptativo(b),) if apenas_adaptativo else tuple(int(t) for t in blocos)
-            for t in ts:
-                self.capturar_grafo(b, t, passos_warmup=passos_warmup)
-                pares.append((b, t))
-        return pares
-
-    def tem_grafo_capturado(self, B: int, T: int) -> bool:
-        """Retorna `True` se já existe HIP Graph capturado para `(B, T)`."""
-        return (int(B), int(T)) in self._grafos_capturados
-
-    def grafos_capturados(self) -> tuple[tuple[int, int], ...]:
-        """Retorna a tupla ordenada de pares `(B, T)` atualmente capturados."""
-        return tuple(sorted(self._grafos_capturados.keys()))
 
     def executar_passo_rascunho_hip(
         self,
@@ -4758,6 +2558,7 @@ class MotorRascunhoDFlash2HIP:
         T: int | None = None,
         ids_bloco_draft: Tensor | None = None,
         pos_bloco_atual_dev: Tensor | None = None,
+        linhas_invalidas_dev: Tensor | None = None,
         tokens_aceitos_out: Tensor | None = None,
         num_aceitos_out: Tensor | None = None,
         ids_ancora_prox_out: Tensor | None = None,
@@ -4774,6 +2575,7 @@ class MotorRascunhoDFlash2HIP:
         @param T Largura do bloco (`2..8`).
         @param ids_bloco_draft Tensor int32 `[B, T]` proposto pelo DFlash2 (padrão `gbuf.ids_bloco_out`).
         @param pos_bloco_atual_dev Opcional int32 `[B]` para atualizar `(pos_ctx, pos_bloco, n_acc)` na GPU.
+        @param linhas_invalidas_dev Int32 `[B * T]` gravado pela cabeça gulosa: 1 na linha cujo vencedor não é finito.
         @return `ResultadoVerificacaoDFlash2HIP` 100% bit-idêntico ao ramo greedy de `verificar_bloco_hip`.
         @llmdoc Elimina leitura de logits BF16 completos (`303 µs`) e Fases 1..3 (`50 µs`) no caminho greedy `T = 0.0`,
                 mantendo `verificar_bloco_hip` (logits BF16 completos) obrigatório para qualquer vaga `T > 0`.
@@ -4864,6 +2666,7 @@ class MotorRascunhoDFlash2HIP:
         s_ptr = _normalizar_stream_ptr(stream_ptr, self.dispositivo)
         rc = self.lib_hip.mk_dflash2_verificar_greedy_dev(
             _ptr_void(alvos_argmax_dev),
+            *placa_ativa().ponteiros_linhas_invalidas(_ptr_void(linhas_invalidas_dev)),
             _ptr_void(ids_blk),
             _ptr_void(pos_bloco_atual_dev),
             _ptr_void(toks_out),
@@ -4918,58 +2721,3 @@ class MotorRascunhoDFlash2HIP:
         self._checar_rc("mk_dflash2_empacotar_d2h_dev", rc)
         return pacote_out
 
-
-__all__ = [
-    "ABI_VERSAO_DFLASH2_HIP",
-    "MAX_BLKS_LM_HEAD_DFLASH2_HIP",
-    "MAX_M_LM_HEAD_DFLASH2_HIP",
-    "MAX_M_PODA2_DFLASH2_HIP",
-    "MAX_M_SKINNY_DFLASH2_HIP",
-    "MAX_SPLITS_ATTN_DFLASH2_HIP",
-    "AtencaoDFlash2",
-    "BuffersGrafoDFlash2HIP",
-    "BuffersVerificacaoDFlash2HIP",
-    "CAMINHOS_CHECKPOINTS_DFLASH2_MI300",
-    "CAMINHO_SO_DFLASH2_PADRAO",
-    "CacheKVCircularDFlash2",
-    "CamadaDecodificadorDFlash2",
-    "CarregadorDFlash2",
-    "ConfigDFlash2",
-    "ConvolucaoDinamicaCausalAgrupada",
-    "MLPDFlash2",
-    "MODOS_TAP_DFLASH2_VALIDOS",
-    "ModeloRascunhoDFlash2",
-    "MotorRascunhoDFlash2HIP",
-    "PesosCamadaDFlash2HIP",
-    "ResultadoPassoDFlash2HIP",
-    "ResultadoPropostaDFlash2",
-    "ResultadoSelecaoDFlash2",
-    "ResultadoVerificacaoDFlash2",
-    "ResultadoVerificacaoDFlash2HIP",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V1",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V2",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V3",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V4",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V5",
-    "SIMBOLOS_ABI_DFLASH2_HIP_V6",
-    "SeletorCandidatosDFlash2",
-    "VERIFICADORES_DFLASH2_VALIDOS",
-    "amostrar_de_probabilidades",
-    "aplicar_rope_parcial",
-    "calcular_cos_sin_rope",
-    "carregar_biblioteca_dflash2_hip",
-    "configurar_assinaturas_dflash2_hip",
-    "construir_mascara_atencao_dflash2",
-    "convolucao_dinamica_agrupada",
-    "extrair_caracteristicas_alvo",
-    "probabilidades_amostragem",
-    "resolver_caminho_checkpoint_dflash2",
-    "resolver_caminho_so_dflash2",
-    "resolver_verificador_dflash2",
-    "rmsnorm_dflash2",
-    "rotacionar_metade",
-    "verificar_bloco_conjunto_dflash2",
-    "verificar_bloco_dflash2",
-    "verificar_bloco_greedy_dflash2",
-    "verificar_bloco_leviathan_dflash2",
-]

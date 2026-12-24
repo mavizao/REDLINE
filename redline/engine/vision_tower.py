@@ -1,4 +1,4 @@
-"""Torre visual standalone (zero ATOM, zero aiter) e 3D M-RoPE para Qwen3.8-Flash-Next-FP8 e Qwen4-35B-A3B-FP8 na MI300X.
+"""Torre visual standalone  e 3D M-RoPE para Qwen3.8-Flash-Next-FP8 e Qwen4-35B-A3B-FP8.
 
 Responsabilidades:
 - Carregar dinamicamente a configuração visual e de M-RoPE (`ConfigVisaoQwen.de_pasta_modelo`) diretamente
@@ -11,13 +11,13 @@ Responsabilidades:
   HBM3 / Tier 2 RAM, impedindo colisão entre mídias distintas com a mesma contagem de tokens `<|image_pad|>`.
 - Expandir placeholders de mídia (`expandir_tokens_midia`), gerar coordenadas 3D `[T, H, W]` + `mrope_delta`
   (`calcular_posicoes_mrope_3d`) e montar tabelas `cos`/`sin` 3D intercaladas ou contíguas (`montar_cos_sin_mrope_3d`)
-  com paridade exata contra os kernels nativos M-RoPE (`kernels/gfx942/flash_decode.hip` e `kernels/gfx942/qwen4_decode.hip`).
+  com paridade exata contra os kernels nativos M-RoPE.
 - Executar a torre ViT completa (`TorreVisualQwenMI300`) em PyTorch/ROCm BF16 (`patch_embed`, interpolação bilinear 2D
   de `pos_embed`, RoPE 2D, 27 blocos com `LayerNorm`, SDPA por segmento `cu_seqlens`, MLP `gelu_pytorch_tanh` e `merger`)
   e injetar embeddings visuais nos slots correspondentes (`mesclar_embeddings_multimodais`).
 
-@package megakernel.runtime
-@llmdoc Implementação 100% standalone (zero ATOM, zero aiter). Nomes exatos das 333 chaves `model.visual.*`
+@package redline.engine.vision_tower
+@llmdoc Implementação 100% standalone . Nomes exatos das 333 chaves `model.visual.*`
         conferidos em `referencias/checkpoint/model.safetensors.index.json` e `referencias/checkpoint/config.json`:
         `patch_embed.proj.{weight,bias}`, `pos_embed.weight`, `blocks.{0..26}.{norm1,norm2,attn.qkv,attn.proj,
         mlp.linear_fc1,mlp.linear_fc2}.{weight,bias}` e `merger.{norm,linear_fc1,linear_fc2}.{weight,bias}`.
@@ -1302,8 +1302,8 @@ def hash_midias_blake2b(
 class PreprocessadorMultimodalQwen:
     """Pré-processador puro (CPU) de imagens, vídeos e PDFs escaneados para o ViT Qwen3.8/Qwen4.
 
-    @llmdoc Não depende de `transformers`, ATOM ou GPU. Produz `MidiaProcessada` com patches prontos
-            para `TorreVisualQwenMI300` e digest BLAKE2b de 16 bytes para cache de prefixo.
+    @llmdoc Produz `MidiaProcessada` com patches prontos para `TorreVisualQwenMI300` e digest BLAKE2b de 16 bytes para
+            cache de prefixo.
     """
 
     def __init__(self, cfg: ConfigVisaoQwen) -> None:
@@ -1776,10 +1776,9 @@ def montar_cos_sin_mrope_3d(
     @param cos_cache Tabela RoPE pré-calculada `[max_pos, half]` (ex.: `[262144, 32]` BF16).
     @param sin_cache Tabela RoPE pré-calculada `[max_pos, half]` com mesmo shape/dtype/device de `cos_cache`.
     @param mrope_section Tupla `(section_t, section_h, section_w)` somando `half` (padrão `(11, 11, 10)`).
-    @param interleaved Se `True`, usa intercalação `T, H, W, T, H, W, ...` idêntica aos kernels nativos gfx942.
+    @param interleaved Se `True`, usa intercalação `T, H, W, T, H, W, ...` idêntica aos kernels nativos.
     @return Tupla `(cos_out, sin_out)` contíguos de shape `[L, half]`, mesmo `dtype` e `device` de `cos_cache`.
     @throws ValueError Se shapes, `mrope_section` ou limites de posição em `cos_cache` forem inválidos.
-    @llmdoc Regra exata alinhada aos kernels `kernels/gfx942/flash_decode.hip` e `kernels/gfx942/qwen4_decode.hip`:
             - `interleaved=True`: `axis=0` (padrão); se `freq % 3 == 1 and freq < 3 * section_h` -> `axis=1`;
               se `freq % 3 == 2 and freq < 3 * section_w` -> `axis=2`.
             - `interleaved=False`: `[0, section_t) -> 0`, `[section_t, section_t + section_h) -> 1`, restante -> `2`.
@@ -1838,7 +1837,7 @@ def montar_cos_sin_mrope_3d(
 
 
 # =================================================================================================
-# 4. Torre Visual PyTorch/ROCm standalone (zero ATOM, zero aiter)
+# 4. Torre Visual PyTorch/ROCm standalone 
 # =================================================================================================
 
 
@@ -2078,7 +2077,7 @@ class _BlocoViTQwen(nn.Module):
 
 
 class TorreVisualQwenMI300(nn.Module):
-    """Torre visual PyTorch/ROCm standalone (zero ATOM, zero aiter) para Qwen3.8-Flash-Next e Qwen4-35B-A3B.
+    """Torre visual PyTorch/ROCm standalone  para Qwen3.8-Flash-Next e Qwen4-35B-A3B.
 
     @llmdoc Implementa exatamente a arquitetura `Qwen3VisionTransformer` (`depth=27`, `hidden_size=1152`,
             `intermediate_size=4304`, `num_heads=16`, `patch_size=16`, `spatial_merge_size=2`,

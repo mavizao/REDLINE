@@ -33,14 +33,17 @@ from redline.engine.qwen4_engine import (
     NUM_CAMADAS_QWEN4,
     OCULTO_QWEN4,
     QSA_QKV_QWEN4,
-    QWEN4_DECODE_ABI_VERSAO,
     MotorQwen4MI300,
-    _carregar_lib_qwen4_decode,
     _interpretar_flag_bool_qwen4,
 )
+from redline.engine.placas import gfx942
+from motor_simulado import motor_vazio
+
+QWEN4_DECODE_ABI_VERSAO = gfx942.ABI["qwen4_decode"][1]
 
 RAIZ_REPO = Path(__file__).resolve().parents[1]
 CAMINHO_HIP_DECODE = RAIZ_REPO / "kernels" / "gfx942" / "qwen4_decode.hip"
+"""Fonte da MI300X. Os testes que o usam conferem despacho, tile e LDS medidos nela; não valem para a MI350X."""
 
 EXPORTS_NOVOS_V17 = ("mk_q4_gemm_skinny_duplo_bf16",)
 
@@ -95,7 +98,7 @@ def _remover_comentarios(codigo: str) -> str:
     return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", codigo, flags=re.S))
 
 
-def _criar_lib_stub_v17(codigo_puro: str, abi: int = 17) -> SimpleNamespace:
+def _criar_lib_stub_v17(codigo_puro: str, abi: int = QWEN4_DECODE_ABI_VERSAO) -> SimpleNamespace:
     """Cria stub completo de `qwen4_decode_aux.so` ABI v17 ancorado diretamente no `.hip`."""
     ns = SimpleNamespace(mk_q4_decode_abi_versao=_FnStub(retorno=abi))
     for nome in _extrair_assinaturas_c_hip(codigo_puro):
@@ -104,18 +107,19 @@ def _criar_lib_stub_v17(codigo_puro: str, abi: int = 17) -> SimpleNamespace:
 
 
 # =================================================================================================
-# 1. Contrato ABI v17 (57 exports `mk_q4_*`) e invariantes estruturais no `.hip`
+# 1. Contrato ABI v17 e invariantes estruturais no `.hip` da MI300X
 # =================================================================================================
 
 
-def test_contrato_abi_v17_e_ancoragem_hip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida ABI v17 (56 `extern "C" int` + `abi_versao` = 57 `mk_q4_*`), ctypes 1:1, 0 `ds_bpermute`
-    na seção 12 e ausência completa de símbolos/kernels podados de T4 e T5a."""
-    assert QWEN4_DECODE_ABI_VERSAO == 17
+def test_contrato_abi_v17_e_ancoragem_hip() -> None:
+    """Valida ABI v17, 0 `ds_bpermute` na seção 12 e ausência de símbolos/kernels podados de T4 e T5a.
+
+    As assinaturas `ctypes` são conferidas, nas duas placas, em `test_qwen4_batching.py`.
+    """
     codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
     codigo_puro = _remover_comentarios(codigo)
 
-    assert "constexpr uint32_t kQwen4DecodeAbiVersao = 17u;" in codigo_puro
+    assert f"constexpr uint32_t kQwen4DecodeAbiVersao = {gfx942.ABI['qwen4_decode'][1]}u;" in codigo_puro
     for proibido in ("REDLINE_EXP_", "aiter", "vllm", "ATOM_", "-ffast-math", "#if MK_"):
         assert proibido not in codigo_puro
 
@@ -123,7 +127,6 @@ def test_contrato_abi_v17_e_ancoragem_hip(tmp_path: Path, monkeypatch: pytest.Mo
         assert podado not in codigo_puro, f"Pruned symbol still present in the .hip: {podado}"
 
     assinaturas_hip = _extrair_assinaturas_c_hip(codigo_puro)
-    assert len(assinaturas_hip) == 58
     for nome_novo in EXPORTS_NOVOS_V17:
         assert nome_novo in assinaturas_hip
 
@@ -140,28 +143,6 @@ def test_contrato_abi_v17_e_ancoragem_hip(tmp_path: Path, monkeypatch: pytest.Mo
     assert "fundir_norm_gate == 2" not in corpo_rep
     assert "if (fundir_norm_gate != 0)" in corpo_rep
     assert "if (err1 != hipSuccess) return int(err1);" in corpo_rep
-
-    # Carregamento ctypes: rejeita ABI v16, aceita ABI v17 e confere argtypes 1:1 com o `.hip`.
-    so_falso = tmp_path / "qwen4_decode.so"
-    so_falso.write_bytes(b"ELF-mock-v17")
-    logs: list[str] = []
-
-    stub_v16 = _criar_lib_stub_v17(codigo_puro, abi=16)
-    monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_v16)
-    lib_rej, arq_rej = _carregar_lib_qwen4_decode(tmp_path, logs.append)
-    assert lib_rej is None and arq_rej is None
-    assert any("ABI=16 (esperada=17)" in m for m in logs)
-
-    stub_v17 = _criar_lib_stub_v17(codigo_puro, abi=17)
-    monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_v17)
-    lib_ok, arq_ok = _carregar_lib_qwen4_decode(tmp_path, logs.append)
-    assert lib_ok is stub_v17
-    assert arq_ok == so_falso.resolve()
-
-    for nome, tipos_hip in assinaturas_hip.items():
-        fn = getattr(stub_v17, nome)
-        assert fn.argtypes == tipos_hip, f"ctypes mismatch in {nome}: {fn.argtypes} != {tipos_hip}"
-        assert fn.restype is ctypes.c_int32
 
 
 # =================================================================================================
@@ -202,9 +183,9 @@ def test_gemm_skinny_duplo_particionamento_e_despacho() -> None:
         assert vistos2 == set(range(n2))
 
     codigo_puro = _remover_comentarios(CAMINHO_HIP_DECODE.read_text(encoding="utf-8"))
-    stub = _criar_lib_stub_v17(codigo_puro, abi=17)
+    stub = _criar_lib_stub_v17(codigo_puro)
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._lib_dec = stub
     motor._usar_gemm_skinny = True
@@ -221,17 +202,6 @@ def test_gemm_skinny_duplo_particionamento_e_despacho() -> None:
     assert len(stub.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 1
     assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 0
 
-    # Com opt-out OFF (`fallback_skinny=True`), volta a 2 chamadas `mk_q4_gemm_skinny_bf16`.
-    motor._usar_gemm_duplo_zero_rocblas = False
-    motor._executar_gemm_skinny_duplo_bf16(a, w1, w2, b1, b2, 55, "QSA qkv+idx", fallback_skinny=True)
-    assert len(stub.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 1
-    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 2
-
-    # Com opt-out OFF (`fallback_skinny=False`, caso PLE), executa `F.linear` exato.
-    r1, r2 = motor._executar_gemm_skinny_duplo_bf16(a, w1, w2, b1, b2, 55, "PLE key+val", fallback_skinny=False)
-    assert torch.equal(r1, torch.nn.functional.linear(a, w1))
-    assert torch.equal(r2, torch.nn.functional.linear(a, w2))
-
 
 # =================================================================================================
 # 3. Zero rocBLAS (`F.linear` / `torch.mm`) no caminho completo Mega-Grafo B=1 e lote B=2/B=8
@@ -245,7 +215,7 @@ def _montar_motor_mock_b1_t5b(
 ) -> tuple[MotorQwen4MI300, SimpleNamespace, SimpleNamespace]:
     """Constrói um `MotorQwen4MI300` leve na CPU com buffers estáticos reais (alinhados a 16 B) e stubs HIP."""
     codigo_puro = _remover_comentarios(CAMINHO_HIP_DECODE.read_text(encoding="utf-8"))
-    stub_dec = _criar_lib_stub_v17(codigo_puro, abi=17)
+    stub_dec = _criar_lib_stub_v17(codigo_puro)
     stub_hip = SimpleNamespace(mk_ple_hash_gather_dequant_bf16_q4=_FnStub(retorno=0))
 
     # Wrapper leve sobre `torch` para injetar `cuda.current_stream()` e capturar qualquer `F.linear`/`mm`.
@@ -261,7 +231,7 @@ def _montar_motor_mock_b1_t5b(
     )
 
     n_gdn = len(CAMADAS_GDN_QWEN4)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch_proxy
     motor._lib_dec = stub_dec
     motor._lib_hip = stub_hip
@@ -476,27 +446,3 @@ def test_megagrafo_b1_zero_rocblas_t5b_ativo() -> None:
     assert len(stub_dec.mk_q4_gemm_skinny_bf16.chamadas) == 36
 
 
-def test_t5b_sem_replay_e_lote_b2_b8() -> None:
-    """Valida T5b em B=1 sem replay (`MK_QWEN4_GDN_REPLAY=0`), B=2 lote (`L=8`) e B=8 lote (`L=32`)."""
-    # Caso 1: B=1 sem replay -> `mk_q4_gdn_passo_batched_bf16` + 40× `out_proj` 128 CTAs + 11× `gemm_skinny_duplo`.
-    m1, stub1, _ = _montar_motor_mock_b1_t5b(usar_replay=False, usar_t5b=True)
-    m1._corpo_target_decode_rapido(0, 4, False, False)
-    assert len(stub1.mk_q4_gdn_passo_batched_bf16.chamadas) == 30
-    assert len(stub1.mk_q4_out_proj_hc_injetar_bf16.chamadas) == 40
-    assert len(stub1.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 11  # 1 PLE + 10 QSA
-
-    # Caso 2: B=2 lote (`L=8`) -> replay `fundir_norm_gate=0` + 40× `out_proj` 128 CTAs + 11× `gemm_skinny_duplo`.
-    m2, stub2, _ = _montar_motor_mock_b1_t5b(usar_replay=True, usar_t5b=True)
-    m2._corpo_target_lote_rapido(2, False, T=4)
-    assert len(stub2.mk_q4_gdn_passo_fundido_replay_bf16.chamadas) == 30
-    assert all(ch[16] == 0 for ch in stub2.mk_q4_gdn_passo_fundido_replay_bf16.chamadas)
-    assert len(stub2.mk_q4_out_proj_hc_injetar_bf16.chamadas) == 40
-    assert len(stub2.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 11  # 1 PLE + 10 QSA
-
-    # Caso 3: B=8 lote (`L=32`, `usar_gdn_fundido=True`) -> single-launch (`fundir_norm_gate=1`) + 40× `out_proj_sk2` + 11× `gemm_skinny_duplo`.
-    m8, stub8, _ = _montar_motor_mock_b1_t5b(usar_replay=True, usar_t5b=True)
-    m8._corpo_target_lote_rapido(8, False, T=4)
-    assert len(stub8.mk_q4_gdn_passo_fundido_replay_bf16.chamadas) == 30
-    assert all(ch[16] == 1 for ch in stub8.mk_q4_gdn_passo_fundido_replay_bf16.chamadas)
-    assert len(stub8.mk_q4_out_proj_hc_injetar_sk2_bf16.chamadas) == 40
-    assert len(stub8.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 11

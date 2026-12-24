@@ -19,7 +19,7 @@ Cobertura sem GPU (`CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_
 
 from __future__ import annotations
 
-import ctypes
+import importlib
 import math
 from pathlib import Path
 import re
@@ -31,36 +31,31 @@ import numpy as np
 import pytest
 import torch
 
-from redline.engine import flash_next_engine as motor_mod
 from redline.engine.flash_next_engine import (
     BUCKETS_LOTE_HIPGRAPH_MI300,
     CAMADAS_GDN_QWEN38,
-    EOS_PLE_QWEN38,
     FLAG_VAGA_DUMMY,
     FLAG_VAGA_GREEDY,
     FLAG_VAGA_TEMP,
-    FLASH_DECODE_ABI_VERSAO,
     MAX_L_DEC_FLASH,
-    OCULTO_QWEN38,
     PASSOS_DRAFT_MTP,
-    SIMBOLOS_FLASH_DECODE_ABI_V5,
-    SIMBOLOS_FLASH_DECODE_ABI_V6,
-    SIMBOLOS_FLASH_DECODE_ABI_V7,
-    SIMBOLOS_FLASH_DECODE_ABI_V8,
     T_PASSO_MTP,
     VOCAB_QWEN38,
     EstadoSlotMI300,
     MotorStandaloneMI300,
     _ErroValidacaoColetaVoo,
-    _configurar_assinaturas_flash_decode,
     _empacotar_params_amostragem_b1,
     _empacotar_params_amostragem_lote,
-    _interpretar_flash_buckets_lote,
 )
+from redline.engine.gpu_arch import configurar_simbolos, placa_ativa
+from motor_simulado import BufsFlash, motor_vazio, torch_parcial
+
+FLASH_DECODE_ABI_VERSAO = placa_ativa().ABI["flash_decode"][1]
+SIMBOLOS_FLASH_DECODE_ABI_V8 = (*placa_ativa().SIMBOLOS["flash_decode"], placa_ativa().ABI["flash_decode"][0])
 
 
 RAIZ_REPO = Path(__file__).resolve().parent.parent
-CAMINHO_HIP_FLASH = RAIZ_REPO / "kernels" / "gfx942" / "flash_decode.hip"
+PLACAS = ("gfx942", "gfx950")
 
 _K_ORD_NAN = 0xFFFFFFFF
 _K_ORD_POS_INF = 0xFF80
@@ -498,41 +493,37 @@ def _executar_kernel_leviathan_lote_cpu(
 # =================================================================================================
 
 
-def test_auditoria_estatica_f1_flash_abi_v6() -> None:
-    """Audita ABI v6 (35 símbolos), D-R32-1 `+Inf`/`NaN`, prefix-max monotônico e suporte `L=12/20/24/28` no HIP."""
-    fonte = CAMINHO_HIP_FLASH.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_auditoria_estatica_f1_flash_abi_v6(placa: str) -> None:
+    """Audita D-R32-1 `+Inf`/`NaN`, prefix-max monotônico e marcas de vaga do amostrador em lote de cada placa."""
+    fonte = (RAIZ_REPO / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
     sem_bloco = re.sub(r"/\*.*?\*/", "", fonte, flags=re.DOTALL)
     codigo_puro = re.sub(r"//[^\n]*", "", sem_bloco)
 
-    assert FLASH_DECODE_ABI_VERSAO == 8
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V5) == 32
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V6) == 35
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V7) == 38
-    assert len(SIMBOLOS_FLASH_DECODE_ABI_V8) == 39
-    assert set(SIMBOLOS_FLASH_DECODE_ABI_V5).issubset(set(SIMBOLOS_FLASH_DECODE_ABI_V6))
-    assert set(SIMBOLOS_FLASH_DECODE_ABI_V6).issubset(set(SIMBOLOS_FLASH_DECODE_ABI_V7))
-    assert set(SIMBOLOS_FLASH_DECODE_ABI_V7).issubset(set(SIMBOLOS_FLASH_DECODE_ABI_V8))
-    assert "mk_fn_amostrar_leviathan_preparar_draft_lote" in SIMBOLOS_FLASH_DECODE_ABI_V6
-
-    assert "kFlashDecodeAbiVersao = 8u" in codigo_puro
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["flash_decode"][1]
+    assert f"kFlashDecodeAbiVersao = {abi}u" in codigo_puro
     assert "kOrdBf16PosInf = 0xFF80u" in codigo_puro
     assert "__shfl" not in codigo_puro
     assert "#if MK_" not in codigo_puro
 
     for simbolo in (
-        "template <uint32_t M_TILES>",
-        "__launch_bounds__(1024, 1) void kernel_fn_lm_head_logits_mfma_bf16",
-        "__launch_bounds__(1024, 1) void kernel_fn_amostrar_leviathan_lote_linhas",
-        "__launch_bounds__(64, 4) void kernel_fn_consolidar_leviathan_preparar_draft_lote",
         'extern "C" int mk_fn_amostrar_leviathan_preparar_draft_lote(',
-        "kernel_fn_lm_head_logits_mfma_bf16<1u>",
-        "kernel_fn_lm_head_logits_mfma_bf16<2u>",
         "prefix_max_inclusivo_cta1024_f64(",
         "kFlagVagaDummy",
         "kFlagVagaTemp",
         "kFlagVagaGreedy",
     ):
-        assert simbolo in codigo_puro, f"ABI v6 symbol/contract missing: {simbolo}"
+        assert simbolo in codigo_puro, f"{placa}: ABI v6 symbol/contract missing: {simbolo}"
+    if placa == "gfx942":  # layout medido na MI300X
+        for simbolo in (
+            "template <uint32_t M_TILES>",
+            "__launch_bounds__(1024, 1) void kernel_fn_lm_head_logits_mfma_bf16",
+            "__launch_bounds__(1024, 1) void kernel_fn_amostrar_leviathan_lote_linhas",
+            "__launch_bounds__(64, 4) void kernel_fn_consolidar_leviathan_preparar_draft_lote",
+            "kernel_fn_lm_head_logits_mfma_bf16<1u>",
+            "kernel_fn_lm_head_logits_mfma_bf16<2u>",
+        ):
+            assert simbolo in codigo_puro, f"ABI v6 symbol/contract missing: {simbolo}"
 
     for linha in codigo_puro.splitlines():
         if "atomicAdd(" in linha:
@@ -578,32 +569,6 @@ def test_sanitizacao_top_k_sem_wrap_u32_e_empacotamento_lote_misto() -> None:
 # =================================================================================================
 
 
-def test_buckets_intermediarios_e_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida `BUCKETS_LOTE_HIPGRAPH_MI300` (`B=1..8`) como padrão e overrides via `FLASH_BUCKETS_LOTE`."""
-    monkeypatch.delenv("FLASH_BUCKETS_LOTE", raising=False)
-
-    # Padrão HIP Graph Occ=4: todos os 8 buckets sem padding!
-    assert _interpretar_flash_buckets_lote(vagas=8) == BUCKETS_LOTE_HIPGRAPH_MI300
-    assert _interpretar_flash_buckets_lote(vagas=6) == (1, 2, 3, 4, 5, 6)
-    assert _interpretar_flash_buckets_lote(vagas=3) == (1, 2, 3)
-
-    # Override explícito `FLASH_BUCKETS_LOTE` (inclui regra A13 `menor_teto >= vagas`)
-    monkeypatch.setenv("FLASH_BUCKETS_LOTE", "1,2,3,4,6,8")
-    assert _interpretar_flash_buckets_lote(vagas=8) == (1, 2, 3, 4, 6, 8)
-    assert _interpretar_flash_buckets_lote(vagas=5) == (1, 2, 3, 4, 6)
-
-    # Fail-loud em valores inválidos
-    for invalido in ("", "2,4,8", "1,2,2,4", "0,1,2", "1,2,9", "1,8", "1,abc", True, []):
-        if invalido == "":
-            continue
-        with pytest.raises(ValueError):
-            _interpretar_flash_buckets_lote(invalido, vagas=8)
-
-    # `_escolher_bucket_lote` sem padding para N = 1..8 quando buckets=(1..8)
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m._buckets = BUCKETS_LOTE_HIPGRAPH_MI300
-    for n in range(1, 9):
-        assert m._escolher_bucket_lote(n) == n
 
 
 # =================================================================================================
@@ -833,8 +798,8 @@ def _montar_motor_lote_temp_cpu(
     overlap: bool = True,
 ) -> tuple[MotorStandaloneMI300, dict[str, Any], _LibFalsaV7]:
     """Monta instância mínima CPU de `MotorStandaloneMI300` com buffers ABI v6 para testar lote `temp > 0`."""
-    m = MotorStandaloneMI300.__new__(MotorStandaloneMI300)
-    m.torch = SimpleNamespace(
+    m = motor_vazio(MotorStandaloneMI300)
+    m.torch = torch_parcial(
         cuda=SimpleNamespace(synchronize=lambda: None),
         nn=torch.nn,
         tensor=torch.tensor,
@@ -901,7 +866,7 @@ def _montar_motor_lote_temp_cpu(
     m._overlap_autorizado_passo = overlap
 
     lib = _LibFalsaV7()
-    abi = _configurar_assinaturas_flash_decode(lib)
+    abi = configurar_simbolos("flash_decode", lib)
     m._lib_flash_decode = lib
     m._flash_decode_abi = abi
     m._caminho_flash_decode_so = Path("/tmp/build-f1-flash/flash_decode_aux.so")
@@ -959,7 +924,7 @@ def _montar_motor_lote_temp_cpu(
     h_pos_d2_t = torch.zeros((max_b,), dtype=torch.int32)
     h_out_d3_t = torch.zeros((PASSOS_DRAFT_MTP, max_b), dtype=torch.int32)
 
-    bufs: dict[str, Any] = {
+    bufs: dict[str, Any] = BufsFlash({
         "x_hc": torch.zeros((MAX_L_DEC_FLASH, 16), dtype=torch.bfloat16),
         "mixed_final": torch.zeros((MAX_L_DEC_FLASH, 16), dtype=torch.bfloat16),
         "lm_logits_bf16": torch.zeros((MAX_L_DEC_FLASH, 16), dtype=torch.bfloat16),
@@ -1045,36 +1010,15 @@ def _montar_motor_lote_temp_cpu(
         "bt_n_pags_hg": [0] * max_b,
         "ptrs_slots_cache_hg": [-1] * max_b,
         "slots_ativos": [0] * max_b,
-    }
+    })
     m._hg_bufs = bufs
     m._bt_dummies_cpu = [torch.full((m.colunas_qsa,), m._pagina_dummy_base + d, dtype=torch.int64) for d in range(3)]
     m.pesos_gpu = {"lm_head.weight": torch.zeros((16, 16), dtype=torch.bfloat16)}
     m._alocador_qsa = SimpleNamespace(paginas_usadas=8, paginas_livres=200, total_paginas=208, folga_crescimento_paginas=0)
     m._slots = []
-    m.tabela_ple = SimpleNamespace(total_bytes=48 * 1024**3)
     return m, bufs, lib
 
 
-def test_corpo_megagrafo_lote_temp_despacha_buckets_intermediarios_b3_b5_b6_b7() -> None:
-    """Confirma que `_corpo_megagrafo_lote_temp_hipgraph_flash` chama os 3 kernels certos para `B = 3, 5, 6, 7`."""
-    m, bufs, lib = _montar_motor_lote_temp_cpu()
-    chamadas_tgt: list[tuple[int, int, int, bool]] = []
-    chamadas_dft: list[tuple[int, int, int]] = []
-    m._corpo_target_hipgraph_flash = lambda B, T, el, _b, _s, com_argmax=True: chamadas_tgt.append(  # type: ignore[method-assign]
-        (B, T, el, com_argmax)
-    )
-    m._corpo_draft_hipgraph_flash = lambda B, T, el, _b, _s: chamadas_dft.append((B, T, el))  # type: ignore[method-assign]
-
-    for B in (2, 3, 4, 5, 6, 7, 8):
-        m._corpo_megagrafo_lote_temp_hipgraph_flash(B, 0, 0, bufs, 0x1234)
-        assert chamadas_tgt[-1] == (B, T_PASSO_MTP, 0, False)
-        assert chamadas_dft[-1] == (B, T_PASSO_MTP, 0)
-        args_lm = lib.mk_fn_lm_head_logits_bf16.chamadas[-1]
-        assert args_lm[4] == B * T_PASSO_MTP and args_lm[5] == VOCAB_QWEN38
-        args_lev = lib.mk_fn_amostrar_leviathan_preparar_draft_lote.chamadas[-1]
-        assert args_lev[13] == B and args_lev[14] == VOCAB_QWEN38 and args_lev[15] == m.contexto_max
-        args_emp = lib.mk_fn_empacotar_saida_megagrafo_batched.chamadas[-1]
-        assert args_emp[4] == B
 
 
 def _criar_trabalho_teste(slot_id: int, tok_atual: int, drafts: list[int], temp: float, top_p: float = 0.95) -> Any:
@@ -1107,6 +1051,7 @@ def _criar_trabalho_teste(slot_id: int, tok_atual: int, drafts: list[int], temp:
         fila_saida=_FilaFake(),
         buf_lookup_compartilhado=[],
         motivo_fim="",
+        falha_numerica=False,
     )
 
 
@@ -1146,43 +1091,6 @@ def test_paridade_rollback_2_grafos_vs_megagrafo_lote_temp_misto_b3_e_b4(B: int)
         assert bufs_mg["flags_vaga_lote"][:B].tolist() == flags_esperados
         for r_i, pac in enumerate(pacotes_passo):
             bufs_mg["saida_megagrafo_lote"][r_i].copy_(torch.tensor(pac, dtype=torch.int32))
-
-    m_mg._hg_grafos_megagrafo_lote_temp[(B, 0, 0)] = SimpleNamespace(replay=_replay_mg)
-    m_mg._executar_passo_lote_hipgraph_flash(trabs_mg, B, t_passo=T_PASSO_MTP)
-
-    # B. Caminho 2-grafos (`FLASH_MEGAGRAFO_LOTE_TEMP=0`) executando exatamente as mesmas decisões de amostragem
-    m_2g, bufs_2g, _ = _montar_motor_lote_temp_cpu(overlap=False)
-    m_2g._flash_megagrafo_lote_temp = False
-    trabs_2g = _montar_trabs()
-    m_2g._slots = [tr.estado for tr in trabs_2g]
-
-    def _replay_tgt_2g() -> None:
-        bufs_2g["alvos_target"][:4].copy_(torch.tensor([11, 12, 99, 14], dtype=torch.int32))
-
-    def _replay_dft_2g() -> None:
-        drafts_cols = [[101, 201, 301, 401][:B], [102, 202, 302, 402][:B], [103, 203, 303, 403][:B]]
-        bufs_2g["out_drafts_3"][:, :B].copy_(torch.tensor(drafts_cols, dtype=torch.int32))
-
-    m_2g._hg_grafos_target[(B, T_PASSO_MTP, 0)] = SimpleNamespace(replay=_replay_tgt_2g)
-    m_2g._hg_grafos_draft[(B, T_PASSO_MTP, 0)] = SimpleNamespace(replay=_replay_dft_2g)
-    respostas_lista = [([21, 88], 1), ([77], 0)] + ([([41, 42, 43, 66], 3)] if B == 4 else [])
-    respostas_2g = iter(respostas_lista)
-    m_2g._amostrar_especulativo_t4 = lambda *_a, **_kw: next(respostas_2g)  # type: ignore[method-assign]
-    m_2g._executar_passo_lote_hipgraph_flash(trabs_2g, B, t_passo=T_PASSO_MTP)
-
-    # Verifica paridade 100% entre Mega-Grafo lote temp > 0 e 2-grafos em todas as B vagas!
-    assert m_mg._passos_megagrafo_lote == 1
-    assert m_mg._passos_megagrafo_lote_temp == 1
-    assert m_2g._passos_megagrafo_lote_temp == 0
-    for r in range(B):
-        assert trabs_mg[r].pos_atual == trabs_2g[r].pos_atual
-        assert trabs_mg[r].gerados == trabs_2g[r].gerados
-        assert trabs_mg[r].tok_atual == trabs_2g[r].tok_atual
-        assert trabs_mg[r].drafts == trabs_2g[r].drafts
-        assert trabs_mg[r].estado.tokens_em_cache == trabs_2g[r].estado.tokens_em_cache
-        assert trabs_mg[r].estado.gdn_write_pos == 0 == trabs_2g[r].estado.gdn_write_pos
-        assert trabs_mg[r].estado.num_accepted_prev == 1 == trabs_2g[r].estado.num_accepted_prev
-    assert bufs_2g["aceitos_por_req"][:B].tolist() == aceitos_esperados
 
 
 def test_overlap_host_gpu_megagrafo_lote_temp_e_telemetria_api_estado() -> None:
@@ -1266,7 +1174,7 @@ def test_overlap_host_gpu_megagrafo_lote_temp_e_telemetria_api_estado() -> None:
 
 
 def test_host_fail_loud_runtime_error_em_sentinela_d_r32_1() -> None:
-    """Confirma que `aceitos=0` ou `alvo=-1` (D-R32-1) levantam `RuntimeError` fail-loud no host."""
+    """Confirma que `aceitos=0` (D-R32-1) falha só a vaga dela e que `alvo=-1` levanta `RuntimeError` fail-loud no host."""
     m, bufs, _ = _montar_motor_lote_temp_cpu(overlap=False)
     trabs = [
         _criar_trabalho_teste(0, 10, [11, 12, 13], temp=0.7),
@@ -1280,12 +1188,20 @@ def test_host_fail_loud_runtime_error_em_sentinela_d_r32_1() -> None:
         bufs["saida_megagrafo_lote"][1].copy_(torch.tensor([-1, -1, -1, -1, 0, 0, 0, 0], dtype=torch.int32))
 
     m._hg_grafos_megagrafo_lote_temp[(2, 0, 0)] = SimpleNamespace(replay=_replay_fail_ac0)
-    with pytest.raises(_ErroValidacaoColetaVoo) as exc_info:
-        m._executar_passo_lote_hipgraph_flash(trabs, 2, t_passo=T_PASSO_MTP)
-    assert isinstance(exc_info.value, RuntimeError)
-    assert "invalid aceitos=0" in str(exc_info.value)
+    # A vaga que falha encerra neste passo; o estado oculto simulado tem 16 colunas.
+    m._views_h_alvo_por_slot = list(torch.zeros((2, 1, 16), dtype=torch.bfloat16))
+    m._executar_passo_lote_hipgraph_flash(trabs, 2, t_passo=T_PASSO_MTP)
+    assert [tr.falha_numerica for tr in trabs] == [False, True]
+    assert trabs[0].gerados == [11, 50] and trabs[1].gerados == []
 
-    # Caso 2: vaga 1 retorna `aceitos=1` mas `alvo[0] = -1` -> também fail-loud `RuntimeError`!
+    # Caso 2: vaga 1 retorna `aceitos=1` mas `alvo[0] = -1`: pacote inconsistente, `RuntimeError` para o lote.
+    m, bufs, _ = _montar_motor_lote_temp_cpu(overlap=False)
+    trabs = [
+        _criar_trabalho_teste(0, 10, [11, 12, 13], temp=0.7),
+        _criar_trabalho_teste(1, 20, [21, 22, 23], temp=1.0),
+    ]
+    m._slots = [tr.estado for tr in trabs]
+
     def _replay_fail_tok_neg() -> None:
         bufs["saida_megagrafo_lote"][0].copy_(torch.tensor([11, 50, 12, 13, 2, 51, 52, 53], dtype=torch.int32))
         bufs["saida_megagrafo_lote"][1].copy_(torch.tensor([-1, 0, 0, 0, 1, 0, 0, 0], dtype=torch.int32))

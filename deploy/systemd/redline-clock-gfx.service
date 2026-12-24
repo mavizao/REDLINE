@@ -9,7 +9,7 @@ WorkingDirectory=/opt/redline
 Environment=PYTHONPATH=/opt/redline
 Environment=PATH=/opt/rocm/core-10.2/bin:/opt/rocm/bin:/opt/redline/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-/etc/redline/worker.env
-ExecStart=/bin/sh -c 'if [ -x /opt/redline/.venv/bin/python ]; then exec /opt/redline/.venv/bin/python -m redline.engine.gpu_arch --aplicar-clock; else exec python3 -m redline.engine.gpu_arch --aplicar-clock; fi'
+ExecStart=/opt/redline/.venv/bin/python -m redline.engine.gpu_arch --aplicar-clock
 
 [Install]
 WantedBy=multi-user.target

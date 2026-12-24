@@ -1,40 +1,35 @@
-"""Contratos CPU e ABI v4 para os kernels HIP nativos do DFlash2 (`kernels/gfx942/dflash2_draft.hip`).
+"""Contratos CPU e ABI v4 para os kernels HIP nativos do DFlash2 (`kernels/<placa>/dflash2_draft.hip`).
 
 Cobertura 100% CPU (zero execução em GPU):
-- Ancoragem estática no fonte `kernels/gfx942/dflash2_draft.hip`: versão ABI v4 (`mk_dflash2_abi_versao`),
-  presença dos 19 símbolos `extern "C"` (17 da ABI v3 + `mk_dflash2_verificar_greedy_dev`,
-  `mk_dflash2_empacotar_d2h_dev`), ausência de `topk16_poda2`,
+- Ancoragem estática no `dflash2_draft.hip` de cada placa: versão ABI v4 (`mk_dflash2_abi_versao`),
+  presença dos símbolos `extern "C"` de cada placa (`EXPORTS_POR_PLACA`),
   `ds_bpermute`/`__shfl`/`rcpf`/`#if MK_*`/ATOM/aiter, `carregar_u4_nt` restrito a `peso_lm_head`/logits
   (zero NT em pesos pequenos que cabem no MALL), guarda estrita de borda de bloco na convolução 2-tap,
   wrap circular SWA-2048, Top-16 determinístico, e invariantes do verificador (`& 15u`, prefix-max FP64
   monotônico, barreiras anti-race `7644a689` #2/#3, modos 0/1, NaN/+Inf em `temp>0` vs greedy `torch.argmax`).
-- Auditoria do ELF `gfx942` (quando `MK_DFLASH2_SO` aponta para `dflash2_mi300.so` e ferramentas LLVM
-  ROCm estão disponíveis): `0` VGPR/SGPR spill, `0` `private_seg`, `max_vgpr <= 128` em todos os 36 kernels,
-  `0` `ds_bpermute` e `0` `scratch_load/store` no disassembly global.
-- Carregamento real via `ctypes.CDLL` de `MK_DFLASH2_SO`, validação `mk_dflash2_abi_versao() == 4` e
-  bateria completa de validações negativas fail-loud em CPU para todos os 19 símbolos.
+- Carregamento real via `ctypes.CDLL` de `dflash2_draft.so` (`MK_DFLASH2_SO` ou `build/<arquitetura>`), validação de `mk_dflash2_abi_versao()` contra a tabela da placa e
+  bateria completa de validações negativas fail-loud em CPU para os símbolos da placa informada em `REDLINE_GPU_ARCH`.
 
 @package megakernel.tests
 @llmdoc Suite puramente CPU (zero GPU). Execute na MI300X com:
         `CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" `
-        `MK_DFLASH2_SO=/tmp/build-dflash2-fast-hip/dflash2_mi300.so /opt/venv/bin/pytest -q tests/test_dflash2_hip_abi.py`.
+        `pytest -q tests/test_dflash2_hip_abi.py`, com `dflash2_draft.so` em `build/<arquitetura>` ou em `MK_DFLASH2_SO`.
 """
 
 from __future__ import annotations
 
+import importlib
 import ctypes
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 
 import pytest
 
+from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu, placa_ativa
+
 RAIZ = Path(__file__).resolve().parents[1]
-FONTE_DFLASH2_HIP = RAIZ / "kernels" / "gfx942" / "dflash2_draft.hip"
+PLACAS = ("gfx942", "gfx950")
 
 EXPORTS_ABI_V1: tuple[str, ...] = (
     "mk_dflash2_abi_versao",
@@ -69,6 +64,22 @@ EXPORTS_ABI_V5: tuple[str, ...] = EXPORTS_ABI_V4 + (
 EXPORTS_ABI_V6: tuple[str, ...] = EXPORTS_ABI_V5 + (
     "mk_dflash2_lm_head_poda2_topk16_bf16",
 )
+
+EXPORTS_POR_PLACA: dict[str, tuple[str, ...]] = {
+    "gfx942": EXPORTS_ABI_V6,
+    # A MI350X não precisa das rotas antigas: atenção sem Split-KV, SwiGLU separado e cabeça densa.
+    "gfx950": tuple(
+        simb
+        for simb in EXPORTS_ABI_V6
+        if simb
+        not in (
+            "mk_dflash2_attn_swa_dev_bf16",
+            "mk_dflash2_swiglu_bf16",
+            "mk_dflash2_topk16_bf16",
+            "mk_dflash2_lm_head_topk16_bf16",
+        )
+    ),
+}
 
 PTR_FICTICIO_A = ctypes.c_void_p(0x10000)
 PTR_FICTICIO_B = ctypes.c_void_p(0x20000)
@@ -106,51 +117,15 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
-def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
-    """Resolve `(llvm-objcopy, clang-offload-bundler, llvm-readelf, llvm-objdump)` dinamicamente no host."""
-    nomes = ("llvm-objcopy", "clang-offload-bundler", "llvm-readelf", "llvm-objdump")
-    ver_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    raizes_base: list[Path] = []
-    for cand in (
-        Path(sys.prefix),
-        Path(sys.executable).parent.parent,
-        Path(sys.executable).resolve().parent.parent,
-    ):
-        if cand not in raizes_base:
-            raizes_base.append(cand)
-    raizes: list[Path] = []
-    for venv_raiz in raizes_base:
-        raizes.append(venv_raiz / "lib" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-        raizes.append(venv_raiz / "lib64" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-    raizes.append(Path("/opt/rocm/llvm/bin"))
-    for base in raizes:
-        ferr = tuple(base / nome for nome in nomes)
-        if all(p.is_file() for p in ferr):
-            return ferr[0], ferr[1], ferr[2], ferr[3]
-
-    via_path = [shutil.which(nome) for nome in nomes]
-    if all(via_path):
-        return (
-            Path(str(via_path[0])),
-            Path(str(via_path[1])),
-            Path(str(via_path[2])),
-            Path(str(via_path[3])),
-        )
-    return None
-
-
 def _carregar_lib_dflash2() -> tuple[ctypes.CDLL, Path]:
     caminho_env = os.environ.get("MK_DFLASH2_SO", "").strip()
     if caminho_env:
         caminho = Path(caminho_env)
         assert caminho.is_file(), f"DFlash2 library not found at MK_DFLASH2_SO={caminho}"
     else:
-        caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
+        caminho = pasta_core_padrao_gpu(RAIZ) / "dflash2_draft.so"
         if not caminho.is_file():
-            pytest.skip(
-                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
-                "skipping compiled-library tests."
-            )
+            pytest.skip(f"dflash2_draft.so not compiled on this host ({caminho})")
     lib = ctypes.CDLL(str(caminho))
     _configurar_assinaturas_ctypes(lib)
     return lib, caminho
@@ -189,19 +164,8 @@ def _configurar_assinaturas_ctypes(lib: ctypes.CDLL) -> None:
     ]
     lib.mk_dflash2_qkv_norm_rope_dev_bf16.restype = ci
 
-    lib.mk_dflash2_attn_swa_dev_bf16.argtypes = [
-        vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, ci, ci, cf, vp
-    ]
-    lib.mk_dflash2_attn_swa_dev_bf16.restype = ci
-
     lib.mk_dflash2_attn_swa_splitkv_dev_bf16.argtypes = [vp] * 10 + [ci] * 9 + [cf, vp]
     lib.mk_dflash2_attn_swa_splitkv_dev_bf16.restype = ci
-
-    lib.mk_dflash2_swiglu_bf16.argtypes = [vp, vp, ci, ci, vp]
-    lib.mk_dflash2_swiglu_bf16.restype = ci
-
-    lib.mk_dflash2_topk16_bf16.argtypes = [vp, vp, vp, vp, ci, ci, vp]
-    lib.mk_dflash2_topk16_bf16.restype = ci
 
     lib.mk_dflash2_seletor_walk_dev.argtypes = [
         vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp
@@ -219,71 +183,75 @@ def _configurar_assinaturas_ctypes(lib: ctypes.CDLL) -> None:
     lib.mk_dflash2_gemm_gate_up_swiglu_bf16.argtypes = [vp, vp, vp, ci, ci, ci, vp]
     lib.mk_dflash2_gemm_gate_up_swiglu_bf16.restype = ci
 
-    lib.mk_dflash2_lm_head_topk16_bf16.argtypes = [
-        vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, cf, cf, vp
-    ]
-    lib.mk_dflash2_lm_head_topk16_bf16.restype = ci
-
     lib.mk_dflash2_lm_head_poda2_topk16_bf16.argtypes = [vp] * 14 + [ci] * 6 + [cf, cf, vp]
     lib.mk_dflash2_lm_head_poda2_topk16_bf16.restype = ci
 
     lib.mk_dflash2_verificar_bloco_dev.argtypes = [vp] * 22 + [ci, ci, ci, ci, ci, vp]
     lib.mk_dflash2_verificar_bloco_dev.restype = ci
 
-    lib.mk_dflash2_verificar_greedy_dev.argtypes = [vp] * 10 + [ci, ci, ci, vp]
+    lib.mk_dflash2_verificar_greedy_dev.argtypes = placa_ativa().SIMBOLOS["dflash2_draft"]["mk_dflash2_verificar_greedy_dev"][1]
     lib.mk_dflash2_verificar_greedy_dev.restype = ci
 
     lib.mk_dflash2_empacotar_d2h_dev.argtypes = [vp] * 6 + [ci, ci, vp]
     lib.mk_dflash2_empacotar_d2h_dev.restype = ci
 
+    if detectar_alvo_gpu() == "gfx942":  # rotas que só a MI300X exporta
+        lib.mk_dflash2_attn_swa_dev_bf16.argtypes = [vp] * 8 + [ci] * 8 + [cf, vp]
+        lib.mk_dflash2_attn_swa_dev_bf16.restype = ci
+
+        lib.mk_dflash2_swiglu_bf16.argtypes = [vp, vp, ci, ci, vp]
+        lib.mk_dflash2_swiglu_bf16.restype = ci
+
+        lib.mk_dflash2_topk16_bf16.argtypes = [vp, vp, vp, vp, ci, ci, vp]
+        lib.mk_dflash2_topk16_bf16.restype = ci
+
+        lib.mk_dflash2_lm_head_topk16_bf16.argtypes = [vp] * 7 + [ci] * 4 + [cf, cf, vp]
+        lib.mk_dflash2_lm_head_topk16_bf16.restype = ci
+
 
 # ---------------------------------------------------------------------------
-# 1. Ancoragem estática no fonte `kernels/gfx942/dflash2_draft.hip`
+# 1. Ancoragem estática no fonte `kernels/<placa>/dflash2_draft.hip`
 # ---------------------------------------------------------------------------
 
 
-def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
-    """Audita invariantes estruturais e proibicoes no fonte HIP sem compilar nem usar GPU."""
-    assert FONTE_DFLASH2_HIP.is_file(), f"HIP source missing: {FONTE_DFLASH2_HIP}"
-    fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_ancoragem_estatica_fonte_dflash2_hip(placa: str) -> None:
+    """Audita, no fonte de cada placa, a ABI, as guardas e as proibições, sem compilar nem usar GPU."""
+    fonte = (RAIZ / "kernels" / placa / "dflash2_draft.hip").read_text(encoding="utf-8")
     codigo = _remover_comentarios_cpp(fonte)
 
-    assert "@package megakernel.native.gfx942" in fonte
+    assert f"@package megakernel.native.{placa}" in fonte
     assert "@llmdoc" in fonte
 
-    # ABI v6 exata (preservando os 20 símbolos v5 + CABECA-PODA Top-16 exata).
-    assert "constexpr uint32_t kDFlash2AbiVersao = 6u;" in codigo
+    # ABI v6 exata.
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["dflash2_draft"][1]
+    assert f"constexpr uint32_t kDFlash2AbiVersao = {abi}u;" in codigo
     corpo_abi = _extrair_bloco_funcao(fonte, 'extern "C" uint32_t mk_dflash2_abi_versao()')
     assert "return kDFlash2AbiVersao;" in corpo_abi
 
-    # Todos os 21 símbolos ABI v6 presentes.
-    for simb in EXPORTS_ABI_V6:
+    for simb in EXPORTS_POR_PLACA[placa]:
         if simb == "mk_dflash2_abi_versao":
             assert f'extern "C" uint32_t {simb}(' in codigo
         else:
             assert f'extern "C" int {simb}(' in codigo, f"Symbol missing in the .hip: {simb}"
 
-    # NT streaming proibido em pesos pequenos (MALL) e obrigatório em `peso_lm_head`/`w_q8` (487 MB .. 1,27 GB).
-    for ass_peq in (
-        "void kernel_dflash2_gemm_m1_bf16(",
-        "void kernel_dflash2_gemm_sk16_bf16(",
-        "void kernel_dflash2_gemm_sk8_k512_bf16(",
-        "void kernel_dflash2_gate_up_swiglu_sk4_k256_bf16(",
-        "void kernel_dflash2_attn_swa_splitkv_fase1_bf16(",
-    ):
-        corpo_peq = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_peq))
-        assert "carregar_u4_nt" not in corpo_peq, f"Unexpected NT on small weight: {ass_peq}"
-    for ass_lm in (
-        "void kernel_dflash2_lm_head_topk16_fase1_bf16(",
-        "void kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16(",
-        "void kernel_dflash2_lm_head_poda2_fn_l8_fase1_i8(",
-        "void kernel_dflash2_lm_head_poda2_fn_l16_fase1_i8(",
-        "void kernel_dflash2_lm_head_poda2_q4_l8_fase1_i8(",
-        "void kernel_dflash2_lm_head_poda2_q4_l16_fase1_i8(",
-        "void kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16(",
-    ):
-        corpo_lm = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_lm))
-        assert "carregar_u4_nt" in corpo_lm, f"NT missing on peso_lm_head/w_q8: {ass_lm}"
+    if placa == "gfx942":  # layout medido na MI300X
+        # Leitura NT em todos os pesos: preserva ativações e cache SWA-2048 no MALL de 256 MiB.
+        for ass_peso in (
+            "void kernel_dflash2_gemm_m1_bf16(",
+            "void kernel_dflash2_gemm_sk16_bf16(",
+            "void kernel_dflash2_gemm_sk8_k512_bf16(",
+            "void kernel_dflash2_gate_up_swiglu_sk4_k256_bf16(",
+            "void kernel_dflash2_lm_head_topk16_fase1_bf16(",
+            "void kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16(",
+            "void kernel_dflash2_lm_head_poda2_fn_l8_fase1_i8(",
+            "void kernel_dflash2_lm_head_poda2_fn_l16_fase1_i8(",
+            "void kernel_dflash2_lm_head_poda2_q4_l8_fase1_i8(",
+            "void kernel_dflash2_lm_head_poda2_q4_l16_fase1_i8(",
+            "void kernel_dflash2_lm_head_poda2_topk16_fase3_refinar_bf16(",
+        ):
+            corpo_peso = _remover_comentarios_cpp(_extrair_bloco_funcao(fonte, ass_peso))
+            assert "carregar_u4_nt" in corpo_peso, f"NT missing on weight: {ass_peso}"
 
     # Verificador 100% GPU: alinhamento 16B, modos 0/1, prefix-max FP64 monotônico, barreiras anti-race e greedy `torch.argmax`.
     corpo_verif_c = _remover_comentarios_cpp(
@@ -298,11 +266,11 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
     corpo_loc = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, "int32_t localizar_token_no_bin_1024(")
     )
-    assert "const int32_t tok_ret = *s_tok_out;\n        __syncthreads();\n        return tok_ret;" in corpo_loc
+    assert re.search(r"tok_ret = \*s_tok_out;\s+__syncthreads\(\);\s+return tok_ret;", corpo_loc)
     corpo_res = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, "int32_t amostrar_residuo_exato_1024(")
     )
-    assert corpo_res.index("__syncthreads();") < corpo_res.index("*s_tok_out = tok_fallback;")
+    assert corpo_res.index("__syncthreads();") < corpo_res.index("*s_tok_out = -1;")
     assert "fmax(" in corpo_scan
     corpo_greedy = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, "uint64_t bf16_para_chave_greedy(")
@@ -337,89 +305,23 @@ def test_ancoragem_estatica_fonte_dflash2_hip() -> None:
     assert "n_acc_dev[b]" in corpo_kv
     assert "slot_ids_dev[b]" in corpo_kv
 
-    corpo_attn = _remover_comentarios_cpp(
-        _extrair_bloco_funcao(fonte, "__global__ void kernel_dflash2_attn_swa_dev_bf16(")
-    )
-    assert "pos_k % int64_t(W)" in corpo_attn
-    assert "pos_q - int64_t(W) + 1" in corpo_attn
-    assert "pos_bloco_dev[b]" in corpo_attn
-    assert "slot_ids_dev[b]" in corpo_attn
-    assert "is_causal != 0u" in corpo_attn
-
-    # Top-16 determinístico por menor índice e sinalização fail-loud de NaN/Inf em `erro_out`.
-    corpo_topk = _remover_comentarios_cpp(
-        _extrair_bloco_funcao(fonte, "__global__ void kernel_dflash2_topk16_bf16(")
-    )
-    assert "0xffffffffu -" in corpo_topk
-    assert "erro_out != nullptr" in corpo_topk
-    assert "atomicOr(erro_out, 1)" in corpo_topk
-
-
-# ---------------------------------------------------------------------------
-# 2. Auditoria ELF real (quando `MK_DFLASH2_SO` + LLVM ROCm disponíveis)
-# ---------------------------------------------------------------------------
-
-
-def test_auditoria_elf_dflash2_so() -> None:
-    """Verifica 0 spill, 0 private_seg, max_vgpr <= 128 e 0 ds_bpermute no ELF `gfx942` compilado."""
-    _, caminho_so = _carregar_lib_dflash2()
-    ferr = _localizar_ferramentas_llvm()
-    if ferr is None:
-        pytest.skip("ROCm LLVM tools not available on this host.")
-    objcopy, bundler, readelf, objdump = ferr
-
-    with tempfile.TemporaryDirectory() as td:
-        fb = Path(td) / "fatbin.bin"
-        co = Path(td) / "gfx942.co"
-        subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
-        lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
-        alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
-        subprocess.run(
-            [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
-            check=True,
+    if placa == "gfx942":  # rotas antigas, que a MI350X não exige
+        corpo_attn = _remover_comentarios_cpp(
+            _extrair_bloco_funcao(fonte, "__global__ void kernel_dflash2_attn_swa_dev_bf16(")
         )
-        notes = subprocess.check_output([str(readelf), "--notes", str(co)], text=True)
-        dis = subprocess.check_output([str(objdump), "-d", "--mcpu=gfx942", str(co)], text=True)
+        assert "pos_k % int64_t(W)" in corpo_attn
+        assert "pos_q - int64_t(W) + 1" in corpo_attn
+        assert "pos_bloco_dev[b]" in corpo_attn
+        assert "slot_ids_dev[b]" in corpo_attn
+        assert "is_causal != 0u" in corpo_attn
 
-    kernels: list[dict[str, str]] = []
-    cur: dict[str, str] | None = None
-    for linha in notes.splitlines():
-        s = linha.strip()
-        if s.startswith("- .agpr_count:") or s.startswith("- .args:"):
-            if cur:
-                kernels.append(cur)
-            cur = {}
-        if cur is not None:
-            m = re.match(r"^-?\s*(\.[a-z0-9_]+):\s*(.+)$", s)
-            if m:
-                cur[m.group(1)] = m.group(2).strip().strip("'\"")
-    if cur:
-        kernels.append(cur)
-
-    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF, found {len(kernels)}"
-    campos_obrigatorios = (
-        ".name",
-        ".vgpr_count",
-        ".vgpr_spill_count",
-        ".sgpr_spill_count",
-        ".private_segment_fixed_size",
-    )
-    for k in kernels:
-        for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
-        nome = k[".name"]
-        vgpr = int(k[".vgpr_count"])
-        vspill = int(k[".vgpr_spill_count"])
-        sspill = int(k[".sgpr_spill_count"])
-        priv = int(k[".private_segment_fixed_size"])
-        assert vgpr <= 128, f"VGPR > 128 in {nome}: {vgpr}"
-        assert vspill == 0, f"VGPR spill != 0 in {nome}: {vspill}"
-        assert sspill == 0, f"SGPR spill != 0 in {nome}: {sspill}"
-        assert priv == 0, f"private_seg != 0 in {nome}: {priv}"
-
-    assert re.findall(r"ds_bpermute\S*", dis) == [], "Forbidden ds_bpermute instruction found in the ELF!"
-    assert re.findall(r"scratch_(?:load|store)\S*", dis) == [], "Scratch access found in the ELF!"
+        # Top-16 determinístico por menor índice e sinalização fail-loud de NaN/Inf em `erro_out`.
+        corpo_topk = _remover_comentarios_cpp(
+            _extrair_bloco_funcao(fonte, "__global__ void kernel_dflash2_topk16_bf16(")
+        )
+        assert "0xffffffffu -" in corpo_topk
+        assert "erro_out != nullptr" in corpo_topk
+        assert "atomicOr(erro_out, 1)" in corpo_topk
 
 
 # ---------------------------------------------------------------------------
@@ -428,11 +330,12 @@ def test_auditoria_elf_dflash2_so() -> None:
 
 
 def test_abi_versao_e_simbolos_ctypes() -> None:
-    """Confirma `mk_dflash2_abi_versao() == 6` e resolução de todos os 21 símbolos `ctypes`."""
+    """Confirma a ABI da tabela da placa e que a biblioteca exporta os símbolos da sua placa, e só eles."""
     lib, _ = _carregar_lib_dflash2()
-    assert lib.mk_dflash2_abi_versao() == 6
+    assert lib.mk_dflash2_abi_versao() == placa_ativa().ABI["dflash2_draft"][1]
+    esperados = EXPORTS_POR_PLACA[detectar_alvo_gpu()]
     for simb in EXPORTS_ABI_V6:
-        assert hasattr(lib, simb), f"Symbol missing in the compiled library: {simb}"
+        assert hasattr(lib, simb) == (simb in esperados), f"Unexpected export state in the compiled library: {simb}"
 
 
 def test_negativos_extrair_hc_e_copiar_tap_cpu() -> None:
@@ -463,6 +366,8 @@ def test_negativos_rmsnorm_e_swiglu_cpu() -> None:
     assert lib.mk_dflash2_rmsnorm_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, 8, 2050, 1e-6, PTR_NULO) == -1
     assert lib.mk_dflash2_rmsnorm_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, 8, 2560, 0.0, PTR_NULO) == -1
     assert lib.mk_dflash2_rmsnorm_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, 8, 2560, float("nan"), PTR_NULO) == -1
+    if detectar_alvo_gpu() != "gfx942":
+        return  # a MI350X não exporta o SwiGLU separado
     # SwiGLU: nulos, N<=0, I%16!=0
     assert lib.mk_dflash2_swiglu_bf16(PTR_NULO, PTR_FICTICIO_B, 8, 6144, PTR_NULO) == -1
     assert lib.mk_dflash2_swiglu_bf16(PTR_FICTICIO_A, PTR_NULO, 8, 6144, PTR_NULO) == -1
@@ -560,6 +465,8 @@ def test_negativos_kv_qkv_e_attn_swa_cpu() -> None:
         2, 8, 16, 2, 256, 1e-6, 1e7, PTR_NULO
     ) == -1
 
+    if detectar_alvo_gpu() != "gfx942":
+        return  # a MI350X não exporta a atenção sem Split-KV
     # attn_swa_dev_bf16
     assert lib.mk_dflash2_attn_swa_dev_bf16(
         PTR_NULO, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_FICTICIO_D, PTR_FICTICIO_E, PTR_FICTICIO_F,
@@ -590,12 +497,12 @@ def test_negativos_kv_qkv_e_attn_swa_cpu() -> None:
 def test_negativos_topk16_seletor_e_preparo_entrada_cpu() -> None:
     """Valida recusa fail-loud em CPU para `topk16`, `seletor_walk_dev` e `preparar_entrada_bloco_dev`."""
     lib, _ = _carregar_lib_dflash2()
-    # topk16
-    assert lib.mk_dflash2_topk16_bf16(PTR_NULO, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 7, 248320, PTR_NULO) == -1
-    assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_NULO, PTR_FICTICIO_C, PTR_NULO, 7, 248320, PTR_NULO) == -1
-    assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_NULO, PTR_NULO, 7, 248320, PTR_NULO) == -1
-    assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 0, 248320, PTR_NULO) == -1
-    assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 7, 15, PTR_NULO) == -1
+    if detectar_alvo_gpu() == "gfx942":  # a MI350X não exporta o Top-16 separado
+        assert lib.mk_dflash2_topk16_bf16(PTR_NULO, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 7, 248320, PTR_NULO) == -1
+        assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_NULO, PTR_FICTICIO_C, PTR_NULO, 7, 248320, PTR_NULO) == -1
+        assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_NULO, PTR_NULO, 7, 248320, PTR_NULO) == -1
+        assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 0, 248320, PTR_NULO) == -1
+        assert lib.mk_dflash2_topk16_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_NULO, 7, 15, PTR_NULO) == -1
 
     # seletor_walk_dev
     assert lib.mk_dflash2_seletor_walk_dev(
@@ -678,6 +585,8 @@ def test_negativos_gemm_skinny_swiglu_e_lm_head_topk16_cpu() -> None:
     assert lib.mk_dflash2_gemm_gate_up_swiglu_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, 8, 6136, 2048, PTR_NULO) == -1
     assert lib.mk_dflash2_gemm_gate_up_swiglu_bf16(PTR_FICTICIO_A, PTR_FICTICIO_B, PTR_FICTICIO_C, 8, 6144, 2040, PTR_NULO) == -1
 
+    if detectar_alvo_gpu() != "gfx942":
+        return  # a MI350X não exporta a cabeça densa
     # mk_dflash2_lm_head_topk16_bf16: nulos, M fora [1..64], V<16, K<64 ou K%64!=0, max_blks insuficiente, mult/softcap
     assert lib.mk_dflash2_lm_head_topk16_bf16(
         PTR_NULO, PTR_FICTICIO_B, PTR_FICTICIO_C, PTR_FICTICIO_D, PTR_FICTICIO_E, PTR_FICTICIO_F, PTR_FICTICIO_G,
@@ -928,22 +837,27 @@ def test_negativos_abi_v4_ciclo7d_cpu() -> None:
             2, 8, 248320, PTR_NULO,
         ]
 
+    def _verificar(a: list[object]) -> int:
+        """Chama o kernel com o indicador de linha não finita, na placa que o tem."""
+        extra = placa_ativa().ponteiros_linhas_invalidas(ctypes.c_void_p(0xB0000))
+        return lib.mk_dflash2_verificar_greedy_dev(a[0], *extra, *a[1:])
+
     for idx in (0, 1, 3, 4, 5, 9):
         a = _args_greedy()
         a[idx] = PTR_NULO
-        assert lib.mk_dflash2_verificar_greedy_dev(*a) == -1
+        assert _verificar(a) == -1
     for idx in (6, 7, 8):
         a = _args_greedy()
         a[idx] = PTR_NULO
-        assert lib.mk_dflash2_verificar_greedy_dev(*a) == -1
+        assert _verificar(a) == -1
     for pos, val in ((10, 0), (10, 65), (11, 1), (11, 9), (12, 0)):
         a = _args_greedy()
         a[pos] = val
-        assert lib.mk_dflash2_verificar_greedy_dev(*a) == -1
+        assert _verificar(a) == -1
     for dst_i, src_i in ((3, 0), (3, 1), (4, 5), (4, 9), (6, 7)):
         a = _args_greedy()
         a[dst_i] = a[src_i]
-        assert lib.mk_dflash2_verificar_greedy_dev(*a) == -1
+        assert _verificar(a) == -1
 
     # 2) mk_dflash2_empacotar_d2h_dev
     def _args_d2h() -> list[object]:

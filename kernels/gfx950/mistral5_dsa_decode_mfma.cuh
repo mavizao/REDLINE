@@ -8,18 +8,16 @@
  * 1. `kernel_m5_dsa_attn_splitkv_mfma_fase1_fp8`: Fase 1 Split-KV de atenção DSA MQA sobre cache paginado FP8
  *    (`528 B/tok`), processando todas as `32` cabeças Q por CTA (`Grid(n_splits, M)`, `256` threads) com
  *    reúso integral de `K`/`V` em LDS (`BN=64`, swizzle XOR-8) e compatibilidade 100% com `kernel_m5_dsa_attn_splitkv_fase2_bf16`.
- * 2. `kernel_m5_dsa_indexer_scores_decode_mfma_fp8` + `mk_m5_dsa_indexer_scores_decode_mfma_fp8`:
+ * 2. `kernel_m5_dsa_indexer_scores_decode_mfma_fp8` + `mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8`:
  *    Pontuações do indexador DSA em decode/spec (`B` requisições × `T in 1..8` tokens contíguos), carregando
  *    `K_idx [64, 128]` FP8 UMA ÚNICA VEZ em LDS por requisição (redução de `T×` no tráfego HBM3E) e multiplicando
  *    as `T * 8` cabeças Q via `MFMA 16x16x32_bf16` com early-exit causal.
- * 3. `kernel_m5_unpack_dsa_qkv_fundido_bf16` + `mk_m5_unpack_dsa_qkv_fundido_bf16`:
- *    Desempacotamento vetorizado (`uint4`) em 1 único disparo da projeção fundida `qkv_idx [M, 8840]` BF16
- *    (`8192 Q + 256 K + 256 V + 128 ik + 8 iw`) em 5 buffers contíguos, eliminando o GEMM isolado `idx_wk_wp`.
+ * 3. `kernel_m5_mtp_batch_gather_pass0_ultimo`: compacta o último token aceito de cada vaga no Pass 0 do MTP em lote.
  *
  * Pré-requisito de inclusão:
  * - Deve ser incluído em `mistral5_kernels.hip` após o fechamento do `namespace` anônimo de helpers internos
  *   (para acesso a `bf16_para_f32`, `f32_para_bf16`, `f32x2_para_bf16x2`, `U4Pod`, `u4_para_pod`, `pod_para_u4`,
- *   `F32x2`, `F32x4`, `mfma_f32_16x16x32_bf16_cdna4`, `fp8x2_e4m3fn_para_f32x2`, `fp8_e4m3fn_para_f32`,
+ *   `F32x2`, `F32x4`, `mfma_f32_16x16x32_bf16_cdna4`, `fp8x2_e4m3fn_para_f32x2`,
  *   `reduzir_max_wave64`, `reduzir_soma_wave64`, `kDsaCabecasQM5`, `kDsaDimCabM5` e `kDsaFp8LinhaBytes`).
  *
  * Restrições ELF/ISA CDNA4 (`gfx950`):
@@ -27,8 +25,8 @@
  *   `LDS <= 40 KiB` (`Occ=4` em 160 KiB CDNA4), propagação estrita D-R32-1 (`NaN`/`+Inf`).
  *
  * @package kernels.gfx950.mistral5_dsa_decode_mfma
- * @llmdoc Módulo modular CDNA4 para aceleração MFMA da atenção DSA Split-KV, do indexador de decode/spec
- *         e do desempacotamento fundido `QKV + idx_kw` (`8840` colunas BF16) no motor `MotorMistral5MI350`.
+ * @llmdoc Módulo modular CDNA4 para aceleração MFMA da atenção DSA Split-KV e do indexador de decode/spec
+ *         no motor `MotorMistral5MI350`.
  */
 
 /**
@@ -409,11 +407,10 @@ __global__ void kernel_m5_dsa_attn_splitkv_mfma_fase1_fp8(
  * Grid: `dim3((max_seq + 63) / 64, B)`, CTA = `256` threads (`4` waves, `__launch_bounds__(256, 4)`).
  * Cada CTA `(pos_blk, b)` processa `64` posições KV `[pos0 .. pos0+63]` para todos os `T` tokens da requisição `b`:
  * - Early-exit coalescido com `-INFINITY` quando `pos0 >= max_{t} seq_lens[b*T + t]` (custo zero no padding de `ctx_cap`).
- * - Quando todos os `T` tokens compartilham a mesma requisição (caso padrão), lê `K_idx [64, 128]` FP8 (`132 B/tok`)
+ * - Os `T` tokens do bloco são sempre da mesma requisição: lê `K_idx [64, 128]` FP8 (`132 B/tok`)
  *   UMA ÚNICA VEZ via `v_cvt_pk_f32_fp8` para LDS (`16 KiB` XOR-8), empacota as `T * 8` cabeças Q em `n_tiles_m = ceil(T*8/16)`
  *   tiles de `16` linhas (`1..4` tiles), executa `MFMA 16x16x32_bf16` reutilizando `K` em registradores, aplica
  *   `ReLU` preservando `NaN` (D-R32-1) e reduz as 8 cabeças por token em LDS sem conflitos de banco e sem `ds_bpermute`.
- * - Inclui fallback exato por token caso um bloco `b` contenha tokens de requisições distintas.
  *
  * @param q_idx Queries do indexador `[B * T, 8, 128]` BF16.
  * @param w_idx Pesos do indexador `[B * T, 8]` BF16 (escalados internamente por `0.03125f = 1/32`).
@@ -427,7 +424,7 @@ __global__ void kernel_m5_dsa_attn_splitkv_mfma_fase1_fp8(
  * @param max_seq Largura de `scores_out`.
  * @param max_pags Colunas de `block_table`.
  * @param tam_pag Tokens por página KV.
- * @llmdoc `33088 B` (`32.31 KiB`) LDS (`Occ=4` em 160 KiB CDNA4), `<= 80` VGPRs, `0` AGPR, `0` spill, `0` `private_seg`,
+ * @llmdoc `33056 B` (`32.28 KiB`) LDS (`Occ=4` em 160 KiB CDNA4), `<= 80` VGPRs, `0` AGPR, `0` spill, `0` `private_seg`,
  *         `0` `ds_bpermute`, redução de `T×` no tráfego HBM3E de `idx_cache` e propagação estrita D-R32-1.
  */
 __launch_bounds__(256, 4)
@@ -466,32 +463,27 @@ __global__ void kernel_m5_dsa_indexer_scores_decode_mfma_fp8(
     __shared__ U4Pod    lds_q[64][16]; // 16384 B (até 8 tokens x 8 cabeças = 64 linhas x 128 BF16, XOR-8)
     __shared__ LdsKpBuf lds_kp;        // 16384 B
     __shared__ float    lds_iw[64];    //   256 B (pesos w_idx já escalados por 1/32)
-    __shared__ int32_t  lds_slen[8];   //    32 B
-    __shared__ int32_t  lds_req[8];    //    32 B (Total = 33088 B = 32.31 KiB -> Occ=4 em 160 KiB!)
+    __shared__ int32_t  lds_slen[8];   //    32 B (Total = 33056 B = 32.28 KiB -> Occ=4 em 160 KiB!)
 
     if (tid < T) {
         lds_slen[tid] = seq_lens[tok0 + tid];
-        lds_req[tid]  = tok_to_req[tok0 + tid];
     }
     if (tid < 64) {
-        const int64_t w_row_stride = (w_stride > 0) ? static_cast<int64_t>(w_stride) : 8LL;
         const int tw = tid >> 3;
         const int hw = tid & 7;
         lds_iw[tid] = (tw < T)
-            ? (bf16_para_f32(w_idx[static_cast<int64_t>(tok0 + tw) * w_row_stride + hw]) * kWScale)
+            ? (bf16_para_f32(w_idx[static_cast<int64_t>(tok0 + tw) * w_stride + hw]) * kWScale)
             : 0.0f;
     }
     __syncthreads();
 
-    // Avalia uniformidade de requisição e máximo seq_len do bloco b (uniforme em SGPRs, 0 ds_bpermute)
-    const int req0 = lds_req[0];
+    // Máximo seq_len do bloco b (uniforme em SGPRs, 0 ds_bpermute); os T tokens são sempre da mesma requisição
+    const int req0 = tok_to_req[tok0];
     int max_slen = lds_slen[0];
-    bool mesma_req = true;
     #pragma unroll 1
     for (int t = 1; t < T; ++t) {
         const int sl = lds_slen[t];
         if (sl > max_slen) max_slen = sl;
-        if (lds_req[t] != req0) mesma_req = false;
     }
 
     // Early-exit causal: todo o bloco de 64 posições está além de max_slen -> preenche -INF coalescido
@@ -501,43 +493,6 @@ __global__ void kernel_m5_dsa_indexer_scores_decode_mfma_fp8(
             #pragma unroll 1
             for (int t = wid; t < T; t += 4) {
                 scores_out[static_cast<int64_t>(tok0 + t) * max_seq + pos] = -INFINITY;
-            }
-        }
-        return;
-    }
-
-    // Fallback seguro caso o bloco b agrupe tokens de requisições distintas
-    if (!mesma_req) {
-        for (int t = 0; t < T; ++t) {
-            const int tok  = tok0 + t;
-            const int slen = lds_slen[t];
-            const int32_t* bt_t = block_table + static_cast<int64_t>(lds_req[t]) * max_pags;
-            const uint16_t* q_tok = q_idx + static_cast<int64_t>(tok) * (8 * 128);
-            for (int j = 0; j < 16; ++j) {
-                const int pos = pos0 + wid * 16 + j;
-                if (pos >= max_seq) continue;
-                if (pos >= slen) {
-                    if (lane == 0) scores_out[static_cast<int64_t>(tok) * max_seq + pos] = -INFINITY;
-                    continue;
-                }
-                const int pag = bt_t[pos / tam_pag];
-                const int off = pos % tam_pag;
-                const uint8_t* krow = idx_cache + (static_cast<int64_t>(pag) * tam_pag + off) * 132LL;
-                const float ksc = *reinterpret_cast<const float*>(krow + 128);
-                const float k0 = fp8_e4m3fn_para_f32(krow[lane]) * ksc;
-                const float k1 = fp8_e4m3fn_para_f32(krow[lane + 64]) * ksc;
-                float tot = 0.0f;
-                #pragma unroll
-                for (int h = 0; h < 8; ++h) {
-                    const float q0 = bf16_para_f32(q_tok[h * 128 + lane]);
-                    const float q1 = bf16_para_f32(q_tok[h * 128 + lane + 64]);
-                    const float dot = reduzir_soma_wave64(fmaf(q0, k0, q1 * k1));
-                    const float rel = isnan(dot) ? dot : fmaxf(dot, 0.0f);
-                    tot = fmaf(lds_iw[t * 8 + h], rel, tot);
-                }
-                if (lane == 0) {
-                    scores_out[static_cast<int64_t>(tok) * max_seq + pos] = tot;
-                }
             }
         }
         return;
@@ -656,120 +611,7 @@ __global__ void kernel_m5_dsa_indexer_scores_decode_mfma_fp8(
 }
 
 /**
- * @brief Desempacota a projeção fundida `qkv_idx [M, 8840]` BF16 em 5 buffers contíguos num único disparo GPU.
- *
- * Layout de entrada `qkv_idx [M, 8840]` (`1105` `uint4` exatos por token, alinhados a 16 bytes):
- * - `[0 .. 8191]` (`1024 uint4`) -> `q_out [M, 8192]` BF16
- * - `[8192 .. 8447]` (`32 uint4`) -> `k_out [M, 256]` BF16
- * - `[8448 .. 8703]` (`32 uint4`) -> `v_out [M, 256]` BF16
- * - `[8704 .. 8831]` (`16 uint4`) -> `ik_out [M, 128]` BF16 (opcional; `nullptr` pula escrita)
- * - `[8832 .. 8839]` (`1 uint4`)  -> `iw_out [M, 8]` BF16 (opcional; `nullptr` pula escrita)
- *
- * @param qkv_idx Entrada fundida `[M, 8840]` BF16.
- * @param q_out Saída contígua Q `[M, 8192]` BF16.
- * @param k_out Saída contígua K `[M, 256]` BF16.
- * @param v_out Saída contígua V `[M, 256]` BF16.
- * @param ik_out Saída contígua K do indexador `[M, 128]` BF16 (opcional).
- * @param iw_out Saída contígua W do indexador `[M, 8]` BF16 (opcional).
- * @param M Número de tokens.
- * @llmdoc Elimina o GEMM isolado `idx_wk_wp` (9 CTAs) e todas as cópias separadas; cópia `uint4` 100% coalescida,
- *         `0 B` LDS, `<= 16` VGPRs, `0` spill, `0` `ds_bpermute`, 100% HIP-Graph-safe.
- */
-__launch_bounds__(256, 4)
-__global__ void kernel_m5_unpack_dsa_qkv_fundido_bf16(
-    const uint16_t* __restrict__ qkv_idx,
-    uint16_t* __restrict__ q_out,
-    uint16_t* __restrict__ k_out,
-    uint16_t* __restrict__ v_out,
-    uint16_t* __restrict__ ik_out,
-    uint16_t* __restrict__ iw_out,
-    int M
-) {
-    const int tok = static_cast<int>(blockIdx.y);
-    if (tok >= M) return;
-    const int u = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (u >= 1105) return;
-
-    const uint4* src = reinterpret_cast<const uint4*>(qkv_idx + static_cast<int64_t>(tok) * 8840LL);
-    if (u < 1024) {
-        uint4* dst = reinterpret_cast<uint4*>(q_out + static_cast<int64_t>(tok) * 8192LL);
-        dst[u] = src[u];
-    } else if (u < 1056) {
-        uint4* dst = reinterpret_cast<uint4*>(k_out + static_cast<int64_t>(tok) * 256LL);
-        dst[u - 1024] = src[u];
-    } else if (u < 1088) {
-        uint4* dst = reinterpret_cast<uint4*>(v_out + static_cast<int64_t>(tok) * 256LL);
-        dst[u - 1056] = src[u];
-    } else if (u < 1104) {
-        if (ik_out != nullptr) {
-            uint4* dst = reinterpret_cast<uint4*>(ik_out + static_cast<int64_t>(tok) * 128LL);
-            dst[u - 1088] = src[u];
-        }
-    } else {
-        if (iw_out != nullptr) {
-            uint4* dst = reinterpret_cast<uint4*>(iw_out + static_cast<int64_t>(tok) * 8LL);
-            dst[0] = src[1104];
-        }
-    }
-}
-
-/**
- * @brief Lança cálculo de pontuações do indexador DSA em decode/spec (`B` requisições × `T in 1..8`) via CDNA4 `MFMA 16x16x32_bf16`.
- *
- * @param q_idx Queries do indexador `[B * T, 8, 128]` BF16.
- * @param w_idx Pesos do indexador `[B * T, 8]` BF16.
- * @param idx_cache Cache paginado FP8 `[num_pags, tam_pag, 132]` uint8.
- * @param block_table Tabela de páginas `[num_reqs, max_pags]` int32.
- * @param tok_to_req Mapeamento token -> requisição `[B * T]` int32.
- * @param seq_lens Comprimento causal por token `[B * T]` int32.
- * @param scores_out Saída `[B * T, max_seq]` FP32.
- * @param B Número de requisições (`>= 0`).
- * @param T Tokens contíguos por requisição (`0..8`; `0` = no-op).
- * @param max_seq Largura de `scores_out`.
- * @param max_pags Colunas de `block_table` (`> 0`).
- * @param tam_pag Tokens por página KV (`> 0`).
- * @param stream Stream HIP (`hipStream_t`).
- * @return Código `hipError_t` (`0` = sucesso ou trabalho vazio, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc Carrega `idx_cache` 1x por requisição para todos os `T` tokens via `v_cvt_pk_f32_fp8` e `MFMA 16x16x32_bf16`,
- *         100% HIP-Graph-safe, D-R32-1 estrito.
- */
-extern "C" int mk_m5_dsa_indexer_scores_decode_mfma_fp8(
-    const void* q_idx,
-    const void* w_idx,
-    const void* idx_cache,
-    const void* block_table,
-    const void* tok_to_req,
-    const void* seq_lens,
-    void* scores_out,
-    int B,
-    int T,
-    int max_seq,
-    int max_pags,
-    int tam_pag,
-    void* stream
-) {
-    if (B < 0 || T < 0 || max_seq < 0 || T > 8 || max_pags <= 0 || tam_pag <= 0) return -1;
-    if (B == 0 || T == 0 || max_seq == 0) return 0;
-    if (!q_idx || !w_idx || !idx_cache || !block_table || !tok_to_req || !seq_lens || !scores_out) {
-        return -1;
-    }
-    hipLaunchKernelGGL(
-        kernel_m5_dsa_indexer_scores_decode_mfma_fp8,
-        dim3((max_seq + 63) / 64, B), dim3(256), 0, reinterpret_cast<hipStream_t>(stream),
-        static_cast<const uint16_t*>(q_idx),
-        static_cast<const uint16_t*>(w_idx),
-        static_cast<const uint8_t*>(idx_cache),
-        static_cast<const int32_t*>(block_table),
-        static_cast<const int32_t*>(tok_to_req),
-        static_cast<const int32_t*>(seq_lens),
-        static_cast<float*>(scores_out),
-        B, T, max_seq, max_pags, tam_pag, 8
-    );
-    return static_cast<int>(hipGetLastError());
-}
-
-/**
- * @brief Variante strided de `mk_m5_dsa_indexer_scores_decode_mfma_fp8` lendo `w_idx` direto de `qkv_idx` (zero unpack!).
+ * @brief Lança as pontuações do indexador DSA em decode/spec lendo `w_idx` direto de `qkv_idx` (zero unpack!).
  *
  * @param q_idx Queries do indexador `[B * T, 8, 128]` BF16.
  * @param w_idx Ponteiro para o início dos 8 pesos `iw` da linha 0 (ex.: `qkv_idx + 8832`) com stride `w_stride`.
@@ -783,7 +625,7 @@ extern "C" int mk_m5_dsa_indexer_scores_decode_mfma_fp8(
  * @param max_seq Largura de `scores_out`.
  * @param max_pags Colunas de `block_table`.
  * @param tam_pag Tokens por página KV.
- * @param w_stride Passo em elementos BF16 entre linhas de `w_idx` (`0` -> `8`; `8840` para `qkv_idx`).
+ * @param w_stride Passo em elementos BF16 entre linhas de `w_idx` (`8840` para `qkv_idx`).
  * @param stream Stream HIP.
  * @return Código `hipError_t`.
  * @llmdoc Elimina cópia intermediária de `iw [M, 8]` quando a projeção fundida `qkv_idx [M, 8840]` está ativa.
@@ -804,7 +646,7 @@ extern "C" int mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8(
     int w_stride,
     void* stream
 ) {
-    if (B < 0 || T < 0 || max_seq < 0 || T > 8 || max_pags <= 0 || tam_pag <= 0) return -1;
+    if (B < 0 || T < 0 || max_seq < 0 || T > 8 || max_pags <= 0 || tam_pag <= 0 || w_stride < 8) return -1;
     if (B == 0 || T == 0 || max_seq == 0) return 0;
     if (!q_idx || !w_idx || !idx_cache || !block_table || !tok_to_req || !seq_lens || !scores_out) {
         return -1;
@@ -819,7 +661,7 @@ extern "C" int mk_m5_dsa_indexer_scores_decode_strided_mfma_fp8(
         static_cast<const int32_t*>(tok_to_req),
         static_cast<const int32_t*>(seq_lens),
         static_cast<float*>(scores_out),
-        B, T, max_seq, max_pags, tam_pag, (w_stride > 0) ? w_stride : 8
+        B, T, max_seq, max_pags, tam_pag, w_stride
     );
     return static_cast<int>(hipGetLastError());
 }
@@ -930,48 +772,6 @@ extern "C" int mk_m5_mtp_batch_gather_pass0_ultimo(
         static_cast<int32_t*>(seq_out),
         static_cast<int32_t*>(t2r_out),
         B, T
-    );
-    return static_cast<int>(hipGetLastError());
-}
-
-/**
- * @brief Lança desempacotamento vetorizado (`uint4`) da projeção fundida `qkv_idx [M, 8840]` BF16 em 5 buffers contíguos.
- *
- * @param qkv_idx Entrada fundida `[M, 8840]` BF16 (`8192 Q + 256 K + 256 V + 128 ik + 8 iw`).
- * @param q_out Saída `[M, 8192]` BF16.
- * @param k_out Saída `[M, 256]` BF16.
- * @param v_out Saída `[M, 256]` BF16.
- * @param ik_out Saída `[M, 128]` BF16 (opcional; `nullptr` pula).
- * @param iw_out Saída `[M, 8]` BF16 (opcional; `nullptr` pula).
- * @param M Número de tokens (`>= 0`).
- * @param stream Stream HIP (`hipStream_t`).
- * @return Código `hipError_t` (`0` = sucesso ou `M == 0`, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc 1 lançamento `dim3(5, M)` × `256` threads substitui o GEMM isolado `idx_wk_wp` e 5 cópias separadas;
- *         100% coalescido e HIP-Graph-safe.
- */
-extern "C" int mk_m5_unpack_dsa_qkv_fundido_bf16(
-    const void* qkv_idx,
-    void* q_out,
-    void* k_out,
-    void* v_out,
-    void* ik_out,
-    void* iw_out,
-    int M,
-    void* stream
-) {
-    if (M < 0) return -1;
-    if (M == 0) return 0;
-    if (!qkv_idx || !q_out || !k_out || !v_out) return -1;
-    hipLaunchKernelGGL(
-        kernel_m5_unpack_dsa_qkv_fundido_bf16,
-        dim3((1105 + 255) / 256, M), dim3(256), 0, reinterpret_cast<hipStream_t>(stream),
-        static_cast<const uint16_t*>(qkv_idx),
-        static_cast<uint16_t*>(q_out),
-        static_cast<uint16_t*>(k_out),
-        static_cast<uint16_t*>(v_out),
-        static_cast<uint16_t*>(ik_out),
-        static_cast<uint16_t*>(iw_out),
-        M
     );
     return static_cast<int>(hipGetLastError());
 }

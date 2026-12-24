@@ -1,5 +1,5 @@
 /**
- * Prompt/Suffix Lookup O(1) em CPU (< 0,1 ms em contexto 262k) para especulação determinística na MI300X (`gfx942`).
+ * Prompt/Suffix Lookup O(1) em CPU (< 0,1 ms em contexto 262k) para especulação determinística na MI350X (`gfx950`).
  *
  * Responsabilidades:
  * - manter `IndiceLookupSufixo`, índice hash aberto fixo (`TAB_CAP = 1 << 18`) por trigrama com lista encadeada
@@ -7,15 +7,10 @@
  *   `truncar()` O(removidos) e `limpar()`;
  * - consultar em O(1) estrito até `MAX_CADEIA = 32` ocorrências recentes do trigrama final e até
  *   `MAX_SALTOS_BUCKET = 128` saltos de colisão no bucket, estendendo o casamento até `max_ngram` (até 16) e
- *   extraindo até `LOOKUP_MAX_PROPOSTAS = 16` propostas com suporte a repetição periódica e validação `[0, vocab)`;
- * - fornecer `consultar_multi_ramo()` devolvendo até `LOOKUP_MAX_RAMOS = 4` continuações distintas ordenadas por
- *   `(tamanho_ngram desc, posicao_match desc)`, garantindo `ramos[0] == consultar()` para alimentar a construção
- *   de árvores especulativas M = 16 na MI300X;
- * - preservar `buscar_lookup_ngram()` (oráculo linear O(L) sobre todo o histórico) para validação de paridade.
+ *   extraindo até `LOOKUP_MAX_PROPOSTAS = 16` propostas com suporte a repetição periódica e validação `[0, vocab)`.
  *
- * @package megakernel.native.gfx942
- * @llmdoc Puro C++17 em CPU, sem dependência de Win32 nem de `apu-target`. Todas as propostas são validadas pelo
- *   modelo alvo no verify M = 16 da MI300X, preservando distribuição 100% exata (δ = 0).
+ * @package megakernel.native.gfx950
+ * @llmdoc Puro C++17 em CPU. O modelo alvo verifica todas as propostas, o que preserva a distribuição exata (δ = 0).
  */
 #pragma once
 
@@ -28,13 +23,10 @@
 #include <stdexcept>
 #include <vector>
 
-namespace megakernel::mi300::spec {
+namespace megakernel::lookup {
 
-/** Quantidade máxima de propostas devolvidas pelo Prompt Lookup (suporta árvores e janelas até M = 16). */
+/** Quantidade máxima de propostas devolvidas pelo Prompt Lookup (janelas de até 16 tokens). */
 inline constexpr int32_t LOOKUP_MAX_PROPOSTAS = 16;
-
-/** Quantidade máxima de ramos distintos devolvidos por `consultar_multi_ramo()`. */
-inline constexpr int32_t LOOKUP_MAX_RAMOS = 4;
 
 /** Comprimento máximo padrão de casamento de sufixo suportado pelo índice. */
 inline constexpr int32_t LOOKUP_MAX_NGRAM = 16;
@@ -52,28 +44,6 @@ struct ResultadoLookupDraft {
     std::array<int32_t, LOOKUP_MAX_PROPOSTAS> propostas{};   ///< tokens propostos em ordem
     int32_t passos_cadeia = 0;                               ///< ocorrências de trigrama examinadas (`<= MAX_CADEIA`)
     int32_t passos_saltos = 0;                               ///< saltos de bucket percorridos (`<= MAX_SALTOS_BUCKET`)
-};
-
-/**
- * Um ramo candidato retornado na consulta multi-ramo para árvores híbridas MTP + Lookup na MI300X.
- *
- * @llmdoc Todos os `quantidade` tokens de `propostas` já passaram pela validação estrita `[0, vocab)`.
- */
-struct RamoLookupDraft {
-    int32_t tamanho_ngram = 0;                               ///< comprimento N do casamento deste ramo
-    int32_t posicao_match = -1;                              ///< índice mais recente no histórico com esta continuação
-    int32_t quantidade = 0;                                  ///< quantidade de propostas válidas (`1..16`)
-    std::array<int32_t, LOOKUP_MAX_PROPOSTAS> propostas{};   ///< continuação de tokens deste ramo
-};
-
-/**
- * Resultado multi-ramo com até 4 continuações distintas ordenadas por `(tamanho_ngram desc, posicao_match desc)`.
- *
- * @llmdoc Quando `quantidade_ramos > 0` e `min_ngram >= 3`, `ramos[0]` coincide exatamente com `consultar()`.
- */
-struct ResultadoLookupMultiRamo {
-    int32_t quantidade_ramos = 0;                            ///< quantidade de ramos distintos encontrados (`0..4`)
-    std::array<RamoLookupDraft, LOOKUP_MAX_RAMOS> ramos{};   ///< ramos ordenados por prioridade
 };
 
 /**
@@ -137,78 +107,14 @@ inline bool extrair_propostas_lookup(const std::vector<int32_t>& tokens,
 }
 
 /**
- * Busca linear reversa O(L) do casamento de sufixo mais longo e mais recente em todo o histórico (oráculo exato).
- *
- * @param historico tokens comprometidos `[0, L)`, anteriores à âncora atual
- * @param ancora token âncora na posição `L`
- * @param k_desejado quantidade de propostas desejadas (`1..LOOKUP_MAX_PROPOSTAS`)
- * @param min_ngram tamanho mínimo do N-gram para aceitar o casamento
- * @param max_ngram tamanho máximo do N-gram verificado (ex.: 8 ou 16)
- * @param vocab tamanho do vocabulário para validação estrita dos IDs em `[0, vocab)`
- * @return ResultadoLookupDraft propostas extraídas ou `encontrou = false` quando sem casamento suficiente
- * @llmdoc Varre todo o histórico `[min_ngram - 1, L - 1]` de trás para frente sem corte fixo de janela. Prefere o
- *   maior N-gram em `[min_ngram, max_ngram]` com todas as `k_desejado` propostas válidas em `[0, vocab)` e, em
- *   empate, o casamento mais recente; para ao atingir `max_ngram` com propostas válidas.
- */
-inline ResultadoLookupDraft buscar_lookup_ngram(const std::vector<int32_t>& historico,
-                                                int32_t ancora,
-                                                int32_t k_desejado,
-                                                int32_t min_ngram,
-                                                int32_t max_ngram,
-                                                int64_t vocab) {
-    ResultadoLookupDraft r{};
-    if (k_desejado < 1 || k_desejado > LOOKUP_MAX_PROPOSTAS || vocab <= 0) return r;
-    if (min_ngram < 2) min_ngram = 2;
-    if (max_ngram < min_ngram) max_ngram = min_ngram;
-    const int64_t L = int64_t(historico.size());
-    if (L < int64_t(min_ngram)) return r;
-
-    auto token_seq = [&](int64_t idx) -> int32_t {
-        return (idx == L) ? ancora : historico[size_t(idx)];
-    };
-
-    int32_t melhor_n = 0;
-    int64_t melhor_pos = -1;
-    std::array<int32_t, LOOKUP_MAX_PROPOSTAS> melhor_props{};
-
-    const int64_t ini_busca = int64_t(min_ngram - 1);
-    for (int64_t i = L - 1; i >= ini_busca; --i) {
-        if (historico[size_t(i)] != ancora) continue;
-        int32_t n = 1;
-        const int32_t limite_d = int32_t(std::min<int64_t>(int64_t(max_ngram), i + 1));
-        while (n < limite_d && historico[size_t(i - n)] == token_seq(L - n)) {
-            ++n;
-        }
-        if (n >= min_ngram && n > melhor_n) {
-            std::array<int32_t, LOOKUP_MAX_PROPOSTAS> props_cand{};
-            if (extrair_propostas_lookup(historico, ancora, i, k_desejado, vocab, props_cand)) {
-                melhor_n = n;
-                melhor_pos = i;
-                melhor_props = props_cand;
-                if (melhor_n >= max_ngram) break;
-            }
-        }
-    }
-
-    if (melhor_pos < 0 || melhor_n < min_ngram) return r;
-    r.encontrou = true;
-    r.tamanho_ngram = melhor_n;
-    r.posicao_match = int32_t(melhor_pos);
-    r.quantidade = k_desejado;
-    r.propostas = melhor_props;
-    return r;
-}
-
-/**
  * Índice hash O(1) de sufixos por trigrama cobrindo contextos extensos (262k+) com rollback exato.
  *
  * Responsabilidades:
  * - indexar cada trigrama `(t[i-2], t[i-1], t[i])` em tabela aberta fixa `TAB_CAP = 1 << 18` com encadeamento
  *   reverso `prev_[i]`, permitindo inserção amortizada O(1), `truncar(novo_tamanho)` O(removidos) e `limpar()`;
- * - atender consultas simples (`consultar`) e multi-ramo (`consultar_multi_ramo`, até 4 ramos distintos) em O(1)
- *   percorrendo no máximo `MAX_CADEIA = 32` ocorrências recentes do trigrama final e `MAX_SALTOS_BUCKET = 128`.
+ * - atender `consultar` em O(1), percorrendo no máximo `MAX_CADEIA = 32` ocorrências recentes do trigrama final e `MAX_SALTOS_BUCKET = 128`.
  *
- * @package megakernel.native.gfx942
+ * @package megakernel.native.gfx950
  * @llmdoc A tabela `cabeca_` (1 MiB) reside no heap para não pressionar a pilha. Como `prev_[i]` encadeia índices
  *   estritamente decrescentes no bucket, `truncar()` restaura o topo do bucket em ordem reversa sem reconstruir o índice.
  */
@@ -275,28 +181,6 @@ public:
         if (!n || !dados) return;
         garantir_capacidade(tokens_.size() + n);
         for (size_t i = 0; i < n; ++i) adicionar(dados[i]);
-    }
-
-    /**
-     * Insere uma sequência de tokens `int64_t` (validados na faixa `int32_t`) no final do histórico em O(L).
-     *
-     * @param dados vetor de tokens do protocolo/prompt
-     * @return void
-     * @throws std::out_of_range se qualquer token estiver fora de `[INT32_MIN, INT32_MAX]` (sem truncamento silencioso)
-     * @llmdoc Valida toda a faixa antes de inserir para preservar atomicidade; usa `garantir_capacidade()` para
-     *   manter crescimento geométrico de `tokens_` e `prev_`.
-     */
-    void adicionar_bloco(const std::vector<int64_t>& dados) {
-        if (dados.empty()) return;
-        constexpr int64_t MIN_I32 = int64_t(std::numeric_limits<int32_t>::min());
-        constexpr int64_t MAX_I32 = int64_t(std::numeric_limits<int32_t>::max());
-        for (const int64_t t : dados) {
-            if (t < MIN_I32 || t > MAX_I32) {
-                throw std::out_of_range("adicionar_bloco: int64_t token outside the int32_t range");
-            }
-        }
-        garantir_capacidade(tokens_.size() + dados.size());
-        for (const int64_t t : dados) adicionar(int32_t(t));
     }
 
     /**
@@ -405,13 +289,6 @@ public:
     size_t tamanho() const noexcept { return tokens_.size(); }
 
     /**
-     * Indica se o histórico indexado está vazio.
-     *
-     * @return bool verdadeiro quando `tamanho() == 0`
-     */
-    bool vazio() const noexcept { return tokens_.empty(); }
-
-    /**
      * Acesso somente leitura ao vetor interno de tokens comprometidos.
      *
      * @return const std::vector<int32_t>& histórico completo `[0, L)`
@@ -428,8 +305,7 @@ public:
      * @param vocab tamanho do vocabulário para validação estrita dos IDs `[0, vocab)`
      * @return ResultadoLookupDraft melhor casamento válido encontrado ou `encontrou = false`
      * @llmdoc Contrato acotado O(1) (`< 0,1 ms` em 32k–262k): percorre no máximo `MAX_CADEIA = 32` ocorrências do
-     *   trigrama e `MAX_SALTOS_BUCKET = 128` saltos, descartando candidatos fora de `[0, vocab)` durante a escolha
-     *   para manter paridade exata com `consultar_multi_ramo().ramos[0]`.
+     *   trigrama e `MAX_SALTOS_BUCKET = 128` saltos, descartando candidatos fora de `[0, vocab)` durante a escolha.
      */
     ResultadoLookupDraft consultar(int32_t ancora,
                                    int32_t k_desejado,
@@ -519,107 +395,6 @@ public:
     }
 
     /**
-     * Consulta multi-ramo O(1) devolvendo até `max_ramos` (<= 4) continuações distintas para árvores MTP + Lookup.
-     *
-     * @param ancora token âncora na posição `L`
-     * @param k_desejado comprimento de cada continuação (`1..LOOKUP_MAX_PROPOSTAS`)
-     * @param min_ngram tamanho mínimo do N-gram aceito (`>= 3`, ajustado para 3 se menor)
-     * @param max_ngram tamanho máximo do N-gram verificado (até `16`)
-     * @param vocab tamanho do vocabulário para validação estrita dos IDs `[0, vocab)`
-     * @param max_ramos teto de ramos distintos desejados (`1..LOOKUP_MAX_RAMOS`, padrão 4)
-     * @return ResultadoLookupMultiRamo ramos distintos ordenados por `(tamanho_ngram desc, posicao_match desc)`
-     * @llmdoc Percorre até `MAX_CADEIA = 32` ocorrências recentes do trigrama final e `MAX_SALTOS_BUCKET = 128`
-     *   saltos, deduplicando continuações idênticas e preservando `ramos[0]` idêntico ao retorno de `consultar()`.
-     */
-    ResultadoLookupMultiRamo consultar_multi_ramo(int32_t ancora,
-                                                  int32_t k_desejado,
-                                                  int32_t min_ngram,
-                                                  int32_t max_ngram,
-                                                  int64_t vocab,
-                                                  int32_t max_ramos = LOOKUP_MAX_RAMOS) const {
-        ResultadoLookupMultiRamo saida{};
-        if (k_desejado < 1 || k_desejado > LOOKUP_MAX_PROPOSTAS || vocab <= 0 || max_ramos < 1) return saida;
-        if (max_ramos > LOOKUP_MAX_RAMOS) max_ramos = LOOKUP_MAX_RAMOS;
-        if (min_ngram < 3) min_ngram = 3;
-        if (max_ngram < min_ngram) max_ngram = min_ngram;
-        const int64_t L = int64_t(tokens_.size());
-        if (L < int64_t(min_ngram)) return saida;
-
-        const int32_t t_m1 = tokens_[size_t(L - 1)];
-        const int32_t t_m2 = tokens_[size_t(L - 2)];
-        if (ancora < 0 || t_m1 < 0 || t_m2 < 0) return saida;
-        const uint32_t b = hash_trigrama(t_m2, t_m1, ancora);
-        const int32_t pos_min = std::max<int32_t>(2, min_ngram - 1);
-
-        std::array<RamoLookupDraft, size_t(MAX_CADEIA)> cands{};
-        int32_t n_cands = 0;
-
-        int32_t pos = cabeca_[b];
-        int32_t cadeia = 0;
-        int32_t saltos = 0;
-        while (pos >= pos_min && cadeia < MAX_CADEIA && saltos < MAX_SALTOS_BUCKET) {
-            ++saltos;
-            if (tokens_[size_t(pos)] == ancora && tokens_[size_t(pos - 1)] == t_m1 &&
-                tokens_[size_t(pos - 2)] == t_m2) {
-                ++cadeia;
-                int32_t n = 3;
-                const int32_t lim_d = int32_t(std::min<int64_t>(int64_t(max_ngram), int64_t(pos) + 1));
-                while (n < lim_d && tokens_[size_t(pos - n)] >= 0 &&
-                       tokens_[size_t(pos - n)] == tokens_[size_t(L - n)]) {
-                    ++n;
-                }
-                if (n >= min_ngram) {
-                    std::array<int32_t, LOOKUP_MAX_PROPOSTAS> props{};
-                    int32_t qtd_cand = 0;
-                    if (extrair_propostas_lookup(tokens_, ancora, pos, k_desejado, vocab, props, true, &qtd_cand)) {
-                        int32_t existente = -1;
-                        for (int32_t c = 0; c < n_cands; ++c) {
-                            if (cands[size_t(c)].quantidade != qtd_cand) continue;
-                            bool igual = true;
-                            for (int32_t j = 0; j < qtd_cand; ++j) {
-                                if (cands[size_t(c)].propostas[size_t(j)] != props[size_t(j)]) {
-                                    igual = false;
-                                    break;
-                                }
-                            }
-                            if (igual) {
-                                existente = c;
-                                break;
-                            }
-                        }
-                        if (existente >= 0) {
-                            auto& dst = cands[size_t(existente)];
-                            if (n > dst.tamanho_ngram || (n == dst.tamanho_ngram && pos > dst.posicao_match)) {
-                                dst.tamanho_ngram = n;
-                                dst.posicao_match = pos;
-                            }
-                        } else if (n_cands < MAX_CADEIA) {
-                            auto& dst = cands[size_t(n_cands++)];
-                            dst.tamanho_ngram = n;
-                            dst.posicao_match = pos;
-                            dst.quantidade = qtd_cand;
-                            dst.propostas = props;
-                        }
-                    }
-                }
-            }
-            pos = prev_[size_t(pos)];
-        }
-
-        std::sort(cands.begin(), cands.begin() + n_cands, [](const RamoLookupDraft& a, const RamoLookupDraft& b) {
-            if (a.tamanho_ngram != b.tamanho_ngram) return a.tamanho_ngram > b.tamanho_ngram;
-            return a.posicao_match > b.posicao_match;
-        });
-
-        const int32_t entregar = std::min(n_cands, max_ramos);
-        saida.quantidade_ramos = entregar;
-        for (int32_t i = 0; i < entregar; ++i) {
-            saida.ramos[size_t(i)] = cands[size_t(i)];
-        }
-        return saida;
-    }
-
-    /**
      * Hash determinístico de trigrama com mistura 64 bits (SplitMix) projetado em `[0, TAB_CAP)`.
      *
      * @param a token em `i - 2`
@@ -660,4 +435,4 @@ private:
     std::vector<int32_t> cabeca_;
 };
 
-}  // namespace megakernel::mi300::spec
+}  // namespace megakernel::lookup

@@ -44,7 +44,7 @@ def ler_argumentos(argumentos: list[str] | None = None) -> argparse.Namespace:
     @param argumentos Lista de argumentos (None usa `sys.argv`).
     @return Namespace com `engine`, `config`, `slots` e as opções do servidor.
     @throws SystemExit Opção inválida, ou `--config` com o motor simulado.
-    @llmdoc O modo `mi300` aceita `--config` ou as variáveis `MK_MI300_CONFIG` / `MK_MI300_ENDPOINT`.
+    @llmdoc O modo `mi300` exige `--config`, conferido ao montar o motor.
     """
     analisador = argparse.ArgumentParser(prog="python -m redline.server", allow_abbrev=False,
                                          description="REDLINE HTTP API server (OpenAI and Anthropic compatible).")

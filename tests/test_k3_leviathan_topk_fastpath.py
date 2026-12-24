@@ -18,42 +18,49 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from redline.engine.host_resources import CachePrefixoTier2RAM
 from redline.engine.qwen4_engine import EstadoSlotQwen4, MotorQwen4MI300
+from motor_simulado import motor_vazio
 
 ROOT = Path(__file__).resolve().parents[1]
-Q4_HIP = ROOT / "kernels" / "gfx942" / "qwen4_decode.hip"
-FN_HIP = ROOT / "kernels" / "gfx942" / "flash_decode.hip"
+PLACAS = ("gfx942", "gfx950")
 
 
-def test_k3_v4_e_k4_qwen4_contrato_estatico() -> None:
-    src = Q4_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_k3_v4_e_k4_qwen4_contrato_estatico(placa: str) -> None:
+    src = (ROOT / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
+    assert "if (ord >= kOrdBf16PosInf)" in src
+    assert "if (st.nao_finito_cnt > 0u)" in src
+    if placa != "gfx942":  # cortes e capacidades abaixo foram medidos na MI300X
+        return
     assert "z_cut_para_ord_q4" in src
     assert "ordenar_cand_bitonico_desc_wave64_q4" in src
     assert "ordenar_cand_bitonico_desc_cta1024_q4" in src
     assert "double w_topk[256];" in src
     assert "uint64_t cand[2048];" in src
     assert "if (top_k > 0u && top_k <= 256u)" in src
-    assert "if (ord >= kOrdBf16PosInf)" in src
-    assert "if (st.nao_finito_cnt > 0u)" in src
     assert "if (n_cand <= 128u && top_k <= 64u)" in src
     assert "const bool p2_1copia = (s_alvo_cnt <= 2048u);" in src
     assert "const bool p3_1copia = (s_alvo_cnt <= 2048u);" in src
     assert src.count("const bool p2_1copia = (s_alvo_cnt <= 2048u);") == 3
 
 
-def test_k3_v4_e_k4_flash_contrato_estatico() -> None:
-    src = FN_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_k3_v4_e_k4_flash_contrato_estatico(placa: str) -> None:
+    src = (ROOT / "kernels" / placa / "flash_decode.hip").read_text(encoding="utf-8")
+    assert "if (ord >= kOrdBf16PosInf)" in src
+    assert "if (st.nao_finito_tot > 0u)" in src
+    if placa != "gfx942":  # cortes e capacidades abaixo foram medidos na MI300X
+        return
     assert "z_cut_para_ord(" in src
     assert "ordenar_cand_bitonico_desc_wave64(" in src
     assert "ordenar_cand_bitonico_desc_cta1024(" in src
     assert "double w_topk[256];" in src
     assert "uint64_t cand[2048];" in src
     assert "if (top_k > 0u && top_k <= 256u)" in src
-    assert "if (ord >= kOrdBf16PosInf)" in src
-    assert "if (st.nao_finito_tot > 0u)" in src
     assert "if (n_cand <= 128u && top_k <= 64u)" in src
     assert "const bool p2_1copia = (s_alvo_cnt <= 2048u);" in src
     assert "const bool p3_1copia = (s_alvo_cnt <= 2048u);" in src
@@ -108,7 +115,7 @@ def test_tier2_tocar_se_existe_hit_lru_e_filtros() -> None:
 
 
 def test_qwen4_reset_preserva_ckpt_prompt_estados_e_lookup_zero_copy() -> None:
-    motor = object.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor._fechado = False
     motor._encerrando = False
     motor.torch = torch
@@ -197,7 +204,7 @@ def test_flash_estado_slot_obter_mv_e_lookup_zero_copy() -> None:
     def _fake_add(_handle, ptr, n):
         capturados.append(np.ctypeslib.as_array(ptr, shape=(n,)).tolist())
 
-    motor = object.__new__(MotorStandaloneMI300)
+    motor = motor_vazio(MotorStandaloneMI300)
     motor._fechado = False
     motor._lookup_compartilhado = None
     motor._lib_lookup = SimpleNamespace(mk_lookup_adicionar_lote=_fake_add)
@@ -225,11 +232,12 @@ def test_flash_finalizar_trabalho_libera_slot_e_fecha_fila_em_excecao_gdn() -> N
         passos_mtp=0,
         soma_lote_exec=0,
         gerados=[],
+        falha_numerica=False,
         _encerrado=False,
     )
 
     resets: list[tuple[int, bool]] = []
-    motor = object.__new__(MotorStandaloneMI300)
+    motor = motor_vazio(MotorStandaloneMI300)
     motor._acumular_lookup_compartilhado_trabalho = lambda *_a, **_k: None
     motor._materializar_estado_b1_se_pendente = lambda *_a, **_k: None
     motor._garantir_gdn_comitado_slots = lambda _slots: (_ for _ in ()).throw(RuntimeError("simulated HIP error"))
@@ -260,14 +268,14 @@ def test_a1_k2_splitkv_combinador_usa_mask_at_e_a4_struct_importado() -> None:
     import redline.engine.host_resources as hr
 
     assert hasattr(hr, "struct")
-    fonte_prefill = (Path(__file__).resolve().parents[1] / "kernels" / "gfx942" / "prefill.hip").read_text(encoding="utf-8")
-    ini = fonte_prefill.index("void kernel_qsa_prefill_esparso_splitkv_combinar_bf16(")
-    fim = fonte_prefill.index("4j. SELETOR INDEXER QSA FUNDIDO", ini)
-    corpo = fonte_prefill[ini:fim]
-    assert "const uint64_t mask_at = __ballot(ativo);" in corpo
-    assert "if (((mask_at >> s) & 1ull) != 0ull)" in corpo
-    assert "if (ws > 0.0f)" not in corpo
-    assert "|| (l_tot == 0.0f)" not in corpo
-    assert "((l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f)" in corpo
+    for placa in PLACAS:
+        fonte_prefill = (ROOT / "kernels" / placa / "prefill.hip").read_text(encoding="utf-8")
+        ini = fonte_prefill.index("void kernel_qsa_prefill_esparso_splitkv_combinar_bf16(")
+        corpo = fonte_prefill[ini : fonte_prefill.index("\n}\n", ini)]
+        assert "const uint64_t mask_at = __ballot(ativo);" in corpo, placa
+        assert "if (((mask_at >> s) & 1ull) != 0ull)" in corpo, placa
+        assert "if (ws > 0.0f)" not in corpo, placa
+        assert "|| (l_tot == 0.0f)" not in corpo, placa
+        assert "((l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f)" in corpo, placa
 
 

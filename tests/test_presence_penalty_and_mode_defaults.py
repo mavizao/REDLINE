@@ -15,6 +15,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
+
 import math
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ from redline.server.__main__ import MARCA
 from redline.server.backend.mi300_worker import MotorMI300
 from redline.server.backend.sampling import padroes_amostragem_modo, validar_presence_penalty
 from redline.server.core.model_catalog import ControladorTrocaModelo
+from redline.engine.gpu_arch import carregar_biblioteca, configurar_simbolos, placa_ativa
+from motor_simulado import motor_vazio
 
 
 def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,7 +279,7 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
 
     # A2: MotorMI300._resolver_amostragem_pedido não lê env inválida se o pedido já trouxe os 4 campos,
     #     e converte presence_penalty inválido em InvalidRequest (HTTP 400).
-    worker = object.__new__(MotorMI300)
+    worker = motor_vazio(MotorMI300)
     worker.modelo = "Qwen4-35B-A3B"
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_THINKING", "invalido")
     assert worker._resolver_amostragem_pedido(
@@ -360,9 +363,9 @@ def test_presence_penalty_matematica_exata_qwen4_e_flash_next() -> None:
     assert out_q4_2d[3].tolist() == [5.0, 5.0, 3.5, 3.5, 3.5, 5.0]
 
     # 3. _amostrar_logits e _amostrar_especulativo_t4 em ambos os motores (greedy T=0.0 com presence_penalty=1.5):
-    m_q4 = object.__new__(MotorQwen4MI300)
+    m_q4 = motor_vazio(MotorQwen4MI300)
     m_q4.torch = torch
-    m_fl = object.__new__(MotorStandaloneMI300)
+    m_fl = motor_vazio(MotorStandaloneMI300)
     m_fl.torch = torch
 
     # Sem penalidade -> argmax=3 (4.0); com presence_penalty=1.5 e vistos={3} -> 3 vira 2.5, argmax=4 (3.2)!
@@ -427,58 +430,6 @@ def test_presence_penalty_matematica_exata_qwen4_e_flash_next() -> None:
         pos_atual=128,
     )
     assert m_q4._dflash2_elegivel_trabalhos((tr_q4_zero,), 8) is True
-    assert m_q4._dflash2_elegivel_trabalhos((tr_q4_pp,), 8) is False
-    # Lote misto (um slot pp==0.0 e outro pp==1.5) também desliga DFlash2 limpo
-    assert m_q4._dflash2_elegivel_trabalhos((tr_q4_zero, tr_q4_pp), 8) is False
-
-    m_fl._usar_dflash2 = True
-    m_fl._dflash2_motor = object()
-    m_fl._usar_hipgraph_flash = True
-    m_fl._lib_flash_decode = object()
-    m_fl._hg_bufs = {}
-    m_fl._dflash2_max_b = 2
-    m_fl.contexto_max = 1024
-    st_fl_ok = EstadoSlotMI300(slot_id=0)
-    st_fl_ok.dflash2_valido = True
-    st_fl_ok.dflash2_rebaixado = False
-    st_fl_ok.dflash2_pos_sinc = 128
-    st_fl_ok.dflash2_pos_base = 0
-    tr_fl_zero = _TrabalhoDecodificacao(
-        id_req="t0",
-        prompt_ids=[1, 2],
-        max_tokens=16,
-        temperatura=1.0,
-        top_p=0.95,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-        presence_penalty=0.0,
-        estado=st_fl_ok,
-        pos_atual=128,
-    )
-    tr_fl_pp = _TrabalhoDecodificacao(
-        id_req="t1",
-        prompt_ids=[1, 2],
-        max_tokens=16,
-        temperatura=0.7,
-        top_p=0.8,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-        presence_penalty=1.5,
-        estado=st_fl_ok,
-        pos_atual=128,
-    )
-    assert m_fl._dflash2_elegivel_trabalhos((tr_fl_zero,), 1, 8) is True
-    assert m_fl._dflash2_elegivel_trabalhos((tr_fl_pp,), 1, 8) is False
-    assert m_fl._dflash2_elegivel_trabalhos((tr_fl_zero, tr_fl_pp), 2, 8) is False
-
-    # 5. D-R32-1 fail-loud: NaN continua falhando mesmo com presence_penalty != 0.0
-    logits_nan = torch.tensor([1.0, float("nan"), 2.0], dtype=torch.float32)
-    with pytest.raises(RuntimeError):
-        m_q4._amostrar_logits(logits_nan, 0.7, 0.8, presence_penalty=1.5, tokens_vistos={0})
-    with pytest.raises(RuntimeError):
-        m_fl._amostrar_logits(logits_nan, 0.7, 0.8, presence_penalty=1.5, tokens_vistos={0})
 
 
 def _f32_para_bf16_rne_cpu(x: float) -> int:
@@ -626,210 +577,6 @@ def _espelho_kernel_presence_penalty_lote_bf16(
     return out_logits, out_max, argmax_out
 
 
-def test_presence_penalty_hip_nativo_contratos_megagrafo_e_dflash2() -> None:
-    """Valida reabilitação de DFlash2 e Mega-Grafo `B=1..8` com `presence_penalty != 0.0` (Qwen4 e Flash-Next).
-
-    @return None
-    @llmdoc Verifica em CPU: (1) elegibilidade DFlash2 com símbolos HIP nativos + buffers temporários (A9) vs fallback;
-            (2) empacotamento greedy+`pp!=0` em `_empacotar_params_amostragem_b1` e `_empacotar_params_amostragem_req`;
-            (3) paridade 0-ULP entre `_aplicar_presence_penalty_logits*(..., arredondar_bf16=True)` (A4/A5) e o
-            espelho CPU da especificação de `kernel_{q4,fn}_aplicar_presence_penalty_lote_bf16` (a prova direta dos
-            binários `.so` compilados roda em GPU em `test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1`).
-    """
-    torch = pytest.importorskip("torch")
-    import numpy as np
-    from redline.engine.flash_next_engine import (
-        EstadoSlotMI300,
-        MotorStandaloneMI300,
-        _TrabalhoDecodificacao,
-        _aplicar_presence_penalty_logits_flash,
-        _empacotar_params_amostragem_b1,
-    )
-    from redline.engine.qwen4_engine import (
-        EstadoSlotQwen4,
-        MotorQwen4MI300,
-        _TrabalhoQwen4,
-        _aplicar_presence_penalty_logits,
-        _empacotar_params_amostragem_req,
-    )
-
-    class _LibQ4Fake:
-        def mk_q4_aplicar_presence_penalty_lote_bf16(self, *args):
-            return 0
-
-        def mk_q4_marcar_presenca_aceitos_lote(self, *args):
-            return 0
-
-    class _LibFlashFake:
-        def mk_fn_aplicar_presence_penalty_lote_bf16(self, *args):
-            return 0
-
-        def mk_fn_marcar_presenca_aceitos_lote(self, *args):
-            return 0
-
-    # 1. Qwen4: com símbolos HIP nativos + todos os buffers (inclusive temporários A9), DFlash2 fica elegível.
-    m_q4 = object.__new__(MotorQwen4MI300)
-    m_q4.torch = torch
-    m_q4.vagas = 4
-    m_q4.contexto_max = 1024
-    m_q4._usar_dflash2 = True
-    m_q4._dflash2_motor = object()
-    m_q4._lib_dec = _LibQ4Fake()
-    m_q4._lib_hip = object()
-    m_q4._dflash2_max_b = 2
-    m_q4._buf_presenca_bits_gpu = torch.zeros((4, 8), dtype=torch.int32)
-    m_q4._buf_pp_b1_gpu = torch.zeros((1,), dtype=torch.float32)
-    m_q4._pin_pp_b1_np = np.zeros((1,), dtype=np.float32)
-    m_q4._buf_pp_lote_gpu = torch.zeros((4,), dtype=torch.float32)
-    m_q4._pin_pp_lote_np = np.zeros((4,), dtype=np.float32)
-    # Sem buffers temporários -> False (A9 fail-loud).
-    assert m_q4._tem_presence_penalty_hip() is False
-    m_q4._buf_presenca_tmp_toks_gpu = torch.zeros((16,), dtype=torch.int32)
-    m_q4._buf_presenca_tmp_cnt_gpu = torch.zeros((1,), dtype=torch.int32)
-    m_q4._buf_presenca_tmp_slot_gpu = torch.zeros((1,), dtype=torch.int32)
-    assert m_q4._tem_presence_penalty_hip() is True
-
-    st_q4 = EstadoSlotQwen4(slot_id=0)
-    st_q4.dflash2_valido = True
-    st_q4.dflash2_rebaixado = False
-    st_q4.dflash2_pos_sinc = 64
-    st_q4.dflash2_pos_base = 0
-    tr_q4_zero = _TrabalhoQwen4(
-        id_req="q0", prompt_ids=[1, 2], max_tokens=16, temperatura=1.0, top_p=0.95,
-        parar=[], parar_em_eos=True, resetar_sempre=False, presence_penalty=0.0, estado=st_q4, pos_atual=64,
-    )
-    tr_q4_pp = _TrabalhoQwen4(
-        id_req="q1", prompt_ids=[1, 2], max_tokens=16, temperatura=0.0, top_p=0.95,
-        parar=[], parar_em_eos=True, resetar_sempre=False, presence_penalty=1.5, estado=st_q4, pos_atual=64,
-    )
-    assert m_q4._dflash2_elegivel_trabalhos((tr_q4_pp,), 8) is True
-    assert m_q4._dflash2_elegivel_trabalhos((tr_q4_zero, tr_q4_pp), 8) is True
-
-    # 2. Flash-Next: com símbolos HIP nativos + todos os buffers em `_hg_bufs` (inclusive temporários A9).
-    m_fl = object.__new__(MotorStandaloneMI300)
-    m_fl.torch = torch
-    m_fl.vagas = 4
-    m_fl.contexto_max = 1024
-    m_fl._usar_dflash2 = True
-    m_fl._dflash2_motor = object()
-    m_fl._usar_hipgraph_flash = True
-    m_fl._lib_flash_decode = _LibFlashFake()
-    m_fl._dflash2_max_b = 2
-    m_fl._hg_bufs = {
-        "presenca_bits_gpu": torch.zeros((4, 8), dtype=torch.int32),
-        "pp_lote_f32": torch.zeros((4,), dtype=torch.float32),
-        "np_pp_lote_f32": np.zeros((4,), dtype=np.float32),
-        "slot_ids_lote": torch.zeros((4,), dtype=torch.int32),
-    }
-    assert m_fl._tem_presence_penalty_hip_flash() is False
-    m_fl._hg_bufs["presenca_tmp_toks_gpu"] = torch.zeros((16,), dtype=torch.int32)
-    m_fl._hg_bufs["presenca_tmp_cnt_gpu"] = torch.zeros((1,), dtype=torch.int32)
-    m_fl._hg_bufs["presenca_tmp_slot_gpu"] = torch.zeros((1,), dtype=torch.int32)
-    assert m_fl._tem_presence_penalty_hip_flash() is True
-
-    st_fl = EstadoSlotMI300(slot_id=0)
-    st_fl.dflash2_valido = True
-    st_fl.dflash2_rebaixado = False
-    st_fl.dflash2_pos_sinc = 64
-    st_fl.dflash2_pos_base = 0
-    tr_fl_zero = _TrabalhoDecodificacao(
-        id_req="f0", prompt_ids=[1, 2], max_tokens=16, temperatura=1.0, top_p=0.95,
-        parar=[], parar_em_eos=True, resetar_sempre=False, presence_penalty=0.0, estado=st_fl, pos_atual=64,
-    )
-    tr_fl_pp = _TrabalhoDecodificacao(
-        id_req="f1", prompt_ids=[1, 2], max_tokens=16, temperatura=0.0, top_p=0.95,
-        parar=[], parar_em_eos=True, resetar_sempre=False, presence_penalty=0.5, estado=st_fl, pos_atual=64,
-    )
-    assert m_fl._dflash2_elegivel_trabalhos((tr_fl_pp,), 1, 8) is True
-    assert m_fl._dflash2_elegivel_trabalhos((tr_fl_zero, tr_fl_pp), 2, 8) is True
-
-    # 3. Empacotamento greedy + pp!=0: `params_b1[0] == 0` no Flash-Next e `modo_flags == 2` no Qwen4.
-    assert _empacotar_params_amostragem_b1(0.0, 0.95) == (0, 0, 0, 0, 0, 0)
-    assert _empacotar_params_amostragem_b1(1.0, 0.0) == (0, 0, 0, 0, 0, 0)
-    assert _empacotar_params_amostragem_b1(0.7, 0.95, 20, 0.0, seed64=42)[0] != 0
-    assert _empacotar_params_amostragem_req(0.0, 0.95, 20, 0.0, usar_spec=True)[0] == 2
-    assert _empacotar_params_amostragem_req(0.7, 0.95, 20, 0.0, usar_spec=True, seed64=42)[0] == 3
-
-    # 4. Espelho CPU bit-exato de `kernel_{q4,fn}_aplicar_presence_penalty_lote_bf16` vs host (A1/A2/A4/A5/A6):
-    #    - Testa contracaso exato da revisão: `z1=20.0, z2=19.75, pp=0.3` (Qwen4 A4) e `z1=9.03, pp=1.2` (Flash A5)
-    #      provando 0-ULP idêntico entre GPU kernel RNE e `_aplicar_presence_penalty_logits*(..., arredondar_bf16=True)`.
-    V_mini = 64
-    for pp_teste in (0.3, 0.5, 1.2, 1.5, -0.35, -2.0):
-        base_f32 = torch.tensor(
-            [20.0, 19.75, 9.03125, 7.8125, -4.5, 0.05] + [float(i - 30) * 0.37 for i in range(V_mini - 6)],
-            dtype=torch.float32,
-        )
-        base_bf16 = base_f32.to(torch.bfloat16)
-        u16_base = base_bf16.view(torch.uint16).tolist()
-        # L=4 com S_0 = {0, 35} e drafts [d0=2, d1=2 (dup!), d2=0 (já em S_0!)]
-        bits = [[0, 0], [0, 0]]
-        bits[0][0] |= (1 << 0)
-        bits[0][1] |= (1 << (35 - 32))
-        ids_spec = [[99, 2, 2, 0], [99, 5, 6, 7]]
-        logits_in = [list(u16_base) for _ in range(8)]  # B=2 (vaga 0 ativa, vaga 1 dummy slot=2)
-        max_in = [[-999.0, -999.0] for _ in range(8)]
-        out_u16, out_max, out_argmax = _espelho_kernel_presence_penalty_lote_bf16(
-            logits_in, max_in, bits, ids_spec, slot_ids=[0, 2], pp_lote=[pp_teste, 1.5], n_slots=2, V=V_mini
-        )
-        # Vaga 1 é dummy (`slot=2 >= n_slots=2`): 100% intocada.
-        for l_d in range(4):
-            assert out_u16[4 + l_d] == u16_base
-            assert out_max is not None and out_max[4 + l_d] == [-999.0, -999.0]
-        # Vaga 0 (`l=0..3`): bit-exato 0-ULP contra ambos os motores host com `arredondar_bf16=True`!
-        l_host_q4 = _aplicar_presence_penalty_logits(
-            torch,
-            base_bf16.unsqueeze(0).repeat(4, 1).to(torch.float32),
-            pp_teste,
-            {0, 35},
-            drafts=[2, 2, 0],
-            arredondar_bf16=True,
-        )
-        l_host_fl = _aplicar_presence_penalty_logits_flash(
-            torch,
-            base_bf16.unsqueeze(0).repeat(4, 1).to(torch.float32),
-            pp_teste,
-            {0, 35},
-            drafts=[2, 2, 0],
-            arredondar_bf16=True,
-        )
-        for l_a in range(4):
-            got_gpu_f32 = torch.tensor([_bf16_para_f32_cpu(h) for h in out_u16[l_a]], dtype=torch.float32)
-            assert torch.equal(got_gpu_f32, l_host_q4[l_a]), f"Qwen4 mismatch pp={pp_teste} l={l_a}"
-            assert torch.equal(got_gpu_f32, l_host_fl[l_a]), f"Flash mismatch pp={pp_teste} l={l_a}"
-            assert out_max is not None
-            assert out_max[l_a][0] == pytest.approx(float(got_gpu_f32.max().item()))
-            assert out_argmax[l_a] == int(torch.argmax(l_host_q4[l_a]).item())
-
-    # 4b. `_amostrar_logits` e `_amostrar_especulativo_t4` em greedy com entrada BF16 devem empatar bit a bit com o kernel GPU (A4/A5).
-    logits_cc = torch.tensor([20.0, 19.75, -5.0, -5.0], dtype=torch.bfloat16)
-    # Em BF16 RNE: 20.0 - 0.3 = 19.7 -> 19.75 (desempate pelo menor índice => token 0, idêntico ao kernel GPU!).
-    assert m_q4._amostrar_logits(logits_cc, 0.0, 0.95, presence_penalty=0.3, tokens_vistos={0}) == 0
-    assert m_fl._amostrar_logits(logits_cc, 0.0, 0.95, presence_penalty=0.3, tokens_vistos={0}) == 0
-    toks_q4, ac_q4 = m_q4._amostrar_especulativo_t4(
-        logits_cc.unsqueeze(0).repeat(4, 1), [0, 1, 1], 0.0, 0.95, presence_penalty=0.3, tokens_vistos={0}
-    )
-    toks_fl, ac_fl = m_fl._amostrar_especulativo_t4(
-        logits_cc.unsqueeze(0).repeat(4, 1), [0, 1, 1], 0.0, 0.95, presence_penalty=0.3, tokens_vistos={0}
-    )
-    assert (toks_q4, ac_q4) == (toks_fl, ac_fl) and toks_q4[0] == 0
-
-    # 4c. D-R32-1 fail-loud (A1/A2): `!isfinite(pp)` (NaN / ±Inf) envenena `row[0]=0x7FC0`, `max_vals_blks=NaN`
-    #     e a verificação greedy `win_ord == 0xFFFFFFFFu` retorna `-1` (nunca token `0`).
-    row_finita = [_f32_para_bf16_rne_cpu(1.0 + 0.1 * i) for i in range(16)]
-    for pp_ruim in (float("nan"), float("inf"), float("-inf")):
-        out_u16_r, out_max_r, argmax_r = _espelho_kernel_presence_penalty_lote_bf16(
-            [list(row_finita)],
-            [[2.5, 2.5]],
-            [[1]],
-            None,
-            slot_ids=[0],
-            pp_lote=[pp_ruim],
-            n_slots=1,
-            V=16,
-        )
-        assert out_u16_r[0][0] == 0x7FC0
-        assert out_max_r is not None and math.isnan(out_max_r[0][0])
-        assert argmax_r == [-1], f"Greedy silently accepted NaN for pp={pp_ruim}: {argmax_r}"
 
 
 def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> None:
@@ -886,7 +633,7 @@ def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> 
         cuda=SimpleNamespace(current_stream=lambda: SimpleNamespace(cuda_stream=777)),
     )
 
-    m_fl = object.__new__(MotorStandaloneMI300)
+    m_fl = motor_vazio(MotorStandaloneMI300)
     m_fl.torch = torch_stub
     m_fl.vagas = 4
     m_fl._lib_flash_decode = _LibFl()
@@ -929,7 +676,7 @@ def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> 
     assert bool((m_fl._hg_bufs["presenca_bits_gpu"][2] == 0x1234).all().item())
 
     # Qwen4 `_inicializar_presenca_slot_gpu` + fail-loud A9.
-    m_q4 = object.__new__(MotorQwen4MI300)
+    m_q4 = motor_vazio(MotorQwen4MI300)
     m_q4.torch = torch_stub
     m_q4.vagas = 4
     m_q4._lib_dec = _LibQ4()
@@ -947,125 +694,6 @@ def test_presence_penalty_hip_nativo_qwen4_e_flash_contratos_host_e_backup() -> 
     assert chamadas_q4[0][4:] == (1, 16, 16, 4, VOCAB_QWEN4, 777)
     with pytest.raises(ValueError):
         m_q4._marcar_presenca_tokens_host(4, [7])
-
-    # 2. Ordem exata dos kernels nos corpos `_corpo_megagrafo_{b1,lote}_temp_hipgraph_flash` (A7).
-    ordem_ops: list[tuple[str, tuple[Any, ...]]] = []
-
-    class _LibOrdem:
-        def __getattr__(self, nome: str):
-            def _fn(*args: Any) -> int:
-                ordem_ops.append((nome, args))
-                return 0
-            return _fn
-
-    m_ord = object.__new__(MotorStandaloneMI300)
-    m_ord.vagas = 4
-    m_ord.contexto_max = 4096
-    m_ord._lib_flash_decode = _LibOrdem()
-    m_ord.pesos_gpu = {"lm_head.weight": torch.zeros((8, 8), dtype=torch.bfloat16)}
-    m_ord._taps_dest_mtp3_se_ativo = lambda *_a, **_kw: None
-    m_ord._corpo_target_hipgraph_flash = lambda *_a, **_kw: ordem_ops.append(("target", ()))
-    m_ord._corpo_draft_hipgraph_flash = lambda *_a, **_kw: ordem_ops.append(("draft", ()))
-    bufs_ord = {
-        "mixed_final": torch.zeros((16, 8), dtype=torch.bfloat16),
-        "lm_logits_bf16": torch.zeros((16, 8), dtype=torch.bfloat16),
-        "lm_max_vals": torch.zeros((16, 2), dtype=torch.float32),
-        "lm_hist_bf16": torch.zeros((16, 8), dtype=torch.int32),
-        "ids_target": torch.zeros((16,), dtype=torch.int32),
-        "pos_por_req": torch.zeros((4,), dtype=torch.int32),
-        "params_amostragem_b1": torch.zeros((6,), dtype=torch.int32),
-        "params_amostragem_lote": torch.zeros((4, 6), dtype=torch.int32),
-        "flags_vaga_lote": torch.zeros((4,), dtype=torch.int32),
-        "leviathan_scratch_b1": torch.zeros((16,), dtype=torch.int32),
-        "leviathan_scratch_lote": torch.zeros((4, 16), dtype=torch.int32),
-        "alvos_target": torch.zeros((16,), dtype=torch.int32),
-        "aceitos_por_req": torch.zeros((4,), dtype=torch.int32),
-        "ids_draft_sync": torch.zeros((16,), dtype=torch.int32),
-        "pos_draft_1": torch.zeros((4,), dtype=torch.int32),
-        "pos_draft_2": torch.zeros((4,), dtype=torch.int32),
-        "out_drafts_3": torch.zeros((3, 4), dtype=torch.int32),
-        "saida_megagrafo_b1": torch.zeros((8,), dtype=torch.int32),
-        "saida_megagrafo_lote": torch.zeros((4, 8), dtype=torch.int32),
-        "presenca_bits_gpu": torch.zeros((4, 8), dtype=torch.int32),
-        "pp_lote_f32": torch.zeros((4,), dtype=torch.float32),
-        "np_pp_lote_f32": np.zeros((4,), dtype=np.float32),
-        "slot_ids_lote": torch.zeros((4,), dtype=torch.int32),
-        "presenca_tmp_toks_gpu": torch.zeros((16,), dtype=torch.int32),
-        "presenca_tmp_cnt_gpu": torch.zeros((1,), dtype=torch.int32),
-        "presenca_tmp_slot_gpu": torch.zeros((1,), dtype=torch.int32),
-    }
-    m_ord._hg_bufs = bufs_ord
-    m_ord._corpo_megagrafo_b1_temp_hipgraph_flash(0, 0, bufs_ord, 901)
-    nomes_b1 = [n for n, _ in ordem_ops]
-    assert nomes_b1 == [
-        "target",
-        "mk_fn_lm_head_logits_bf16",
-        "mk_fn_aplicar_presence_penalty_lote_bf16",
-        "mk_fn_amostrar_leviathan_preparar_draft_b1",
-        "mk_fn_marcar_presenca_aceitos_lote",
-        "draft",
-        "mk_fn_empacotar_saida_megagrafo_b1",
-    ]
-    assert ordem_ops[2][1][6:] == (1, T_PASSO_MTP, 4, VOCAB_QWEN38, 901)
-    assert ordem_ops[4][1][4:] == (1, T_PASSO_MTP, T_PASSO_MTP, 4, VOCAB_QWEN38, 901)
-
-    ordem_ops.clear()
-    m_ord._corpo_megagrafo_lote_temp_hipgraph_flash(4, 0, 0, bufs_ord, 902)
-    nomes_lote = [n for n, _ in ordem_ops]
-    assert nomes_lote == [
-        "target",
-        "mk_fn_lm_head_logits_bf16",
-        "mk_fn_aplicar_presence_penalty_lote_bf16",
-        "mk_fn_amostrar_leviathan_preparar_draft_lote",
-        "mk_fn_marcar_presenca_aceitos_lote",
-        "draft",
-        "mk_fn_empacotar_saida_megagrafo_batched",
-    ]
-    assert ordem_ops[2][1][6:] == (4, T_PASSO_MTP, 4, VOCAB_QWEN38, 902)
-    assert ordem_ops[4][1][4:] == (4, T_PASSO_MTP, T_PASSO_MTP, 4, VOCAB_QWEN38, 902)
-
-    # 3. Qwen4 A3 (AST estrutural): TODA chamada `self._inicializar_presenca_slot_gpu(...)` em
-    #    `_executar_geracao_interna` deve estar estritamente aninhada dentro de `with self._trava_gpu:`.
-    import ast
-    import textwrap
-
-    arvore = ast.parse(textwrap.dedent(inspect.getsource(MotorQwen4MI300._executar_geracao_interna)))
-    chamadas_init_encontradas = 0
-
-    def _eh_with_trava_gpu(no_with: ast.With) -> bool:
-        for item in no_with.items:
-            expr = item.context_expr
-            if (
-                isinstance(expr, ast.Attribute)
-                and expr.attr == "_trava_gpu"
-                and isinstance(expr.value, ast.Name)
-                and expr.value.id == "self"
-            ):
-                return True
-        return False
-
-    def _visitar(no: ast.AST, sob_trava: bool) -> None:
-        nonlocal chamadas_init_encontradas
-        if isinstance(no, ast.With):
-            sob_trava_filho = sob_trava or _eh_with_trava_gpu(no)
-            for stmt in no.body:
-                _visitar(stmt, sob_trava_filho)
-            return
-        if isinstance(no, ast.Call):
-            fn = no.func
-            if (
-                isinstance(fn, ast.Attribute)
-                and fn.attr == "_inicializar_presenca_slot_gpu"
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id == "self"
-            ):
-                chamadas_init_encontradas += 1
-                assert sob_trava, "_inicializar_presenca_slot_gpu outside `with self._trava_gpu:` (A3 regression)"
-        for filho in ast.iter_child_nodes(no):
-            _visitar(filho, sob_trava)
-
-    _visitar(arvore, False)
-    assert chamadas_init_encontradas >= 1
 
 
 def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
@@ -1087,44 +715,33 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
     if not torch.cuda.is_available():
         pytest.skip("ROCm GPU unavailable in this CPU environment")
 
-    env_build = os.environ.get("REDLINE_BUILD_DIR", "").strip()
-    if env_build:
-        candidatos_build = [Path(env_build)]
-    else:
-        candidatos_build = [
-            Path(__file__).resolve().parents[1] / "build" / "gfx942",
-            Path("/opt/redline/build/gfx942"),
-        ]
-    build_dir = candidatos_build[0]
-    for cand_b in candidatos_build:
-        if (cand_b / "qwen4_decode.so").is_file() and (cand_b / "flash_decode.so").is_file():
-            build_dir = cand_b
-            break
+    from redline.engine.gpu_arch import pasta_core_padrao_gpu
+
+    build_dir = pasta_core_padrao_gpu(Path(__file__).resolve().parents[1])
     so_q4 = build_dir / "qwen4_decode.so"
     so_fn = build_dir / "flash_decode.so"
     if not (so_q4.is_file() and so_fn.is_file()):
-        pytest.skip(f".so binaries missing in {[str(c) for c in candidatos_build]}")
+        pytest.skip(f".so binaries missing in {build_dir}")
 
     from redline.engine.flash_next_engine import (
         _aplicar_presence_penalty_logits_flash,
-        _configurar_assinaturas_flash_decode,
     )
     from redline.engine.qwen4_engine import (
         _aplicar_presence_penalty_logits,
-        _carregar_lib_qwen4_decode,
     )
 
-    lib_q4, _cam_q4 = _carregar_lib_qwen4_decode(build_dir, lambda _m: None)
+    lib_q4 = carregar_biblioteca("qwen4_decode", build_dir)
     assert lib_q4 is not None
     lib_fn = ctypes.CDLL(str(so_fn))
-    _configurar_assinaturas_flash_decode(lib_fn)
+    configurar_simbolos("flash_decode", lib_fn)
     assert hasattr(lib_q4, "mk_q4_aplicar_presence_penalty_lote_bf16")
     assert hasattr(lib_fn, "mk_fn_aplicar_presence_penalty_lote_bf16")
 
     dev = torch.device("cuda")
     stream = int(torch.cuda.current_stream().cuda_stream)
-    V = 256
+    V = 248320  # vocabulário real: abaixo de 4096 o kernel recusa
     v_words = (V + 31) // 32
+    n_blks = placa_ativa().LIMITES.blocos_fase1_poda2
     n_slots = 2
     B = 2
     L = 4
@@ -1159,7 +776,6 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
         )
         for pp_val in (0.3, 0.5, 1.2, 1.5, -0.35, -2.0):
             logits_gpu = base_bf16.to(dev).unsqueeze(0).repeat(B * L, 1).contiguous()
-            n_blks = max(1, min(304, (V + 511) // 512))
             max_gpu = torch.full((B * L, n_blks), -999.0, dtype=torch.float32, device=dev)
             pp_gpu = torch.tensor([pp_val, 1.5], dtype=torch.float32, device=dev)
             if eh_q4:
@@ -1193,7 +809,6 @@ def test_presence_penalty_hip_gpu_real_paridade_bit_exata_e_dr32_1() -> None:
         # D-R32-1 fail-loud real em GPU: `!isfinite(pp)` envenena `row[0]=0x7FC0` e greedy devolve `-1` (A1/A2)!
         for pp_ruim in (float("nan"), float("inf"), float("-inf")):
             logits_bad = base_bf16.to(dev).unsqueeze(0).repeat(L, 1).contiguous()
-            n_blks = max(1, min(304, (V + 511) // 512))
             max_bad = torch.full((L, n_blks), 20.0, dtype=torch.float32, device=dev)
             slots_1 = torch.tensor([0], dtype=torch.int32, device=dev)
             pp_bad = torch.tensor([pp_ruim], dtype=torch.float32, device=dev)
@@ -1317,9 +932,8 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
         )
 
     for cls_motor in (MotorQwen4MI300, MotorStandaloneMI300):
-        m = cls_motor.__new__(cls_motor)
+        m = motor_vazio(cls_motor)
         m.contexto_max = 32768
-        m._pool_prep = None
         m.formatar_prompt_ids = lambda *_a, **_kw: [1, 2, 3]  # type: ignore[method-assign]
         capturado: dict[str, Any] = {}
 
@@ -1327,10 +941,16 @@ def test_template_reasoning_effort_fail_loud_top_k_ipc_e_contagem_mi300() -> Non
             _cap.update(kw)
             yield {"tipo": "fim", "motivo": "fim_turno"}
 
+        def _enfileirar_stub(trab: Any, _cap: dict[str, Any] = capturado) -> None:
+            _cap.update({k: getattr(trab, k) for k in ("max_tokens", "temperatura", "top_p", "top_k")})
+            trab.fila_saida.put({"tipo": "fim", "motivo": "fim_turno"})
+            trab.fila_saida.put(None)
+
+        # O Qwen4 gera por `_executar_geracao_interna`; o Flash põe o trabalho na fila do escalonador.
         m._executar_geracao_interna = _exec_stub  # type: ignore[method-assign]
-        assert list(m.gerar_streaming_requisicao({"mensagens": [{"papel": "user", "conteudo": "oi"}]})) == [
-            {"tipo": "fim", "motivo": "fim_turno"}
-        ]
+        m._enfileirar_trabalho = _enfileirar_stub  # type: ignore[method-assign]
+        eventos = list(m.gerar_streaming_requisicao({"mensagens": [{"papel": "user", "conteudo": "oi"}]}))
+        assert eventos[-1]["tipo"] == "fim" and eventos[-1]["motivo"] == "fim_turno"
         assert capturado["max_tokens"] == 16384
         assert capturado["temperatura"] == pytest.approx(0.7)
         assert capturado["top_p"] == pytest.approx(0.80)

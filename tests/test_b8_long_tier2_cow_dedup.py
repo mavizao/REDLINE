@@ -20,6 +20,7 @@ import torch
 
 from redline.engine.host_resources import CachePrefixoTier2RAM
 from redline.engine.qwen4_engine import MotorQwen4MI300
+from motor_simulado import motor_vazio
 
 
 class TestOnda1Tier2CowDedup(unittest.TestCase):
@@ -130,7 +131,7 @@ class TestOnda1Tier2CowDedup(unittest.TestCase):
 
     def test_alocar_dict_ckpt_prompt_pinned_sem_aliasing(self) -> None:
         """Views fatiadas do slab contíguo em `_alocar_dict_ckpt_prompt_pinned` preservam shapes, dtypes, alinhamento e isolamento."""
-        motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+        motor = motor_vazio(MotorQwen4MI300)
         motor.torch = torch
         fontes = {
             "a": torch.empty((4, 8), dtype=torch.float32),

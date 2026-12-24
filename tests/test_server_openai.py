@@ -2,7 +2,7 @@
 
 Responsabilidades:
 - conferir `/v1/models` e `/health` com o catálogo do REDLINE;
-- conferir a recusa do id aposentado e o id real do modelo ativo nas respostas;
+- conferir o id real do modelo ativo nas respostas;
 - conferir os padrões de amostragem que chegam ao worker quando o cliente os omite;
 - conferir as métricas do motor na extensão `x_redline`.
 
@@ -127,27 +127,12 @@ class TestOpenAIComCatalogo(unittest.TestCase):
         self.motor._estado["state"] = "error"
         self.assertEqual(self._chamar("GET", "/health")["status"], 503)
 
-    def test_id_antigo_recusado_e_ids_reais(self):
-        """O id aposentado é recusado com 404 e os outros nomes são respondidos com o id do modelo ativo.
+    def test_ids_reais(self):
+        """Qualquer nome de modelo é respondido com o id do modelo ativo.
 
         @return None
-        @llmdoc Chat Completions e Completions, com e sem fluxo e em qualquer caixa: 404 `model_not_found` (`param`
-                nulo, como a API oficial) em inglês com os ids do catálogo, sem acionar o worker.
+        @llmdoc O nome pedido não troca o modelo.
         """
-        for legado in ("legacy-retired", "LEGACY-RETIRED", " legacy-retired "):
-            for caminho, corpo in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "Oi"}]}),
-                                   ("/v1/completions", {"prompt": "Oi"})):
-                for fluxo in (False, True):
-                    with self.subTest(legado=legado, caminho=caminho, fluxo=fluxo):
-                        resposta = self._chamar("POST", caminho, dict(corpo, model=legado, stream=fluxo))
-                        self.assertEqual(resposta["status"], 404)
-                        self.assertNotIn("sse", resposta)
-                        erro = resposta["json"]["error"]
-                        self.assertEqual((erro["type"], erro["code"], erro["param"]),
-                                         ("invalid_request_error", "model_not_found", None))
-                        self.assertIn("retired model id", erro["message"])
-                        self.assertIn("Qwen3.8-Flash-Next, Qwen4-35B-A3B", erro["message"])
-        self.assertEqual(self.enviadas, [])
         for modelo in ("Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "gpt-4o"):
             resposta = self._chamar("POST", "/v1/chat/completions",
                                     {"model": modelo, "messages": [{"role": "user", "content": "Oi"}]})

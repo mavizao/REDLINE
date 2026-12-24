@@ -34,21 +34,7 @@ CAMINHO_ROTEIRO_TROCA_MI300 = os.environ.get("REDLINE_SWITCH_SCRIPT", "/opt/redl
 EXPIRACAO_TROCA_S = 600.0
 INTERVALO_VIGIA_S = 2.0
 """Time between checks of a running switch, to release the queue when it ends without restarting this process."""
-MODELO_LEGADO = "legacy-retired"
 
-# Chave do arquivo de estado da troca (como `model_switcher.py` grava, a mesma do contrato) -> nome dela nas versões mais
-# antigas. O arquivo persiste entre versões: a leitura aceita as duas formas.
-CHAVES_ARQUIVO_TROCA = {
-    "in_progress": "em_andamento",
-    "phase": "fase",
-    "model": "modelo",
-    "production": "producao",
-    "profile": "perfil",
-    "profile_label": "perfil_rotulo",
-    "label": "rotulo",
-    "error": "erro",
-    "updated_at": "atualizado_em",
-}
 FASES_ARQUIVO_TROCA = {
     "preparando_config": "preparing_config",
     "reiniciando_worker": "restarting_worker",
@@ -169,126 +155,15 @@ def _perfil_padrao_modelo(meta: dict[str, Any]) -> dict[str, Any]:
     return perfis[0]
 
 
-def _sos_obrigatorios_modelo(modelo: str | None) -> tuple[str, ...]:
-    """Retorna a tupla de bibliotecas `.so` obrigatórias para um modelo do catálogo.
+def _tem_binarios_modelo(pasta: Path, meta: dict[str, Any]) -> bool:
+    """Diz se `pasta` tem todos os `.so` que um modelo do catálogo exige.
 
-    @param modelo ID canônico do modelo ou `None`.
-    @return Tupla de nomes de arquivos `.so` (vazia se o modelo não estiver catalogado).
-    @llmdoc Fonte única usada pela resolução de `pasta_core` e pelos sinais `available`/`switchable`.
+    @param pasta Diretório de binários compilados.
+    @param meta Entrada do modelo em `MODELOS_CATALOGO`.
+    @return `True` quando os binários existem como arquivos regulares.
+    @llmdoc Usado por `catalog` nos sinais `available` e `switchable`.
     """
-    if not modelo:
-        return ()
-    meta = _MODELOS_POR_ID.get(modelo)
-    if meta is None:
-        return ()
-    return tuple(meta.get("sos_obrigatorios") or ())
-
-
-def _pasta_aponta_outra_arq(pasta: Path, alvo_gpu: str) -> bool:
-    """Indica se um caminho de build referencia explicitamente outra arquitetura AMDGPU diferente de `alvo_gpu`.
-
-    @param pasta Caminho configurado (ex.: `REDLINE_BUILD_DIR`).
-    @param alvo_gpu Arquitetura detectada (`'gfx942'` ou `'gfx950'`).
-    @return `True` se o caminho nomeia outra arquitetura suportada sem conter `alvo_gpu`.
-    @llmdoc Impede que uma unit systemd legada (`REDLINE_BUILD_DIR=/opt/redline/build/gfx942`) sobrescreva
-            cegamente a arquitetura detectada em um host `gfx950`.
-    """
-    from redline.engine.gpu_arch import ALVOS_GPU_SUPORTADOS
-
-    outras = tuple(a for a in ALVOS_GPU_SUPORTADOS if a != alvo_gpu)
-    partes = tuple(p.lower() for p in pasta.parts)
-    nome = pasta.name.lower()
-    if alvo_gpu in nome or alvo_gpu in partes:
-        return False
-    return any(a in nome or a in partes for a in outras)
-
-
-def _tem_binarios_modelo(pasta: Path, modelo: str | None) -> bool:
-    """Verifica se `pasta` contém todos os `.so` obrigatórios para `modelo` (ou algum `.so` se `modelo` for None).
-
-    @param pasta Diretório candidato de binários compilados.
-    @param modelo ID canônico do modelo ou `None`.
-    @return `True` quando os binários requeridos existem como arquivos regulares em `pasta`.
-    @llmdoc Usado por `resolver_pasta_core_modelo` e `catalogo_api`.
-    """
-    if not pasta.is_dir():
-        return False
-    sos = _sos_obrigatorios_modelo(modelo)
-    if sos:
-        return all((pasta / so).is_file() for so in sos)
-    return any(pasta.glob("*.so"))
-
-
-def resolver_pasta_core_modelo(modelo: str | None = None, *, alvo_gpu: str | None = None) -> Path:
-    """Resolve o diretório de binários `.so` respeitando a arquitetura detectada e evitando `REDLINE_BUILD_DIR` obsoleto.
-
-    @param modelo ID canônico do modelo opcional para conferir existência dos `.so` obrigatórios.
-    @param alvo_gpu Arquitetura GPU já detectada (quando `None`, chama `detectar_alvo_gpu()`).
-    @return Caminho da pasta de binários mais adequada para a arquitetura detectada.
-    @llmdoc Se `REDLINE_BUILD_DIR` apontar para outra arquitetura (ex.: `gfx942` em host `gfx950`), nunca
-            sobrescreve cegamente a arquitetura detectada: prioriza o diretório irmão/repositório/padrão de `alvo_gpu`
-            que contenha os binários corretos. Se `REDLINE_BUILD_DIR` apontar para um diretório existente da mesma
-            arquitetura sem o `.so` do modelo, prefere `<raiz>/build/<alvo>` ou `/opt/redline/build/<alvo>` se este
-            possuir os binários.
-    """
-    from redline.engine.gpu_arch import detectar_alvo_gpu, pasta_core_padrao_gpu
-
-    alvo = alvo_gpu or detectar_alvo_gpu()
-    env_dir_raw = os.environ.get("REDLINE_BUILD_DIR", "").strip()
-
-    candidatos_nativos: list[Path] = []
-    if env_dir_raw:
-        p_env = Path(env_dir_raw)
-        if _pasta_aponta_outra_arq(p_env, alvo):
-            candidatos_nativos.append(p_env.parent / alvo)
-        else:
-            candidatos_nativos.append(p_env / alvo)
-            candidatos_nativos.append(p_env.parent / alvo)
-    candidatos_nativos.extend(
-        [
-            _RAIZ_REPO / "build" / alvo,
-            Path(f"/opt/redline/build/{alvo}"),
-            Path(".") / "build" / alvo,
-        ]
-    )
-    # Adiciona também pasta_core_padrao_gpu() se não apontar para outra arquitetura.
-    padrao_gpu = pasta_core_padrao_gpu(_RAIZ_REPO)
-    if not _pasta_aponta_outra_arq(padrao_gpu, alvo):
-        candidatos_nativos.append(padrao_gpu)
-
-    unicos_nativos: list[Path] = []
-    vistos: set[str] = set()
-    for c in candidatos_nativos:
-        chave = str(c)
-        if chave not in vistos:
-            vistos.add(chave)
-            unicos_nativos.append(c)
-
-    if env_dir_raw:
-        p_env = Path(env_dir_raw)
-        if _pasta_aponta_outra_arq(p_env, alvo):
-            for cand in unicos_nativos:
-                if _tem_binarios_modelo(cand, modelo):
-                    return cand
-            for cand in unicos_nativos:
-                if cand.is_dir():
-                    return cand
-            return p_env.parent / alvo if p_env.parent != p_env else Path(f"/opt/redline/build/{alvo}")
-        if _tem_binarios_modelo(p_env, modelo):
-            return p_env
-        if p_env.is_dir():
-            for cand in unicos_nativos:
-                if cand != p_env and _tem_binarios_modelo(cand, modelo):
-                    return cand
-        return p_env
-
-    for cand in unicos_nativos:
-        if _tem_binarios_modelo(cand, modelo):
-            return cand
-    for cand in unicos_nativos:
-        if cand.is_dir():
-            return cand
-    return Path(f"/opt/redline/build/{alvo}")
+    return all((pasta / so).is_file() for so in meta["sos_obrigatorios"])
 
 
 def _metadados_hardware_modelo(meta: dict[str, Any], gpu_info: dict[str, Any]) -> dict[str, Any]:
@@ -337,34 +212,6 @@ def _agora_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def normalizar_estado_troca(dados: dict[str, Any]) -> dict[str, Any]:
-    """Lê o conteúdo do arquivo de estado da troca com as chaves atuais.
-
-    @param dados Conteúdo do arquivo de estado da troca.
-    @return Dicionário com as chaves de `CHAVES_ARQUIVO_TROCA` presentes; a atual, se existir, vence a antiga. Os
-            valores ficam como no arquivo.
-    @llmdoc Ponto único de leitura do arquivo gravado por `model_switcher.py`, inclusive o de versões anteriores.
-    """
-    return {
-        atual: dados[atual] if atual in dados else dados[antiga]
-        for atual, antiga in CHAVES_ARQUIVO_TROCA.items()
-        if atual in dados or antiga in dados
-    }
-
-
-def recusa_modelo_legado(modelo: Any) -> str | None:
-    """Reject retired legacy model ids with a clear English error message.
-
-    @param modelo Requested model identifier.
-    @return Error string if retired, else None.
-    @llmdoc Mantém recusa explícita de IDs legados aposentados.
-    """
-    if not isinstance(modelo, str) or modelo.strip().lower() != MODELO_LEGADO:
-        return None
-    validos = ", ".join(item["id"] for item in MODELOS_CATALOGO)
-    return f"model: '{modelo}' is a retired model id; use one of the model ids listed by GET /v1/models: {validos}"
-
-
 def motor_saudavel(estado: State) -> bool:
     """Return False when the engine state is 'error', True otherwise.
 
@@ -408,7 +255,6 @@ class ControladorTrocaModelo:
         self._caminho_roteiro = Path(caminho_roteiro or os.environ.get("REDLINE_SWITCH_SCRIPT", CAMINHO_ROTEIRO_TROCA_MI300))
         self._trava = threading.Lock()
         self._ultima_unit_troca: str | None = None
-        self._ultimo_proc: subprocess.Popen[Any] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -420,21 +266,20 @@ class ControladorTrocaModelo:
         self._controle = control
 
     def refuse_model(self, model: str, state: State) -> str | None:
-        """Refuse a retired model id; any other name is answered by the live model."""
-        return recusa_modelo_legado(model)
+        """Accept any model name: the live model answers it."""
+        return None
 
     def _ler_arquivo_troca(self) -> dict[str, Any] | None:
         """Lê o arquivo de estado da troca gravado pelo servidor ou pelo `model_switcher.py`.
 
-        @return Estado com as chaves públicas (`normalizar_estado_troca`), ou None se o arquivo não existir, não puder
-                ser lido ou não tiver um objeto JSON.
+        @return Estado gravado, ou None se o arquivo não existir, não puder ser lido ou não tiver um objeto JSON.
         @llmdoc Arquivo ilegível vale como "sem troca": o estado do motor vivo continua respondendo.
         """
         if not self._caminho_estado.is_file():
             return None
         try:
             dados = json.loads(self._caminho_estado.read_text(encoding="utf-8"))
-            return normalizar_estado_troca(dados) if isinstance(dados, dict) else None
+            return dados if isinstance(dados, dict) else None
         except (OSError, ValueError):
             return None
 
@@ -501,8 +346,6 @@ class ControladorTrocaModelo:
         unit_ativa = self._unit_systemd_ativa(self._ultima_unit_troca)
         if unit_ativa is True:
             return True
-        if self._ultimo_proc is not None and self._ultimo_proc.poll() is None:
-            return True
 
         dados = self._ler_arquivo_troca()
         if dados is None or not bool(dados.get("in_progress")):
@@ -530,7 +373,7 @@ class ControladorTrocaModelo:
         @throws ModelSwitchError Se modelo ou perfil forem inválidos.
         @llmdoc Passa explicitamente `--vagas`, `--contexto`, `--rotulo` e todos os caminhos/units `REDLINE_*`
                 para que `systemd-run --collect` funcione no ambiente limpo do PID 1 sem herdar env do HTTP,
-                resolvendo `pasta_core` pela arquitetura GPU detectada (`resolver_pasta_core_modelo`).
+                com `pasta_core` de `REDLINE_BUILD_DIR` ou da arquitetura detectada (`pasta_core_padrao_gpu`).
         """
         meta = _MODELOS_POR_ID.get(modelo)
         if meta is None:
@@ -547,12 +390,11 @@ class ControladorTrocaModelo:
         rotulo_final = (rotulo or "").strip() or (
             f"switch-{meta['familia']}-{pf['id']}-{int(time.time())}"
         )
-        from redline.engine.gpu_arch import info_gpu_alvo
+        from redline.engine.gpu_arch import pasta_core_padrao_gpu
 
-        gpu_info = info_gpu_alvo()
         models_dir = Path(os.environ.get("REDLINE_MODELS_DIR", "/srv/redline/models"))
         pasta_modelo = models_dir / meta["pasta_slug"]
-        pasta_core = str(resolver_pasta_core_modelo(modelo, alvo_gpu=gpu_info["alvo"]))
+        pasta_core = str(pasta_core_padrao_gpu(_RAIZ_REPO))
         caminho_socket = os.environ.get("REDLINE_SOCKET_PATH", "/run/redline/worker-mi300.sock")
         caminho_config = os.environ.get("REDLINE_CONFIG_PATH", "/etc/redline/config.json")
         caminho_env = os.environ.get("REDLINE_WORKER_ENV_PATH", "/etc/redline/worker.env")
@@ -668,7 +510,7 @@ class ControladorTrocaModelo:
             return troca
         no_destino = (dados.get("model") or troca["model"], dados.get("profile") or troca["profile"]) == (
             troca["model"], troca["profile"])
-        troca.update({chave: valor for chave, valor in dados.items() if valor is not None})
+        troca.update({chave: valor for chave, valor in dados.items() if chave in troca and valor is not None})
         if not dados.get("profile_label"):
             troca["profile_label"] = self._rotulo_perfil(str(troca["model"]), str(troca["profile"]))
         troca["phase"] = FASES_ARQUIVO_TROCA.get(troca["phase"], troca["phase"])
@@ -702,18 +544,19 @@ class ControladorTrocaModelo:
         @llmdoc Preenche alvo, arquitetura, VRAM e precisão por modelo e calcula `available`/`switchable` pela GPU
                 detectada e pela existência dos `.so` obrigatórios.
         """
-        from redline.engine.gpu_arch import info_gpu_alvo
+        from redline.engine.gpu_arch import info_gpu_alvo, pasta_core_padrao_gpu
 
         perfil_vivo = self.active_profile(state)
         troca_habilitada = self.enabled
         gpu_info = info_gpu_alvo()
         alvo_gpu = str(gpu_info["alvo"])
+        pasta_core = pasta_core_padrao_gpu(_RAIZ_REPO)
 
         modelos_lista: list[dict[str, Any]] = []
         for meta in MODELOS_CATALOGO:
             eh_ativo = meta["id"] == state["model"]
             alvos_modelo = tuple(meta.get("alvos_suportados") or ("gfx942", "gfx950"))
-            sos_presentes = _tem_binarios_modelo(resolver_pasta_core_modelo(meta["id"], alvo_gpu=alvo_gpu), meta["id"])
+            sos_presentes = _tem_binarios_modelo(pasta_core, meta)
             hw = _metadados_hardware_modelo(meta, gpu_info)
             contexto = perfil_vivo["context"] if eh_ativo else meta["contexto_max"]
 
@@ -875,7 +718,7 @@ class ControladorTrocaModelo:
             self._controle.release_switch()
 
     def iniciar_troca(self, modelo: str, perfil: str | None = None) -> dict[str, Any]:
-        """Launch `model_switcher.py` out-of-band (via `systemd-run --collect` when available).
+        """Launch `model_switcher.py` out-of-band, via `systemd-run --collect`.
 
         @param modelo Target model ID (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` or `Mistral5-Flash-422B`).
         @param perfil Target profile `<slots>x<context>` (when omitted, uses the model's `padrao=True` profile).
@@ -893,19 +736,7 @@ class ControladorTrocaModelo:
 
             argv_switcher, _rotulo, estado_inicial = self.montar_comando_troca(modelo, perfil)
             unit_name = f"redline-model-switch-{int(time.time())}"
-            systemd_run = Path("/usr/bin/systemd-run")
-            usando_systemd = systemd_run.is_file()
-            if usando_systemd:
-                cmd = [
-                    str(systemd_run),
-                    "--collect",
-                    "--no-block",
-                    f"--unit={unit_name}",
-                    "--",
-                    *argv_switcher,
-                ]
-            else:
-                cmd = argv_switcher
+            cmd = ["/usr/bin/systemd-run", "--collect", "--no-block", f"--unit={unit_name}", "--", *argv_switcher]
 
             try:
                 self._gravar_estado_troca(estado_inicial)
@@ -913,22 +744,16 @@ class ControladorTrocaModelo:
                 pass
 
             try:
-                if usando_systemd:
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
-                    if res.returncode != 0:
-                        detalhe = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
-                        raise RuntimeError(f"systemd-run failed: {detalhe}")
-                    self._ultima_unit_troca = unit_name
-                    self._ultimo_proc = None
-                else:
-                    self._ultimo_proc = subprocess.Popen(cmd)
-                    self._ultima_unit_troca = None
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+                if res.returncode != 0:
+                    detalhe = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+                    raise RuntimeError(f"systemd-run failed: {detalhe}")
+                self._ultima_unit_troca = unit_name
             except Exception as erro:
                 estado_erro = dict(
                     estado_inicial, in_progress=False, phase="erro", error=str(erro), updated_at=_agora_iso()
                 )
                 self._ultima_unit_troca = None
-                self._ultimo_proc = None
                 try:
                     self._gravar_estado_troca(estado_erro)
                 except OSError:

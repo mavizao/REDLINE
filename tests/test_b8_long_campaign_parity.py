@@ -28,7 +28,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
@@ -37,6 +36,7 @@ from redline.engine.flash_next_engine import (
     CheckpointPrefixoMI300,
     _prefixo_igual_rapido,
 )
+from redline.engine.gpu_arch import detectar_alvo_gpu
 from redline.engine.host_resources import (
     CachePrefixoTier2RAM,
     _criar_mv_u32_entrada,
@@ -51,15 +51,16 @@ from redline.engine.qwen4_engine import (
     TAG_CAMINHO_DEDUP_PREFILL_QWEN4_C4096_C16384,
 )
 from redline.tools import elf_audit
+from motor_simulado import motor_vazio
 
 
 def _diretorio_build_gpu() -> Path | None:
     """Localiza o diretório com `qwen4_decode.so` e `flash_decode.so` compilados na máquina atual.
 
-    @return `Path` do diretório válido ou `None` quando não há GPU ROCm ou binários compilados.
+    @return `Path` do diretório válido ou `None` quando não há MI300X ou binários compilados.
     @llmdoc Respeita `REDLINE_BUILD_DIR` e o padrão `build/gfx942` relativo à raiz do repositório.
     """
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or detectar_alvo_gpu() != "gfx942":
         return None
     candidatos: list[Path] = []
     env_dir = os.environ.get("REDLINE_BUILD_DIR", "").strip()
@@ -122,17 +123,23 @@ def test_normalizar_tokens_e_bytes_paridade_int64_le() -> None:
 
 
 def test_auditoria_estatica_correcoes_hip_a1_a2_a3_e_elf_a4() -> None:
-    """Valida estaticamente em CPU as guardas A1/A2/A3 em ambos os `.hip` e a regex A4 em `elf_audit.py`.
+    """Valida estaticamente em CPU as guardas A1/A2/A3 nos `.hip` das duas placas e a regex A4 em `elf_audit.py`.
 
     @return None
     @llmdoc Impede regressão da barreira WAR em `radix_top512_sharded_fase2` (A3), sentinela `> 512u` (A1),
             alinhamento `V % 8 == 0` no K3 sharded (A2) e detecção de `ds_bpermute_b32` em `elf_audit.py` (A4).
     """
     raiz = Path(__file__).resolve().parents[1]
-    for rel in ("kernels/gfx942/qwen4_decode.hip", "kernels/gfx942/flash_decode.hip"):
+    for rel in (
+        "kernels/gfx942/qwen4_decode.hip",
+        "kernels/gfx942/flash_decode.hip",
+        "kernels/gfx950/qwen4_decode.hip",
+        "kernels/gfx950/flash_decode.hip",
+    ):
         src = (raiz / rel).read_text(encoding="utf-8")
         assert "if (s_cnt[s] > 512u) erro_shard = true;" in src, f"Missing A1 guard in {rel}"
-        assert "(uint32_t(V) & 7u) == 0u" in src, f"Missing A2 guard in {rel}"
+        # O lançador do Flash na gfx950 recusa `V` desalinhado na entrada; os outros escolhem a rota por ele.
+        assert "(uint32_t(V) & 7u) == 0u" in src or "(V & 7) != 0) return -1;" in src, f"Missing A2 guard in {rel}"
         assert (
             "somar_prefixo_16_dpp(s_wave_tot, lane, wave_s, off_eq_w, dummy_tot);\n"
             "        __syncthreads();"
@@ -213,7 +220,7 @@ def test_qwen4_salvar_slot_alinha_tag_ckpt_multi_e_pula_em_rajada() -> None:
             (atingindo 100% dedup KV sem duplicar 480 MiB) e que sob `_lote_previsto_prefill > 1` a persistência
             secundária de `ckpts_prefixo` é pulada para evitar stalls de admissão em `B=8`.
     """
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._fechado = False
     motor._encerrando = False
@@ -264,6 +271,8 @@ def test_qwen4_salvar_slot_alinha_tag_ckpt_multi_e_pula_em_rajada() -> None:
     assert motor._cache_ram.metricas()["entradas"] == 1
 
     # 2) Fora de rajada (`_lote_previsto_prefill = 0`), salva multi-ckpt 128 alinhado a `c4096_c16384` -> 100% dedup!
+    #    O primeiro salvamento ficou com os buffers da vaga, que no motor é esvaziada em seguida; aqui ela os recebe de volta.
+    st.ckpt_prompt_estados = est_cpu
     motor._lote_previsto_prefill = 0
     hits_antes = motor._cache_ram.metricas()["dedup_hits"]
     motor._salvar_slot_em_ram_se_elegivel(st)
@@ -340,7 +349,7 @@ def test_gpu_real_onda5b_moe_roteador_lazy_top2_e_out_proj_1pass() -> None:
     """
     build_dir = _diretorio_build_gpu()
     if build_dir is None:
-        pytest.skip("ROCm GPU or .so binaries missing in this CPU-only environment")
+        pytest.skip("Requires an MI300X and its compiled .so binaries")
 
     # Audita ELF dinâmico de todos os 5 binários da pasta (incluindo speculative_tree.so, A14).
     proc_elf = subprocess.run(

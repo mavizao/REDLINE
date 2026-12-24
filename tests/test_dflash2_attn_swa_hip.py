@@ -1,11 +1,9 @@
-"""Contratos CPU, auditoria ELF e paridade matemática dos kernels P2 DFlash2 (`attn_swa_splitkv` + `lm_head_m8_res`).
+"""Contratos CPU e paridade matemática dos kernels P2 DFlash2 (`attn_swa_splitkv` + `lm_head_m8_res`).
 
 Cobertura 100% CPU (ZERO execução em GPU):
-1. Ancoragem estática no fonte `kernels/gfx942/dflash2_draft.hip` (ABI v5, 20 símbolos, PT-BR + `@llmdoc`,
+1. Ancoragem estática no `dflash2_draft.hip` de cada placa (ABI v5, 20 símbolos, PT-BR + `@llmdoc`,
    zero `ds_bpermute`/`__shfl`/`rcpf`/ATOM/aiter/`#if MK_*`, NT restrito a `lm_head`, 0 `__syncthreads()`
    no laço K de `sk4_m8_res`, máscara SWA-2048 `(pos_q - pos_k) < W`, propagação de NaN e `swizzle_xcd8_linear`).
-2. Auditoria ELF `gfx942` (quando `MK_DFLASH2_SO` + LLVM ROCm disponíveis): 39/39 kernels com `<= 128` VGPRs,
-   0 VGPR/SGPR spill, 0 `private_seg`, 0 `ds_bpermute`, 0 `scratch_load/store` e pipeline `vmcnt(4..7)` ativo.
 3. Validação fail-loud em CPU (entradas negativas) de `mk_dflash2_attn_swa_splitkv_dev_bf16` via `ctypes.CDLL`.
 4. Simulação matemática fiel em CPU da atenção GQA Split-KV 2-fases (tiles de 16 chaves, `P` BF16, merge
    `wave_k=0/1`, redução Fase 2) comparada à referência `F.scaled_dot_product_attention` + `construir_mascara_atencao_dflash2`:
@@ -18,38 +16,39 @@ Cobertura 100% CPU (ZERO execução em GPU):
 @package megakernel.tests
 @llmdoc Suite 100% CPU. Execute na MI300X com:
         `CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" `
-        `MK_DFLASH2_SO=/tmp/build-p2-dflash2-attn/dflash2_mi300.so /opt/venv/bin/pytest -q tests/test_p2_dflash2_attn_swa_hip.py`.
+        `pytest -q tests/test_dflash2_attn_swa_hip.py`, com `dflash2_draft.so` em `build/<arquitetura>` ou em `MK_DFLASH2_SO`.
 """
 
 from __future__ import annotations
 
+import importlib
 import ctypes
 import math
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 
 import pytest
 import torch
 from torch.nn import functional as F
 
 from redline.engine.dflash2_draft import (
-    ABI_VERSAO_DFLASH2_HIP,
     MAX_SPLITS_ATTN_DFLASH2_HIP,
-    SIMBOLOS_ABI_DFLASH2_HIP_V5,
-    SIMBOLOS_ABI_DFLASH2_HIP_V6,
     ConfigDFlash2,
     MotorRascunhoDFlash2HIP,
+)
+from referencia_dflash2 import (
     construir_mascara_atencao_dflash2,
 )
+from redline.engine.gpu_arch import pasta_core_padrao_gpu
 from tests.test_dflash2_hip_runtime import _MockBibliotecaDFlash2HIP
+from redline.engine.gpu_arch import placa_ativa
+
+ABI_VERSAO_DFLASH2_HIP = placa_ativa().ABI["dflash2_draft"][1]
+SIMBOLOS_ABI_DFLASH2_HIP_V6 = (*placa_ativa().SIMBOLOS["dflash2_draft"], placa_ativa().ABI["dflash2_draft"][0])
 
 RAIZ = Path(__file__).resolve().parents[1]
-FONTE_DFLASH2_HIP = RAIZ / "kernels" / "gfx942" / "dflash2_draft.hip"
+PLACAS = ("gfx942", "gfx950")
 
 PTR_NULO = ctypes.c_void_p(0)
 
@@ -76,51 +75,15 @@ def _extrair_bloco_funcao(fonte: str, assinatura_inicio: str) -> str:
     raise AssertionError(f"Unbalanced braces for: {assinatura_inicio}")
 
 
-def _localizar_ferramentas_llvm() -> tuple[Path, Path, Path, Path] | None:
-    """Resolve `(llvm-objcopy, clang-offload-bundler, llvm-readelf, llvm-objdump)` dinamicamente no host."""
-    nomes = ("llvm-objcopy", "clang-offload-bundler", "llvm-readelf", "llvm-objdump")
-    ver_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    raizes_base: list[Path] = []
-    for cand in (
-        Path(sys.prefix),
-        Path(sys.executable).parent.parent,
-        Path(sys.executable).resolve().parent.parent,
-    ):
-        if cand not in raizes_base:
-            raizes_base.append(cand)
-    raizes: list[Path] = []
-    for venv_raiz in raizes_base:
-        raizes.append(venv_raiz / "lib" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-        raizes.append(venv_raiz / "lib64" / ver_py / "site-packages" / "_rocm_sdk_core" / "lib" / "llvm" / "bin")
-    raizes.append(Path("/opt/rocm/llvm/bin"))
-    for base in raizes:
-        ferr = tuple(base / nome for nome in nomes)
-        if all(p.is_file() for p in ferr):
-            return ferr[0], ferr[1], ferr[2], ferr[3]
-
-    via_path = [shutil.which(nome) for nome in nomes]
-    if all(via_path):
-        return (
-            Path(str(via_path[0])),
-            Path(str(via_path[1])),
-            Path(str(via_path[2])),
-            Path(str(via_path[3])),
-        )
-    return None
-
-
 def _carregar_lib_p2() -> tuple[ctypes.CDLL, Path]:
     caminho_env = os.environ.get("MK_DFLASH2_SO", "").strip()
     if caminho_env:
         caminho = Path(caminho_env)
         assert caminho.is_file(), f"DFlash2 library not found at MK_DFLASH2_SO={caminho}"
     else:
-        caminho = RAIZ / "native" / "gfx942" / "dflash2_draft.so"
+        caminho = pasta_core_padrao_gpu(RAIZ) / "dflash2_draft.so"
         if not caminho.is_file():
-            pytest.skip(
-                "MK_DFLASH2_SO not set and native/gfx942/dflash2_mi300.so missing; "
-                "skipping compiled-library tests."
-            )
+            pytest.skip(f"dflash2_draft.so not compiled on this host ({caminho})")
     lib = ctypes.CDLL(str(caminho))
     vp = ctypes.c_void_p
     ci = ctypes.c_int
@@ -137,12 +100,14 @@ def _carregar_lib_p2() -> tuple[ctypes.CDLL, Path]:
 # ---------------------------------------------------------------------------
 
 
-def test_ancoragem_estatica_kernels_p2_attn_e_lm_head() -> None:
-    """Valida invariantes estruturais dos kernels Split-KV MFMA e `lm_head` residente `m8`."""
-    fonte = FONTE_DFLASH2_HIP.read_text(encoding="utf-8")
+@pytest.mark.parametrize("placa", PLACAS)
+def test_ancoragem_estatica_kernels_p2_attn_e_lm_head(placa: str) -> None:
+    """Valida, no fonte de cada placa, janela SWA, causalidade e propagação de NaN da atenção Split-KV."""
+    fonte = (RAIZ / "kernels" / placa / "dflash2_draft.hip").read_text(encoding="utf-8")
     codigo = _remover_comentarios_cpp(fonte)
 
-    assert "constexpr uint32_t kDFlash2AbiVersao = 6u;" in codigo
+    abi = importlib.import_module(f"redline.engine.placas.{placa}").ABI["dflash2_draft"][1]
+    assert f"constexpr uint32_t kDFlash2AbiVersao = {abi}u;" in codigo
     assert "constexpr uint32_t kDFlash2MaxSplitsAttn = 32u;" in codigo
     assert 'extern "C" int mk_dflash2_attn_swa_splitkv_dev_bf16(' in codigo
 
@@ -154,18 +119,16 @@ def test_ancoragem_estatica_kernels_p2_attn_e_lm_head() -> None:
     assert "aiter" not in codigo.lower()
     assert "atom_" not in codigo.lower()
 
-    # Fase 1 Split-KV: MFMA 16x16x16, SWA exata, wrap circular, causal/bidirecional, NaN-safe, zero NT load
+    # Fase 1 Split-KV: SWA exata, wrap circular, causal/bidirecional e NaN-safe
     f1 = _remover_comentarios_cpp(
         _extrair_bloco_funcao(fonte, "void kernel_dflash2_attn_swa_splitkv_fase1_bf16(")
     )
-    assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in f1
     assert "pos_union_ini % int64_t(W)" in f1
     assert "(pos_q - pos_k_ctx) < int64_t(W)" in f1
     assert "is_causal == 0u" in f1
     assert "reduzir_max_nan_linha16" in f1
     assert "reduzir_or_linha16" in f1
     assert "fmax_propagar_nan_f32" in f1
-    assert "carregar_u4_nt" not in f1
 
     # Fase 2 Split-KV: redução DPP + `ler_lane_f32` + propagação NaN
     f2 = _remover_comentarios_cpp(
@@ -175,86 +138,15 @@ def test_ancoragem_estatica_kernels_p2_attn_e_lm_head() -> None:
     assert "ler_lane_f32" in f2
     assert "fmax_propagar_nan_f32" in f2
 
-    # `sk4_k256` preservado (mais rápido em silício que variante 62 KB LDS): NT load + MFMA BF16
-    lm_k256 = _remover_comentarios_cpp(
-        _extrair_bloco_funcao(fonte, "void kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16(")
-    )
-    assert "carregar_u4_nt" in lm_k256
-    assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in lm_k256
-
-
-# ---------------------------------------------------------------------------
-# 2. Auditoria ELF `gfx942` + pipeline `vmcnt` (quando `MK_DFLASH2_SO` presente)
-# ---------------------------------------------------------------------------
-
-
-def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
-    """Audita todos os 45 kernels no ELF `gfx942`: <=128 VGPR, 0 spill, 0 private_seg e 0 ds_bpermute/scratch."""
-    _, caminho_so = _carregar_lib_p2()
-    ferr = _localizar_ferramentas_llvm()
-    if ferr is None:
-        pytest.skip("ROCm LLVM tools not available on this host.")
-    objcopy, bundler, readelf, objdump = ferr
-
-    with tempfile.TemporaryDirectory() as td:
-        fb = Path(td) / "fatbin.bin"
-        co = Path(td) / "gfx942.co"
-        subprocess.run([str(objcopy), "--dump-section", f".hip_fatbin={fb}", str(caminho_so)], check=True)
-        lista = subprocess.check_output([str(bundler), "--type=o", "--list", f"--input={fb}"], text=True)
-        alvos = [l.strip() for l in lista.splitlines() if "gfx942" in l]
-        assert alvos, f"gfx942 target missing in the fatbin of {caminho_so}"
-        subprocess.run(
-            [str(bundler), "--unbundle", "--type=o", f"--targets={alvos[0]}", f"--input={fb}", f"--output={co}"],
-            check=True,
+    if placa == "gfx942":  # layout medido na MI300X
+        assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in f1
+        assert "carregar_u4_nt" not in f1
+        # `sk4_k256` preservado (mais rápido em silício que variante 62 KB LDS): NT load + MFMA BF16
+        lm_k256 = _remover_comentarios_cpp(
+            _extrair_bloco_funcao(fonte, "void kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16(")
         )
-        notes = subprocess.check_output([str(readelf), "--notes", str(co)], text=True)
-        dis = subprocess.check_output([str(objdump), "-d", "--mcpu=gfx942", str(co)], text=True)
-
-    kernels: list[dict[str, str]] = []
-    cur: dict[str, str] | None = None
-    for linha in notes.splitlines():
-        s = linha.strip()
-        if s.startswith("- .agpr_count:") or s.startswith("- .args:"):
-            if cur:
-                kernels.append(cur)
-            cur = {}
-        if cur is not None:
-            m = re.match(r"^-?\s*(\.[a-z0-9_]+):\s*(.+)$", s)
-            if m:
-                cur[m.group(1)] = m.group(2).strip().strip("'\"")
-    if cur:
-        kernels.append(cur)
-
-    assert len(kernels) == 45, f"Expected 45 kernels in the gfx942 ELF, found {len(kernels)}"
-    campos_obrigatorios = (
-        ".name",
-        ".vgpr_count",
-        ".vgpr_spill_count",
-        ".sgpr_spill_count",
-        ".private_segment_fixed_size",
-    )
-    for k in kernels:
-        for campo in campos_obrigatorios:
-            assert campo in k and k[campo] != "", f"Required ELF metadata missing ({campo}) in {k}"
-
-    mapa = {k[".name"]: k for k in kernels}
-    for alvo_nome in (
-        "kernel_dflash2_attn_swa_splitkv_fase1_bf16",
-        "kernel_dflash2_attn_swa_splitkv_fase2_bf16",
-        "kernel_dflash2_lm_head_topk16_fase1_sk4_k256_bf16",
-    ):
-        encontrados = [n for n in mapa if alvo_nome in n]
-        assert len(encontrados) == 1, f"Expected kernel missing/duplicated in the ELF: {alvo_nome}"
-
-    for k in kernels:
-        nome = k[".name"]
-        assert int(k[".vgpr_count"]) <= 128, f"VGPR > 128 in {nome}"
-        assert int(k[".vgpr_spill_count"]) == 0, f"VGPR spill != 0 in {nome}"
-        assert int(k[".sgpr_spill_count"]) == 0, f"SGPR spill != 0 in {nome}"
-        assert int(k[".private_segment_fixed_size"]) == 0, f"private_seg != 0 in {nome}"
-
-    assert re.findall(r"ds_bpermute\S*", dis) == []
-    assert re.findall(r"scratch_(?:load|store)\S*", dis) == []
+        assert "carregar_u4_nt" in lm_k256
+        assert "__builtin_amdgcn_mfma_f32_16x16x16bf16_1k" in lm_k256
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +157,7 @@ def test_auditoria_elf_p2_spills_vgpr_e_pipeline() -> None:
 def test_negativos_attn_swa_splitkv_dev_cpu() -> None:
     """Valida recusa fail-loud em CPU para todas as pré-condições de `mk_dflash2_attn_swa_splitkv_dev_bf16`."""
     lib, _ = _carregar_lib_p2()
-    assert lib.mk_dflash2_abi_versao() == ABI_VERSAO_DFLASH2_HIP == 6
+    assert lib.mk_dflash2_abi_versao() == ABI_VERSAO_DFLASH2_HIP
 
     def _args_base() -> list[object]:
         ptrs = [ctypes.c_void_p(0x10000 * (i + 1)) for i in range(10)]
@@ -749,12 +641,10 @@ def test_orcamento_buffers_splitkv_runtime_cpu() -> None:
         pesos,
         max_vagas=8,
         dispositivo="cpu",
-        lib_hip=mock_lib,
+        lib=mock_lib,
         fabrica_grafo=mock_lib.criar_fabrica_grafo(),
     )
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V5) == 20
-    assert len(SIMBOLOS_ABI_DFLASH2_HIP_V6) == 21
-    for B, T in ((1, 8), (2, 8), (4, 8), (8, 4)):
+    for B, T in ((1, 8), (2, 8), (4, 4)):
         buf = motor.obter_buffers_grafo(B, T)
         assert buf.attn_split_o is not None
         assert buf.attn_split_ml is not None

@@ -7,8 +7,8 @@ Wants=network-online.target redline-worker.service
 Type=simple
 WorkingDirectory=/opt/redline
 Environment=PYTHONPATH=/opt/redline
-Environment=MK_ALVO_GPU=gfx942
-Environment=REDLINE_BUILD_DIR=/opt/redline/build/gfx942
+Environment=REDLINE_GPU_ARCH=@GPU_ARCH@
+Environment=REDLINE_BUILD_DIR=/opt/redline/build/@GPU_ARCH@
 Environment=REDLINE_MODELS_DIR=/srv/redline/models
 Environment=REDLINE_CONFIG_PATH=/etc/redline/config.json
 Environment=REDLINE_WORKER_ENV_PATH=/etc/redline/worker.env
@@ -17,7 +17,6 @@ Environment=REDLINE_SWITCH_SCRIPT=/opt/redline/redline/tools/model_switcher.py
 Environment=REDLINE_SOCKET_PATH=/run/redline/worker-mi300.sock
 Environment=REDLINE_WORKER_UNIT=redline-worker.service
 Environment=REDLINE_HTTP_UNIT=redline-server.service
-Environment=MK_MI300_CONFIG=/etc/redline/config.json
 Environment=PATH=/opt/rocm/core-10.2/bin:/opt/rocm/bin:/opt/redline/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/opt/redline/.venv/bin/python -m redline.server --engine mi300 --config /etc/redline/config.json --host 127.0.0.1 --port 8080
 Restart=on-failure

@@ -24,7 +24,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from redline.engine.gpu_arch import aplicar_tuning_clock_gpu, detectar_alvo_gpu, pasta_core_padrao_gpu
+from redline.engine.gpu_arch import (
+    PlacaNaoDetectada,
+    aplicar_tuning_clock_gpu,
+    detectar_alvo_gpu,
+    pasta_core_padrao_gpu,
+    placa_ativa,
+)
 from redline.server import aviso_pacote_ausente
 
 
@@ -114,9 +120,9 @@ def build_worker_env(
     @llmdoc Configura HIP Graph Occ=4, filas HSA/GPU e histerese adaptativa DFlash2 lossless δ=0 nos dois modelos.
     """
     env = dict(base_env)
-    env.setdefault("MK_ALVO_GPU", detectar_alvo_gpu())
     env.setdefault("HSA_ENABLE_SDMA", "0")
-    env.setdefault("GPU_MAX_HW_QUEUES", "8")
+    env.setdefault("GPU_MAX_HW_QUEUES", str(placa_ativa().LIMITES.filas_hardware))
+    env.update(placa_ativa().LIMITES.ambiente_rocr)
     if "HIP_VISIBLE_DEVICES" not in env and "ROCR_VISIBLE_DEVICES" not in env:
         env["HIP_VISIBLE_DEVICES"] = "0"
         env["ROCR_VISIBLE_DEVICES"] = "0"
@@ -407,9 +413,21 @@ def main(argv: list[str] | None = None) -> int:
         print(warning, file=sys.stderr)
         return 2
     args = build_parser().parse_args(argv)
-    if args.command == "build":
-        from redline.engine.gpu_arch import detectar_alvo_gpu
+    try:
+        return _executar(args)
+    except PlacaNaoDetectada as exc:
+        print(f"[REDLINE][ERROR] {exc}", file=sys.stderr)
+        return 2
 
+
+def _executar(args: argparse.Namespace) -> int:
+    """Run the selected subcommand.
+
+    @param args Parsed command line.
+    @return Exit code (`0` on success).
+    @throws PlacaNaoDetectada If the subcommand needs the GPU architecture and none was found or given.
+    """
+    if args.command == "build":
         alvo = args.arch or detectar_alvo_gpu()
         build_dir = args.build_dir.resolve() if args.build_dir is not None else (REPO_ROOT / "build" / alvo).resolve()
         env = dict(os.environ)

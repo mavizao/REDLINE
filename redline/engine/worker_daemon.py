@@ -1,9 +1,8 @@
-"""Standalone UNIX-socket NDJSON worker daemon for REDLINE on AMD Instinct MI300X (gfx942).
+"""Standalone UNIX-socket NDJSON worker daemon for REDLINE on AMD Instinct MI300X.
 
 Responsibilities:
 - Auto-detect the model architecture from `<model_dir>/config.json`:
-  - `Qwen4-35B-A3B` (`model_type == "qwen4_moe"` or `hidden_size == 2048`): initializes `MotorQwen4MI300`
-    (PLE in HBM3, up to 1M context, MTP3 T=4 + native Lookup T=8 / Tree M=16).
+  - `Qwen4-35B-A3B` (`model_type == "qwen4_moe"` or `hidden_size == 2048`): initializes `MotorQwen4MI300`.
   - `Qwen3.8-Flash-Next` (default): initializes `MotorStandaloneMI300` (HIP Graph Occ=4, PLE pinned RAM,
     continuous batching B=1..8, up to 262k context, DFlash2 T=8 + MTP3 T=4).
 - Bind and serve the UNIX domain socket (`/run/redline/worker-mi300.sock`, or `--socket` / `REDLINE_SOCKET_PATH`)
@@ -12,13 +11,12 @@ Responsibilities:
 - Provide `--prova-fumaca` / `--smoke-test` for standalone GPU verification.
 
 @package redline.engine
-@llmdoc Daemon IPC residente da MI300X suportando `Qwen3.8-Flash-Next` e `Qwen4-35B-A3B` diretamente
-        a partir do pacote `redline.engine` (100% lossless FP8/BF16, sem ATOM/aiter/vLLM).
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import json
 import os
@@ -26,6 +24,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -33,7 +32,6 @@ from typing import Any
 from redline.engine.flash_next_engine import (
     CONTEXTO_MAXIMO_ABI,
     CONTEXTO_PADRAO_FLASH,
-    PASTA_CORE_PADRAO,
     PASTA_MODELO_PADRAO,
     MotorStandaloneMI300,
 )
@@ -41,7 +39,9 @@ from redline.engine.gpu_arch import (
     aplicar_tuning_clock_gpu,
     detectar_alvo_gpu,
     pasta_core_padrao_gpu,
+    placa_ativa,
 )
+from redline.engine.placas.contadores_gfx950 import reservar_contadores
 from redline.engine.qwen4_engine import (
     CONTEXTO_MAXIMO_QWEN4,
     MotorQwen4MI300,
@@ -250,7 +250,7 @@ def _atender_conexao(conn: socket.socket, motor: Any) -> None:
 
 
 def executar_prova_fumaca(motor: Any) -> int:
-    """Executa bateria rápida de coerência textual e medição de tok/s direto na GPU MI300X.
+    """Executa bateria rápida de coerência textual e medição de tok/s direto na GPU.
 
     @param motor Instância residente de `MotorStandaloneMI300` ou `MotorQwen4MI300`.
     @return Código de saída (`0` em sucesso).
@@ -284,6 +284,18 @@ def executar_prova_fumaca(motor: Any) -> int:
     return 0
 
 
+def _aliviar_coletor() -> None:
+    """Recolhe as gerações novas do coletor de lixo do Python e congela o que sobreviveu.
+
+    @return None
+    @llmdoc Sem isso, a coleta completa automática percorre o motor e o cache de prefixo inteiros e pausa todas as vagas.
+            Objeto congelado continua a ser liberado pela contagem de referências; só um ciclo que morra depois de
+            congelado fica na RAM.
+    """
+    gc.collect(1)
+    gc.freeze()
+
+
 def executar_daemon(motor: Any, caminho_socket: Path) -> int:
     """Abre o socket Unix e serve requisições NDJSON continuamente até `SIGINT`/`SIGTERM`.
 
@@ -311,9 +323,17 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
     signal.signal(signal.SIGTERM, _sinal)
     signal.signal(signal.SIGINT, _sinal)
 
-    _log(f"[worker] REDLINE MI300X daemon listening on unix://{caminho_socket}")
+    gc.collect()
+    gc.freeze()
+    atendentes: list[threading.Thread] = []
+    proximo_alivio = 0.0
+    _log(f"[worker] REDLINE daemon listening on unix://{caminho_socket}")
     try:
         while not parar.is_set():
+            if atendentes and time.monotonic() >= proximo_alivio:
+                atendentes = [t for t in atendentes if t.is_alive()]
+                _aliviar_coletor()
+                proximo_alivio = time.monotonic() + 1.0
             try:
                 conn, _ = servidor.accept()
             except socket.timeout:
@@ -324,6 +344,7 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
                 raise
             t_req = threading.Thread(target=_atender_conexao, args=(conn, motor), daemon=True)
             t_req.start()
+            atendentes.append(t_req)
     finally:
         try:
             servidor.close()
@@ -335,19 +356,19 @@ def executar_daemon(motor: Any, caminho_socket: Path) -> int:
         except OSError:
             pass
         motor.fechar()
-        _log("[worker] REDLINE MI300X daemon stopped.")
+        _log("[worker] REDLINE daemon stopped.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Ponto de entrada CLI do worker REDLINE MI300X (`python -m redline.engine.worker_daemon`).
+    """Ponto de entrada CLI do worker REDLINE (`python -m redline.engine.worker_daemon`).
 
     @param argv Argumentos opcionais de linha de comando.
     @return Código de saída do processo.
     @llmdoc Suporta `--modelo`, `--core`, `--contexto-max`, `--vagas`, `--socket` e `--prova-fumaca`/`--smoke-test`.
     """
     parser = argparse.ArgumentParser(
-        description="REDLINE standalone MI300X/MI350X worker daemon (Flash-Next / Qwen4 / Mistral5)"
+        description="REDLINE worker daemon (Flash-Next / Qwen4 / Mistral5)"
     )
     parser.add_argument("--modelo", "--model", dest="modelo", type=Path, default=PASTA_MODELO_PADRAO, help="Model checkpoint directory")
     parser.add_argument(
@@ -381,7 +402,16 @@ def main(argv: list[str] | None = None) -> int:
         args.core = pasta_core_padrao_gpu()
 
     alvo_gpu = detectar_alvo_gpu()
-    os.environ.setdefault("MK_ALVO_GPU", alvo_gpu)
+    # O ROCr só lê o ambiente ao carregar: corrigir aqui seria tarde. Sem estas variáveis a placa pode errar contas.
+    faltam = [f"{k}={v}" for k, v in placa_ativa().LIMITES.ambiente_rocr if os.environ.get(k) != v]
+    if faltam:
+        parser.error(
+            f"{' '.join(faltam)} is missing from the environment, and without it this GPU can return wrong results. "
+            f"Under systemd, update the units with `sudo {Path(__file__).resolve().parents[2]}/deploy/install.sh --install-systemd` "
+            "(plus the options of the first installation) and start the service again. Otherwise, use `python -m redline serve`."
+        )
+    if placa_ativa().LIMITES.reservar_contadores:
+        reservar_contadores(_log)
     eh_mistral5 = _detectar_modelo_mistral5(args.modelo)
     eh_qwen4 = (not eh_mistral5) and _detectar_modelo_qwen4(args.modelo)
     max_vagas = 16 if eh_qwen4 else 8

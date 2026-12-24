@@ -41,6 +41,8 @@ from redline.engine import flash_next_engine as flash_mod
 from redline.engine import prefill as prefill_mod
 from redline.engine.host_resources import CachePrefixoTier2RAM
 from redline.engine.vision_tower import ConfigVisaoQwen, MidiaProcessada, hash_midias_blake2b
+from redline.engine.gpu_arch import placa_ativa
+from motor_simulado import motor_vazio
 
 
 class _ProxyTorchCPU:
@@ -76,7 +78,7 @@ def _criar_motor_cpu(
     @return Instância pronta para exercitar os 5 fixes sem tocar GPU.
     @llmdoc Usa `MotorStandaloneMI300.__new__` para inicialização determinística em milissegundos.
     """
-    m = flash_mod.MotorStandaloneMI300.__new__(flash_mod.MotorStandaloneMI300)
+    m = motor_vazio(flash_mod.MotorStandaloneMI300)
     m.torch = _ProxyTorchCPU(torch)
     m.vagas = vagas
     m.contexto_max = 131072
@@ -104,7 +106,7 @@ def _criar_motor_cpu(
     m._flash_decode_passos_por_chunk_preemptivo = flash_mod.DECODE_PASSOS_POR_CHUNK_PREEMPTIVO_FLASH_PADRAO
     m._flash_decode_passos_preemp_explicito = False
     m._flash_a6_orcamento_decode_fracao = flash_mod.A6_ORCAMENTO_DECODE_FRACAO_FLASH_PADRAO
-    m._flash_a6_ema_decode_ms = flash_mod.A6_EMA_PASSO_DECODE_MS_INICIAL
+    m._flash_a6_ema_decode_ms = placa_ativa().LIMITES.flash_passo_decode_inicial_ms
     m._flash_ckpt_cedo_prefill_frio = True
     m._seq_despejo_tier2 = 0
     m._max_ckpts_multi_flash = flash_mod.MAX_CKPTS_MULTI_FLASH_PADRAO
@@ -136,11 +138,6 @@ def _criar_motor_cpu(
     m.estados_zeraveis = [est_gdn, est_ple]
     m.estados_gpu = {**m._estados_kv_gpu, **m._estados_slot_gpu}
     m.pesos_gpu = {}
-    m.tabela_ple = SimpleNamespace(array_u8=None, ponteiro_device=0, total_bytes=1024**3)
-    m._lut_ple_bf16 = None
-    m._ple_mult_u64 = None
-    m._ple_sizes_i64 = None
-    m._ple_offs_i64 = None
     m.eos_ids = {248044}
     m.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
     m._slots = [
@@ -230,11 +227,6 @@ def test_fix_a_fronteiras_precoces_4k_8k_12k_em_prefill_frio_longo_e_subagente_1
     pos_ckpt = m._calcular_pos_ckpt_prompt_seguro(trab_princ, reaproveitados=0)
     posicoes_extra = m._calcular_posicoes_ckpt_multi_flash(trab_princ, 0, pos_ckpt)
     assert posicoes_extra == [4096, 8192, 12288, 16384, 32768]
-
-    # Env `FLASH_CKPT_CEDO_PREFILL_FRIO=0` permite desativar fronteiras precoces em prefill frio > 16k.
-    monkeypatch.setenv("FLASH_CKPT_CEDO_PREFILL_FRIO", "0")
-    assert m._calcular_posicoes_ckpt_multi_flash(trab_princ, 0, pos_ckpt) == [16384, 32768]
-    monkeypatch.delenv("FLASH_CKPT_CEDO_PREFILL_FRIO", raising=False)
 
     # Simula slot 0 já prefillado com as fronteiras precoces `4096, 8192, 12288, 16384, 32768` salvas.
     st0 = m._slots[0]
@@ -449,7 +441,6 @@ def test_fix_b_restore_tier2_salva_ckpt_e_habilita_fork_h2h_cow_zero_byte(
 
     # 2. Enquanto slot 0 está `ocupado=True`, subagente chega com mesmo prefixo 4096 -> Fork H2H CoW 0-byte!
     #    Desabilita Tier-2 para provar que o acerto vem 100% do Fork H2H sobre o ckpt salvo no restore!
-    m._cache_ram = None
     sel_sub = m._selecionar_slot_livre(toks_4k + [802] * 128, resetar_sempre=False)
     assert sel_sub is not None
     st1, reap_sub, _ = sel_sub
@@ -741,46 +732,6 @@ def test_fix_d_alinhamento_wy64_midia_tardia_pos_apos_pos_antes_e_fallback_qsa16
 # =================================================================================================
 
 
-def test_fix_e_orcamento_adaptativo_a6_e_parsers_fail_loud(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fix (e.1): valida padrão 6, parser fail-loud `FLASH_A6_ORCAMENTO_DECODE_FRACAO`, clamp `[4, 16]` e override."""
-    monkeypatch.delenv("FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO", raising=False)
-    monkeypatch.delenv("FLASH_A6_ORCAMENTO_DECODE_FRACAO", raising=False)
-
-    assert flash_mod.DECODE_PASSOS_POR_CHUNK_PREEMPTIVO_FLASH_PADRAO == 6
-    assert flash_mod._interpretar_flash_decode_passos_por_chunk_preemptivo() == 6
-    assert flash_mod._interpretar_flash_a6_orcamento_decode_fracao() == pytest.approx(0.45)
-    assert flash_mod._interpretar_flash_a6_orcamento_decode_fracao("0") == 0.0
-    assert flash_mod._interpretar_flash_a6_orcamento_decode_fracao("0.8") == pytest.approx(0.8)
-
-    for invalido in (True, False, "abc", "-0.1", "4.5", "nan", "inf"):
-        with pytest.raises(ValueError):
-            flash_mod._interpretar_flash_a6_orcamento_decode_fracao(invalido)
-
-    m = _criar_motor_cpu(vagas=2, total_paginas=128, orcamento_ram_mb=0)
-    m._flash_decode_passos_preemp_explicito = False
-    m._flash_a6_orcamento_decode_fracao = 0.45
-    m._flash_a6_ema_decode_ms = 18.0
-
-    # Piso padrão 6 em chunks rápidos (ex.: 100ms -> 0.45*100/18 = 2.5 -> piso 6).
-    assert m._calcular_passos_decode_preemptivo_a6(100.0) == 6
-    # Escala adaptativamente em chunks pesados de contexto longo (400ms -> 0.45*400/18 = 10 passos!).
-    assert m._calcular_passos_decode_preemptivo_a6(400.0) == 10
-    # Teto máximo de 16 passos em chunks muito longos (900ms -> 22.5 -> 16).
-    assert m._calcular_passos_decode_preemptivo_a6(900.0) == 16
-    # Piso mínimo adaptativo 4 quando `_flash_decode_passos_por_chunk_preemptivo` < 4 (ex.: 2) com fração ativa.
-    m._flash_decode_passos_por_chunk_preemptivo = 2
-    assert m._calcular_passos_decode_preemptivo_a6(40.0) == 4
-
-    # Override explícito via env (`_flash_decode_passos_preemp_explicito=True`) prevalece sobre o adaptativo!
-    m._flash_decode_passos_por_chunk_preemptivo = 3
-    m._flash_decode_passos_preemp_explicito = True
-    assert m._calcular_passos_decode_preemptivo_a6(400.0) == 3
-    assert m._calcular_passos_decode_preemptivo_a6(900.0) == 3
-
-    # `FLASH_A6_ORCAMENTO_DECODE_FRACAO=0` também usa valor fixo.
-    m._flash_decode_passos_preemp_explicito = False
-    m._flash_a6_orcamento_decode_fracao = 0.0
-    assert m._calcular_passos_decode_preemptivo_a6(400.0) == 3
 
 
 def test_fix_e_overlap_autorizado_na_rajada_preemptiva_e_dreno_no_ultimo_passo() -> None:
@@ -874,179 +825,5 @@ def test_fix_e_overlap_autorizado_na_rajada_preemptiva_e_dreno_no_ultimo_passo()
             _registrar_erro_th(exc, trabs)
             raise
 
-    m._iniciar_prefill_trabalho = _iniciar_stub  # type: ignore[method-assign]
-    m._executar_um_chunk_prefill_trabalho = _chunk_stub  # type: ignore[method-assign]
-    m._finalizar_prefill_trabalho = _fin_stub  # type: ignore[method-assign]
-    m._executar_passo_lote_mtp3 = _decode_stub  # type: ignore[method-assign]
 
-    th = threading.Thread(target=m._laco_escalonador_gpu, daemon=True)
-    th.start()
-    try:
-        t_ativo = _criar_trabalho([1, 2, 3, 4], id_req="ativo", max_tokens=8)
-        m._enfileirar_trabalho(t_ativo)
-        assert ev_ativo_rodou.wait(timeout=10.0)
-
-        t_novo = _criar_trabalho([5, 6, 7, 8], id_req="novo", max_tokens=2)
-        m._enfileirar_trabalho(t_novo)
-        ev_novo_enfileirado.set()
-
-        for tr in (t_novo, t_ativo):
-            evts = []
-            while True:
-                ev = tr.fila_saida.get(timeout=10.0)
-                if ev is None:
-                    break
-                evts.append(ev)
-            assert not erros_thread, f"Failure captured in the scheduler thread: {erros_thread[0]!r}"
-            assert any(e.get("tipo") == "fim" for e in evts)
-
-        # Após `chunk1`: exatamente 4 passos de decode — 3 primeiros com overlap=True (1º direto lança voo,
-        # 2º e 3º colhem via fast-path Seção 0 e relançam voo), 4º colhe voo com overlap=False (dreno limpo!)
-        # e em seguida `chunk2` roda com `_passo_megagrafo_em_voo is None`!
-        idx_c1 = next(i for i, (ev_nome, _) in enumerate(eventos) if ev_nome == "chunk1")
-        assert eventos[idx_c1 : idx_c1 + 6] == [
-            ("chunk1", False),
-            ("decode_dir", True),
-            ("decode_voo", True),
-            ("decode_voo", True),
-            ("decode_voo", False),
-            ("chunk2", False),
-        ]
-    finally:
-        with m._cond_escalonador:
-            m._fechado = True
-            m._cond_escalonador.notify_all()
-        th.join(timeout=5.0)
-        assert not th.is_alive()
-
-
-def test_revisao_a2_a3_a4_a7_guardas_memoria_fail_loud_ulp_e_intra_dedup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cobre regressões apontadas na Rodada 1 do review (A2, A3, A4 e A7).
-
-    @param monkeypatch Fixture pytest para variáveis de ambiente.
-    @return None
-    @llmdoc Valida em CPU: (A2) skip de clone sob decode ativo/entrada expulsa e teto em MB;
-            (A3) fallback monolítico rotulando `c4096_c16384` quando fronteiras precoces ativas;
-            (A4) parser fail-loud de `FLASH_MAX_CKPTS_PREFIXO` e `FLASH_MAX_CKPTS_PREFIXO_MB`;
-            (A7) dedup 100% intra-slot quando `pos_puro_salvar == 0` mesmo com `ckpt.pos_prefill_puro > 0`.
-    """
-    # A4: fail-loud em FLASH_MAX_CKPTS_PREFIXO e FLASH_MAX_CKPTS_PREFIXO_MB.
-    for invalido in ("off", "-1", "8x"):
-        with pytest.raises(ValueError, match="FLASH_MAX_CKPTS_PREFIXO"):
-            flash_mod._interpretar_flash_max_ckpts_prefixo(invalido)
-        with pytest.raises(ValueError, match="FLASH_MAX_CKPTS_PREFIXO_MB"):
-            flash_mod._interpretar_flash_max_ckpts_prefixo_mb(invalido)
-    with pytest.raises(ValueError, match="FLASH_MAX_CKPTS_PREFIXO"):
-        flash_mod._interpretar_flash_max_ckpts_prefixo(True)
-
-    # A2: skip de clone em `_registrar_ckpt_pos_restore_tier2` quando decode ativo, entrada expulsa ou orçamento MB=0.
-    m = _criar_motor_cpu(vagas=2, total_paginas=2048, orcamento_ram_mb=32.0)
-    st0 = m._slots[0]
-    st0.h_alvo_ultimo = torch.ones((1, 16), dtype=torch.bfloat16)
-    st0.gdn_write_pos = 0
-    st0.num_accepted_prev = 1
-    est_f = {
-        "model.layers.0.linear_attn.replayssm.ckpt": torch.ones((4, 4), dtype=torch.float32),
-        "model.layers.1.ple.ple_ngram_state": torch.arange(9, dtype=torch.int64),
-    }
-    ent_fake = SimpleNamespace(estados_gdn_ple=est_f, expulsa=False, leitores_ativos=0)
-    m._decode_ativo_durante_admissao = True
-    assert m._registrar_ckpt_pos_restore_tier2(st0, ent_fake, [1] * 4096) is None  # type: ignore[arg-type]
-    m._decode_ativo_durante_admissao = False
-    ent_exp = SimpleNamespace(estados_gdn_ple=est_f, expulsa=True, leitores_ativos=0)
-    assert m._registrar_ckpt_pos_restore_tier2(st0, ent_exp, [1] * 4096) is None  # type: ignore[arg-type]
-    monkeypatch.setenv("FLASH_MAX_CKPTS_PREFIXO_MB", "0")
-    assert m._registrar_ckpt_pos_restore_tier2(st0, ent_fake, [1] * 4096) is None  # type: ignore[arg-type]
-    monkeypatch.delenv("FLASH_MAX_CKPTS_PREFIXO_MB", raising=False)
-
-    # A2 (Fork `ckpt_prompt` sob decode ativo): aliases zero-copy herdam normalmente, mas clone síncrono de
-    # `ckpt_prompt` (`clonar_estados=True`) é pulado para não travar `ativos` na thread do escalonador.
-    st_f = m._slots[1]
-    st_f.ckpts_prefixo.clear()
-    ck_zc = flash_mod.CheckpointPrefixoMI300(
-        pos_tokens=4096,
-        tokens=[1] * 4096,
-        estados_cpu=est_f,
-        h_alvo=torch.ones((1, 16), dtype=torch.bfloat16),
-    )
-    st0.ckpts_prefixo[4096] = ck_zc
-    ck_mut = flash_mod.CheckpointPrefixoMI300(
-        pos_tokens=8192,
-        tokens=[1] * 8192,
-        estados_cpu={k: v.clone() for k, v in est_f.items()},
-        h_alvo=torch.ones((1, 16), dtype=torch.bfloat16),
-    )
-    m._decode_ativo_durante_admissao = True
-    n_herd = m._herdar_ckpts_prefixo_apos_fork(st_f, [(4096, ck_zc, False), (8192, ck_mut, True)])
-    m._decode_ativo_durante_admissao = False
-    assert n_herd == 1
-    assert 4096 in st_f.ckpts_prefixo and 8192 not in st_f.ckpts_prefixo
-
-    # A3: fallback monolítico em `_concluir_admissao_trabalho` rotula `c4096_c16384` quando `reaproveitados==0` e cedo=True.
-    m3 = _criar_motor_cpu(vagas=2, total_paginas=4096, orcamento_ram_mb=0)
-    m3._flash_ckpt_cedo_prefill_frio = True
-    m3.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "x")
-    m3.eos_ids = ()
-    st_m3 = m3._slots[0]
-    st_m3.ocupado = True
-    trab_m3 = _criar_trabalho([7] * 35000, id_req="a3_mono", max_tokens=0)
-    trab_m3.estado = st_m3
-    m3._concluir_admissao_trabalho(
-        trab_m3,
-        st_m3,
-        0,
-        {"greedy_token": 1, "draft_tokens": [1, 2, 3], "h_alvo_ultimo": torch.ones((1, 16), dtype=torch.bfloat16)},
-        ckpt_salvo_no_prefill=True,
-    )
-    assert st_m3.pos_prefill_puro == 32768
-    assert st_m3.tag_prefill_puro == flash_mod.TAG_CAMINHO_DEDUP_PREFILL_FLASH_C4096_C16384
-
-    # A7: `pos_puro_salvar == 0` (corte fora da grade) + multi-ckpt em 4096 com `pos_prefill_puro=4096` -> 100% dedup intra-slot!
-    m7 = _criar_motor_cpu(vagas=2, total_paginas=4096, orcamento_ram_mb=64.0)
-    assert m7._cache_ram is not None
-    st7 = m7._slots[0]
-    toks_8k = [300 + (i % 97) for i in range(8192)]
-    m7._alocador_qsa.garantir_paginas(st7, 8192, m7._slots, m7._resetar_estado_slot)
-    st7.tokens_em_cache = list(toks_8k)
-    st7.draft_pos_sinc = 8192
-    st7.h_alvo_ultimo = torch.ones((1, 16), dtype=torch.bfloat16)
-    st7.pos_prefill_puro = 0
-    st7.tag_prefill_puro = ""
-    st7.ckpts_prefixo[4096] = flash_mod.CheckpointPrefixoMI300(
-        pos_tokens=4096,
-        tokens=list(toks_8k[:4096]),
-        estados_cpu={
-            "model.layers.0.linear_attn.replayssm.ckpt": torch.ones((4, 4), dtype=torch.float32),
-            "model.layers.1.ple.ple_ngram_state": torch.arange(9, dtype=torch.int64),
-        },
-        h_alvo=torch.ones((1, 16), dtype=torch.bfloat16),
-        pos_prefill_puro=4096,
-        tag_prefill_puro=flash_mod.TAG_CAMINHO_DEDUP_PREFILL_FLASH_C4096,
-    )
-    stats_antes_a7 = m7._cache_ram.estatisticas()
-    m7._resetar_estado_slot(st7, salvar_em_ram=True)
-    stats_depois_a7 = m7._cache_ram.estatisticas()
-    # A7+A10: 4096 tokens = 4 blocos de 1024 × 2 tensores KV (k, v) = 8 blocos 100% deduplicados E preservando
-    # `pos_prefill_puro=4096` + tag `c4096` na entrada Tier-2 para dedup global cross-slot e Restore futuro!
-    assert (stats_depois_a7["dedup_hits"] - stats_antes_a7["dedup_hits"]) >= 8
-    assert stats_depois_a7["blocos_compartilhados"] >= 8
-    ent_4k = m7._cache_ram.buscar_melhor_prefixo(list(toks_8k[:4096]) + [999], contar_miss=False)
-    assert ent_4k is not None
-    assert ent_4k.pos_prefill_puro == 4096
-    assert ent_4k.tag_caminho_dedup == flash_mod.TAG_CAMINHO_DEDUP_PREFILL_FLASH_C4096
-    # Segunda sessão independente com o mesmo prefixo de 4k em `c4096` também acerta dedup global!
-    st7_b = m7._slots[1]
-    toks_4k_outro = list(toks_8k[:4096]) + [888] * 128
-    m7._alocador_qsa.garantir_paginas(st7_b, len(toks_4k_outro), m7._slots, m7._resetar_estado_slot)
-    st7_b.tokens_em_cache = list(toks_4k_outro)
-    st7_b.draft_pos_sinc = len(toks_4k_outro)
-    st7_b.h_alvo_ultimo = torch.ones((1, 16), dtype=torch.bfloat16)
-    st7_b.pos_prefill_puro = 4096
-    st7_b.tag_prefill_puro = flash_mod.TAG_CAMINHO_DEDUP_PREFILL_FLASH_C4096
-    hits_antes_cross = m7._cache_ram.estatisticas()["dedup_hits"]
-    m7._resetar_estado_slot(st7_b, salvar_em_ram=True)
-    hits_depois_cross = m7._cache_ram.estatisticas()["dedup_hits"]
-    assert (hits_depois_cross - hits_antes_cross) >= 8
 

@@ -49,14 +49,17 @@ from typing import Dict, List, Tuple
 import pytest
 import torch
 
+from redline.engine.placas import gfx942
+
 
 RAIZ_REPO = Path(__file__).resolve().parents[1]
 CAMINHO_HIP_DECODE = RAIZ_REPO / "kernels" / "gfx942" / "qwen4_decode.hip"
+"""Fonte da MI300X. Os testes que o usam conferem despacho, tile e LDS medidos nela; não valem para a MI350X."""
 
 
 def _resolver_qwen4_decode_so() -> Path | None:
-    """Resolve `qwen4_decode.so` na ordem: `MK_QWEN4_DECODE_SO` -> `QWEN4_DECODE_SO_P2_C2` -> `MK_P2_C2_QWEN4_SO` -> `<repo>/build/gfx942/qwen4_decode.so` -> `<repo>/native/gfx942/qwen4_decode.so` -> `/tmp/build-p2-c2-qwen4-decode/qwen4_decode_aux.so` (fail-loud se variável explícita apontar para arquivo ausente)."""
-    for var in ("MK_QWEN4_DECODE_SO", "QWEN4_DECODE_SO_P2_C2", "MK_P2_C2_QWEN4_SO"):
+    """Resolve `qwen4_decode.so` na ordem: `MK_QWEN4_DECODE_SO` -> `<repo>/build/gfx942/qwen4_decode.so` (fail-loud se variável explícita apontar para arquivo ausente)."""
+    for var in ("MK_QWEN4_DECODE_SO",):
         val = os.environ.get(var, "").strip()
         if val:
             caminho = Path(val)
@@ -65,8 +68,6 @@ def _resolver_qwen4_decode_so() -> Path | None:
             return caminho
     for cand in (
         RAIZ_REPO / "build" / "gfx942" / "qwen4_decode.so",
-        RAIZ_REPO / "native" / "gfx942" / "qwen4_decode.so",
-        Path("/tmp/build-p2-c2-qwen4-decode/qwen4_decode_aux.so"),
     ):
         if cand.is_file():
             return cand
@@ -189,7 +190,7 @@ def test_p2_c2_contrato_estatico_abi_v17_e_marcadores() -> None:
     codigo_puro = _remover_comentarios_cpp(codigo)
 
     # 1. ABI v17 intacta (63 exports únicos: 57 base + 2 presence_penalty + 1 CABECA-PODA Top-K + 3 QSA cauda por slot).
-    assert "constexpr uint32_t kQwen4DecodeAbiVersao = 17u;" in codigo_puro
+    assert f"constexpr uint32_t kQwen4DecodeAbiVersao = {gfx942.ABI['qwen4_decode'][1]}u;" in codigo_puro
     exports = re.findall(r'extern\s+"C"\s+(?:uint32_t|int)\s+(mk_q4_[a-zA-Z0-9_]+)\s*\(', codigo_puro)
     assert len(exports) == 63
     assert len(set(exports)) == 63
@@ -766,11 +767,11 @@ def _auditar_code_object_ao_vivo(
 
 
 def test_p2_c2_portao_elf_isa_ao_vivo() -> None:
-    """Portão ELF+ISA ao vivo sobre `qwen4_decode_aux.so` (100% CPU-only)."""
+    """Portão ELF+ISA ao vivo sobre `build/gfx942/qwen4_decode.so` (só CPU, com a `gfx942` compilada)."""
     so_path = _resolver_qwen4_decode_so()
     llvm_tools = _descobrir_ferramentas_llvm_qwen4()
     if so_path is None or llvm_tools is None:
-        pytest.skip(f"qwen4_decode_aux.so artifact ({so_path}) or ROCm LLVM unavailable on this CPU host.")
+        pytest.skip("Needs build/gfx942/qwen4_decode.so (run kernels/gfx942/build_gfx942.sh) and the ROCm LLVM tools")
 
     isa, meta = _auditar_code_object_ao_vivo(so_path, llvm_tools)
     assert len(meta) >= 140

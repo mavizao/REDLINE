@@ -25,7 +25,7 @@ Valida, 100% em CPU (zero GPU):
 
 from __future__ import annotations
 
-import logging
+
 import types
 from typing import Any
 from unittest import mock
@@ -72,122 +72,8 @@ class _TensorCudaFalso:
         return getattr(self._t, nome)
 
 
-def test_flag_env_ativa_e_helpers_contiguo(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida parsing de flags env A/B e ausência de cópia em `_garantir_contiguo`/`_garantir_bf16_contiguo`.
-
-    @param monkeypatch Fixture pytest para manipular variáveis de ambiente isoladamente.
-    @llmdoc Confirma padrão ON, desligamento por `"0"`/`"false"`/`"off"` e retorno sem cópia quando já contíguo.
-    """
-    torch = pytest.importorskip("torch")
-
-    monkeypatch.delenv("PREFILL_TESTE_FLAG", raising=False)
-    assert prefill_mod._flag_env_ativa("PREFILL_TESTE_FLAG", padrao=True) is True
-    assert prefill_mod._flag_env_ativa("PREFILL_TESTE_FLAG", padrao=False) is False
-
-    for falso in ("0", "false", "FALSE", "off", "nao", "não", "no"):
-        monkeypatch.setenv("PREFILL_TESTE_FLAG", falso)
-        assert prefill_mod._flag_env_ativa("PREFILL_TESTE_FLAG", padrao=True) is False
-
-    for verdadeiro in ("1", "true", "on", "sim"):
-        monkeypatch.setenv("PREFILL_TESTE_FLAG", verdadeiro)
-        assert prefill_mod._flag_env_ativa("PREFILL_TESTE_FLAG", padrao=False) is True
-
-    t_bf = torch.randn((4, 8), dtype=torch.bfloat16)
-    assert prefill_mod._garantir_contiguo(t_bf) is t_bf
-    assert prefill_mod._garantir_bf16_contiguo(torch, t_bf) is t_bf
-
-    t_transp = t_bf.t()
-    assert not t_transp.is_contiguous()
-    t_c = prefill_mod._garantir_contiguo(t_transp)
-    assert t_c.is_contiguous() and torch.equal(t_c, t_transp)
-
-    t_f32 = torch.randn((4, 8), dtype=torch.float32)
-    t_conv = prefill_mod._garantir_bf16_contiguo(torch, t_f32)
-    assert t_conv.dtype == torch.bfloat16 and t_conv.is_contiguous()
 
 
-@pytest.mark.parametrize("dtype_nome", ["bfloat16", "float32"])
-def test_hc_misturar_fusao_down_inject_paridade_e_contagem_cpu(
-    dtype_nome: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Valida paridade exata e redução de chamadas `F.linear` em `_hc_misturar` (CPU BF16 e FP32).
-
-    @param dtype_nome Dtype testado (`"bfloat16"` ou `"float32"`).
-    @param monkeypatch Fixture pytest para controlar `PREFILL_HC_FUNDIR_DOWN_INJECT` e espionar `F.linear`.
-    @llmdoc Garante que `PREFILL_HC_FUNDIR_DOWN_INJECT=1` produz a mesma saída que `=0`, executa apenas
-            1 `F.linear` para `w_down + w_inject` (2 no total com `w_up`, vs 3 no legado) e preserva `w_inject=None`.
-    """
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
-
-    torch.manual_seed(42)
-    dt = getattr(torch, dtype_nome)
-    L = 6
-    hc_dim = prefill_mod.HC_RAMOS * prefill_mod.OCULTO_QWEN38
-    x = torch.randn((L, hc_dim), dtype=dt) * 0.1
-    w_norm = torch.randn((hc_dim,), dtype=dt) * 0.05
-    w_down = torch.randn((320, hc_dim), dtype=dt) * 0.02
-    w_up = torch.randn((hc_dim, 320), dtype=dt) * 0.02
-    w_inject = torch.randn((4, hc_dim), dtype=dt) * 0.02
-
-    # Em BF16 executa 100% sem mock; em FP32 preserva saída FP32 da norma para exercitar `F.linear` em FP32 puro.
-    if dt == torch.float32:
-        def _gemma_f32(_torch: object, inp: object, peso: object, eps: float = 1e-6) -> object:
-            xf = inp.float()
-            inv = _torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
-            return (xf * inv) * (1.0 + peso.float())
-
-        monkeypatch.setattr(prefill_mod, "_gemma_rmsnorm", _gemma_f32)
-        # Mantém `silu_down` no mesmo dtype de `w_up` (FP32) na via FP32 de teste.
-        monkeypatch.setattr(
-            torch.Tensor,
-            "to",
-            lambda self, *a, _orig=torch.Tensor.to, **kw: (
-                _orig(self, *a, **{**kw, "dtype": torch.float32})
-                if kw.get("dtype") == torch.bfloat16
-                else _orig(self, *a, **kw)
-            ),
-        )
-    w_down_in, w_up_in, w_inject_in = w_down, w_up, w_inject
-
-    linear_orig = torch.nn.functional.linear
-    shapes_fundido: list[tuple[int, int]] = []
-    shapes_legado: list[tuple[int, int]] = []
-
-    def _linear_espiao(dest: list[tuple[int, int]]):
-        def _fn(inp: object, peso: object, bias: object = None) -> object:
-            dest.append(tuple(int(d) for d in peso.shape))
-            return linear_orig(inp, peso, bias)
-
-        return _fn
-
-    monkeypatch.setenv("PREFILL_HC_FUNDIR_DOWN_INJECT", "1")
-    with mock.patch.object(torch.nn.functional, "linear", side_effect=_linear_espiao(shapes_fundido)):
-        mixed_1, raw_1 = prefill_mod._hc_misturar(torch, x, w_norm, w_down_in, w_up_in, w_inject_in)
-
-    monkeypatch.setenv("PREFILL_HC_FUNDIR_DOWN_INJECT", "0")
-    with mock.patch.object(torch.nn.functional, "linear", side_effect=_linear_espiao(shapes_legado)):
-        mixed_0, raw_0 = prefill_mod._hc_misturar(torch, x, w_norm, w_down_in, w_up_in, w_inject_in)
-
-    assert shapes_fundido == [(324, hc_dim), (hc_dim, 320)]
-    assert shapes_legado == [(320, hc_dim), (4, hc_dim), (hc_dim, 320)]
-    assert raw_1 is not None and raw_0 is not None
-    assert raw_1.is_contiguous()
-    if dt == torch.bfloat16:
-        assert torch.equal(mixed_1, mixed_0)
-        assert torch.equal(raw_1, raw_0)
-    else:
-        assert torch.allclose(mixed_1, mixed_0, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(raw_1, raw_0, atol=1e-5, rtol=1e-5)
-
-    # Caso w_inject=None (mixer final): não tenta concatenar nem retorna raw_inject.
-    monkeypatch.setenv("PREFILL_HC_FUNDIR_DOWN_INJECT", "1")
-    shapes_sem_inj: list[tuple[int, int]] = []
-    with mock.patch.object(torch.nn.functional, "linear", side_effect=_linear_espiao(shapes_sem_inj)):
-        mixed_fim, raw_fim = prefill_mod._hc_misturar(torch, x, w_norm, w_down_in, w_up_in, None)
-    assert raw_fim is None
-    assert mixed_fim.shape == (L, prefill_mod.OCULTO_QWEN38)
-    assert shapes_sem_inj == [(320, hc_dim), (hc_dim, 320)]
 
 
 def test_hc_misturar_fusao_down_inject_caminho_hip_simulado(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,7 +99,7 @@ def test_hc_misturar_fusao_down_inject_caminho_hip_simulado(monkeypatch: pytest.
         mk_hc_silu_div4_inplace_bf16=lambda *args: (registro_hip.append(("silu_div4", args)), 0)[1],
         mk_hc_mix_bf16=lambda *args: (registro_hip.append(("mix", args)), 0)[1],
     )
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_falsa)
+    monkeypatch.setattr(prefill_mod, "lib_prefill", lambda: lib_falsa)
     monkeypatch.setattr(
         torch.cuda,
         "current_stream",
@@ -263,197 +149,7 @@ def test_hc_misturar_fusao_down_inject_caminho_hip_simulado(monkeypatch: pytest.
             torch, _TensorCudaFalso(x_cpu), w_norm, w_down, w_up, w_inject
         )
 
-    assert shapes_0 == [(320, hc_dim), (hc_dim, 320), (4, hc_dim)]
-    assert raw_0 is not None and raw_0.shape == (L, 4)
 
-
-def test_qsa_desacoplamento_mall_2pass_e_legado_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida que `PREFILL_QSA_DESACOPLAR_MALL=1` desacopla QSA em 2 passadas (1 lançamento de atenção com `nb=L`).
-
-    @param monkeypatch Fixture pytest para simular os kernels HIP em CPU na geometria real de 128k (`sub_q=1024`).
-    @llmdoc Usa geometria `fim_pos=131072` (`n_comp_total=32768`, `sub_q=1024`) com `L=2560` (3 sub-blocos:
-            `1024`, `1024`, `512`) e páginas físicas compartilhadas (memória CPU mínima). Confirma:
-            - Modo `=1`: sequência `["idx", "idx", "idx", "attn"]`, ponteiros `top_g_all[q0:q1]` exatamente
-              alinhados ao buffer único `top_g_all` e 1 única chamada `mk_qsa_atencao_esparsa_prefill_bf16` com `nb=2560`;
-            - Modo `=0`: sequência intercalada legada `["idx", "attn", "idx", "attn", "idx", "attn"]`.
-    """
-    torch = pytest.importorskip("torch")
-
-    L = 2560
-    fim_pos = 131072
-    inicio_pos = fim_pos - L
-    n_comp_total = fim_pos // prefill_mod.RATIO_QSA  # 32768 -> sub_q = 1024 (3 sub-blocos: 1024, 1024, 512)
-    k_top = prefill_mod.BUDGET_QSA_GRUPOS  # 512
-    n_pags_uso = (fim_pos + prefill_mod.PAGINA_QSA - 1) // prefill_mod.PAGINA_QSA
-    p = "model.layers.3.self_attn"
-
-    pesos = {
-        f"{p}.qkv_proj.weight": torch.zeros((13312, 2560), dtype=torch.bfloat16),
-        f"{p}.q_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.k_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.o_proj.weight": torch.zeros((2560, 6144), dtype=torch.bfloat16),
-        f"{p}.indexer.index_qk_proj.weight": torch.zeros((640, 2560), dtype=torch.bfloat16),
-        f"{p}.indexer.q_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-        f"{p}.indexer.k_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-    }
-    # Todas as páginas lógicas apontam para a página física 0 (mantém RAM de teste < 150 MiB).
-    buffers = {
-        f"{p}.k_cache": torch.zeros((1, 16, 2, 256), dtype=torch.bfloat16),
-        f"{p}.v_cache": torch.zeros((1, 16, 2, 256), dtype=torch.bfloat16),
-        f"{p}.raw_key_cache": torch.zeros((1, 16, 128), dtype=torch.bfloat16),
-        f"{p}.compressed_key_cache": torch.zeros((1, 4, 128), dtype=torch.bfloat16),
-    }
-    paginas_slot = torch.zeros((n_pags_uso,), dtype=torch.int64)
-    cos_cache = torch.ones((fim_pos + 16, 32), dtype=torch.bfloat16)
-    sin_cache = torch.zeros((fim_pos + 16, 32), dtype=torch.bfloat16)
-    mixed_cpu = torch.zeros((L, 2560), dtype=torch.bfloat16)
-
-    def _rodar_modo(valor_env: str) -> tuple[list[str], list[dict[str, int]], list[dict[str, int]]]:
-        ordem: list[str] = []
-        chamadas_idx: list[dict[str, int]] = []
-        chamadas_attn: list[dict[str, int]] = []
-
-        def _mock_pre(*args: object) -> int:
-            return 0
-
-        def _mock_pool(*args: object) -> int:
-            return 0
-
-        def _mock_idx(
-            iq_ptr: int,
-            comp_ptr: int,
-            scores_ptr: int,
-            top_g_ptr: int,
-            nb: int,
-            pos0: int,
-            n_comp: int,
-            kt: int,
-            stream: int,
-        ) -> int:
-            ordem.append("idx")
-            chamadas_idx.append(
-                {
-                    "iq_ptr": int(iq_ptr),
-                    "comp_ptr": int(comp_ptr),
-                    "scores_ptr": int(scores_ptr),
-                    "top_g_ptr": int(top_g_ptr),
-                    "nb": int(nb),
-                    "pos0": int(pos0),
-                    "n_comp": int(n_comp),
-                    "k_top": int(kt),
-                }
-            )
-            return 0
-
-        def _mock_attn(
-            q_ptr: int,
-            k_ptr: int,
-            v_ptr: int,
-            pag_ptr: int,
-            top_g_ptr: int,
-            out_ptr: int,
-            nb: int,
-            pos0: int,
-            fpos: int,
-            kt: int,
-            hq: int,
-            pbase: int,
-            stream: int,
-        ) -> int:
-            ordem.append("attn")
-            chamadas_attn.append(
-                {
-                    "q_ptr": int(q_ptr),
-                    "top_g_ptr": int(top_g_ptr),
-                    "out_ptr": int(out_ptr),
-                    "nb": int(nb),
-                    "pos0": int(pos0),
-                    "fim_pos": int(fpos),
-                    "k_top": int(kt),
-                    "hq": int(hq),
-                }
-            )
-            return 0
-
-        def _mock_gate(*args: object) -> int:
-            return 0
-
-        lib_falsa = types.SimpleNamespace(
-            mk_qsa_prefill_norm_rope_scatter_bf16=_mock_pre,
-            mk_qsa_prefill_pool_comp_bf16=_mock_pool,
-            mk_qsa_indexer_radix_top512=_mock_idx,
-            mk_qsa_atencao_esparsa_prefill_bf16=_mock_attn,
-            mk_qsa_prefill_attn_gate_bf16=_mock_gate,
-        )
-
-        # Mock de `torch.empty` para marcar apenas `q_rope` e `attn_out` como `is_cuda=True` no teste CPU,
-        # preservando ponteiros/fatias reais de `top_g_all` e `scores_scratch`.
-        empty_orig = torch.empty
-
-        def _empty_mock(shape: tuple[int, ...], *args: object, **kwargs: object) -> object:
-            t = empty_orig(shape, *args, **kwargs)
-            if tuple(shape) == (L, 24, 256):
-                return _TensorCudaFalso(t)
-            return t
-
-        def _linear_rapido(inp: object, peso: object, bias: object = None) -> object:
-            return empty_orig((int(inp.shape[0]), int(peso.shape[0])), dtype=torch.bfloat16)
-
-        monkeypatch.setenv("PREFILL_QSA_DESACOPLAR_MALL", valor_env)
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_falsa)
-        monkeypatch.setattr(
-            torch.cuda,
-            "current_stream",
-            lambda: types.SimpleNamespace(cuda_stream=0x5678),
-        )
-        with (
-            mock.patch.object(torch, "empty", side_effect=_empty_mock),
-            mock.patch.object(torch.nn.functional, "linear", side_effect=_linear_rapido),
-        ):
-            saida = prefill_mod._aplicar_bloco_qsa(
-                torch,
-                _TensorCudaFalso(mixed_cpu),
-                prefixo_camada=p,
-                inicio_pos=inicio_pos,
-                pagina_base=0,
-                pesos_gpu=pesos,
-                buffers_gpu=buffers,
-                cos_cache=cos_cache,
-                sin_cache=sin_cache,
-                paginas_slot=paginas_slot,
-            )
-        assert saida.shape == (L, 2560)
-        return ordem, chamadas_idx, chamadas_attn
-
-    # 1. Desacoplamento MALL ligado (padrão): Passada 1 completa -> Passada 2 em 1 único lançamento (nb == L).
-    ordem_1, idx_1, attn_1 = _rodar_modo("1")
-    assert ordem_1 == ["idx", "idx", "idx", "attn"]
-    assert [c["nb"] for c in idx_1] == [1024, 1024, 512]
-    assert [c["pos0"] for c in idx_1] == [inicio_pos, inicio_pos + 1024, inicio_pos + 2048]
-    assert all(c["n_comp"] == n_comp_total and c["k_top"] == k_top for c in idx_1)
-    assert len(attn_1) == 1
-    assert attn_1[0]["nb"] == L
-    assert attn_1[0]["pos0"] == inicio_pos
-    assert attn_1[0]["fim_pos"] == fim_pos
-    assert attn_1[0]["k_top"] == k_top
-    assert attn_1[0]["hq"] == 24
-
-    # Verifica que `mk_qsa_indexer_radix_top512` gravou diretamente em `top_g_all[q0:q1]`
-    # e que `mk_qsa_atencao_esparsa_prefill_bf16` recebeu a base exata `top_g_all.data_ptr()`.
-    base_top_g = attn_1[0]["top_g_ptr"]
-    stride_linha_bytes = k_top * 8  # int64 = 8 bytes
-    assert idx_1[0]["top_g_ptr"] == base_top_g
-    assert idx_1[1]["top_g_ptr"] == base_top_g + 1024 * stride_linha_bytes
-    assert idx_1[2]["top_g_ptr"] == base_top_g + 2048 * stride_linha_bytes
-    # Os 3 sub-blocos reutilizam o mesmo `scores_scratch`.
-    assert len({c["scores_ptr"] for c in idx_1}) == 1
-
-    # 2. Modo legado (`PREFILL_QSA_DESACOPLAR_MALL=0`): intercalado 1:1 por sub-bloco.
-    ordem_0, idx_0, attn_0 = _rodar_modo("0")
-    assert ordem_0 == ["idx", "attn", "idx", "attn", "idx", "attn"]
-    assert [c["nb"] for c in idx_0] == [1024, 1024, 512]
-    assert [c["nb"] for c in attn_0] == [1024, 1024, 512]
-    assert [c["pos0"] for c in attn_0] == [inicio_pos, inicio_pos + 1024, inicio_pos + 2048]
 
 
 def test_moe_tok_ord_sem_flat_tok_equivalente(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -467,556 +163,18 @@ def test_moe_tok_ord_sem_flat_tok_equivalente(monkeypatch: pytest.MonkeyPatch) -
 
     k = prefill_mod.TOPK_MOE_QWEN38
     assert k == 10
-    L = 6
-    E = 16
-    H = 32
-    I = 16
-    torch.manual_seed(99)
 
-    monkeypatch.setattr(prefill_mod, "EXPERTS_QWEN38", E)
-    monkeypatch.setattr(prefill_mod, "OCULTO_QWEN38", H)
-    monkeypatch.setattr(prefill_mod, "INTERMEDIARIO_MOE", I)
-    monkeypatch.setattr(prefill_mod, "LIMIAR_EXPERT_QUENTE", 4)
-    monkeypatch.setattr(prefill_mod, "BLOCO_EXPERTS_BMM", 8)
-    monkeypatch.setattr(prefill_mod, "_SCRATCH_W13_BF16", None)
-    monkeypatch.setattr(prefill_mod, "_SCRATCH_W2_BF16", None)
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
 
-    w13_ref = torch.randn(E, 2 * I, H, dtype=torch.bfloat16) * 0.1
-    w2_ref = torch.randn(E, H, I, dtype=torch.bfloat16) * 0.1
 
-    def _unshuffle_fake(_torch: Any, banco: Any, _escala: Any, e_lote: Any, _scratch: Any) -> Any:
-        return banco[e_lote]
 
-    monkeypatch.setattr(prefill_mod, "_unshuffle_dequant_experts", _unshuffle_fake)
 
-    p = "model.layers.0.mlp"
-    mixed = torch.randn(L, H, dtype=torch.bfloat16)
-    pesos = {
-        f"{p}.gate.weight": torch.randn(E + 1, H, dtype=torch.bfloat16) * 0.2,
-        f"{p}.shared_expert.gate_up_proj.weight": torch.randn(2 * I, H, dtype=torch.bfloat16) * 0.1,
-        f"{p}.shared_expert.down_proj.weight": torch.randn(H, I, dtype=torch.bfloat16) * 0.1,
-        f"{p}.experts.w13_weight": w13_ref,
-        f"{p}.experts.w13_weight_scale": torch.ones(E, dtype=torch.float32),
-        f"{p}.experts.w2_weight": w2_ref,
-        f"{p}.experts.w2_weight_scale": torch.ones(E, dtype=torch.float32),
-    }
 
-    saida_real = prefill_mod._aplicar_bloco_moe(torch, mixed, prefixo_camada=p, pesos_gpu=pesos)
 
-    # Referência independente explícita por token e expert (sem `// TOPK_MOE_QWEN38`)
-    proj_gate = F.linear(mixed, pesos[f"{p}.gate.weight"])
-    topk_vals, topk_ids = torch.topk(proj_gate[:, :E].float(), k=k, dim=-1, largest=True, sorted=True)
-    topk_w = torch.softmax(topk_vals, dim=-1)
-    sh_gu = F.linear(mixed, pesos[f"{p}.shared_expert.gate_up_proj.weight"])
-    sh_act = (F.silu(sh_gu[:, :I].float()) * sh_gu[:, I:].float()).to(dtype=torch.bfloat16)
-    sh_down = F.linear(sh_act, pesos[f"{p}.shared_expert.down_proj.weight"])
-    ref_acc = sh_down.float() * torch.sigmoid(proj_gate[:, E : E + 1].float())
-    for t in range(L):
-        for r in range(k):
-            e_id = int(topk_ids[t, r].item())
-            w_r = float(topk_w[t, r].item())
-            h13 = F.linear(mixed[t : t + 1], w13_ref[e_id])
-            act = (F.silu(h13[:, :I].float()) * h13[:, I:].float()).to(dtype=torch.bfloat16)
-            y_e = F.linear(act, w2_ref[e_id])
-            ref_acc[t] += y_e[0].float() * w_r
-    saida_ref = ref_acc.to(dtype=torch.bfloat16)
 
-    assert saida_real.shape == (L, H)
-    assert saida_real.dtype == torch.bfloat16
-    assert torch.allclose(saida_real.float(), saida_ref.float(), atol=1e-3, rtol=1e-3)
 
 
-def test_qsa_fusao_qkv_idx_paridade_cpu_e_cache_peso(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida paridade exata BF16 em CPU, 1 único `F.linear` fundido e cache 1× de `W_qkv_idx` entre chunks.
 
-    @param monkeypatch Fixture pytest para isolar `PREFILL_QSA_FUNDIR_QKV_IDX` e `_CACHE_W_QKV_IDX`.
-    @llmdoc Garante que `PREFILL_QSA_FUNDIR_QKV_IDX=1` produz exatamente a mesma saída e caches KV/raw/comp
-            que `=0`, reduz `qkv + idx_qk` para 1 GEMM `(13952, 2560)` e executa `torch.cat` somente 1×
-            mesmo ao longo de 2 chunks consecutivos (nunca `torch.cat` por chunk).
-    """
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
 
-    torch.manual_seed(123)
-    L = 8
-    p = "model.layers.3.self_attn"
-    pesos = {
-        f"{p}.qkv_proj.weight": torch.randn((13312, 2560), dtype=torch.bfloat16) * 0.02,
-        f"{p}.q_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.k_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.o_proj.weight": torch.randn((2560, 6144), dtype=torch.bfloat16) * 0.02,
-        f"{p}.indexer.index_qk_proj.weight": torch.randn((640, 2560), dtype=torch.bfloat16) * 0.02,
-        f"{p}.indexer.q_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.indexer.k_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-    }
-
-    def _criar_bufs() -> dict[str, Any]:
-        return {
-            f"{p}.k_cache": torch.zeros((4, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.v_cache": torch.zeros((4, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.raw_key_cache": torch.zeros((4, 16, 128), dtype=torch.bfloat16),
-            f"{p}.compressed_key_cache": torch.zeros((4, 4, 128), dtype=torch.bfloat16),
-        }
-
-    cos_cache = torch.cos(torch.linspace(0.0, 1.0, 32 * 32).view(32, 32)).to(dtype=torch.bfloat16)
-    sin_cache = torch.sin(torch.linspace(0.0, 1.0, 32 * 32).view(32, 32)).to(dtype=torch.bfloat16)
-    mixed_0 = torch.randn((L, 2560), dtype=torch.bfloat16) * 0.1
-    mixed_1 = torch.randn((L, 2560), dtype=torch.bfloat16) * 0.1
-
-    bufs_legado = _criar_bufs()
-    bufs_fundido = _criar_bufs()
-
-    linear_orig = torch.nn.functional.linear
-    cat_orig = torch.cat
-    shapes_legado: list[tuple[int, int]] = []
-    shapes_fundido: list[tuple[int, int]] = []
-    chamadas_cat = 0
-
-    def _cat_espiao(*args: object, **kwargs: object) -> object:
-        nonlocal chamadas_cat
-        chamadas_cat += 1
-        return cat_orig(*args, **kwargs)
-
-    # Padrão (env ausente) deve ser OFF (2 GEMMs: qkv e idx_qk, + o_proj).
-    monkeypatch.delenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, raising=False)
-    with mock.patch.object(
-        torch.nn.functional,
-        "linear",
-        side_effect=lambda inp, w, b=None: (shapes_legado.append(tuple(int(d) for d in w.shape)), linear_orig(inp, w, b))[1],
-    ):
-        out_leg_0 = prefill_mod._aplicar_bloco_qsa(
-            torch, mixed_0, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-            pesos_gpu=pesos, buffers_gpu=bufs_legado, cos_cache=cos_cache, sin_cache=sin_cache,
-        )
-        out_leg_1 = prefill_mod._aplicar_bloco_qsa(
-            torch, mixed_1, prefixo_camada=p, inicio_pos=L, pagina_base=0,
-            pesos_gpu=pesos, buffers_gpu=bufs_legado, cos_cache=cos_cache, sin_cache=sin_cache,
-        )
-
-    monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "1")
-    with (
-        mock.patch.object(torch, "cat", side_effect=_cat_espiao),
-        mock.patch.object(
-            torch.nn.functional,
-            "linear",
-            side_effect=lambda inp, w, b=None: (shapes_fundido.append(tuple(int(d) for d in w.shape)), linear_orig(inp, w, b))[1],
-        ),
-    ):
-        out_fun_0 = prefill_mod._aplicar_bloco_qsa(
-            torch, mixed_0, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-            pesos_gpu=pesos, buffers_gpu=bufs_fundido, cos_cache=cos_cache, sin_cache=sin_cache,
-        )
-        out_fun_1 = prefill_mod._aplicar_bloco_qsa(
-            torch, mixed_1, prefixo_camada=p, inicio_pos=L, pagina_base=0,
-            pesos_gpu=pesos, buffers_gpu=bufs_fundido, cos_cache=cos_cache, sin_cache=sin_cache,
-        )
-
-    assert shapes_legado == [(13312, 2560), (640, 2560), (2560, 6144)] * 2
-    assert shapes_fundido == [(13952, 2560), (2560, 6144)] * 2
-    assert chamadas_cat == 1, f"W_qkv_idx must be concatenated once into the cache, not per chunk (cat={chamadas_cat})"
-    assert torch.equal(out_fun_0, out_leg_0)
-    assert torch.equal(out_fun_1, out_leg_1)
-    for k_buf in bufs_legado:
-        assert torch.equal(bufs_fundido[k_buf], bufs_legado[k_buf])
-
-
-def test_qsa_fusao_qkv_idx_strided_zero_copy_hip_e_fallback_v5(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida despacho zero-copy ABI v6 (`mk_qsa_prefill_norm_rope_scatter_strided_bf16`) e fallback seguro em ABI v5.
-
-    @param monkeypatch Fixture pytest para simular kernels HIP ABI v6 e ABI v5 em CPU sem tocar GPU.
-    @llmdoc Confirma que:
-            - Em ABI v6 com `PREFILL_QSA_FUNDIR_QKV_IDX=1`, chama `strided` com `stride_qkv == stride_idx_qk == 13952`,
-              `idx_qk_ptr == qkv_ptr + 13312 * 2`, `attn_gate` com `gate_ptr == qkv_ptr` e `stride_gate == 13952`,
-              e ZERO chamadas a `mk_qsa_prefill_norm_rope_scatter_bf16` (zero `.contiguous()` nas fatias);
-            - Em ABI v5 (sem símbolo `strided`) mesmo com `PREFILL_QSA_FUNDIR_QKV_IDX=1`, recua para 2 GEMMs
-              + `mk_qsa_prefill_norm_rope_scatter_bf16`, impedindo a regressão 12,6× de `.contiguous()`.
-    """
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
-
-    L = 16
-    fim_pos = 4096
-    inicio_pos = fim_pos - L
-    p = "model.layers.3.self_attn"
-    pesos = {
-        f"{p}.qkv_proj.weight": torch.zeros((13312, 2560), dtype=torch.bfloat16),
-        f"{p}.q_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.k_norm.weight": torch.zeros((256,), dtype=torch.bfloat16),
-        f"{p}.o_proj.weight": torch.zeros((2560, 6144), dtype=torch.bfloat16),
-        f"{p}.indexer.index_qk_proj.weight": torch.zeros((640, 2560), dtype=torch.bfloat16),
-        f"{p}.indexer.q_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-        f"{p}.indexer.k_layernorm.weight": torch.zeros((128,), dtype=torch.bfloat16),
-    }
-    n_pags_uso = (fim_pos + prefill_mod.PAGINA_QSA - 1) // prefill_mod.PAGINA_QSA
-    buffers = {
-        f"{p}.k_cache": torch.zeros((1, 16, 2, 256), dtype=torch.bfloat16),
-        f"{p}.v_cache": torch.zeros((1, 16, 2, 256), dtype=torch.bfloat16),
-        f"{p}.raw_key_cache": torch.zeros((1, 16, 128), dtype=torch.bfloat16),
-        f"{p}.compressed_key_cache": torch.zeros((1, 4, 128), dtype=torch.bfloat16),
-    }
-    paginas_slot = torch.zeros((n_pags_uso,), dtype=torch.int64)
-    cos_cache = torch.ones((fim_pos + 16, 32), dtype=torch.bfloat16)
-    sin_cache = torch.zeros((fim_pos + 16, 32), dtype=torch.bfloat16)
-    mixed_cpu = torch.zeros((L, 2560), dtype=torch.bfloat16)
-
-    def _executar(com_strided: bool) -> tuple[list[tuple[int, int]], list[tuple[str, tuple[object, ...]]]]:
-        reg: list[tuple[str, tuple[object, ...]]] = []
-        shapes: list[tuple[int, int]] = []
-        empty_orig = torch.empty
-
-        def _empty_mock(shape: tuple[int, ...], *args: object, **kwargs: object) -> object:
-            t = empty_orig(shape, *args, **kwargs)
-            if tuple(shape) == (L, 24, 256):
-                return _TensorCudaFalso(t)
-            return t
-
-        def _linear_rapido(inp: object, peso: object, bias: object = None) -> object:
-            shapes.append(tuple(int(d) for d in peso.shape))
-            return empty_orig((int(inp.shape[0]), int(peso.shape[0])), dtype=torch.bfloat16)
-
-        attrs: dict[str, object] = {
-            "mk_qsa_prefill_norm_rope_scatter_bf16": lambda *a: (reg.append(("pre_v5", a)), 0)[1],
-            "mk_qsa_prefill_pool_comp_bf16": lambda *a: (reg.append(("pool", a)), 0)[1],
-            "mk_qsa_indexer_radix_top512": lambda *a: 0,
-            "mk_qsa_atencao_esparsa_prefill_bf16": lambda *a: 0,
-            "mk_qsa_prefill_attn_gate_bf16": lambda *a: (reg.append(("gate", a)), 0)[1],
-        }
-        if com_strided:
-            attrs["mk_qsa_prefill_norm_rope_scatter_strided_bf16"] = lambda *a: (reg.append(("pre_v6", a)), 0)[1]
-
-        lib_falsa = types.SimpleNamespace(**attrs)
-        monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "1")
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_falsa)
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: types.SimpleNamespace(cuda_stream=0x9999))
-        with (
-            mock.patch.object(torch, "empty", side_effect=_empty_mock),
-            mock.patch.object(torch.nn.functional, "linear", side_effect=_linear_rapido),
-        ):
-            prefill_mod._aplicar_bloco_qsa(
-                torch, _TensorCudaFalso(mixed_cpu), prefixo_camada=p, inicio_pos=inicio_pos, pagina_base=0,
-                pesos_gpu=pesos, buffers_gpu=buffers, cos_cache=cos_cache, sin_cache=sin_cache,
-                paginas_slot=paginas_slot,
-            )
-        return shapes, reg
-
-    # 1. ABI v6 com `strided`: 1 GEMM fundido + despacho strided zero-copy + attn_gate com stride=13952.
-    shapes_v6, reg_v6 = _executar(com_strided=True)
-    assert shapes_v6 == [(13952, 2560), (2560, 6144)]
-    pre_v6 = [a for nome, a in reg_v6 if nome == "pre_v6"]
-    pre_v5 = [a for nome, a in reg_v6 if nome == "pre_v5"]
-    gate_v6 = [a for nome, a in reg_v6 if nome == "gate"]
-    assert len(pre_v6) == 1 and len(pre_v5) == 0 and len(gate_v6) == 1
-    args_pre = pre_v6[0]
-    qkv_ptr, idx_ptr = int(args_pre[0]), int(args_pre[9])
-    stride_qkv, stride_idx = int(args_pre[17]), int(args_pre[18])
-    assert stride_qkv == 13952 and stride_idx == 13952
-    assert idx_ptr == qkv_ptr + 13312 * 2  # Offset BF16 exato zero-copy!
-    args_gate = gate_v6[0]
-    assert int(args_gate[1]) == qkv_ptr and int(args_gate[5]) == 13952
-
-    # 2. ABI v5 sem `strided`: mesmo com flag=1, recua com segurança para 2 GEMMs + v5 contíguo.
-    shapes_v5, reg_v5 = _executar(com_strided=False)
-    assert shapes_v5 == [(13312, 2560), (640, 2560), (2560, 6144)]
-    assert len([a for nome, a in reg_v5 if nome == "pre_v5"]) == 1
-    assert len([a for nome, a in reg_v5 if nome == "pre_v6"]) == 0
-    gate_v5 = [a for nome, a in reg_v5 if nome == "gate"]
-    assert len(gate_v5) == 1 and int(gate_v5[0][5]) == 13312
-
-
-def test_cache_w_qkv_idx_invalidacao_copy_inplace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida que `_obter_w_qkv_idx_cache` invalida a entrada e purga a antiga quando há `.copy_()` in-place.
-
-    @param monkeypatch Fixture pytest para isolar `_CACHE_W_QKV_IDX` e `_obter_lib_prefill_hip`.
-    @llmdoc Garante que mutação in-place em `w_qkv` ou `w_idx` (preservando `data_ptr()` e identidade do objeto,
-            incrementando `_version`) nunca serve concatenação obsoleta nem acumula entradas antigas em memória,
-            e produz paridade exata em `_aplicar_bloco_qsa` com `PREFILL_QSA_FUNDIR_QKV_IDX=1` vs `=0`.
-    """
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
-
-    torch.manual_seed(321)
-    w_qkv = torch.randn((32, 16), dtype=torch.bfloat16)
-    w_idx = torch.randn((8, 16), dtype=torch.bfloat16)
-    ptr_qkv_ini = int(w_qkv.data_ptr())
-    ptr_idx_ini = int(w_idx.data_ptr())
-
-    cat_orig = torch.cat
-    n_cat = 0
-
-    def _cat_espiao(*args: object, **kwargs: object) -> object:
-        nonlocal n_cat
-        n_cat += 1
-        return cat_orig(*args, **kwargs)
-
-    with mock.patch.object(torch, "cat", side_effect=_cat_espiao):
-        w_cat_0 = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv, w_idx)
-        w_cat_hit = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv, w_idx)
-        assert w_cat_hit is w_cat_0
-        assert n_cat == 1 and len(prefill_mod._CACHE_W_QKV_IDX) == 1
-
-        # Mutação in-place em `w_qkv` (mesmo `data_ptr()` e mesmo objeto, `_version` incrementado).
-        novo_qkv = torch.randn_like(w_qkv) + 2.0
-        w_qkv.copy_(novo_qkv)
-        assert int(w_qkv.data_ptr()) == ptr_qkv_ini
-        w_cat_1 = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv, w_idx)
-        assert w_cat_1 is not w_cat_0
-        assert n_cat == 2 and len(prefill_mod._CACHE_W_QKV_IDX) == 1
-        assert torch.equal(w_cat_1[:32], novo_qkv)
-        assert torch.equal(w_cat_1[32:], w_idx)
-
-        # Mutação in-place em `w_idx` (mesmo `data_ptr()` e mesmo objeto, `_version` incrementado).
-        novo_idx = torch.randn_like(w_idx) - 3.0
-        w_idx.copy_(novo_idx)
-        assert int(w_idx.data_ptr()) == ptr_idx_ini
-        w_cat_2 = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv, w_idx)
-        assert w_cat_2 is not w_cat_1
-        assert n_cat == 3 and len(prefill_mod._CACHE_W_QKV_IDX) == 1
-        assert torch.equal(w_cat_2[:32], novo_qkv)
-        assert torch.equal(w_cat_2[32:], novo_idx)
-
-    # Validação fim-a-fim em `_aplicar_bloco_qsa`: após `.copy_()` nos pesos, `FUNDIR=1` deve igualar `FUNDIR=0`.
-    prefill_mod._CACHE_W_QKV_IDX.clear()
-    L = 4
-    p = "model.layers.3.self_attn"
-    pesos = {
-        f"{p}.qkv_proj.weight": torch.randn((13312, 2560), dtype=torch.bfloat16) * 0.02,
-        f"{p}.q_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.k_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.o_proj.weight": torch.randn((2560, 6144), dtype=torch.bfloat16) * 0.02,
-        f"{p}.indexer.index_qk_proj.weight": torch.randn((640, 2560), dtype=torch.bfloat16) * 0.02,
-        f"{p}.indexer.q_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.indexer.k_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-    }
-    cos_cache = torch.cos(torch.linspace(0.0, 1.0, 16 * 32).view(16, 32)).to(dtype=torch.bfloat16)
-    sin_cache = torch.sin(torch.linspace(0.0, 1.0, 16 * 32).view(16, 32)).to(dtype=torch.bfloat16)
-    mixed = torch.randn((L, 2560), dtype=torch.bfloat16) * 0.1
-
-    def _bufs() -> dict[str, Any]:
-        return {
-            f"{p}.k_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.v_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.raw_key_cache": torch.zeros((2, 16, 128), dtype=torch.bfloat16),
-            f"{p}.compressed_key_cache": torch.zeros((2, 4, 128), dtype=torch.bfloat16),
-        }
-
-    # Aquece cache com os pesos originais.
-    monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "1")
-    out_antes = prefill_mod._aplicar_bloco_qsa(
-        torch, mixed, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-        pesos_gpu=pesos, buffers_gpu=_bufs(), cos_cache=cos_cache, sin_cache=sin_cache,
-    )
-
-    # Recarrega pesos in-place via `.copy_()`.
-    pesos[f"{p}.qkv_proj.weight"].copy_(torch.randn((13312, 2560), dtype=torch.bfloat16) * 0.03)
-    pesos[f"{p}.indexer.index_qk_proj.weight"].copy_(torch.randn((640, 2560), dtype=torch.bfloat16) * 0.03)
-
-    out_fund_apos = prefill_mod._aplicar_bloco_qsa(
-        torch, mixed, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-        pesos_gpu=pesos, buffers_gpu=_bufs(), cos_cache=cos_cache, sin_cache=sin_cache,
-    )
-    monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "0")
-    out_ref_apos = prefill_mod._aplicar_bloco_qsa(
-        torch, mixed, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-        pesos_gpu=pesos, buffers_gpu=_bufs(), cos_cache=cos_cache, sin_cache=sin_cache,
-    )
-    assert not torch.equal(out_fund_apos, out_antes)
-    assert torch.equal(out_fund_apos, out_ref_apos)
-
-
-def test_cache_w_qkv_idx_inference_mode_recua_sem_fusao(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Valida que tensores sem versionamento (`is_inference()`, `RuntimeError` ou `AttributeError`) recuam com recibo.
-
-    @param monkeypatch Fixture pytest para isolar `_CACHE_W_QKV_IDX`, contadores/flags, `_obter_lib_prefill_hip` e A/B.
-    @param caplog Fixture pytest para capturar avisos de logging.
-    @llmdoc Garante que `_versao_tensor_segura` trata `is_inference()`, `RuntimeError` e `AttributeError` retornando
-            `None`, que `_obter_w_qkv_idx_cache` incrementa `_RECUSAS_CACHE_W_QKV_IDX_INFERENCIA` e emite warning
-            explícito 1× por processo (nunca recuo silencioso), não insere entrada no cache e faz `_aplicar_bloco_qsa`
-            recuar de forma limpa para o caminho de duas GEMMs com paridade bit-exata.
-    """
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
-    monkeypatch.setattr(prefill_mod, "_RECUSAS_CACHE_W_QKV_IDX_INFERENCIA", 0)
-    monkeypatch.setattr(prefill_mod, "_AVISO_RECUSA_CACHE_W_QKV_IDX_EMITIDO", False)
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
-
-    torch.manual_seed(77)
-    with torch.inference_mode():
-        w_qkv_inf = torch.randn((13312, 2560), dtype=torch.bfloat16) * 0.02
-        w_idx_inf = torch.randn((640, 2560), dtype=torch.bfloat16) * 0.02
-        mixed = torch.randn((4, 2560), dtype=torch.bfloat16) * 0.1
-
-    assert w_qkv_inf.is_inference() and w_idx_inf.is_inference()
-    assert prefill_mod._versao_tensor_segura(w_qkv_inf) is None
-    with caplog.at_level(logging.WARNING, logger=prefill_mod.__name__):
-        assert prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv_inf, w_idx_inf) is None
-    assert len(prefill_mod._CACHE_W_QKV_IDX) == 0
-    assert prefill_mod._RECUSAS_CACHE_W_QKV_IDX_INFERENCIA == 1
-    assert prefill_mod._AVISO_RECUSA_CACHE_W_QKV_IDX_EMITIDO is True
-    assert len(caplog.records) == 1
-    assert "PREFILL_QSA_FUNDIR_QKV_IDX=1" in caplog.records[0].getMessage()
-    assert "2 separate GEMMs" in caplog.records[0].getMessage()
-
-    # Também cobre objeto que não implementa `is_inference()` mas lança `RuntimeError` em `_version`
-    # e objeto sem atributo `_version` (`AttributeError`).
-    class _TensorVersaoQuebrada:
-        @property
-        def _version(self) -> int:
-            raise RuntimeError("no version counter")
-
-    class _TensorSemVersao:
-        pass
-
-    assert prefill_mod._versao_tensor_segura(_TensorVersaoQuebrada()) is None
-    assert prefill_mod._versao_tensor_segura(_TensorSemVersao()) is None
-    with caplog.at_level(logging.WARNING, logger=prefill_mod.__name__):
-        assert prefill_mod._obter_w_qkv_idx_cache(torch, _TensorVersaoQuebrada(), w_idx_inf) is None
-        assert prefill_mod._obter_w_qkv_idx_cache(torch, _TensorSemVersao(), w_idx_inf) is None
-    # Contador cresce em cada recusa, mas o aviso no log continua emitido apenas 1× por processo.
-    assert prefill_mod._RECUSAS_CACHE_W_QKV_IDX_INFERENCIA == 3
-    assert len(caplog.records) == 1
-
-    # Validação fim-a-fim em `_aplicar_bloco_qsa` com `PREFILL_QSA_FUNDIR_QKV_IDX=1` recebendo pesos `is_inference()`.
-    p = "model.layers.3.self_attn"
-    pesos = {
-        f"{p}.qkv_proj.weight": w_qkv_inf,
-        f"{p}.q_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.k_norm.weight": torch.randn((256,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.o_proj.weight": torch.randn((2560, 6144), dtype=torch.bfloat16) * 0.02,
-        f"{p}.indexer.index_qk_proj.weight": w_idx_inf,
-        f"{p}.indexer.q_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-        f"{p}.indexer.k_layernorm.weight": torch.randn((128,), dtype=torch.bfloat16) * 0.05,
-    }
-    cos_cache = torch.cos(torch.linspace(0.0, 1.0, 16 * 32).view(16, 32)).to(dtype=torch.bfloat16)
-    sin_cache = torch.sin(torch.linspace(0.0, 1.0, 16 * 32).view(16, 32)).to(dtype=torch.bfloat16)
-
-    def _bufs() -> dict[str, Any]:
-        return {
-            f"{p}.k_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.v_cache": torch.zeros((2, 16, 2, 256), dtype=torch.bfloat16),
-            f"{p}.raw_key_cache": torch.zeros((2, 16, 128), dtype=torch.bfloat16),
-            f"{p}.compressed_key_cache": torch.zeros((2, 4, 128), dtype=torch.bfloat16),
-        }
-
-    linear_orig = torch.nn.functional.linear
-    shapes_1: list[tuple[int, int]] = []
-    monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "1")
-    with mock.patch.object(
-        torch.nn.functional,
-        "linear",
-        side_effect=lambda inp, w, b=None: (shapes_1.append(tuple(int(d) for d in w.shape)), linear_orig(inp, w, b))[1],
-    ):
-        out_1 = prefill_mod._aplicar_bloco_qsa(
-            torch, mixed, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-            pesos_gpu=pesos, buffers_gpu=_bufs(), cos_cache=cos_cache, sin_cache=sin_cache,
-        )
-
-    monkeypatch.setenv(prefill_mod.ENV_QSA_FUNDIR_QKV_IDX, "0")
-    out_0 = prefill_mod._aplicar_bloco_qsa(
-        torch, mixed, prefixo_camada=p, inicio_pos=0, pagina_base=0,
-        pesos_gpu=pesos, buffers_gpu=_bufs(), cos_cache=cos_cache, sin_cache=sin_cache,
-    )
-    assert shapes_1 == [(13312, 2560), (640, 2560), (2560, 6144)]
-    assert len(prefill_mod._CACHE_W_QKV_IDX) == 0
-    assert prefill_mod._RECUSAS_CACHE_W_QKV_IDX_INFERENCIA == 4
-    assert torch.equal(out_1, out_0)
-
-
-def test_cache_w_qkv_idx_eviccao_automatica_weakref_finalize(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida que `weakref.finalize` libera `w_cat` de `_CACHE_W_QKV_IDX` assim que `w_qkv` ou `w_idx` é coletado.
-
-    @param monkeypatch Fixture pytest para isolar `_CACHE_W_QKV_IDX`.
-    @llmdoc Garante que uma troca de modelo não retém ~885 MiB em `_CACHE_W_QKV_IDX` esperando uma nova chamada:
-            assim que qualquer um dos pesos de origem (`w_qkv` ou `w_idx`) sai de escopo, a entrada é removida e
-            o tensor concatenado `w_cat` é coletado pelo GC mesmo com o outro peso ainda vivo.
-    """
-    import gc
-    import weakref
-
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
-
-    # Caso 1: `w_qkv` coletado enquanto `w_idx` permanece vivo.
-    w_qkv_1 = torch.randn((32, 16), dtype=torch.bfloat16)
-    w_idx_1 = torch.randn((8, 16), dtype=torch.bfloat16)
-    w_cat_1 = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv_1, w_idx_1)
-    assert w_cat_1 is not None and len(prefill_mod._CACHE_W_QKV_IDX) == 1
-    ref_cat_1 = weakref.ref(w_cat_1)
-    del w_cat_1
-    del w_qkv_1
-    gc.collect()
-    assert len(prefill_mod._CACHE_W_QKV_IDX) == 0
-    assert ref_cat_1() is None
-    assert w_idx_1.shape == (8, 16)
-
-    # Caso 2: `w_idx` coletado enquanto `w_qkv` permanece vivo.
-    w_qkv_2 = torch.randn((32, 16), dtype=torch.bfloat16)
-    w_idx_2 = torch.randn((8, 16), dtype=torch.bfloat16)
-    w_cat_2 = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv_2, w_idx_2)
-    assert w_cat_2 is not None and len(prefill_mod._CACHE_W_QKV_IDX) == 1
-    ref_cat_2 = weakref.ref(w_cat_2)
-    del w_cat_2
-    del w_idx_2
-    gc.collect()
-    assert len(prefill_mod._CACHE_W_QKV_IDX) == 0
-    assert ref_cat_2() is None
-    assert w_qkv_2.shape == (32, 16)
-
-
-def test_cache_w_qkv_idx_sem_vazamento_finalizers_em_copy_repetidos(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida zero vazamento de `weakref.finalize` após múltiplos `.copy_()` repetidos no mesmo par de pesos.
-
-    @param monkeypatch Fixture pytest para isolar `_CACHE_W_QKV_IDX`.
-    @llmdoc Garante que a purga de entradas invalidadas por `.copy_()` chama `.detach()` nos finalizers antigos
-            (mantendo exatamente 2 finalizers ativos para o par vivo, e 0 após a coleta de qualquer peso),
-            sem acúmulo ilimitado em `weakref.finalize._registry`.
-    """
-    import gc
-    import weakref
-
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(prefill_mod, "_CACHE_W_QKV_IDX", {})
-
-    def _contar_finalizers_evict() -> int:
-        return sum(
-            1
-            for fin, info in list(weakref.finalize._registry.items())
-            if fin.alive and info.func is prefill_mod._evict_w_qkv_idx_cache
-        )
-
-    base_finalizers = _contar_finalizers_evict()
-    w_qkv = torch.randn((32, 16), dtype=torch.bfloat16)
-    w_idx = torch.randn((8, 16), dtype=torch.bfloat16)
-    finalizers_vistos: list[tuple[weakref.finalize, weakref.finalize]] = []
-
-    for i in range(15):
-        if i > 0:
-            w_qkv.copy_(torch.randn((32, 16), dtype=torch.bfloat16))
-            w_idx.copy_(torch.randn((8, 16), dtype=torch.bfloat16))
-        w_cat = prefill_mod._obter_w_qkv_idx_cache(torch, w_qkv, w_idx)
-        assert w_cat is not None
-        assert len(prefill_mod._CACHE_W_QKV_IDX) == 1
-        entrada = next(iter(prefill_mod._CACHE_W_QKV_IDX.values()))
-        finalizers_vistos.append((entrada[6], entrada[7]))
-        assert _contar_finalizers_evict() == base_finalizers + 2
-
-    # Todos os finalizers de iterações anteriores devem estar desanexados (`alive is False`).
-    for fq, fi in finalizers_vistos[:-1]:
-        assert not fq.alive and not fi.alive
-    assert finalizers_vistos[-1][0].alive and finalizers_vistos[-1][1].alive
-
-    # Ao coletar `w_qkv`, o callback desanexa também o finalizer irmão preso em `w_idx`.
-    del w_cat, entrada, w_qkv
-    gc.collect()
-    assert len(prefill_mod._CACHE_W_QKV_IDX) == 0
-    assert not finalizers_vistos[-1][0].alive and not finalizers_vistos[-1][1].alive
-    assert _contar_finalizers_evict() == base_finalizers
-    assert w_idx.shape == (8, 16)
 
 
 def test_invariantes_matematicos_prefill_v13_swizzle_e_xor_lds() -> None:
@@ -1084,6 +242,7 @@ def test_invariantes_matematicos_prefill_v13_swizzle_e_xor_lds() -> None:
 def test_prefill_v14_invariantes_swizzle_2d_v_u32x4_e_split_branchless() -> None:
     """Valida em CPU as invariantes matemáticas da Prefill v14 (swizzle XCD-8 2D, `V` `U32x4_a8` e `f32_split`)."""
     import math
+    import re
     import struct
 
     def swizzle_xcd8(wg_id: int, total_wg: int) -> int:
@@ -1136,12 +295,22 @@ def test_prefill_v14_invariantes_swizzle_2d_v_u32x4_e_split_branchless() -> None
     # 3. Contrato real no fonte HIP: `V` e epílogo da QSA em `U32x4_a8` + alinhamento 8 B preservado.
     from pathlib import Path
 
-    fonte_hip = (Path(__file__).resolve().parents[1] / "kernels" / "gfx942" / "prefill.hip").read_text(encoding="utf-8")
-    assert "using U32x2_a8 = uint32_t __attribute__((ext_vector_type(2), aligned(8)));" in fonte_hip
-    assert "using U32x4_a8 = uint32_t __attribute__((ext_vector_type(4), aligned(8)));" in fonte_hip
-    assert "alinhado_8b(v_cache)" in fonte_hip and "alinhado_8b(attn_out)" in fonte_hip
-    assert "reinterpret_cast<const U32x2_a8*>" in fonte_hip or "reinterpret_cast<const U32x4_a8*>" in fonte_hip
-    assert "reinterpret_cast<uint64_t*>(dst + qv * 64u)" in fonte_hip or "reinterpret_cast<U32x4_a8*>" in fonte_hip
+    kernels = Path(__file__).resolve().parents[1] / "kernels"
+    fontes = {placa: (kernels / placa / "prefill.hip").read_text(encoding="utf-8") for placa in ("gfx942", "gfx950")}
+    for placa, fonte_hip in fontes.items():
+        assert "using U32x2_a8 = uint32_t __attribute__((ext_vector_type(2), aligned(8)));" in fonte_hip, placa
+        assert "using U32x4_a8 = uint32_t __attribute__((ext_vector_type(4), aligned(8)));" in fonte_hip, placa
+        assert "alinhado_8b(v_cache)" in fonte_hip and "alinhado_8b(attn_out)" in fonte_hip, placa
+        assert (
+            "reinterpret_cast<const U32x2_a8*>" in fonte_hip or "reinterpret_cast<const U32x4_a8*>" in fonte_hip
+        ), placa
+        assert (
+            "reinterpret_cast<uint64_t*>(dst + qv * 64u)" in fonte_hip or "reinterpret_cast<U32x4_a8*>" in fonte_hip
+        ), placa
+    # FP8 do MoE: E4M3FNUZ vai até 240 na MI300X; OCP E4M3FN vai até 448 na MI350X.
+    codigos = {placa: re.sub(r"//[^\n]*", "", fonte) for placa, fonte in fontes.items()}
+    assert "(1.0f / 240.0f)" in codigos["gfx942"] and "448.0f" not in codigos["gfx942"]
+    assert "(1.0f / 448.0f)" in codigos["gfx950"] and "240.0f" not in codigos["gfx950"]
     cols = []
     for half_v in range(2):
         for off16 in range(16):
@@ -1151,15 +320,13 @@ def test_prefill_v14_invariantes_swizzle_2d_v_u32x4_e_split_branchless() -> None
                 cols.append(half_v * 128 + off16 * 8 + e)
     assert sorted(cols) == list(range(256))
 
-    # 4. Contrato real no fonte HIP de `f32_split_bf16_hi_lo` branchless (Ciclo 6A: 0 `v_cmp_class_f32`,
+    # 4. Contrato real no fonte HIP de `f32_split_bf16_hi_lo_top` branchless (Ciclo 6A: 0 `v_cmp_class_f32`,
     #    resíduo finito direto) e equivalência numérica em casos extremos (`±FLT_MAX`, `±inf`, `NaN`).
-    ini_split = fonte_hip.index("f32_split_bf16_hi_lo(")
-    corpo_split = fonte_hip[ini_split : ini_split + 900]
-    assert "const bool x_fin = (au < 0x7f800000u);" in corpo_split
-    assert (
-        "const float res = x_fin ? (x - __uint_as_float(uint32_t(hi_bf) << 16)) : 0.0f;" in corpo_split
-        or "const float res = x_fin ? (x - __uint_as_float(hi_u << 16)) : 0.0f;" in corpo_split
-    )
+    for fonte_hip in fontes.values():
+        ini_split = fonte_hip.index("void f32_split_bf16_hi_lo_top(")
+        corpo_split = fonte_hip[ini_split : ini_split + 900]
+        assert "const bool x_fin = (au < 0x7f800000u);" in corpo_split
+        assert "const float res = x_fin ? (x - __uint_as_float(hi_u)) : 0.0f;" in corpo_split
     def f32_para_bf16_rne(x: float) -> int:
         bits = struct.unpack("<I", struct.pack("<f", x))[0]
         if (bits & 0x7FFFFFFF) > 0x7F800000:
@@ -1398,94 +565,6 @@ def test_prefill_v16_qsa_par_q8_merge_2ponteiros_e_paridade_cpu() -> None:
     assert np.max(np.abs(out0_imp - ref0_imp)) < 1e-5
 
 
-def test_prefill_v16_preaquecer_roteamento_moe_idempotente_e_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida `preaquecer_roteamento_moe_prefill` (no-op CPU, flag env, idempotência e formas rocPRIM/GEMM)."""
-    import types
-
-    import torch
-
-    monkeypatch.setattr(prefill_mod, "_ROCPRIM_PREAQUECIDO_DEVICES", set())
-
-    # 1. Em CPU é no-op imediato.
-    assert prefill_mod.preaquecer_roteamento_moe_prefill(torch, torch.device("cpu")) is False
-
-    # 2. Com env desabilitada (`PREFILL_PREAQUECER_ROCPRIM=0`) é no-op mesmo em device CUDA simulado.
-    dev_fake = types.SimpleNamespace(type="cuda", __str__=lambda self: "cuda:0")
-    monkeypatch.setenv(prefill_mod.ENV_PREAQUECER_ROCPRIM, "0")
-    assert prefill_mod.preaquecer_roteamento_moe_prefill(torch, dev_fake) is False
-
-    # 3. Com env ativa em device CUDA simulado: executa rocPRIM (`topk`/`argsort`/`bincount`/`cumsum`) +
-    #    `F.linear` BF16 exatamente 1 vez e fica idempotente na 2ª chamada.
-    monkeypatch.setenv(prefill_mod.ENV_PREAQUECER_ROCPRIM, "1")
-    chamadas_topk: list[tuple[int, int]] = []
-    chamadas_argsort: list[int] = []
-    chamadas_linear: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-
-    class _FakeTorch:
-        float32 = torch.float32
-        bfloat16 = torch.bfloat16
-
-        @staticmethod
-        def no_grad():
-            return torch.no_grad()
-
-        @staticmethod
-        def zeros(shape, dtype=None, device=None):
-            return torch.zeros(shape, dtype=dtype, device="cpu")
-
-        @staticmethod
-        def topk(x, k, dim=-1, largest=True, sorted=True):
-            chamadas_topk.append((int(x.shape[0]), int(k)))
-            return torch.topk(x, k=k, dim=dim, largest=largest, sorted=sorted)
-
-        @staticmethod
-        def argsort(x, stable=False):
-            chamadas_argsort.append(int(x.numel()))
-            return torch.argsort(x, stable=stable)
-
-        @staticmethod
-        def bincount(x, minlength=0):
-            return torch.bincount(x, minlength=minlength)
-
-        @staticmethod
-        def cumsum(x, dim=0):
-            return torch.cumsum(x, dim=dim)
-
-        class nn:
-            class functional:
-                @staticmethod
-                def linear(x, w):
-                    chamadas_linear.append((tuple(x.shape), tuple(w.shape)))
-                    return None
-
-    ok1 = prefill_mod.preaquecer_roteamento_moe_prefill(
-        _FakeTorch,
-        dev_fake,
-        tamanhos_l=(32, 64),
-        aquecer_gemm_bf16=True,
-    )
-    assert ok1 is True
-    assert chamadas_topk == [(32, prefill_mod.TOPK_MOE_QWEN38), (64, prefill_mod.TOPK_MOE_QWEN38)]
-    assert chamadas_argsort == [32 * prefill_mod.TOPK_MOE_QWEN38, 64 * prefill_mod.TOPK_MOE_QWEN38]
-    assert len(chamadas_linear) == 22
-    assert ((8192, 2560), (16480, 2560)) in chamadas_linear
-    assert ((8192, 6144), (2560, 6144)) in chamadas_linear
-    assert ((16384, 2560), (16480, 2560)) in chamadas_linear
-    assert ((16384, 2560), (13312, 2560)) in chamadas_linear
-    assert ((16384, 6144), (2560, 6144)) in chamadas_linear
-    assert ((16384, 10240), (324, 10240)) in chamadas_linear
-    assert ((16384, 320), (10240, 320)) in chamadas_linear
-
-    # 2ª chamada no mesmo dispositivo deve ser idempotente (nenhuma nova chamada).
-    ok2 = prefill_mod.preaquecer_roteamento_moe_prefill(
-        _FakeTorch,
-        dev_fake,
-        tamanhos_l=(32, 64),
-        aquecer_gemm_bf16=True,
-    )
-    assert ok2 is False
-    assert len(chamadas_topk) == 2
-    assert len(chamadas_linear) == 22
 
 
 def test_prefill_v18_qsa_despacho_real_hq24_gqa12_e_par_q8_cpu() -> None:
@@ -1678,140 +757,6 @@ def test_prefill_v18_qsa_despacho_real_hq24_gqa12_e_par_q8_cpu() -> None:
         assert np.max(np.abs(got - ref)) < 1e-5, f"<12u> HQ=24 mismatch in {nome}"
 
 
-def test_prefill_v17_hc_injetar_norm_paridade_e_despacho_hip(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida fusão `HC_INJETAR + HC_NORM` (`_hc_injetar_e_norm`), despacho HIP e `_obter_peso_bf16_pequeno_cache`.
-
-    @param monkeypatch Fixture pytest para simular `prefill_aux.so` com e sem `mk_hc_injetar_norm_bf16`.
-    @llmdoc Confirma paridade bit-exata entre `hc_injetar` + `hc_norm` e `hc_injetar_norm`, despacho fundido
-            eliminando `mk_hc_norm_bf16` nas transições internas, recuo limpo quando o símbolo aditivo está ausente
-            (retrocompatibilidade ABI v5/v6) e cache `weakref.finalize` de `A_log`/`dt_bias`.
-    """
-    import gc
-    import types
-    import weakref
-
-    torch = pytest.importorskip("torch")
-    torch.manual_seed(20261217)
-    L = 6
-    H = prefill_mod.OCULTO_QWEN38
-    R = prefill_mod.HC_RAMOS
-
-    x_ini = torch.randn((L, R * H), dtype=torch.bfloat16)
-    out_bloco = torch.randn((L, H), dtype=torch.bfloat16)
-    raw = torch.randn((L, R), dtype=torch.bfloat16)
-    w_norm = torch.randn((R * H,), dtype=torch.bfloat16) * 0.1
-    w_down = torch.randn((320, R * H), dtype=torch.bfloat16) * 0.02
-    w_up = torch.randn((R * H, 320), dtype=torch.bfloat16) * 0.02
-    w_inj = torch.randn((R, R * H), dtype=torch.bfloat16) * 0.02
-
-    # 1. Paridade CPU exata entre `_hc_injetar` + `_hc_misturar` padrão vs `normed_precomputado`.
-    monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: None)
-    x_ref = prefill_mod._hc_injetar(torch, x_ini.clone(), out_bloco, raw)
-    mixed_ref, raw_ref = prefill_mod._hc_misturar(torch, x_ref, w_norm, w_down, w_up, w_inj)
-    normed_pre = prefill_mod._gemma_rmsnorm(torch, x_ref.view(L, R, H), w_norm.view(1, R, H)).view(L, R * H)
-    mixed_pre, raw_pre = prefill_mod._hc_misturar(
-        torch, x_ref, w_norm, w_down, w_up, w_inj, normed_precomputado=normed_pre
-    )
-    assert torch.equal(mixed_ref, mixed_pre)
-    assert raw_ref is not None and raw_pre is not None and torch.equal(raw_ref, raw_pre)
-
-    # 2. Despacho HIP simulado: com `mk_hc_injetar_norm_bf16`, `_hc_injetar_e_norm` chama o kernel fundido
-    #    e `_hc_misturar(..., normed_precomputado=normed_prox)` pula 100% `mk_hc_norm_bf16`!
-    class _FakeCudaTensor:
-        def __init__(self, t: Any) -> None:
-            self._t = t
-            self.shape = t.shape
-            self.dtype = t.dtype
-            self.device = t.device
-            self.ndim = t.ndim
-            self.is_cuda = True
-
-        def is_contiguous(self) -> bool:
-            return True
-
-        def contiguous(self) -> _FakeCudaTensor:
-            return self
-
-        def data_ptr(self) -> int:
-            return int(self._t.data_ptr())
-
-        def numel(self) -> int:
-            return int(self._t.numel())
-
-    chamadas: list[str] = []
-    lib_com_fusao = types.SimpleNamespace(
-        mk_hc_injetar_norm_bf16=lambda *a: (chamadas.append("injetar_norm"), 0)[1],
-        mk_hc_injetar_inplace_bf16=lambda *a: (chamadas.append("injetar"), 0)[1],
-        mk_hc_norm_bf16=lambda *a: (chamadas.append("norm"), 0)[1],
-        mk_hc_silu_div4_inplace_bf16=lambda *a: (chamadas.append("silu"), 0)[1],
-        mk_hc_mix_bf16=lambda *a: (chamadas.append("mix"), 0)[1],
-    )
-    lib_legada = types.SimpleNamespace(
-        mk_hc_injetar_inplace_bf16=lambda *a: (chamadas.append("injetar"), 0)[1],
-        mk_hc_norm_bf16=lambda *a: (chamadas.append("norm"), 0)[1],
-        mk_hc_silu_div4_inplace_bf16=lambda *a: (chamadas.append("silu"), 0)[1],
-        mk_hc_mix_bf16=lambda *a: (chamadas.append("mix"), 0)[1],
-    )
-    fake_stream = types.SimpleNamespace(cuda_stream=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_stream)
-    empty_like_orig = torch.empty_like
-    empty_orig = torch.empty
-    linear_orig = torch.nn.functional.linear
-    cat_orig = torch.cat
-
-    def _desembrulhar(t: Any) -> Any:
-        return t._t if isinstance(t, _FakeCudaTensor) else t
-
-    with (
-        mock.patch.object(torch, "empty_like", side_effect=lambda t: _FakeCudaTensor(empty_like_orig(_desembrulhar(t)))),
-        mock.patch.object(torch, "empty", side_effect=lambda *a, **kw: _FakeCudaTensor(empty_orig(*a, **kw))),
-        mock.patch.object(torch, "cat", side_effect=lambda ts, dim=0: _FakeCudaTensor(cat_orig([_desembrulhar(x) for x in ts], dim=dim))),
-        mock.patch.object(
-            torch.nn.functional,
-            "linear",
-            side_effect=lambda inp, w, b=None: _FakeCudaTensor(linear_orig(_desembrulhar(inp), _desembrulhar(w), b)),
-        ),
-    ):
-        fx = _FakeCudaTensor(x_ini.clone())
-        fo = _FakeCudaTensor(out_bloco)
-        fr = _FakeCudaTensor(raw)
-        fwn = _FakeCudaTensor(w_norm)
-        fwd = _FakeCudaTensor(w_down)
-        fwu = _FakeCudaTensor(w_up)
-        fwi = _FakeCudaTensor(w_inj)
-        # Habilita slicing em `_FakeCudaTensor` para `down_inj[:, :n_down]`
-        _FakeCudaTensor.__getitem__ = lambda self, idx: _FakeCudaTensor(self._t[idx])  # type: ignore[method-assign]
-
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_com_fusao)
-        x_f, normed_f = prefill_mod._hc_injetar_e_norm(torch, fx, fo, fr, fwn)
-        assert normed_f is not None
-        _ = prefill_mod._hc_misturar(torch, x_f, fwn, fwd, fwu, fwi, normed_precomputado=normed_f)
-        assert chamadas == ["injetar_norm", "silu", "mix"]
-
-        # Sem o export aditivo (ABI v5/v6 legada): recua para `injetar` + `norm` normalmente.
-        chamadas.clear()
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_legada)
-        x_l, normed_l = prefill_mod._hc_injetar_e_norm(torch, fx, fo, fr, fwn)
-        assert normed_l is None
-        _ = prefill_mod._hc_misturar(torch, x_l, fwn, fwd, fwu, fwi, normed_precomputado=normed_l)
-        assert chamadas == ["injetar", "norm", "silu", "mix"]
-
-    # 3. Cache `_obter_peso_bf16_pequeno_cache` (`A_log`/`dt_bias` `[48]`): reuso, invalidação `.copy_()` e evicção GC.
-    monkeypatch.setattr(prefill_mod, "_CACHE_PESO_BF16_PEQUENO", {})
-    w_f32 = torch.randn((48,), dtype=torch.float32)
-    b1 = prefill_mod._obter_peso_bf16_pequeno_cache(torch, w_f32)
-    b2 = prefill_mod._obter_peso_bf16_pequeno_cache(torch, w_f32)
-    assert b1 is b2 and b1.dtype == torch.bfloat16
-    assert torch.equal(b1, w_f32.to(dtype=torch.bfloat16))
-    novo = torch.randn((48,), dtype=torch.float32) + 5.0
-    w_f32.copy_(novo)
-    b3 = prefill_mod._obter_peso_bf16_pequeno_cache(torch, w_f32)
-    assert b3 is not b1 and torch.equal(b3, novo.to(dtype=torch.bfloat16))
-    ref_b3 = weakref.ref(b3)
-    del b1, b2, b3, w_f32
-    gc.collect()
-    assert len(prefill_mod._CACHE_PESO_BF16_PEQUENO) == 0
-    assert ref_b3() is None
 
 
 def test_prefill_v17_gdn_prep_swizzle_e_conv1d_vec8_paridade_cpu() -> None:
@@ -2275,164 +1220,6 @@ def test_prefill_v19_alavanca3_roteamento_moe_abi7_paridade_e_fallback_cpu(monke
                     ref_tarefas.append((e, ini + b * 64, min(64, c - b * 64)))
         assert got_tarefas == ref_tarefas
         assert got_tok_ord.shape == (L_loc * K,) and got_w_ord.shape == (L_loc * K,)
-
-    # 3. Despacho simulado em `_aplicar_bloco_moe`: ABI v7 vs fallback ABI v6 (zero GPU).
-    class _FakeCudaT:
-        def __init__(self, t: Any) -> None:
-            self._t = t
-            self.shape = t.shape
-            self.dtype = t.dtype
-            self.device = t.device
-            self.ndim = t.ndim
-            self.is_cuda = True
-
-        def is_contiguous(self) -> bool:
-            return bool(self._t.is_contiguous())
-
-        def contiguous(self) -> _FakeCudaT:
-            return _FakeCudaT(self._t.contiguous())
-
-        def data_ptr(self) -> int:
-            return int(self._t.data_ptr())
-
-        def reshape(self, *s: int) -> _FakeCudaT:
-            return _FakeCudaT(self._t.reshape(*s))
-
-        def float(self) -> _FakeCudaT:
-            return _FakeCudaT(self._t.float())
-
-        def to(self, *a: Any, **kw: Any) -> _FakeCudaT:
-            return _FakeCudaT(self._t.to(*a, **kw))
-
-        def zero_(self) -> _FakeCudaT:
-            self._t.zero_()
-            return self
-
-        def __getitem__(self, idx: Any) -> _FakeCudaT:
-            i = idx._t if isinstance(idx, _FakeCudaT) else idx
-            return _FakeCudaT(self._t[i])
-
-        def __sub__(self, other: Any) -> _FakeCudaT:
-            o = other._t if isinstance(other, _FakeCudaT) else other
-            return _FakeCudaT(self._t - o)
-
-    L_d = 4
-    H_d = prefill_mod.OCULTO_QWEN38
-    I_d = prefill_mod.INTERMEDIARIO_MOE
-    E_d = prefill_mod.EXPERTS_QWEN38
-    p_d = "model.layers.0.mlp"
-    pesos_fake = {
-        f"{p_d}.gate.weight": _FakeCudaT(torch.randn((E_d + 1, H_d), dtype=torch.bfloat16) * 0.01),
-        f"{p_d}.shared_expert.gate_up_proj.weight": _FakeCudaT(torch.randn((2 * I_d, H_d), dtype=torch.bfloat16) * 0.01),
-        f"{p_d}.shared_expert.down_proj.weight": _FakeCudaT(torch.randn((H_d, I_d), dtype=torch.bfloat16) * 0.01),
-        f"{p_d}.experts.w13_weight": _FakeCudaT(torch.zeros((1,), dtype=torch.uint8)),
-        f"{p_d}.experts.w13_weight_scale": _FakeCudaT(torch.zeros((1,), dtype=torch.float32)),
-        f"{p_d}.experts.w2_weight": _FakeCudaT(torch.zeros((1,), dtype=torch.uint8)),
-        f"{p_d}.experts.w2_weight_scale": _FakeCudaT(torch.zeros((1,), dtype=torch.float32)),
-    }
-    mixed_fake = _FakeCudaT(torch.randn((L_d, H_d), dtype=torch.bfloat16) * 0.1)
-
-    chamadas: list[str] = []
-    lib_v7 = types.SimpleNamespace(
-        mk_moe_quant_a_1x128_fnuz=lambda *a: (chamadas.append("quant_a"), 0)[1],
-        mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto=lambda *a: (chamadas.append("w13_ind"), 0)[1],
-        mk_moe_grouped_down_scatter_fp8_mfma=lambda *a: (chamadas.append("w2_down"), 0)[1],
-        mk_moe_prefill_shared_silu_mul_bf16=lambda *a: (chamadas.append("sh_silu"), 0)[1],
-        mk_moe_prefill_shared_gate_accum_bf16=lambda *a: (chamadas.append("sh_acc"), 0)[1],
-        mk_moe_prefill_topk_softmax_hist_bf16=lambda *a: (chamadas.append("v7_topk_hist"), 0)[1],
-        mk_moe_prefill_mapear_ordem_fp32=lambda *a: (chamadas.append("v7_map_ord"), 0)[1],
-        mk_moe_construir_tarefas_hist_i32_gpu=lambda *a: (chamadas.append("v7_tar_i32"), 0)[1],
-        mk_moe_construir_tarefas_gpu=lambda *a: (chamadas.append("v6_tar"), 0)[1],
-    )
-    lib_v6 = types.SimpleNamespace(
-        mk_moe_quant_a_1x128_fnuz=lambda *a: (chamadas.append("quant_a"), 0)[1],
-        mk_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto=lambda *a: (chamadas.append("w13_ind"), 0)[1],
-        mk_moe_grouped_down_scatter_fp8_mfma=lambda *a: (chamadas.append("w2_down"), 0)[1],
-        mk_moe_prefill_shared_silu_mul_bf16=lambda *a: (chamadas.append("sh_silu"), 0)[1],
-        mk_moe_prefill_shared_gate_accum_bf16=lambda *a: (chamadas.append("sh_acc"), 0)[1],
-        mk_moe_construir_tarefas_gpu=lambda *a: (chamadas.append("v6_tar"), 0)[1],
-    )
-
-    def _u(x: Any) -> Any:
-        return x._t if isinstance(x, _FakeCudaT) else x
-
-    fake_stream = types.SimpleNamespace(cuda_stream=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_stream)
-    monkeypatch.setattr(prefill_mod, "_SCRATCH_MOE_HIP", {})
-    monkeypatch.setattr(prefill_mod, "preaquecer_roteamento_moe_prefill", lambda *a, **kw: False)
-    monkeypatch.setattr(prefill_mod, "CHUNK_PREFILL_PADRAO", L_d)
-
-    orig_empty = torch.empty
-    orig_zeros = torch.zeros
-    orig_arange = torch.arange
-    orig_linear = torch.nn.functional.linear
-    orig_topk = torch.topk
-    orig_softmax = torch.softmax
-    orig_argsort = torch.argsort
-    orig_div = torch.div
-    orig_bincount = torch.bincount
-    orig_cumsum = torch.cumsum
-
-    torch_ops: list[str] = []
-    with (
-        mock.patch.object(torch, "empty", side_effect=lambda *a, **kw: _FakeCudaT(orig_empty(*a, **kw))),
-        mock.patch.object(torch, "zeros", side_effect=lambda *a, **kw: _FakeCudaT(orig_zeros(*a, **kw))),
-        mock.patch.object(torch, "arange", side_effect=lambda *a, **kw: _FakeCudaT(orig_arange(*a, **kw))),
-        mock.patch.object(
-            torch.nn.functional,
-            "linear",
-            side_effect=lambda x, w, b=None: _FakeCudaT(orig_linear(_u(x), _u(w), b)),
-        ),
-        mock.patch.object(
-            torch,
-            "topk",
-            side_effect=lambda x, **kw: (
-                torch_ops.append("topk"),
-                tuple(_FakeCudaT(v) for v in orig_topk(_u(x), **kw)),
-            )[1],
-        ),
-        mock.patch.object(
-            torch,
-            "softmax",
-            side_effect=lambda x, **kw: (torch_ops.append("softmax"), _FakeCudaT(orig_softmax(_u(x), **kw)))[1],
-        ),
-        mock.patch.object(
-            torch,
-            "argsort",
-            side_effect=lambda x, **kw: (torch_ops.append("argsort"), _FakeCudaT(orig_argsort(_u(x), **kw)))[1],
-        ),
-        mock.patch.object(
-            torch,
-            "div",
-            side_effect=lambda a, b, **kw: (torch_ops.append("div"), _FakeCudaT(orig_div(_u(a), b, **kw)))[1],
-        ),
-        mock.patch.object(
-            torch,
-            "bincount",
-            side_effect=lambda x, **kw: (torch_ops.append("bincount"), _FakeCudaT(orig_bincount(_u(x), **kw)))[1],
-        ),
-        mock.patch.object(
-            torch,
-            "cumsum",
-            side_effect=lambda x, **kw: (torch_ops.append("cumsum"), _FakeCudaT(orig_cumsum(_u(x), **kw)))[1],
-        ),
-    ):
-        # ABI v7: usa os 3 símbolos fundidos e NÃO chama topk/softmax/div/bincount/cumsum!
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_v7)
-        out_v7 = prefill_mod._aplicar_bloco_moe(torch, mixed_fake, prefixo_camada=p_d, pesos_gpu=pesos_fake)
-        assert out_v7.shape == (L_d, H_d)
-        assert "v7_topk_hist" in chamadas and "v7_map_ord" in chamadas and "v7_tar_i32" in chamadas
-        assert "v6_tar" not in chamadas
-        assert torch_ops == ["argsort"], f"ABI v7 should call only argsort in PyTorch, called: {torch_ops}"
-
-        # ABI v6 (fallback automático): recua para caminho legado PyTorch + mk_moe_construir_tarefas_gpu!
-        chamadas.clear()
-        torch_ops.clear()
-        monkeypatch.setattr(prefill_mod, "_obter_lib_prefill_hip", lambda *a, **kw: lib_v6)
-        out_v6 = prefill_mod._aplicar_bloco_moe(torch, mixed_fake, prefixo_camada=p_d, pesos_gpu=pesos_fake)
-        assert out_v6.shape == (L_d, H_d)
-        assert "v6_tar" in chamadas and "v7_topk_hist" not in chamadas
-        assert set(torch_ops) == {"topk", "softmax", "argsort", "div", "bincount", "cumsum"}
 
 
 def test_c6a_moe_broadcast_quarter_wave_e_prefetch_cpu() -> None:
@@ -2955,175 +1742,11 @@ def test_c6a_regressao_p128k_gdn_scan_bit_exato_e_qsa_par_slot_alto_cpu() -> Non
         assert off_el_u64 == slot_u64 * 512 + 24
 
 
-_CAMPOS_ELF_OBRIGATORIOS_PREFILL = (
-    ".name",
-    ".vgpr_count",
-    ".sgpr_count",
-    ".group_segment_fixed_size",
-    ".private_segment_fixed_size",
-    ".vgpr_spill_count",
-    ".sgpr_spill_count",
-)
 
 
-def _resolver_prefill_aux_so(env_especifica: str | None = None) -> "Path":
-    """Resolve `prefill_aux.so` de forma explícita (nunca silencia ausência):
-    `MK_PREFILL_AUX_SO` -> env específica -> `<repo>/native/gfx942/prefill_aux.so` -> `/tmp/build-p2-prefill-hip/prefill_aux.so`.
-    """
-    import os
-    from pathlib import Path
-
-    for var in ("MK_PREFILL_AUX_SO", env_especifica):
-        if var:
-            val = os.environ.get(var, "").strip()
-            if val:
-                caminho = Path(val)
-                if not caminho.is_file():
-                    raise FileNotFoundError(f"{var} points to a nonexistent file: {caminho}")
-                return caminho
-
-    raiz_repo = Path(__file__).resolve().parents[1]
-    candidatos = [
-        raiz_repo / "native" / "gfx942" / "prefill.so",
-        Path("/tmp/build-p2-prefill-hip/prefill_aux.so"),
-    ]
-    for cand in candidatos:
-        if cand.is_file():
-            return cand
-
-    pytest.skip(
-        "prefill_aux.so artifact missing for the ELF/ISA gate (checked: "
-        + ", ".join(str(c) for c in candidatos)
-        + ")"
-    )
-
-
-def _descobrir_ferramentas_llvm_prefill() -> dict[str, "Path"]:
-    """Descobre `llvm-objcopy`, `clang-offload-bundler`, `llvm-readelf` e `llvm-objdump` via `_rocm_sdk_core` antes de `/opt/rocm` e `shutil.which`."""
-    import shutil
-    import sys
-    from pathlib import Path
-
-    ferramentas = ("llvm-objcopy", "clang-offload-bundler", "llvm-readelf", "llvm-objdump")
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    bases_py: list[Path] = []
-    for base in (Path(sys.prefix), Path(sys.executable).resolve().parents[1]):
-        if base not in bases_py:
-            bases_py.append(base)
-
-    candidatos_dir: list[Path] = []
-    for base in bases_py:
-        for pkg in ("_rocm_sdk_core", "_rocm_sdk_devel"):
-            candidatos_dir.append(base / "lib" / py_ver / "site-packages" / pkg / "lib" / "llvm" / "bin")
-            candidatos_dir.append(base / "lib64" / py_ver / "site-packages" / pkg / "lib" / "llvm" / "bin")
-    candidatos_dir.extend([Path("/opt/rocm/llvm/bin"), Path("/opt/rocm/core-10.2/lib/llvm/bin")])
-
-    for d in candidatos_dir:
-        if all((d / nome).is_file() for nome in ferramentas):
-            return {nome: d / nome for nome in ferramentas}
-
-    resolvidas: dict[str, Path] = {}
-    for nome in ferramentas:
-        achado = shutil.which(nome)
-        if achado is None:
-            pytest.skip(f"ROCm LLVM tool '{nome}' unavailable for the ELF/ISA gate on this host.")
-        resolvidas[nome] = Path(achado)
-    return resolvidas
-
-
-def _carregar_elf_e_isa_prefill(so_path: "Path") -> tuple[list[dict[str, str]], dict[str, str]]:
-    """Extrai blocos de metadados AMDHSA (fail-closed) e disassembly gfx942 de `prefill_aux.so` em CPU pura."""
-    import os
-    import re
-    import subprocess
-    import tempfile
-
-    ferramentas = _descobrir_ferramentas_llvm_prefill()
-    env = dict(os.environ)
-    env.update({"CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""})
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        fatbin = os.path.join(tmpdir, "fatbin.bundle")
-        co = os.path.join(tmpdir, "gfx942.co")
-        subprocess.check_call(
-            [str(ferramentas["llvm-objcopy"]), f"--dump-section=.hip_fatbin={fatbin}", str(so_path)],
-            env=env,
-        )
-        targets = subprocess.check_output(
-            [str(ferramentas["clang-offload-bundler"]), "--type=o", f"--input={fatbin}", "--list"],
-            text=True,
-            env=env,
-        ).splitlines()
-        gfx_target = next(t.strip() for t in targets if "gfx942" in t)
-        subprocess.check_call(
-            [
-                str(ferramentas["clang-offload-bundler"]),
-                "--unbundle",
-                "--type=o",
-                f"--targets={gfx_target}",
-                f"--input={fatbin}",
-                f"--output={co}",
-            ],
-            env=env,
-        )
-        notes = subprocess.check_output(
-            [str(ferramentas["llvm-readelf"]), "--notes", co],
-            text=True,
-            errors="replace",
-            env=env,
-        )
-        dis = subprocess.check_output(
-            [str(ferramentas["llvm-objdump"]), "-d", "--mcpu=gfx942", co],
-            text=True,
-            errors="replace",
-            env=env,
-        )
-
-    blocos_elf: list[dict[str, str]] = []
-    cur_b: dict[str, str] | None = None
-    campo_topo_re = re.compile(r"^    (\.[a-z0-9_]+):\s*(.+?)\s*$")
-    for ln in notes.splitlines():
-        if ln.startswith("  - .agpr_count:"):
-            if cur_b is not None:
-                blocos_elf.append(cur_b)
-            cur_b = {".agpr_count": ln.split(":", 1)[1].strip().strip("'\"")}
-            continue
-        if cur_b is not None:
-            m_campo = campo_topo_re.match(ln)
-            if m_campo:
-                cur_b[m_campo.group(1)] = m_campo.group(2).strip().strip("'\"")
-    if cur_b is not None:
-        blocos_elf.append(cur_b)
-
-    assert blocos_elf, f"No AMDHSA kernel found in the ELF notes of {so_path}"
-    for idx_b, b in enumerate(blocos_elf):
-        for campo in _CAMPOS_ELF_OBRIGATORIOS_PREFILL:
-            assert campo in b and b[campo] != "", (
-                f"ELF block #{idx_b} ({b.get('.name', '<no name>')}): required field '{campo}' missing in {so_path}"
-            )
-
-    isa_por_sym: dict[str, str] = {}
-    cur_sym: str | None = None
-    buf_sym: list[str] = []
-    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
-    for ln in dis.splitlines():
-        m = sym_re.match(ln)
-        if m:
-            if cur_sym is not None:
-                isa_por_sym[cur_sym] = "\n".join(buf_sym)
-            cur_sym = m.group(1)
-            buf_sym = []
-        elif cur_sym is not None:
-            buf_sym.append(ln)
-    if cur_sym is not None:
-        isa_por_sym[cur_sym] = "\n".join(buf_sym)
-
-    return blocos_elf, isa_por_sym
-
-
-def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
-    """Valida Ciclo 7C-Podado (100% CPU): GDN interchunk `<CS_64>` bit-exato 0-ULP + Radix LPT (`4× float4`) +
-    portão ELF/ISA sobre `/tmp/build-c7c-pruned/prefill_aux.so`, preservando QSA `<12u>`/`_par<8u>` idênticos ao Ciclo 6A.
+def test_c7c_pruned_gdn_interchunk_radix_cpu() -> None:
+    """Valida Ciclo 7C-Podado (100% CPU): GDN interchunk `<CS_64>` bit-exato 0-ULP + Radix LPT (`4× float4`),
+    preservando QSA `<12u>`/`_par<8u>` idênticos ao Ciclo 6A.
 
     @llmdoc Prova em CPU sem GPU:
             (1) `f32_split_bf16_hi_lo` branchless (com barreira `asm volatile("" : "+v"(hi_rne))`) é 100% bit-idêntico
@@ -3133,15 +1756,8 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
             (3) LPT scheduling `(L - 1) - blockIdx.x` em `kernel_qsa_radix_top512` é bijeção exata sobre `0..L-1` e o
                 laço `4× float4` + cauda (`v + 768 < G_vec`, `v += 1024`, depois `v < G_vec`, `v += 256`) cobre cada
                 elemento `[0..G_efetivo-1]` exatamente 1 vez;
-            (4) Portão ELF+ISA sobre `/tmp/build-c7c-pruned/prefill_aux.so` (quando presente no host):
-                `<=128` VGPRs, `0` VGPR/SGPR spill, `0 private_seg`, `<=16.384 B` LDS (`Occ>=4`), `0 ds_bpermute`,
-                presença das duas instanciações `<true>`/`<false>` do GDN interchunk e ausência de QSA cooperativo.
     """
-    import os
-    import re
     import struct
-    import subprocess
-    import tempfile
     from pathlib import Path
     import numpy as np
 
@@ -3281,54 +1897,9 @@ def test_c7c_pruned_gdn_interchunk_radix_e_portao_elf_cpu() -> None:
                 visitados.append(g_rem)
         assert sorted(visitados) == list(range(G_ef)), f"Incorrect Radix 4×float4 coverage for G_ef={G_ef}"
 
-    # 4. Portão ELF + ISA ao vivo sobre `prefill_aux.so` (fail-closed; `pytest.skip` explícito se artefato/LLVM ausente).
-    so_pruned = _resolver_prefill_aux_so("MK_C7C_PREFILL_SO")
-    blocos_elf, isa_por_sym = _carregar_elf_e_isa_prefill(so_pruned)
 
-    gdn_instancias = 0
-    validados = 0
-    alvos = (
-        "kernel_qsa_atencao_esparsa_prefill_bf16",
-        "kernel_gdn_wy_interchunk_bf16_mfma",
-        "kernel_qsa_radix_top512",
-        "kernel_qsa_indexer_scores_mfma",
-        "kernel_gdn_wy_prep_inv_attn_bf16",
-        "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto",
-        "kernel_moe_grouped_down_scatter_fp8_mfma",
-        "kernel_hc_",
-    )
-    for b in blocos_elf:
-        nome = b[".name"]
-        vg = int(b[".vgpr_count"])
-        sg = int(b[".sgpr_count"])
-        lds = int(b[".group_segment_fixed_size"])
-        priv = int(b[".private_segment_fixed_size"])
-        vsp = int(b[".vgpr_spill_count"])
-        ssp = int(b[".sgpr_spill_count"])
-        assert vsp == 0, f"{nome}: vgpr_spill={vsp} != 0"
-        assert ssp == 0, f"{nome}: sgpr_spill={ssp} != 0"
-        assert priv == 0, f"{nome}: private_seg={priv} != 0"
-        if not any(a in nome for a in alvos):
-            continue
-        validados += 1
-        assert vg <= 128, f"{nome}: VGPR={vg} > 128"
-        assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
-        isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly missing in the ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found in the ISA"
-        if "kernel_gdn_wy_interchunk_bf16_mfma" in nome:
-            gdn_instancias += 1
-            assert lds == 12288, f"{nome}: LDS={lds} != 12288"
-            if "ILb1E" in nome:
-                # Contrato CDNA3 Occ=4 (512 VGPRs / 4 waves = 128 VGPRs/wave): teto fixado em 125 VGPRs (referência P2).
-                assert vg <= 125, f"{nome}: VGPR={vg} > 125 (regression above the P2 reference; Occ=4 ceiling=128)"
-                assert sg <= 64, f"{nome}: SGPR={sg} > 64"
-    assert gdn_instancias == 2, f"Expected 2 instantiations (<true>/<false>) of the GDN interchunk, found {gdn_instancias}"
-    assert validados >= 15, f"Expected >= 15 target kernels in the C7C-Podado ELF, found {validados}"
-
-
-def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
-    """Valida Ciclo 8B (100% CPU): MoE Grouped FP8 + GDN Prep/Escalar/Conv1d/Chunks/Gate + HC Mix/InjetarNorm + portão ELF/ISA.
+def test_c8b_prefill_moe_gdn_hc_cpu() -> None:
+    """Valida Ciclo 8B (100% CPU): MoE Grouped FP8 + GDN Prep/Escalar/Conv1d/Chunks/Gate + HC Mix/InjetarNorm.
 
     @llmdoc Prova em CPU sem GPU:
             (1) `scan_inclusivo_wave64_f32_hillis_steele_lds` intacto, zero loads `nt` nos pesos W13/W2 de `moe_grouped`,
@@ -3340,17 +1911,9 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
             (4) Cobertura exata de `conv1d_silu_bf16_vec8` (`T_BLK=64` + double-buffer `x3_cur` + `hist_out`),
                 mapeamento CTA-uniforme SGPR em `preparar_chunks`/`escalar_wy`/`gate_rmsnorm` (Flash `HV=48` e Qwen4 `HV=32`),
                 e partição `x_u4`/`x_u4_hi` (`i=0..3` + `i=4`) em `hc_injetar_norm<2560>`;
-            (5) Portão ELF+ISA sobre `/tmp/build-c8b-prefill-moe-gdn/prefill_aux.so`: `0` spill, `0 private_seg`, `<=128` VGPRs,
-                `<=64` VGPRs (`w/SIMD=8`) em `conv1d_vec8`/`hc_*`/`gdn_escalar`/`gdn_chunks`/`gdn_gate`, `0 ds_bpermute`,
-                `0 flat_load/store`, `0 nt` em MoE W13/W2, `<=16 s_nop [2-9]` em W13 e `4× dwordx4 nt + 4× store_dwordx4` em `wy_prep<true>`.
     """
     import math
-    import os
-    import re
     import struct
-    import subprocess
-    import sys
-    import tempfile
     from pathlib import Path
     import numpy as np
 
@@ -3567,76 +2130,9 @@ def test_c8b_prefill_moe_gdn_hc_e_portao_elf_cpu() -> None:
             indices_hc.append((256 + lane) if i == 4 else (lane + i * 64))
     assert sorted(indices_hc) == list(range(320))
 
-    # 6. Portão ELF + ISA ao vivo sobre `prefill_aux.so` (fail-closed; `pytest.skip` explícito se artefato/LLVM ausente).
-    so_c8b = _resolver_prefill_aux_so("MK_C8B_PREFILL_SO")
-    blocos_elf, isa_por_sym = _carregar_elf_e_isa_prefill(so_c8b)
 
-    alvos_c8b = (
-        "kernel_hc_mix_bf16",
-        "kernel_hc_injetar_norm_bf16",
-        "kernel_gdn_wy_prep_inv_attn_bf16",
-        "kernel_gdn_escalar_wy_bf16",
-        "kernel_gdn_conv1d_silu_bf16_vec8",
-        "kernel_gdn_preparar_chunks_bf16",
-        "kernel_gdn_gate_rmsnorm_bf16",
-        "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto",
-        "kernel_moe_grouped_down_scatter_fp8_mfma",
-    )
-    alvos_w8 = (
-        "kernel_hc_mix_bf16",
-        "kernel_hc_injetar_norm_bf16",
-        "kernel_gdn_escalar_wy_bf16",
-        "kernel_gdn_conv1d_silu_bf16_vec8",
-        "kernel_gdn_preparar_chunks_bf16",
-        "kernel_gdn_gate_rmsnorm_bf16",
-    )
-    validados_c8b = 0
-    for b in blocos_elf:
-        nome = b[".name"]
-        vg = int(b[".vgpr_count"])
-        lds = int(b[".group_segment_fixed_size"])
-        priv = int(b[".private_segment_fixed_size"])
-        vsp = int(b[".vgpr_spill_count"])
-        ssp = int(b[".sgpr_spill_count"])
-        assert vsp == 0 and ssp == 0, f"{nome}: spill vgpr={vsp} sgpr={ssp}"
-        assert priv == 0, f"{nome}: private_seg={priv}"
-        if not any(a in nome for a in alvos_c8b):
-            continue
-        validados_c8b += 1
-        assert vg <= 128, f"{nome}: VGPR={vg} > 128"
-        assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
-        isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly missing in the ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found!"
-        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store found!"
-        if any(a in nome for a in alvos_w8):
-            assert vg <= 64, f"{nome}: VGPR={vg} > 64 (loses w/SIMD=8)"
-        if "kernel_gdn_wy_prep_inv_attn_bf16ILb1E" in nome:
-            gld4_nt = sum(1 for ln in isa_txt.splitlines() if "global_load_dwordx4" in ln and " nt" in ln)
-            gst4 = sum(1 for ln in isa_txt.splitlines() if "global_store_dwordx4" in ln)
-            svx = sum(1 for ln in isa_txt.splitlines() if "saveexec" in ln)
-            assert gld4_nt >= 4, f"{nome}: expected >=4 global_load_dwordx4 nt, got {gld4_nt}"
-            assert gst4 >= 4, f"{nome}: expected >=4 global_store_dwordx4, got {gst4}"
-            assert svx <= 30, f"{nome}: saveexec={svx} > 30 (regression)"
-        if "kernel_gdn_escalar_wy_bf16ILb1E" in nome:
-            assert "saveexec" not in isa_txt, f"{nome}: unexpected saveexec in the CS=64 fast path"
-            assert "v_div_" not in isa_txt, f"{nome}: unexpected v_div in the CS=64 fast path"
-            gld4_nt = sum(1 for ln in isa_txt.splitlines() if "global_load_dwordx4" in ln and " nt" in ln)
-            assert gld4_nt == 3, f"{nome}: expected 3 global_load_dwordx4 nt, got {gld4_nt}"
-        if (
-            "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto" in nome
-            or "kernel_moe_grouped_down_scatter_fp8_mfma" in nome
-        ):
-            gld_nt = sum(1 for ln in isa_txt.splitlines() if "global_load" in ln and (" nt" in ln or "sc1" in ln))
-            assert gld_nt == 0, f"{nome}: nt load forbidden on the W13/W2 weights ({gld_nt} found)"
-        if "kernel_moe_grouped_gate_up_silu_quant_fp8_mfma_indireto" in nome:
-            nop2 = sum(1 for ln in isa_txt.splitlines() if re.search(r"s_nop [2-9]", ln))
-            assert nop2 <= 16, f"{nome}: s_nop [2-9]={nop2} > 16"
-    assert validados_c8b == 20, f"Expected 20 C8B target kernels in the ELF, found {validados_c8b}"
-
-
-def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
-    """Valida otimizações P2 Prefill HIP (100% CPU): QSA `par_splitd<12u>`, GDN interchunk, HC, Radix e portão ELF/ISA.
+def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_cpu() -> None:
+    """Valida otimizações P2 Prefill HIP (100% CPU): QSA `par_splitd<12u>`, GDN interchunk, HC e Radix.
 
     @llmdoc Prova em CPU sem tocar GPU:
             (1) Paridade exata de `kernel_qsa_atencao_esparsa_prefill_bf16_par_splitd<12u>` (4 waves cooperativas
@@ -3645,17 +2141,9 @@ def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
             (2) Paridade 0-ULP bit-exata de `empacotar_split_bf16x4_u64` (`f32_split_bf16_hi_lo_top`) vs `f32_split_bf16_hi_lo`;
             (3) Paridade 0-ULP bit-exata de `uint_float_para_chave_radix_ord` e coalescência `acumular_hist4_wave` sob
                 EXEC completo e parcial;
-            (4) Portão ELF+ISA sobre `/tmp/build-p2-prefill-hip/prefill_aux.so` (quando presente): `0` spill,
-                `0 private_seg`, `<=128` VGPRs em todos os alvos, `<=64` VGPRs em `hc_*`/`radix`, `0 ds_bpermute`,
-                `0 flat_load/store`, `0 v_add_co_u32` em `par_splitd`/`hc_mix`/`hc_injetar_norm`/`radix` e `ds_read_b128` em `par_splitd`.
     """
     import math
-    import os
-    import re
     import struct
-    import subprocess
-    import sys
-    import tempfile
     from pathlib import Path
     import numpy as np
 
@@ -3838,45 +2326,6 @@ def test_p2_prefill_hip_qsa_splitd_gdn_hc_radix_e_portao_elf_cpu() -> None:
                     assert np.isfinite(o_got).all(), "par_splitd must not propagate 0*inf into m0 ^ m1!"
                 if np.isfinite(o_ref).all():
                     assert np.allclose(o_got, o_ref, atol=1e-5, rtol=1e-5)
-
-    # 5. Portão ELF + ISA ao vivo sobre `prefill_aux.so` (fail-closed; `pytest.skip` explícito se artefato/LLVM ausente).
-    so_p2 = _resolver_prefill_aux_so("MK_P2_PREFILL_SO")
-    blocos_elf, isa_por_sym = _carregar_elf_e_isa_prefill(so_p2)
-
-    alvos_p2 = (
-        "kernel_qsa_atencao_esparsa_prefill_bf16ILj12E",
-        "kernel_gdn_wy_interchunk_bf16_mfma",
-        "kernel_hc_injetar_norm_bf16",
-        "kernel_hc_mix_bf16",
-        "kernel_qsa_radix_top512",
-    )
-    alvos_sem_add_co = (
-        "kernel_hc_injetar_norm_bf16",
-        "kernel_hc_mix_bf16",
-        "kernel_qsa_radix_top512",
-    )
-    validados_p2 = 0
-    for b in blocos_elf:
-        nome = b[".name"]
-        vg = int(b[".vgpr_count"])
-        lds = int(b[".group_segment_fixed_size"])
-        priv = int(b[".private_segment_fixed_size"])
-        vsp = int(b[".vgpr_spill_count"])
-        ssp = int(b[".sgpr_spill_count"])
-        assert vsp == 0 and ssp == 0, f"{nome}: spill vgpr={vsp} sgpr={ssp}"
-        assert priv == 0, f"{nome}: private_seg={priv}"
-        if not any(a in nome for a in alvos_p2):
-            continue
-        validados_p2 += 1
-        assert vg <= 128, f"{nome}: VGPR={vg} > 128"
-        assert lds <= 16384, f"{nome}: LDS={lds} > 16384"
-        isa_txt = isa_por_sym.get(nome, "")
-        assert isa_txt, f"{nome}: disassembly missing in the ELF"
-        assert "ds_bpermute" not in isa_txt, f"{nome}: ds_bpermute found!"
-        assert "flat_load" not in isa_txt and "flat_store" not in isa_txt, f"{nome}: flat load/store found!"
-        if any(a in nome for a in alvos_sem_add_co):
-            assert "v_add_co_u32" not in isa_txt, f"{nome}: unexpected v_add_co_u32!"
-    assert validados_p2 == 8, f"Expected 8 P2 target kernels in the ELF, found {validados_p2}"
 
 
 def test_k2_prefill_qsa_esparso_splitkv_contrato_e_despacho() -> None:

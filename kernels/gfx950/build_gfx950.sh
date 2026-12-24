@@ -26,6 +26,7 @@ FLAGS=(
   --offload-arch=gfx950
   -Wall -Wextra -Werror -Wno-unused-parameter
   -std=c++17
+  -mllvm -amdgpu-kernarg-preload-count=16  # first kernel arguments arrive in SGPRs, no load at kernel start
   -I"${SCRIPT_DIR}"
 )
 

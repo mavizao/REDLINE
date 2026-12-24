@@ -51,7 +51,6 @@ import torch
 
 from redline.engine.qwen4_engine import (
     AlocadorPaginasQSAQwen4,
-    BLOCO_COPIA_H2H_AVULSOS,
     CAMADAS_GDN_QWEN4,
     CheckpointGDNPLEQwen4,
     EOS_PLE,
@@ -66,6 +65,7 @@ from redline.engine.qwen4_engine import (
     _criar_mv_tokens_u32,
 )
 from redline.engine.host_resources import CachePrefixoTier2RAM
+from motor_simulado import motor_vazio, torch_parcial
 
 
 class _EventoFakeD2H:
@@ -149,7 +149,7 @@ def _criar_motor_qwen4_cpu(
             `_salvar_slot_em_ram_se_elegivel`, `_resetar_estado_slot`, `_metricas_cache_radix` e `_loop_escalonador`,
             incluindo as 30 camadas GDN e 2 buffers PLE esperados por `_resetar_estado_slot` e Tier-2 RAM.
     """
-    m = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    m = motor_vazio(MotorQwen4MI300)
     m.torch = torch
     m.vagas = vagas
     m.contexto_max = max(262144, total_paginas * PAGINA_QSA)
@@ -190,7 +190,6 @@ def _criar_motor_qwen4_cpu(
     m._grafos_target = {}
     m._grafos_draft_sync = {}
     m._grafos_draft_cadeia = {}
-    m._pool_ckpts_gdn = None
     m._voo_megagrafo_b1 = None
     m._voo_megagrafo_lote = None
     m._estado_megagrafo_b1_pendente = None
@@ -350,79 +349,6 @@ def test_qwen4_alocador_cow_4x138k_zero_paginas_extras_e_refcount_exato() -> Non
         aloc.compartilhar_paginas_cow(slots[1], [total_pool])
 
 
-def test_qwen4_isolar_pagina_cow_copia_tensores_kv_reais_sem_corromper_origem() -> None:
-    """`isolar_pagina_cow` copia tensores KV reais (todas as 4 caches QSA), mantém `st_src` intacto e faz rollback em erro."""
-    m = _criar_motor_qwen4_cpu(vagas=2, total_paginas=32)
-    aloc = m._alocador_qsa
-    st_src, st_dst = m._slots[0], m._slots[1]
-    st_src.ocupado = True
-    st_dst.ocupado = True
-
-    aloc.garantir_paginas(st_src, 8 * PAGINA_QSA, m._slots, m._resetar_estado_slot)
-    kv_mapa = m._mapa_kv_qsa()
-    assert len(kv_mapa) == 8  # 2 prefixos QSA × 4 caches (k, v, raw_key, compressed_key)
-    for idx_log, pag_fis in enumerate(st_src.paginas):
-        for idx_k, t_kv in enumerate(kv_mapa.values()):
-            t_kv[pag_fis].fill_(float((idx_k + 1) * 100 + idx_log))
-
-    aloc.compartilhar_paginas_cow(st_dst, st_src.paginas)
-    assert m._metricas_cache_radix()["paginas_compartilhadas_total"] == 8
-
-    livres_antes = aloc.paginas_livres
-    p_ant = st_dst.paginas[7]
-    v_bt_antes = st_dst.bt_versao
-    v_pref_antes = st_dst.bt_versao_prefixo
-
-    p_nova = aloc.isolar_pagina_cow(st_dst, 7, kv_mapa, m._slots, m._resetar_estado_slot)
-    assert p_nova != p_ant
-    assert aloc.paginas_livres == livres_antes - 1
-    assert aloc.refcount_pagina(p_ant) == 1
-    assert aloc.refcount_pagina(p_nova) == 1
-    assert aloc.paginas_compartilhadas_total == 7
-    assert st_dst.paginas[7] == p_nova
-    assert st_dst.bt_versao == v_bt_antes + 1
-    assert st_dst.bt_versao_prefixo == v_pref_antes + 1
-    for t_kv in kv_mapa.values():
-        assert torch.equal(t_kv[p_nova], t_kv[p_ant])
-
-    # Mutar todos os tensores KV na página isolada de `st_dst` NÃO altera `st_src`!
-    snaps_src = {k: t[p_ant].clone() for k, t in kv_mapa.items()}
-    for t_kv in kv_mapa.values():
-        t_kv[p_nova].fill_(-777.0)
-    for k, t_kv in kv_mapa.items():
-        assert torch.equal(t_kv[p_ant], snaps_src[k])
-
-    # Segunda chamada em página exclusiva (`refcount == 1`) é no-op total.
-    livres_pos = aloc.paginas_livres
-    v_pref_pos = st_dst.bt_versao_prefixo
-    assert aloc.isolar_pagina_cow(st_dst, 7, kv_mapa, m._slots, m._resetar_estado_slot) == p_nova
-    assert aloc.paginas_livres == livres_pos
-    assert st_dst.bt_versao_prefixo == v_pref_pos
-
-    # Rollback em erro durante cópia KV: devolve `p_nova` ao pool sem vazar página nem mutar `st_dst`!
-    class _KvFalha:
-        is_cuda = False
-
-        def __getitem__(self, _idx: Any) -> Any:
-            return SimpleNamespace(copy_=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated DMA error")))
-
-    livres_err = aloc.paginas_livres
-    p_orig_0 = st_dst.paginas[0]
-    with pytest.raises(RuntimeError, match="simulated DMA error"):
-        aloc.isolar_pagina_cow(st_dst, 0, [_KvFalha()], m._slots, m._resetar_estado_slot)
-    assert aloc.paginas_livres == livres_err
-    assert st_dst.paginas[0] == p_orig_0
-    assert aloc.refcount_pagina(p_orig_0) == 2
-
-    # Escrita não-alinhada via `_garantir_paginas_slot` dentro de páginas existentes isola automaticamente a página alvo!
-    p5_src = st_src.paginas[5]
-    m._garantir_paginas_slot(st_dst, 6 * PAGINA_QSA, pos_escrita_inicio=5 * PAGINA_QSA + 3)
-    assert st_dst.paginas[5] != p5_src
-    assert aloc.refcount_pagina(p5_src) == 1
-    assert aloc.refcount_pagina(st_dst.paginas[5]) == 1
-    for t_kv in kv_mapa.values():
-        assert torch.equal(t_kv[st_dst.paginas[5]], t_kv[p5_src])
-    assert m._metricas_cache_radix()["paginas_compartilhadas_total"] == 6
 
 
 def test_qwen4_liberacao_truncar_quarentena_d2h_e_evictar_lru() -> None:
@@ -803,11 +729,6 @@ def test_qwen4_fork_h2h_cow_padrao_zero_copias_prefixo_e_isolamento_ultima_pagin
     assert float(m.estados_gpu[chave_draft_k][st0.paginas[63]][0, 0].item()) == val_orig
     assert float(m.estados_gpu[chave_draft_k][st2.paginas[63]][0, 0].item()) == val_orig
 
-    # Fail-loud para valor inválido de `QWEN4_FORK_H2H_COW`.
-    monkeypatch.setenv("QWEN4_FORK_H2H_COW", "talvez")
-    with pytest.raises(ValueError, match="QWEN4_FORK_H2H_COW invalid"):
-        m._fork_h2h_cow_ativo()
-
 
 def test_qwen4_fork_h2h_protege_slot_src_ocupado_e_restaura_em_finally(
     monkeypatch: pytest.MonkeyPatch,
@@ -850,52 +771,6 @@ def test_qwen4_fork_h2h_protege_slot_src_ocupado_e_restaura_em_finally(
     assert st_dst2.paginas == []
 
 
-def test_qwen4_fork_h2h_fallback_runs_contiguos_e_blocos_avulsos(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`QWEN4_FORK_H2H_COW=0` copia runs contíguos sem `index_select` e fragmenta avulsos em blocos `<= 1024`."""
-    monkeypatch.setenv("QWEN4_FORK_H2H_COW", "0")
-    m = _criar_motor_qwen4_cpu(vagas=2, total_paginas=128)
-    st0, st1 = m._slots
-    _, plano = _preparar_origem_fork_q4(m, st0, pos_tokens=32 * PAGINA_QSA, ocupado=True)
-    st1.ocupado = True
-
-    m._copiar_fork_h2h_slot(st1, plano)
-    assert m._alocador_qsa.paginas_compartilhadas_total == 0
-    assert set(st0.paginas[:32]).isdisjoint(st1.paginas[:32])
-    for i in range(32):
-        assert m._alocador_qsa.refcount_pagina(st1.paginas[i]) == 1
-        for t_kv in m._mapa_kv_qsa().values():
-            assert torch.equal(t_kv[st1.paginas[i]], t_kv[st0.paginas[i]])
-
-    # Fragmentado com > 1024 pares avulsos: `index_select` é particionado em blocos <= BLOCO_COPIA_H2H_AVULSOS!
-    n_frag = BLOCO_COPIA_H2H_AVULSOS + 37
-    total_p = n_frag * 2 + 16
-    m2 = _criar_motor_qwen4_cpu(vagas=2, total_paginas=total_p, kv_shape=(2,))
-    st_a, st_b = m2._slots
-    livres_orig = list(range(total_p - 1, -1, -1))
-    pares_src = [2 * i for i in range(n_frag)]
-    pares_dst = [2 * i + 1 for i in range(n_frag)]
-    sobra = [p for p in livres_orig if p not in set(pares_src) and p not in set(pares_dst)]
-    m2._alocador_qsa._livres = list(reversed(sobra)) + list(reversed(pares_dst)) + list(reversed(pares_src))
-    _, plano_f = _preparar_origem_fork_q4(m2, st_a, pos_tokens=n_frag * PAGINA_QSA, ocupado=True)
-
-    tamanhos_bloco_vistos: list[int] = []
-    orig_index_select = torch.Tensor.index_select
-
-    def _spy_index_select(self_t: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
-        tamanhos_bloco_vistos.append(int(index.numel()))
-        return orig_index_select(self_t, dim, index)
-
-    monkeypatch.setattr(torch.Tensor, "index_select", _spy_index_select)
-    st_b.ocupado = True
-    m2._copiar_fork_h2h_slot(st_b, plano_f)
-    assert tamanhos_bloco_vistos
-    assert max(tamanhos_bloco_vistos) <= BLOCO_COPIA_H2H_AVULSOS
-    assert 37 in tamanhos_bloco_vistos
-    for i in (0, 512, n_frag - 1):
-        for t_kv in m2._mapa_kv_qsa().values():
-            assert torch.equal(t_kv[st_b.paginas[i]], t_kv[st_a.paginas[i]])
 
 
 # ---------------------------------------------------------------------------
@@ -1446,7 +1321,7 @@ def test_qwen4_fork_cow_pinned_registra_evento_cuda_e_devolver_ou_ckpt_prompt_si
 
     # --- Caso C: fallback seguro para `cuda.synchronize()` quando `cuda.Event` não existe em mock ---
     syncs_fallback: list[int] = []
-    m.torch = SimpleNamespace(
+    m.torch = torch_parcial(
         inference_mode=torch.inference_mode,
         as_tensor=torch.as_tensor,
         tensor=torch.tensor,
@@ -1462,159 +1337,3 @@ def test_qwen4_fork_cow_pinned_registra_evento_cuda_e_devolver_ou_ckpt_prompt_si
     assert len(syncs_fallback) == 1
 
 
-def test_qwen4_b1_draft_pendente_isola_desde_min_pos_e_atualiza_paginas_gpu() -> None:
-    """Caminho `B=1` com `draft_pendente_x` isola páginas a partir de `min(pos_atual, draft_pos_sinc)` e recarrega `paginas_gpu` antes de gerar rascunhos."""
-
-    def _montar_cenario(modo_arvore: bool) -> tuple[MotorQwen4MI300, EstadoSlotQwen4, EstadoSlotQwen4, _TrabalhoQwen4]:
-        m = _criar_motor_qwen4_cpu(vagas=2, total_paginas=32)
-        m._arvore_em_prosa = modo_arvore
-        m._lib_spec = object() if modo_arvore else None
-        m._lib_dec = None
-        m._lib_hip = None
-        m._consultar_lookup_t8 = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._consultar_lookup = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._lookup_adicionar = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._acumular_lookup_compartilhado_req = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._emitir_tokens_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-        m._finalizar_trabalho = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-        def _obter_pags_cpu(st: EstadoSlotQwen4) -> torch.Tensor:
-            if st.paginas_gpu is None:
-                st.paginas_gpu = torch.tensor(st.paginas, dtype=torch.int64)
-            return st.paginas_gpu
-
-        m._alocador_qsa.obter_paginas_gpu = _obter_pags_cpu  # type: ignore[method-assign]
-
-        st0, st1 = m._slots
-        st0.ocupado = True
-        st1.ocupado = True
-        m._alocador_qsa.garantir_paginas(st0, 4 * PAGINA_QSA, m._slots, m._resetar_estado_slot)
-        for idx_p, pf in enumerate(st0.paginas):
-            for t_kv in m._mapa_kv_qsa().values():
-                t_kv[pf].fill_(float(300 + idx_p))
-        m._alocador_qsa.compartilhar_paginas_cow(st1, st0.paginas)
-
-        st1.definir_tokens_em_cache([50] * 48)
-        st1.draft_pos_sinc = 16  # página lógica 1 (compartilhada com st0!), bem antes de pos_atual=48 (página 3)!
-        st1.draft_pendente_x = [torch.ones((1, 4), dtype=torch.float32)]
-        st1.draft_pendente_ids = [77]
-
-        trab = _TrabalhoQwen4(
-            id_req=f"b1_draft_pend_{'arv' if modo_arvore else 'mtp'}",
-            prompt_ids=[50] * 48,
-            max_tokens=16,
-            temperatura=0.0,
-            top_p=1.0,
-            parar=[],
-            parar_em_eos=True,
-            resetar_sempre=False,
-        )
-        trab.estado = st1
-        trab.pos_atual = 48
-        trab.tok_atual = 51
-        trab.drafts = []
-        trab.x_d_raiz = None
-        trab.mixed_d1_raiz = None
-        return m, st0, st1, trab
-
-    # --- 1) Ramo Tree M=16 (`_gerar_rascunhos_mtp_e_arvore`) ---
-    m_arv, st0_arv, st1_arv, trab_arv = _montar_cenario(modo_arvore=True)
-    pags_st0_antes = list(st0_arv.paginas)
-    pos_inicio_vistas_arv: list[int | None] = []
-    garantir_orig = m_arv._garantir_paginas_slot
-
-    def _garantir_spy_arv(
-        estado: EstadoSlotQwen4,
-        tokens_necessarios: int,
-        *,
-        pos_escrita_inicio: int | None = None,
-    ) -> None:
-        pos_inicio_vistas_arv.append(pos_escrita_inicio)
-        garantir_orig(estado, tokens_necessarios, pos_escrita_inicio=pos_escrita_inicio)
-
-    pags_gpu_vistas_gerar: list[list[int]] = []
-
-    def _sync_pend_arv(estado: EstadoSlotQwen4, paginas_gpu: Any | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        # Simula isolamento adicional durante `_sincronizar_draft_pendente` (invalida `estado.paginas_gpu`!).
-        m_arv._alocador_qsa.isolar_pagina_cow(estado, 0, m_arv._mapa_kv_qsa(), m_arv._slots, m_arv._resetar_estado_slot)
-        estado.draft_pendente_x.clear()
-        estado.draft_pendente_ids.clear()
-        return torch.ones((1, 4), dtype=torch.float32), torch.ones((1, 4), dtype=torch.float32)
-
-    def _gerar_arv_spy(**kw: Any) -> tuple[list[int], tuple[list[int], list[int]]]:
-        pags_gpu_vistas_gerar.append(kw["paginas_gpu"].tolist())
-        return [1, 2, 3], ([-1, 0], [51, 1])
-
-    m_arv._garantir_paginas_slot = _garantir_spy_arv  # type: ignore[method-assign]
-    m_arv._sincronizar_draft_pendente = _sync_pend_arv  # type: ignore[method-assign]
-    m_arv._gerar_rascunhos_mtp_e_arvore = _gerar_arv_spy  # type: ignore[method-assign]
-    m_arv._planejar_arvore_m16 = lambda **_kw: object()  # type: ignore[method-assign]
-    m_arv._executar_passo_arvore_m16 = lambda *_a, **_kw: ([60], 1, None, None)  # type: ignore[method-assign]
-
-    m_arv._executar_passo_b1_trabalho(trab_arv)
-
-    # Isolou a partir de `min(pos_atual=48, draft_pos_sinc=16) == 16` (página lógica 1 em diante) e manteve st0 intacto!
-    assert pos_inicio_vistas_arv == [16]
-    assert st0_arv.paginas == pags_st0_antes
-    assert st1_arv.paginas[1] != st0_arv.paginas[1]
-    assert m_arv._alocador_qsa.refcount_pagina(st1_arv.paginas[1]) == 1
-    # E `_gerar_rascunhos_mtp_e_arvore` recebeu `paginas_gpu` ATUALIZADO pós-isolamento (incluindo página 0 isolada no sync)!
-    assert pags_gpu_vistas_gerar == [st1_arv.paginas]
-    assert st1_arv.paginas[0] != st0_arv.paginas[0]
-
-    # --- 2) Ramo MTP3 T=4 (`_executar_camada_draft_mtp_q4`) ---
-    m_mtp, st0_mtp, st1_mtp, trab_mtp = _montar_cenario(modo_arvore=False)
-    pags_st0_mtp_antes = list(st0_mtp.paginas)
-    pos_inicio_vistas_mtp: list[int | None] = []
-    garantir_orig_mtp = m_mtp._garantir_paginas_slot
-
-    def _garantir_spy_mtp(
-        estado: EstadoSlotQwen4,
-        tokens_necessarios: int,
-        *,
-        pos_escrita_inicio: int | None = None,
-    ) -> None:
-        pos_inicio_vistas_mtp.append(pos_escrita_inicio)
-        garantir_orig_mtp(estado, tokens_necessarios, pos_escrita_inicio=pos_escrita_inicio)
-
-    pags_gpu_vistas_mtp: list[list[int]] = []
-
-    def _sync_pend_mtp(estado: EstadoSlotQwen4, paginas_gpu: Any | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        m_mtp._alocador_qsa.isolar_pagina_cow(estado, 0, m_mtp._mapa_kv_qsa(), m_mtp._slots, m_mtp._resetar_estado_slot)
-        estado.draft_pendente_x.clear()
-        estado.draft_pendente_ids.clear()
-        return torch.ones((1, 4), dtype=torch.float32), torch.ones((1, 4), dtype=torch.float32)
-
-    def _draft_camada_spy(
-        x_c: Any,
-        ids_t: Any,
-        *,
-        inicio_pos: int,
-        paginas_slot: torch.Tensor,
-        rope_deslocamento: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        pags_gpu_vistas_mtp.append(paginas_slot.tolist())
-        return x_c, torch.ones((1, 4), dtype=torch.float32)
-
-    # Proxy CPU para `t_m.tensor(..., device="cuda:0")` no ramo eager MTP3.
-    m_mtp.torch = SimpleNamespace(
-        inference_mode=torch.inference_mode,
-        nn=torch.nn,
-        argmax=torch.argmax,
-        long=torch.long,
-        int64=torch.int64,
-        tensor=lambda data, dtype=None, device=None: torch.tensor(data, dtype=dtype),
-    )
-    m_mtp.pesos_gpu = {"lm_head.weight": torch.eye(8, 4, dtype=torch.float32)}
-    m_mtp._garantir_paginas_slot = _garantir_spy_mtp  # type: ignore[method-assign]
-    m_mtp._sincronizar_draft_pendente = _sync_pend_mtp  # type: ignore[method-assign]
-    m_mtp._executar_camada_draft_mtp_q4 = _draft_camada_spy  # type: ignore[method-assign]
-    m_mtp._executar_passo_decode_mtp3 = lambda *_a, **_kw: ([61], [1, 2, 3], 1)  # type: ignore[method-assign]
-
-    m_mtp._executar_passo_b1_trabalho(trab_mtp)
-
-    assert pos_inicio_vistas_mtp == [16]
-    assert st0_mtp.paginas == pags_st0_mtp_antes
-    assert st1_mtp.paginas[1] != st0_mtp.paginas[1]
-    assert pags_gpu_vistas_mtp and all(p == st1_mtp.paginas for p in pags_gpu_vistas_mtp)
-    assert st1_mtp.paginas[0] != st0_mtp.paginas[0]

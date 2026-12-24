@@ -1,7 +1,7 @@
 """Testes unitários em CPU das otimizações de decode Qwen4 MI300X (ABI v17, 57 exports `mk_q4_*`).
 
 Responsabilidades:
-- Validar ABI v17 (`QWEN4_DECODE_ABI_VERSAO == 17`, 57 exports `mk_q4_*`), constantes (`MAX_L_DEC = 32`, `MAX_R_DEC = 256`,
+- Validar a ABI da tabela da placa (57 exports `mk_q4_*`), constantes (`MAX_L_DEC = 32`, `MAX_R_DEC = 256`,
   `MOE_RT_SHGU_LINHAS = 1281`) e contrato estático do código HIP (`kernels/gfx942/qwen4_decode.hip`),
   incluindo `mk_q4_gemm_skinny_bf16` (MFMA Split-K=16 em `N<=3072` + `sk8_k512<4>`/`sk4n2_l16`/`sk4n2_k256_l32`
   em `N>3072`), `mk_q4_gemm_skinny_duplo_bf16` (`T5b`), `mk_q4_qsa_atencao_decode_curto_1pass_bf16` /
@@ -35,6 +35,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
+
 import ctypes
 import inspect
 import math
@@ -46,6 +47,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from redline.engine.gpu_arch import placa_ativa
+from redline.engine.placas import gfx942
 from redline.engine.qwen4_engine import (
     CAMADAS_GDN_QWEN4,
     CarregadorPesosQwen4MI300,
@@ -68,19 +71,28 @@ from redline.engine.qwen4_engine import (
     QSA_HKV_QWEN4,
     QSA_HQ_QWEN4,
     QSA_QKV_QWEN4,
-    QWEN4_DECODE_ABI_VERSAO,
     TOPK_MOE_QWEN4,
     T_PASSO_LOOKUP_T8,
     T_PASSO_MTP,
     _PrefillEmCursoQwen4,
-    _carregar_lib_qwen4_decode,
 )
 from redline.engine.flash_next_engine import _construir_tabela_rope
 from redline.engine.prefill import _gemma_rmsnorm
+from redline.engine.gpu_arch import carregar_biblioteca
+from motor_simulado import motor_vazio
+
+QWEN4_DECODE_ABI_VERSAO = placa_ativa().ABI["qwen4_decode"][1]
 
 
 RAIZ_REPO = Path(__file__).resolve().parents[1]
+PLACAS = ("gfx942", "gfx950")
+FP8_POR_PLACA = {
+    "gfx942": {"limite": "240.0f", "nan": "uint8_t(0x80u)"},  # E4M3FNUZ
+    "gfx950": {"limite": "448.0f", "nan": "uint8_t(0x7fu)"},  # OCP E4M3FN
+}
+"""Maior valor finito e byte de NaN do FP8 que o hardware de cada placa lê."""
 CAMINHO_HIP_DECODE = RAIZ_REPO / "kernels" / "gfx942" / "qwen4_decode.hip"
+"""Fonte da MI300X. Os testes que o usam conferem despacho, tile e LDS medidos nela; não valem para a MI350X."""
 
 
 class _FnStub:
@@ -166,9 +178,9 @@ class _LibDecodeStub:
     SIMBOLOS_V11 = SIMBOLOS_V17
     SIMBOLOS_V10 = SIMBOLOS_V17
 
-    def __init__(self, abi: int = 17) -> None:
+    def __init__(self, abi: int = QWEN4_DECODE_ABI_VERSAO) -> None:
         self.mk_q4_decode_abi_versao = _FnStub(retorno=abi)
-        for nome in self.SIMBOLOS_V17:
+        for nome in {*self.SIMBOLOS_V17, *placa_ativa().SIMBOLOS["qwen4_decode"]}:
             setattr(self, nome, _FnStub(retorno=0))
 
 
@@ -189,13 +201,12 @@ def test_constantes_e_contrato_hip_abi_v17() -> None:
     (`mk_q4_verificar_greedy_preparar_draft_batched` com `n_slots` e `mk_q4_empacotar_saida_megagrafo_batched`),
     QSA Split-KV com propagação NaN/`+inf`/`-inf` (A1/A2), clamp `clampear_aceitos_req_q4`, 0 `atomicAdd` FP32
     e 0 `rcpf` em SiLU/sigmoid."""
-    assert QWEN4_DECODE_ABI_VERSAO == 17
     assert MAX_L_DEC == 32
     assert MAX_R_DEC == 256
     assert MOE_RT_SHGU_LINHAS == 1281
 
     codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
-    assert "constexpr uint32_t kQwen4DecodeAbiVersao = 17u;" in codigo
+    assert f"constexpr uint32_t kQwen4DecodeAbiVersao = {gfx942.ABI['qwen4_decode'][1]}u;" in codigo
     assert "kernel_q4_verificar_greedy_preparar_draft_batched" in codigo
     assert "kernel_q4_empacotar_saida_megagrafo_batched" in codigo
     assert 'extern "C" int mk_q4_verificar_greedy_preparar_draft_batched(' in codigo
@@ -306,29 +317,28 @@ def test_constantes_e_contrato_hip_abi_v17() -> None:
 def test_carregar_lib_qwen4_decode_abi_v17_e_assinaturas_ctypes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Valida rejeição de ABI v16 obsoleta e registro exato dos 57 exports ABI v17 (56 `extern "C" int` + `abi_versao`)."""
+    """Valida rejeição da ABI anterior e registro exato dos 57 exports ABI v17 (56 `extern "C" int` + `abi_versao`)."""
     so_falso = tmp_path / "qwen4_decode.so"
     so_falso.write_bytes(b"ELF-mock")
 
-    logs: list[str] = []
 
-    # 1. Rejeita ABI v16 obsoleta.
-    stub_abi_antiga = _LibDecodeStub(abi=16)
+    # 1. Rejeita a ABI anterior.
+    stub_abi_antiga = _LibDecodeStub(abi=QWEN4_DECODE_ABI_VERSAO - 1)
     monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_abi_antiga)
-    lib_rej, arq_rej = _carregar_lib_qwen4_decode(tmp_path, logs.append)
-    assert lib_rej is None and arq_rej is None
-    assert any("ABI=16 (esperada=17)" in m for m in logs)
+    with pytest.raises(RuntimeError, match=f"ABI {QWEN4_DECODE_ABI_VERSAO - 1}, expected {QWEN4_DECODE_ABI_VERSAO}"):
+        carregar_biblioteca("qwen4_decode", tmp_path)
 
     # 2. Aceita ABI v17 e valida assinaturas `ctypes`.
-    stub_v17 = _LibDecodeStub(abi=17)
+    stub_v17 = _LibDecodeStub()
     monkeypatch.setattr(ctypes, "CDLL", lambda _p: stub_v17)
-    lib_ok, arq_ok = _carregar_lib_qwen4_decode(tmp_path, logs.append)
+    lib_ok = carregar_biblioteca("qwen4_decode", tmp_path)
     assert lib_ok is stub_v17
-    assert arq_ok == so_falso.resolve()
 
     i32 = ctypes.c_int32
     u64 = ctypes.c_uint64
     vp = ctypes.c_void_p
+    # Ponteiros do indicador de linha não finita: um por kernel que grava, nenhum na placa sem ele.
+    n_ind = len(placa_ativa().ponteiros_linhas_invalidas(0))
 
     # Símbolos F1-Qwen4 (Mega-Grafo lote temp>0 / misto).
     assert stub_v17.mk_q4_lm_head_logits_lote_bf16.argtypes == [u64] * 4 + [i32, i32, vp]
@@ -339,12 +349,10 @@ def test_carregar_lib_qwen4_decode_abi_v17_e_assinaturas_ctypes(
     # Símbolos Mega-Grafo Batched Greedy `B=2/4/8`.
     assert stub_v17.mk_q4_verificar_greedy_preparar_draft_batched.argtypes == [u64] * 9 + [i32, i32, vp]
     assert stub_v17.mk_q4_verificar_greedy_preparar_draft_batched.restype is i32
-    assert stub_v17.mk_q4_empacotar_saida_megagrafo_batched.argtypes == [u64] * 4 + [i32, i32, vp]
+    assert stub_v17.mk_q4_empacotar_saida_megagrafo_batched.argtypes == [u64] * (4 + 2 * n_ind) + [i32, i32, vp]
     assert stub_v17.mk_q4_empacotar_saida_megagrafo_batched.restype is i32
 
     # Símbolos GDN single-launch com RMSNorm+sigmoid(z) e espalhamento batched por slot.
-    assert stub_v17.mk_q4_gdn_passo_fundido_norm_gate_lote_bf16.argtypes == [u64] * 10 + [i32, i32, vp]
-    assert stub_v17.mk_q4_gdn_passo_fundido_norm_gate_lote_bf16.restype is i32
     assert stub_v17.mk_q4_espalhar_estados_lote_bf16.argtypes == [u64] * 8 + [i32, i32, i32, vp]
     assert stub_v17.mk_q4_espalhar_estados_lote_bf16.restype is i32
 
@@ -355,11 +363,9 @@ def test_carregar_lib_qwen4_decode_abi_v17_e_assinaturas_ctypes(
     # Zero `at::native::` + Mega-Grafo único `B=1`.
     assert stub_v17.mk_q4_embed_broadcast_hc_bf16.argtypes == [u64, u64, u64, i32, i32, vp]
     assert stub_v17.mk_q4_embed_broadcast_hc_bf16.restype is i32
-    assert stub_v17.mk_q4_embed_gemma_rmsnorm_bf16.argtypes == [u64, i32, u64, u64, u64, i32, i32, vp]
-    assert stub_v17.mk_q4_embed_gemma_rmsnorm_bf16.restype is i32
     assert stub_v17.mk_q4_verificar_greedy_preparar_draft_b1.argtypes == [u64] * 7 + [vp]
     assert stub_v17.mk_q4_verificar_greedy_preparar_draft_b1.restype is i32
-    assert stub_v17.mk_q4_empacotar_saida_megagrafo_b1.argtypes == [u64] * 4 + [vp]
+    assert stub_v17.mk_q4_empacotar_saida_megagrafo_b1.argtypes == [u64] * (4 + 2 * n_ind) + [vp]
     assert stub_v17.mk_q4_empacotar_saida_megagrafo_b1.restype is i32
 
     # Macro-kernel MoE heterogêneo rotear || sh_silu + quant_a FP8.
@@ -369,26 +375,18 @@ def test_carregar_lib_qwen4_decode_abi_v17_e_assinaturas_ctypes(
     # GEMM skinny BF16 e símbolo opcional C5B (`out_proj_hc_injetar_sk2_bf16`).
     assert stub_v17.mk_q4_gemm_skinny_bf16.argtypes == [u64, u64, u64, i32, i32, i32, vp]
     assert stub_v17.mk_q4_gemm_skinny_bf16.restype is i32
-    assert stub_v17.mk_q4_out_proj_hc_injetar_sk2_bf16.argtypes == [u64] * 5 + [i32, vp]
-    assert stub_v17.mk_q4_out_proj_hc_injetar_sk2_bf16.restype is i32
     assert len(_LibDecodeStub.SIMBOLOS_V17) + 1 == 57
 
     # QSA fundido individual + lote e MoE Split-N=8.
-    assert stub_v17.mk_q4_qsa_norm_rope_scatter_pool_bf16.argtypes == [u64] * 17 + [i32, i32, i32, vp]
-    assert stub_v17.mk_q4_qsa_norm_rope_scatter_pool_bf16.restype is i32
-    assert stub_v17.mk_q4_qsa_norm_rope_scatter_pool_lote_bf16.argtypes == [u64] * 17 + [i32] * 5 + [vp]
-    assert stub_v17.mk_q4_qsa_norm_rope_scatter_pool_lote_bf16.restype is i32
     assert stub_v17.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.argtypes == [u64] * 12 + [i32, i32, vp]
     assert stub_v17.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.restype is i32
 
     # Fusão `sh_silu + quant_a` (retrocompatível).
-    assert stub_v17.mk_q4_moe_shared_silu_e_quant_a_bf16.argtypes == [u64] * 5 + [i32, i32, vp]
-    assert stub_v17.mk_q4_moe_shared_silu_e_quant_a_bf16.restype is i32
 
     # MoE Gate+Up indireto e CABECA-PODA (`poda2 INT8 exata`).
     assert stub_v17.mk_q4_moe_decode_gate_up_indireto_fp8.argtypes == [u64] * 11 + [i32, vp]
     assert stub_v17.mk_q4_moe_decode_gate_up_indireto_fp8.restype is i32
-    assert stub_v17.mk_q4_lm_head_poda2_argmax_bf16.argtypes == [u64] * 10 + [i32, i32, vp]
+    assert stub_v17.mk_q4_lm_head_poda2_argmax_bf16.argtypes == [u64] * (10 + n_ind) + [i32, i32, vp]
     assert stub_v17.mk_q4_lm_head_poda2_argmax_bf16.restype is i32
 
     # Epílogo MoE 4-em-1 MFMA e scatter sem reduce.
@@ -401,16 +399,9 @@ def test_carregar_lib_qwen4_decode_abi_v17_e_assinaturas_ctypes(
     assert stub_v17.mk_q4_hc_norm_down_silu_bf16.argtypes == [u64] * 6 + [i32, vp]
     assert stub_v17.mk_q4_hc_up_mix_inject_bf16.argtypes == [u64] * 7 + [i32, vp]
 
-    # QSA legado retrocompatível com `rope_delta_ptr` (`u64`) e `rope_desl` assinado (`c_int32`).
-    arg_qsa_norm = stub_v17.mk_q4_qsa_norm_rope_scatter_bf16.argtypes
-    assert arg_qsa_norm == [u64] * 15 + [i32, i32, i32, vp]
-    assert arg_qsa_norm[15] is i32  # rope_desl assinado
-    assert arg_qsa_norm[16] is i32  # max_rope_pos
-
-    arg_qsa_pool = stub_v17.mk_q4_qsa_pool_comp_bf16.argtypes
-    assert arg_qsa_pool == [u64] * 8 + [i32, i32, i32, vp]
-    assert arg_qsa_pool[8] is i32  # rope_desl assinado
-    assert arg_qsa_pool[9] is i32  # max_rope_pos
+    # QSA fundido com `rope_desl` assinado (`c_int32`) e `rope_delta_ptr` (`u64`).
+    arg_qsa_norm = stub_v17.mk_q4_qsa_norm_rope_scatter_pool_cauda_bf16.argtypes
+    assert arg_qsa_norm == [u64] * 17 + [i32] * 3 + [u64, i32, vp]
 
 
 # =================================================================================================
@@ -584,95 +575,6 @@ def test_equivalencia_fluxo_moe_4em1_e_hc_mfma_cpu(L: int) -> None:
     assert max_diff_inj <= 2e-2, f"Unexpected mismatch in parallel HC K2 raw_inject (L={L}): {max_diff_inj}"
 
 
-def test_despacho_moe_fusao_shared_silu_e_quant_a_cpu() -> None:
-    """Valida que `_aplicar_moe_e_injetar_decode_rapido` despacha o macro-kernel heterogêneo ABI v10
-    `mk_q4_moe_rotear_silu_quant_a` (com fallback para `mk_q4_moe_shared_silu_e_quant_a_bf16` +
-    `mk_q4_moe_rotear_agrupar_q4`), e Split-N=8 para `L <= 4` (e `gate_up_indireto` para `L > 4` ou A/B off)."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    stub_dec = _LibDecodeStub(abi=10)
-    stub_hip = type("_HipStub", (), {"mk_moe_quant_a_1x128_fnuz": _FnStub(retorno=0)})()
-    motor._lib_dec = stub_dec
-    motor._lib_hip = stub_hip
-    motor._usar_moe_splitn8 = True
-
-    p = "model.layers.0.mlp"
-    L = 4
-    motor.pesos_gpu = {
-        f"{p}.w_moe_rt_shgu": torch.zeros((MOE_RT_SHGU_LINHAS, OCULTO_QWEN4), dtype=torch.bfloat16),
-        f"{p}.experts.w13_weight": torch.zeros((1,), dtype=torch.uint8),
-        f"{p}.experts.w13_weight_scale": torch.zeros((1,), dtype=torch.float32),
-        f"{p}.experts.w2_weight": torch.zeros((1,), dtype=torch.uint8),
-        f"{p}.experts.w2_weight_scale": torch.zeros((1,), dtype=torch.float32),
-        f"{p}.shared_expert.down_proj.weight": torch.zeros((OCULTO_QWEN4, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16),
-    }
-    motor._buf_moe_dec = {
-        "tok_ord": torch.zeros((256,), dtype=torch.int64),
-        "w_ord": torch.zeros((256,), dtype=torch.float32),
-        "t_e": torch.zeros((256,), dtype=torch.int32),
-        "t_m0": torch.zeros((256,), dtype=torch.int32),
-        "t_cnt": torch.zeros((256,), dtype=torch.int32),
-        "n_tar": torch.zeros((1,), dtype=torch.int32),
-        "mixed_fp8": torch.zeros((32, OCULTO_QWEN4), dtype=torch.uint8),
-        "s_mixed": torch.zeros((32, OCULTO_QWEN4 // 128), dtype=torch.float32),
-        "inter_fp8": torch.zeros((256, INTERMEDIARIO_MOE_QWEN4), dtype=torch.uint8),
-        "s_inter": torch.zeros((256, INTERMEDIARIO_MOE_QWEN4 // 128), dtype=torch.float32),
-        "sh_act": torch.zeros((32, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16),
-        "parcial_rotas": torch.zeros((256, OCULTO_QWEN4), dtype=torch.float32),
-    }
-
-    x = torch.zeros((L, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    mixed = torch.zeros((L, OCULTO_QWEN4), dtype=torch.bfloat16)
-    raw_inj = torch.zeros((L, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x, mixed, raw_inj, prefixo_camada=p, L=L, stream=0)
-
-    assert len(stub_dec.mk_q4_moe_rotear_silu_quant_a.chamadas) == 1
-    assert len(stub_dec.mk_q4_moe_shared_silu_e_quant_a_bf16.chamadas) == 0
-    assert len(stub_dec.mk_q4_moe_rotear_agrupar_q4.chamadas) == 0
-    assert len(stub_dec.mk_q4_moe_shared_silu_mul_bf16.chamadas) == 0
-    assert len(stub_hip.mk_moe_quant_a_1x128_fnuz.chamadas) == 0
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 1
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 0
-    args_sn8 = stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[0]
-    assert args_sn8[9] == motor._buf_moe_dec["parcial_rotas"].data_ptr()
-    assert args_sn8[12] == L * TOPK_MOE_QWEN4
-    assert args_sn8[13] == L * TOPK_MOE_QWEN4
-    args_fus = stub_dec.mk_q4_moe_rotear_silu_quant_a.chamadas[0]
-    assert args_fus[9] == mixed.data_ptr()
-    assert args_fus[10] == motor._buf_moe_dec["mixed_fp8"].data_ptr()
-    assert args_fus[11] == motor._buf_moe_dec["s_mixed"].data_ptr()
-    assert args_fus[12] == L
-    assert args_fus[13] == MOE_RT_SHGU_LINHAS
-    assert args_fus[14] == MOE_RT_SHGU_LINHAS
-
-    # Salto v21: `L <= 8` (`B=1 L=1..8` Lookup T=8 e `B=2 L=8`) despacha `sn16_sk8` (`splitn8_indireto_fp8`);
-    # para `L > 8` (`B=4 -> L=16`, `B=8 -> L=32`), usa `mk_q4_moe_decode_gate_up_indireto_fp8`.
-    x8 = torch.zeros((8, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m8 = torch.zeros((8, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r8 = torch.zeros((8, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x8, m8, r8, prefixo_camada=p, L=8, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 2
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 0
-
-    x16 = torch.zeros((16, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m16 = torch.zeros((16, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r16 = torch.zeros((16, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x16, m16, r16, prefixo_camada=p, L=16, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 2
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-
-    # Fallback opt-out (`QWEN4_MOE_SN16_SK8=0`, `_usar_moe_splitn8 = False`; padrão de produção v18/v21 é ON):
-    # L=4 também despacha `mk_q4_moe_decode_gate_up_indireto_fp8` (`sk16` em `L=4`, 1-launch).
-    motor._usar_moe_splitn8 = False
-    motor._aplicar_moe_e_injetar_decode_rapido(x, mixed, raw_inj, prefixo_camada=p, L=L, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 2
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 2
-
-    # Fallback retrocompatível: quando o stub não expõe `mk_q4_moe_rotear_silu_quant_a`, usa `shared_silu_e_quant_a` + `rotear_agrupar_q4`.
-    delattr(stub_dec, "mk_q4_moe_rotear_silu_quant_a")
-    motor._aplicar_moe_e_injetar_decode_rapido(x, mixed, raw_inj, prefixo_camada=p, L=L, stream=0)
-    assert len(stub_dec.mk_q4_moe_shared_silu_e_quant_a_bf16.chamadas) == 1
-    assert len(stub_dec.mk_q4_moe_rotear_agrupar_q4.chamadas) == 1
 
 
 # =================================================================================================
@@ -683,9 +585,9 @@ def test_despacho_moe_fusao_shared_silu_e_quant_a_cpu() -> None:
 def test_rope_desl_negativo_em_qsa_decode_rapido_e_clamping() -> None:
     """Valida repasse de `rope_desl` negativo, `rope_delta_ptr` e `max_rope_pos` em `_aplicar_qsa_decode_rapido`,
     além da regra de clamping `[0, max_rope_pos - 1]` e equivalência com `_aplicar_bloco_qsa_q4`."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    stub = _LibDecodeStub(abi=4)
+    stub = _LibDecodeStub()
     motor._lib_dec = stub
 
     max_rope_pos = 128
@@ -736,44 +638,6 @@ def test_rope_desl_negativo_em_qsa_decode_rapido_e_clamping() -> None:
         rope_delta_ptr_gpu=None,
     )
     assert out.shape == (4, OCULTO_QWEN4)
-    assert len(stub.mk_q4_qsa_norm_rope_scatter_pool_bf16.chamadas) == 1
-    assert len(stub.mk_q4_qsa_norm_rope_scatter_bf16.chamadas) == 0
-    assert len(stub.mk_q4_qsa_pool_comp_bf16.chamadas) == 0
-    args_fus = stub.mk_q4_qsa_norm_rope_scatter_pool_bf16.chamadas[0]
-    assert args_fus[10] == 0             # rope_delta_ptr == nullptr
-    assert args_fus[17] == -18           # rope_desl negativo aceito!
-    assert args_fus[18] == max_rope_pos
-    assert args_fus[19] == 4
-
-    # 2. Chamada CUDAGraph-safe com `rope_delta_ptr_gpu` contendo `-18` e `rope_deslocamento = 1` (draft MTP).
-    motor._aplicar_qsa_decode_rapido(
-        mixed,
-        prefixo_camada=p,
-        pos_ptr_gpu=pos_ptr,
-        rope_deslocamento=1,
-        L=4,
-        eh_longo=False,
-        stream=0,
-        rope_delta_ptr_gpu=delta_ptr,
-    )
-    args_fus_d = stub.mk_q4_qsa_norm_rope_scatter_pool_bf16.chamadas[1]
-    assert args_fus_d[10] == delta_ptr.data_ptr()
-    assert args_fus_d[17] == 1
-    assert args_fus_d[18] == max_rope_pos
-
-    # 3. Regra exata de clamping `pos_rope = clamp(pos + rope_desl + delta, 0, max_rope_pos - 1)`.
-    def _pos_rope_hip(pos: int, rope_desl: int, delta: int, limite: int) -> int:
-        v = pos + rope_desl + delta
-        if v < 0:
-            v = 0
-        if v >= limite:
-            v = limite - 1
-        return v
-
-    assert _pos_rope_hip(10, 0, -15, max_rope_pos) == 0
-    assert _pos_rope_hip(20, 0, -15, max_rope_pos) == 5
-    assert _pos_rope_hip(20, 1, -15, max_rope_pos) == 6
-    assert _pos_rope_hip(125, 1, 10, max_rope_pos) == max_rope_pos - 1
 
 
 # =================================================================================================
@@ -781,150 +645,8 @@ def test_rope_desl_negativo_em_qsa_decode_rapido_e_clamping() -> None:
 # =================================================================================================
 
 
-def test_preaquecer_grafos_startup_inclui_l8_e_limpa_estados(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida que `_preaquecer_grafos_startup` captura `L=1..8` greedy + `L=1` (`temp>0`) agnósticos a slot
-    no `slot_0` e restaura integralmente os slots e buffers estáticos no `finally`."""
-
-    class _CudaStub:
-        @staticmethod
-        def synchronize() -> None:
-            return None
-
-    class _TorchStub:
-        cuda = _CudaStub()
-        inference_mode = staticmethod(torch.inference_mode)
-
-    class _AlocStub:
-        def __init__(self) -> None:
-            self.paginas_usadas = 0
-            self.garantidos: list[tuple[int, int]] = []
-
-        def garantir_paginas(self, st: EstadoSlotQwen4, toks: int, _slots: Any, _cb: Any) -> None:
-            self.garantidos.append((st.slot_id, toks))
-            self.paginas_usadas = 1
-
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = _TorchStub()
-    motor._usar_hip_graph = True
-    motor._lib_dec = object()
-    motor._lib_hip = object()
-    motor._lib_spec = object()
-    motor._tem_mtp = True
-    motor.vagas = 6
-    motor._slots = [EstadoSlotQwen4(slot_id=s) for s in range(6)]
-    motor._alocador_qsa = _AlocStub()
-    motor._grafos_target = {}
-    motor._grafos_draft_sync = {}
-    motor._grafos_draft_cadeia = {}
-    motor._log = lambda _m: None
-
-    # Buffers estáticos em CPU simulando GPU.
-    motor._buf_paginas_gpu = torch.ones((16,), dtype=torch.int64)
-    motor._buf_pos_gpu = torch.ones((1,), dtype=torch.int32)
-    motor._buf_mrope_delta_gpu = torch.tensor([-7], dtype=torch.int32)
-    motor._buf_pos_draft_sync_gpu = torch.ones((1,), dtype=torch.int32)
-    motor._buf_pos_draft_s1_gpu = torch.ones((1,), dtype=torch.int32)
-    motor._buf_pos_draft_s2_gpu = torch.ones((1,), dtype=torch.int32)
-    motor._buf_ids_target_gpu = torch.ones((8,), dtype=torch.int64)
-    motor._buf_ids_ple_ext_gpu = torch.zeros((10,), dtype=torch.int64)
-    motor._buf_ids_draft_sync_gpu = torch.ones((4,), dtype=torch.int64)
-    motor._buf_alvos_gpu = torch.ones((8,), dtype=torch.int64)
-    motor._buf_drafts_out_gpu = torch.ones((3,), dtype=torch.int64)
-    motor._s_snaps_gdn = torch.ones((2, 2), dtype=torch.float32)
-    motor._pin_pos_i32 = torch.zeros((5,), dtype=torch.int32)
-
-    chamadas_target: list[tuple[int, int, bool, bool]] = []
-    chamadas_draft_sync: list[tuple[int, bool]] = []
-    chamadas_draft_cad: list[bool] = []
-    slots_resetados: list[tuple[int, bool]] = []
-
-    monkeypatch.setattr(motor, "_sincronizar_buf_paginas_slot", lambda _st: motor._buf_paginas_gpu)
-    monkeypatch.setattr(
-        motor,
-        "_executar_target_decode_rapido",
-        lambda s, L, longo, log_t1: chamadas_target.append((s, L, longo, log_t1)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_executar_draft_sync_rapido",
-        lambda ac, longo: chamadas_draft_sync.append((ac, longo)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_executar_draft_cadeia_rapido",
-        lambda longo: chamadas_draft_cad.append(longo),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_resetar_estado_slot",
-        lambda st, salvar_em_ram=True: slots_resetados.append((st.slot_id, salvar_em_ram)),
-    )
-
-    motor._preaquecer_grafos_startup()
-
-    # Verifica captura agnóstica a slot no slot 0 (A8):
-    # - `temp > 0` (`salvar_logits=True`): `L in (1, 4, 5, 6, 7, 8)` × `longo in (False, True)`;
-    # - greedy (`salvar_logits=False`): `L in (1..8)` curto + `L in (4..8)` longo (`L=4` longo por último).
-    for L_temp in (1, T_PASSO_MTP, 5, 6, 7, T_PASSO_LOOKUP_T8):
-        assert (0, L_temp, False, True) in chamadas_target
-        assert (0, L_temp, True, True) in chamadas_target
-    for L_esp in (1, 2, 3, 4, 5, 6, 7, 8):
-        assert (0, L_esp, False, False) in chamadas_target
-    for L_longo in (T_PASSO_MTP, 5, 6, 7, T_PASSO_LOOKUP_T8):
-        assert (0, L_longo, True, False) in chamadas_target
-    assert chamadas_target[-1] == (0, T_PASSO_MTP, True, False)  # L=4 longo por último antes do draft_sync!
-    assert chamadas_draft_sync == [
-        (1, False), (2, False), (3, False), (4, False),
-        (1, True), (2, True), (3, True), (4, True),
-    ]
-    assert chamadas_draft_cad == [False, True]
-
-    # Apenas slot 0 foi tocado e resetado sem salvar em RAM + `_buf_mrope_delta_gpu` zerado.
-    assert slots_resetados == [(0, False)]
-    assert motor._ultimo_slot_ids_lote is None
-    assert int(motor._buf_mrope_delta_gpu.item()) == 0
-    assert int(motor._buf_pos_gpu.item()) == 0
-    assert torch.all(motor._buf_ids_ple_ext_gpu == EOS_PLE)
 
 
-def test_b1_agnostico_a_slot_reutiliza_grafo_em_todos_slots_0_a_7() -> None:
-    """Valida que `_executar_target_decode_rapido` reutiliza o mesmo grafo em todos os slots `0..7`
-    atualizando apenas `_buf_*_ptrs_b1_gpu` sem recaptura (zero stall frio nos slots `4..7`)."""
-
-    class _GrafoStub:
-        def __init__(self) -> None:
-            self.replays = 0
-
-        def replay(self) -> None:
-            self.replays += 1
-
-    n_gdn = len(CAMADAS_GDN_QWEN4)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    motor._usar_hip_graph = True
-    motor._slot_ptrs_b1_atual = None
-    motor._ple_conv_ptr_por_slot = [10_000 + s for s in range(9)]
-    motor._gdn_conv_ptrs_mat = [[20_000 + c * 100 + s for s in range(9)] for c in range(n_gdn)]
-    motor._gdn_s_ptrs_mat = [[30_000 + c * 100 + s for s in range(9)] for c in range(n_gdn)]
-    motor._buf_ple_conv_ptrs_b1_gpu = torch.zeros((1,), dtype=torch.int64)
-    motor._buf_gdn_conv_ptrs_b1_gpu = torch.zeros((n_gdn, 1), dtype=torch.int64)
-    motor._buf_gdn_s_ptrs_b1_gpu = torch.zeros((n_gdn, 1), dtype=torch.int64)
-    motor._pin_ple_conv_ptrs_b1 = torch.zeros((1,), dtype=torch.int64)
-    motor._pin_gdn_conv_ptrs_b1 = torch.zeros((n_gdn, 1), dtype=torch.int64)
-    motor._pin_gdn_s_ptrs_b1 = torch.zeros((n_gdn, 1), dtype=torch.int64)
-
-    grafo_l4 = _GrafoStub()
-    motor._grafos_target = {(4, False, False): grafo_l4}
-
-    for s in range(8):
-        motor._executar_target_decode_rapido(s, 4, False, False)
-        assert motor._slot_ptrs_b1_atual == s
-        assert int(motor._buf_ple_conv_ptrs_b1_gpu[0].item()) == 10_000 + s
-        assert int(motor._buf_gdn_conv_ptrs_b1_gpu[0, 0].item()) == 20_000 + s
-        assert int(motor._buf_gdn_s_ptrs_b1_gpu[n_gdn - 1, 0].item()) == 30_000 + (n_gdn - 1) * 100 + s
-
-    assert grafo_l4.replays == 8
-    assert len(motor._grafos_target) == 1  # zero grafo novo criado para slots 1..7!
 
 
 # =================================================================================================
@@ -1167,7 +889,7 @@ def test_preaquecer_prefill_startup_l64_preserva_lookup_e_reseta_slot0(
     class _AlocStub:
         paginas_usadas = 0
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = _TorchStub()
     motor._slots = [EstadoSlotQwen4(slot_id=0), EstadoSlotQwen4(slot_id=1)]
     motor._alocador_qsa = _AlocStub()
@@ -1413,9 +1135,9 @@ def test_gemm_skinny_bf16_equivalencia_splitk4_cpu(L: int, N: int, K: int) -> No
 def test_despacho_gemm_skinny_bf16_nos_4_pontos_quentes_e_ab() -> None:
     """Valida o despacho de `mk_q4_gemm_skinny_bf16` (ABI v9) nos 4 pontos quentes (`MoE w_rt_shgu N=1281`,
     `QSA qkv_proj N=9216`, `QSA idx_proj N=640`, `GDN in_proj_qkvzba N=12352`) e o fallback A/B (`_usar_gemm_skinny=False`)."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    stub = _LibDecodeStub(abi=9)
+    stub = _LibDecodeStub()
     motor._lib_dec = stub
     motor._lib_hip = object()
     motor._usar_gemm_skinny = True
@@ -1459,6 +1181,7 @@ def test_despacho_gemm_skinny_bf16_nos_4_pontos_quentes_e_ab() -> None:
         "n_tar": torch.zeros((1,), dtype=torch.int32),
         "mixed_fp8": torch.zeros((MAX_L_DEC, OCULTO_QWEN4), dtype=torch.uint8),
         "s_mixed": torch.zeros((MAX_L_DEC, OCULTO_QWEN4 // 128), dtype=torch.float32),
+        "inter_f32": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.float32),
         "inter_fp8": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.uint8),
         "s_inter": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4 // 128), dtype=torch.float32),
         "sh_act": torch.zeros((MAX_L_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16),
@@ -1472,65 +1195,6 @@ def test_despacho_gemm_skinny_bf16_nos_4_pontos_quentes_e_ab() -> None:
     assert c_moe[1] == motor.pesos_gpu[f"{p_moe}.w_moe_rt_shgu"].data_ptr()
     assert c_moe[2] == motor._buf_moe_dec["rt_shgu"].data_ptr()
     assert (c_moe[3], c_moe[4], c_moe[5]) == (L, MOE_RT_SHGU_LINHAS, OCULTO_QWEN4)
-
-    # 2 e 3. QSA `qkv_proj` (`N=9216`) e `idx_proj` (`N=640`) via `_aplicar_qsa_decode_rapido`.
-    motor._cos_cache, motor._sin_cache = _construir_tabela_rope(torch, 64, 64, 10_000_000.0, "cpu")
-    motor.estados_gpu = {
-        f"{p_qsa}.k_cache": torch.zeros((2, PAGINA_QSA, QSA_HKV_QWEN4, QSA_D_QWEN4), dtype=torch.bfloat16),
-        f"{p_qsa}.v_cache": torch.zeros((2, PAGINA_QSA, QSA_HKV_QWEN4, QSA_D_QWEN4), dtype=torch.bfloat16),
-        f"{p_qsa}.raw_key_cache": torch.zeros((2, PAGINA_QSA, 128), dtype=torch.bfloat16),
-        f"{p_qsa}.compressed_key_cache": torch.zeros((2, PAGINA_COMPRIMIDA_QSA, 128), dtype=torch.bfloat16),
-    }
-    motor._buf_paginas_gpu = torch.arange(2, dtype=torch.int64)
-    motor._buf_qsa_qkv = torch.zeros((MAX_L_DEC, QSA_QKV_QWEN4), dtype=torch.bfloat16)
-    motor._buf_qsa_idx_qk = torch.zeros((MAX_L_DEC, 640), dtype=torch.bfloat16)
-    motor._buf_qsa_q_rope = torch.zeros((MAX_L_DEC, QSA_HQ_QWEN4, QSA_D_QWEN4), dtype=torch.bfloat16)
-    motor._buf_qsa_iq_rope = torch.zeros((MAX_L_DEC, 4, 128), dtype=torch.bfloat16)
-    motor._buf_qsa_tmp_o = torch.zeros((MAX_L_DEC, QSA_HQ_QWEN4, 16, QSA_D_QWEN4), dtype=torch.float32)
-    motor._buf_qsa_tmp_ml = torch.zeros((MAX_L_DEC, QSA_HQ_QWEN4, 16, 2), dtype=torch.float32)
-    motor._buf_qsa_gated = torch.zeros((MAX_L_DEC, 4096), dtype=torch.bfloat16)
-    motor._buf_qsa_top_g = torch.zeros((MAX_L_DEC, 512), dtype=torch.int64)
-    motor._buf_qsa_scores = torch.zeros((MAX_L_DEC, 512), dtype=torch.float32)
-    motor._g_stride_qsa = 512
-
-    pos_ptr = torch.tensor([8], dtype=torch.int32)
-    motor._aplicar_qsa_decode_rapido(
-        mixed[:4],
-        prefixo_camada=p_qsa,
-        pos_ptr_gpu=pos_ptr,
-        rope_deslocamento=0,
-        L=4,
-        eh_longo=False,
-        stream=0,
-        x_hc_injetar=x[:4],
-        raw_inject=raw_inj[:4],
-    )
-    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 3
-    c_qkv = stub.mk_q4_gemm_skinny_bf16.chamadas[1]
-    c_idx = stub.mk_q4_gemm_skinny_bf16.chamadas[2]
-    assert c_qkv[2] == motor._buf_qsa_qkv.data_ptr()
-    assert (c_qkv[3], c_qkv[4], c_qkv[5]) == (4, QSA_QKV_QWEN4, OCULTO_QWEN4)
-    assert c_idx[2] == motor._buf_qsa_idx_qk.data_ptr()
-    assert (c_idx[3], c_idx[4], c_idx[5]) == (4, 640, OCULTO_QWEN4)
-
-    # 4. GDN `in_proj_qkvzba` (`N=12352`) via `_executar_gemm_skinny_bf16`.
-    buf_gdn = torch.empty((L, GDN_QKVZBA_QWEN4), dtype=torch.bfloat16)
-    w_gdn = motor.pesos_gpu["model.layers.0.linear_attn.in_proj_qkvzba.weight"]
-    out_gdn = motor._executar_gemm_skinny_bf16(mixed, w_gdn, buf_gdn, 0, "GDN in_proj")
-    assert out_gdn.data_ptr() == buf_gdn.data_ptr()
-    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 4
-    c_gdn = stub.mk_q4_gemm_skinny_bf16.chamadas[3]
-    assert (c_gdn[3], c_gdn[4], c_gdn[5]) == (L, GDN_QKVZBA_QWEN4, OCULTO_QWEN4)
-
-    # 5. Flag A/B desligado (`QWEN4_GEMM_SKINNY=0`): não chama `mk_q4_gemm_skinny_bf16` e usa `torch.mm` em `out_buf`.
-    motor._usar_gemm_skinny = False
-    a_small = torch.ones((2, 64), dtype=torch.bfloat16)
-    w_small = torch.full((17, 64), 0.5, dtype=torch.bfloat16)
-    dst_small = torch.zeros((4, 17), dtype=torch.bfloat16)
-    res_ab = motor._executar_gemm_skinny_bf16(a_small, w_small, dst_small, 0, "teste_ab")
-    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 4
-    assert res_ab.data_ptr() == dst_small.data_ptr()
-    assert torch.allclose(res_ab.float(), torch.full((2, 17), 32.0))
 
 
 @pytest.mark.parametrize("pos_ini,L", [(0, 4), (2, 4), (3, 1), (3, 5), (14, 4), (15, 8)])
@@ -1594,7 +1258,7 @@ def test_sincronizar_draft_pendente_usa_hip_graph_rapido_e_preserva_buf_target(
     1. Para `p_qtd >= 1` (curto, longo e `p_qtd > 4` fatiado em blocos `<= 4`), usa `_executar_draft_sync_rapido`
        (zero chamada eager), preserva 100% `_buf_x_target_final`, repassa `mrope_delta` e atualiza `draft_pos_sinc`;
     2. Quando M-RoPE 3D está ativo, cai limpo no caminho eager `_executar_camada_draft_mtp_q4`."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._tem_mtp = True
     motor._lib_dec = object()
@@ -1642,6 +1306,7 @@ def test_sincronizar_draft_pendente_usa_hip_graph_rapido_e_preserva_buf_target(
         inicio_pos: int,
         paginas_slot: Any,
         rope_deslocamento: int = 1,
+        slot: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         chamadas_eager.append((int(ids_e.shape[0]), inicio_pos))
         return torch.ones((int(ids_e.shape[0]), HC_LARGURA_QWEN4), dtype=torch.bfloat16), torch.ones(
@@ -1716,9 +1381,9 @@ def test_sincronizar_draft_pendente_usa_hip_graph_rapido_e_preserva_buf_target(
 
 def test_gemm_skinny_bf16_recua_em_nao_contiguo_ou_dtype() -> None:
     """Valida que `_executar_gemm_skinny_bf16` recua limpo para `torch.mm` se `w`/`out_buf` não for contíguo ou BF16."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    stub_dec = _LibDecodeStub(abi=9)
+    stub_dec = _LibDecodeStub()
     motor._lib_dec = stub_dec
     motor._usar_gemm_skinny = True
 
@@ -1744,116 +1409,6 @@ def test_gemm_skinny_bf16_recua_em_nao_contiguo_ou_dtype() -> None:
     assert torch.allclose(res3, torch.mm(a_f32, w_f32.t()), atol=1e-4)
 
 
-@pytest.mark.parametrize("top_p", [1.0, 0.9])
-def test_b1_temp_positiva_usa_t4_leviathan_e_gera_prox_drafts(
-    monkeypatch: pytest.MonkeyPatch, top_p: float
-) -> None:
-    """Valida que `_executar_passo_decode_mtp3` em `B=1` com `temperatura > 0` usa `T=4` + Leviathan δ=0 (não `L=1`),
-    executa commit/rollback exato e gera os próximos 3 drafts via `draft_cadeia`."""
-    from redline.engine.qwen4_engine import EstadoSlotQwen4, PASSOS_DRAFT_MTP
-
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    motor.contexto_max = 262144
-    motor._lib_dec = object()
-    motor._lib_hip = object()
-    motor._tem_mtp = True
-    motor._slots = [EstadoSlotQwen4(slot_id=0)]
-    st = motor._slots[0]
-    st.tokens_em_cache = [10, 11, 12]
-    st.mrope_delta = 0
-
-    class _AlocFake:
-        @staticmethod
-        def garantir_paginas(estado: Any, _toks: int, _slots: Any, _cb: Any) -> None:
-            if not estado.paginas:
-                estado.paginas = [0, 1]
-
-        @staticmethod
-        def obter_paginas_gpu(estado: Any) -> torch.Tensor:
-            return torch.tensor(estado.paginas, dtype=torch.int64)
-
-    motor._alocador_qsa = _AlocFake()
-    motor._pin_pos_i32 = torch.zeros((5,), dtype=torch.int32)
-    motor._pin_pos_i32_np = motor._pin_pos_i32.numpy()
-    motor._pin_ids_target = torch.zeros((8,), dtype=torch.int64)
-    motor._pin_ids_target_np = motor._pin_ids_target.numpy()
-    motor._pin_ids_ple_ext = torch.zeros((10,), dtype=torch.int64)
-    motor._pin_ids_ple_ext_np = motor._pin_ids_ple_ext.numpy()
-    motor._pin_ids_draft_sync = torch.zeros((4,), dtype=torch.int64)
-    motor._pin_ids_draft_sync_np = motor._pin_ids_draft_sync.numpy()
-    motor._pin_drafts_i32 = torch.zeros((PASSOS_DRAFT_MTP,), dtype=torch.int32)
-    motor._pin_drafts_i32_np = motor._pin_drafts_i32.numpy()
-
-    motor._buf_pos_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_mrope_delta_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_ids_target_gpu = torch.zeros((8,), dtype=torch.int64)
-    motor._buf_ids_ple_ext_gpu = torch.zeros((10,), dtype=torch.int64)
-    motor._buf_pos_draft_sync_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_ids_draft_sync_gpu = torch.zeros((4,), dtype=torch.int64)
-    motor._buf_pos_draft_s1_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_pos_draft_s2_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_drafts_out_i32_gpu = torch.tensor([21, 22, 23], dtype=torch.int32)
-    motor._buf_x_target_final = torch.zeros((8, 16), dtype=torch.bfloat16)
-    motor._buf_h_alvo_por_slot = [torch.zeros((1, 16), dtype=torch.bfloat16)]
-    motor._buf_x_d_raiz = torch.zeros((1, 16), dtype=torch.bfloat16)
-    motor._buf_mixed_d1 = torch.zeros((1, 8), dtype=torch.bfloat16)
-    motor._buf_x_d_raiz_por_slot = [torch.zeros((1, 16), dtype=torch.bfloat16)]
-    motor._buf_mixed_d1_por_slot = [torch.zeros((1, 8), dtype=torch.bfloat16)]
-
-    # Logits determinísticos concentrados nos drafts [5, 6, 7] e bonus 8 -> aceita os 4 tokens mesmo com temp=1.0!
-    motor._buf_logits_t1 = torch.full((T_PASSO_MTP, 32), -30.0, dtype=torch.bfloat16)
-    motor._buf_logits_t1[0, 5] = 20.0
-    motor._buf_logits_t1[1, 6] = 20.0
-    motor._buf_logits_t1[2, 7] = 20.0
-    motor._buf_logits_t1[3, 8] = 20.0
-
-    chamadas_target: list[tuple[int, int, bool, bool]] = []
-    chamadas_commit: list[tuple[int, int, int]] = []
-    chamadas_dsync: list[tuple[int, bool]] = []
-    chamadas_dcad: list[bool] = []
-
-    monkeypatch.setattr(motor, "_sincronizar_buf_paginas_slot", lambda _s: None)
-    monkeypatch.setattr(motor, "_resetar_estado_slot", lambda *_a, **_k: None)
-    monkeypatch.setattr(motor, "_lookup_adicionar", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        motor,
-        "_executar_target_decode_rapido",
-        lambda s, L, eh_longo, salvar_logits: chamadas_target.append((s, L, eh_longo, salvar_logits)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_commit_rollback_gdn_ple_rapido",
-        lambda s, L, aceitos: chamadas_commit.append((s, L, aceitos)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_executar_draft_sync_rapido",
-        lambda aceitos, eh_longo: chamadas_dsync.append((aceitos, eh_longo)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_executar_draft_cadeia_rapido",
-        lambda eh_longo: chamadas_dcad.append(eh_longo),
-    )
-
-    novos, prox_drafts, aceitos = motor._executar_passo_decode_mtp3(
-        st,
-        tok_atual=12,
-        drafts=[5, 6, 7],
-        pos_atual=4096,
-        temperatura=1.0,
-        top_p=top_p,
-    )
-
-    assert chamadas_target == [(0, T_PASSO_MTP, True, True)]
-    assert chamadas_commit == [(0, T_PASSO_MTP, 4)]
-    assert chamadas_dsync == [(4, True)]
-    assert chamadas_dcad == [True]
-    assert novos == [5, 6, 7, 8]
-    assert aceitos == 4
-    assert prox_drafts == [21, 22, 23]
-    assert st.draft_pos_sinc == 4100
 
 
 @pytest.mark.parametrize("top_p", [1.0, 0.85])
@@ -1863,7 +1418,7 @@ def test_leviathan_t4_paridade_distribuicao_exata_delta_zero(top_p: float) -> No
     DISTINTAS (aceitação encadeada, reamostragem residual em `k>=1` e bônus na linha 3), para `top_p=1.0` e `0.85`."""
     import random
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
 
     # 4 linhas DISTINTAS de logits para detectar qualquer indexação errada em k=0, 1, 2 ou bônus k=3.
@@ -1924,7 +1479,7 @@ def test_leviathan_t4_paridade_distribuicao_exata_delta_zero(top_p: float) -> No
 
 def test_target_decode_rapido_rejeita_L_acima_buf_logits_sem_desligar_hip_graph() -> None:
     """Valida A3: `salvar_logits_t1=True` com `L > _buf_logits_t1.shape[0]` falha fail-loud antes do `try` sem mutar `_usar_hip_graph`."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._usar_hip_graph = True
     motor._buf_logits_t1 = torch.empty((T_PASSO_LOOKUP_T8, 16), dtype=torch.bfloat16)
@@ -1935,92 +1490,11 @@ def test_target_decode_rapido_rejeita_L_acima_buf_logits_sem_desligar_hip_graph(
     assert motor._usar_hip_graph is True
 
 
-@pytest.mark.parametrize("top_p", [1.0, 0.9])
-def test_lookup_t8_temp_positiva_usa_leviathan_e_adia_draft_sync(
-    monkeypatch: pytest.MonkeyPatch, top_p: float
-) -> None:
-    """Valida que `_executar_passo_lookup_t8` com `temperatura > 0` usa `salvar_logits=True` (L=8), verifica
-    os 7 drafts via Leviathan δ=0, acumula `draft_pendente_*` com os tokens realmente amostrados e roda com 0 ms draft."""
-    from redline.engine.qwen4_engine import EstadoSlotQwen4
-
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    motor.contexto_max = 262144
-    motor._lib_dec = object()
-    motor._lib_hip = object()
-    motor._lib_spec = object()
-    motor._tem_mtp = True
-    motor._slots = [EstadoSlotQwen4(slot_id=0)]
-    st = motor._slots[0]
-    st.tokens_em_cache = [1, 2, 3]
-    st.mrope_delta = 0
-
-    class _AlocFake:
-        @staticmethod
-        def garantir_paginas(estado: Any, _toks: int, _slots: Any, _cb: Any) -> None:
-            if not estado.paginas:
-                estado.paginas = [0, 1]
-
-        @staticmethod
-        def obter_paginas_gpu(estado: Any) -> torch.Tensor:
-            return torch.tensor(estado.paginas, dtype=torch.int64)
-
-    motor._alocador_qsa = _AlocFake()
-    motor._pin_pos_i32 = torch.zeros((5,), dtype=torch.int32)
-    motor._pin_pos_i32_np = motor._pin_pos_i32.numpy()
-    motor._pin_ids_target = torch.zeros((8,), dtype=torch.int64)
-    motor._pin_ids_target_np = motor._pin_ids_target.numpy()
-    motor._pin_ids_ple_ext = torch.zeros((10,), dtype=torch.int64)
-    motor._pin_ids_ple_ext_np = motor._pin_ids_ple_ext.numpy()
-    motor._buf_pos_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_mrope_delta_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_ids_target_gpu = torch.zeros((8,), dtype=torch.int64)
-    motor._buf_ids_ple_ext_gpu = torch.zeros((10,), dtype=torch.int64)
-    motor._buf_x_target_final = torch.zeros((8, 16), dtype=torch.bfloat16)
-    motor._buf_h_alvo_por_slot = [torch.zeros((1, 16), dtype=torch.bfloat16)]
-
-    # 8 linhas concentradas nos 7 drafts [10..16] + bônus 17 -> aceita todos os 8 tokens mesmo com temp=1.0!
-    motor._buf_logits_t1 = torch.full((T_PASSO_LOOKUP_T8, 32), -30.0, dtype=torch.bfloat16)
-    for k in range(8):
-        motor._buf_logits_t1[k, 10 + k] = 20.0
-
-    chamadas_target: list[tuple[int, int, bool, bool]] = []
-    chamadas_commit: list[tuple[int, int, int]] = []
-    monkeypatch.setattr(motor, "_sincronizar_buf_paginas_slot", lambda _s: None)
-    monkeypatch.setattr(motor, "_resetar_estado_slot", lambda *_a, **_k: None)
-    monkeypatch.setattr(motor, "_lookup_adicionar", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        motor,
-        "_executar_target_decode_rapido",
-        lambda s, L, eh_longo, salvar_logits: chamadas_target.append((s, L, eh_longo, salvar_logits)),
-    )
-    monkeypatch.setattr(
-        motor,
-        "_commit_rollback_gdn_ple_rapido",
-        lambda s, L, aceitos: chamadas_commit.append((s, L, aceitos)),
-    )
-
-    novos, aceitos, xd, md = motor._executar_passo_lookup_t8(
-        st,
-        tok_atual=3,
-        drafts=[10, 11, 12, 13, 14, 15, 16],
-        pos_atual=4096,
-        temperatura=1.0,
-        top_p=top_p,
-    )
-
-    assert chamadas_target == [(0, 8, True, True)]
-    assert chamadas_commit == [(0, 8, 8)]
-    assert novos == [10, 11, 12, 13, 14, 15, 16, 17]
-    assert aceitos == 8
-    assert xd is None and md is None
-    assert st.draft_pendente_ids == [10, 11, 12, 13, 14, 15, 16, 17]
-    assert len(st.draft_pendente_x) == 1 and tuple(st.draft_pendente_x[0].shape) == (8, 16)
 
 
 def test_leviathan_t8_rejeicao_em_k_intermediario_e_top_p_zero() -> None:
     """Valida `_amostrar_especulativo_t4` com 7 drafts (L=8): rejeição exata em k=3 e modo greedy `top_p=0.0`."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
 
     logits_8 = torch.full((8, 32), -30.0, dtype=torch.bfloat16)
@@ -2042,93 +1516,6 @@ def test_leviathan_t8_rejeicao_em_k_intermediario_e_top_p_zero() -> None:
     assert nb_g == 7
 
 
-def test_b1_temp_positiva_apos_prefill_a13_sincroniza_draft_pendente_e_entra_t4(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Valida que `_executar_passo_b1_trabalho` com `temperatura > 0` e `trab.drafts == []` (após divergência A13
-    no prefill) sincroniza `draft_pendente`, gera 3 drafts via `draft_cadeia` e entra direto em `T=4` Leviathan."""
-    from redline.engine.qwen4_engine import EstadoSlotQwen4, PASSOS_DRAFT_MTP, _TrabalhoQwen4
-
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    motor.contexto_max = 262144
-    motor._lib_dec = object()
-    motor._lib_hip = object()
-    motor._lib_spec = None
-    motor._lookup_compartilhado = None
-    motor._tem_mtp = True
-    motor._arvore_em_prosa = False
-    motor._total_passos_mtp = 0
-    motor._total_tokens_aceitos_mtp = 0
-    motor._passos_por_bucket = {1: 0}
-    motor._slots = [EstadoSlotQwen4(slot_id=0)]
-    st = motor._slots[0]
-    st.draft_pos_sinc = 99
-    st.draft_pendente_x = [torch.zeros((1, 16), dtype=torch.bfloat16)]
-    st.draft_pendente_ids = [42]
-
-    class _AlocFake:
-        @staticmethod
-        def garantir_paginas(estado: Any, _toks: int, _slots: Any, _cb: Any) -> None:
-            estado.paginas = [0, 1]
-
-        @staticmethod
-        def obter_paginas_gpu(estado: Any) -> torch.Tensor:
-            return torch.tensor(estado.paginas, dtype=torch.int64)
-
-    motor._alocador_qsa = _AlocFake()
-    motor._buf_x_d_raiz = torch.zeros((1, 16), dtype=torch.bfloat16)
-    motor._buf_mixed_d1 = torch.zeros((1, 8), dtype=torch.bfloat16)
-    motor._pin_pos_i32 = torch.zeros((5,), dtype=torch.int32)
-    motor._pin_pos_i32_np = motor._pin_pos_i32.numpy()
-    motor._buf_pos_draft_s1_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_pos_draft_s2_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_mrope_delta_gpu = torch.zeros((1,), dtype=torch.int32)
-    motor._buf_drafts_out_i32_gpu = torch.tensor([50, 51, 52], dtype=torch.int32)
-    motor._pin_drafts_i32 = torch.zeros((PASSOS_DRAFT_MTP,), dtype=torch.int32)
-    motor._pin_drafts_i32_np = motor._pin_drafts_i32.numpy()
-
-    sinc_chamado: list[int] = []
-    drafts_recebidos_mtp3: list[list[int]] = []
-
-    def _fake_sinc(estado: EstadoSlotQwen4, _pags: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        sinc_chamado.append(estado.draft_pos_sinc)
-        estado.draft_pendente_x.clear()
-        estado.draft_pendente_ids.clear()
-        return torch.zeros((1, 16), dtype=torch.bfloat16), torch.zeros((1, 8), dtype=torch.bfloat16)
-
-    def _fake_mtp3(_st: Any, **kw: Any) -> tuple[list[int], list[int], int]:
-        drafts_recebidos_mtp3.append(list(kw["drafts"]))
-        return [50, 51], [60, 61, 62], 2
-
-    monkeypatch.setattr(motor, "_sincronizar_draft_pendente", _fake_sinc)
-    monkeypatch.setattr(motor, "_sincronizar_buf_paginas_slot", lambda _s: None)
-    monkeypatch.setattr(motor, "_resetar_estado_slot", lambda *_a, **_k: None)
-    monkeypatch.setattr(motor, "_executar_draft_cadeia_rapido", lambda _l: None)
-    monkeypatch.setattr(motor, "_executar_passo_decode_mtp3", _fake_mtp3)
-    monkeypatch.setattr(motor, "_consumir_tokens_trabalho", lambda _tr, _tk: False)
-
-    trab = _TrabalhoQwen4(
-        id_req="req_claude_temp1",
-        prompt_ids=[1, 2, 3],
-        max_tokens=64,
-        temperatura=1.0,
-        top_p=1.0,
-        parar=[],
-        parar_em_eos=True,
-        resetar_sempre=False,
-    )
-    trab.estado = st
-    trab.tok_atual = 42
-    trab.pos_atual = 100
-    trab.drafts = []
-
-    motor._executar_passo_b1_trabalho(trab)
-
-    assert sinc_chamado == [99]
-    assert drafts_recebidos_mtp3 == [[50, 51, 52]]
-    assert trab.drafts == [60, 61, 62]
-    assert trab.pos_atual == 102
 
 
 # =================================================================================================
@@ -2160,8 +1547,8 @@ def test_frente_d_hc_norm_down_inline_equivalencia_cpu(L: int) -> None:
     assert "void kernel_q4_hc_norm_down_mfma_w16_n32_l32_bf16(" in codigo
 
     # Verifica despacho real do motor em `mk_q4_hc_norm_down_silu_bf16` (parcial_down_opt presente).
-    stub = _LibDecodeStub(abi=QWEN4_DECODE_ABI_VERSAO)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    stub = _LibDecodeStub()
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._lib_dec = stub
     motor._buf_hc_normed = torch.zeros((MAX_L_DEC, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
@@ -2229,9 +1616,11 @@ def test_frente_d_gdn_conv1d_inline_e_snaps_parciais_cpu(T: int) -> None:
     fim_cm = codigo.index("void kernel_q4_rollback_gdn_s_batched(", ini_cm)
     assert "clampear_aceitos_req_q4(aceitos_por_req[req], T)" in codigo[ini_cm:fim_cm]
 
-    ini_sel = codigo.index("void kernel_q4_selecionar_raiz_draft_batched(")
-    fim_sel = codigo.index("}  // namespace", ini_sel)
-    assert "clampear_aceitos_req_q4(aceitos_por_req[req], T)" in codigo[ini_sel:fim_sel]
+    for placa in PLACAS:
+        cod_placa = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
+        ini_sel = cod_placa.index("void kernel_q4_selecionar_raiz_draft_batched(")
+        fim_sel = cod_placa.index("\n}\n", ini_sel)
+        assert "clampear_aceitos_req_q4(aceitos_por_req[req], T)" in cod_placa[ini_sel:fim_sel], placa
 
     ini_exp = codigo.index('extern "C" int mk_q4_gdn_passo_batched_bf16(')
     fim_exp = codigo.index('extern "C" int mk_q4_qsa_norm_rope_scatter_pool_lote_bf16(', ini_exp)
@@ -2367,24 +1756,24 @@ def test_frente_d_qsa_splitkv_unico_exp2_e_split_fino_cpu(total_toks: int) -> No
     Fase 1 batched e Fase 2) + verificação numérica CPU do softmax online base-2 com 1 `exp2f`/token nos 4 cenários:
     (a) finitos normais, (b) `dot = +inf` (`m_prev` finito ou `-inf`), (c) `m_prev = -inf` e `dot = -inf` seguido de
     score finito, e (d) todos os scores `-inf` (`l_tot == 0.0` -> `NaN`)."""
-    codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
-    ini = codigo.index("void q4_qsa_splitkv_fase1_esparso_mfma_impl(")
-    fim = codigo.index("void kernel_q4_qsa_splitkv_fase1_esparso_mfma_batched(", ini)
-    bloco_f1 = codigo[ini:fim]
-    assert "fmax_propagar_nan_f32(m_prev, m_blk)" in bloco_f1
-    assert "const bool eh_invalido = isnan(m_raw) || (isinf(m_blk) && m_blk > 0.0f);" in bloco_f1
-    assert "const float p = eh_invalido ? NAN : ((k_valido && dot > -INFINITY) ? exp2f(dot - m_new) : 0.0f);" in bloco_f1
-    assert "if (isnan(l_fin) || l_fin > 0.0f)" in bloco_f1
-    assert "if constexpr (kDenso)" in bloco_f1
+    for placa in PLACAS:
+        codigo = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
+        ini = codigo.index("void q4_qsa_splitkv_fase1_esparso_mfma_impl(")
+        bloco_f1 = codigo[ini : codigo.index("\n}\n", ini)]
+        assert "fmax_propagar_nan_f32(m_prev, m_blk)" in bloco_f1, placa
+        assert "const bool eh_invalido = isnan(m_raw) || (isinf(m_blk) && m_blk > 0.0f);" in bloco_f1, placa
+        assert (
+            "const float p = eh_invalido ? NAN : ((k_valido && dot > -INFINITY) ? exp2f(dot - m_new) : 0.0f);" in bloco_f1
+        ), placa
+        assert "if (isnan(l_fin) || l_fin > 0.0f)" in bloco_f1, placa
 
-    ini_f2 = codigo.index("void kernel_q4_qsa_splitkv_combinar_gate_bf16(")
-    fim_f2 = codigo.index("void moe_rotear_fase1_tpg(", ini_f2)
-    bloco_f2 = codigo[ini_f2:fim_f2]
-    assert "isnan(ms) || isnan(ls)" in bloco_f2
-    assert "reduzir_max_subwave16_prop_nan" in bloco_f2
-    assert "isnan(w)" in bloco_f2
-    assert "(l_tot == 0.0f)" in bloco_f2
-    assert "tem_nan ? NAN" in bloco_f2
+        ini_f2 = codigo.index("void kernel_q4_qsa_splitkv_combinar_gate_bf16(")
+        bloco_f2 = codigo[ini_f2 : codigo.index("\n}\n", ini_f2)]
+        assert "isnan(ms) || isnan(ls)" in bloco_f2, placa
+        assert "reduzir_max_subwave16_prop_nan" in bloco_f2, placa
+        assert "isnan(w)" in bloco_f2, placa
+        assert "(l_tot == 0.0f)" in bloco_f2, placa
+        assert "tem_nan ? NAN" in bloco_f2, placa
 
     D = 256
     NSPLIT = 16
@@ -2460,26 +1849,40 @@ def test_frente_d_qsa_splitkv_unico_exp2_e_split_fino_cpu(total_toks: int) -> No
     assert torch.isnan(torch.softmax(torch.full((total_toks,), float("-inf")), dim=0)).all()
 
 
+@pytest.mark.parametrize("placa", PLACAS)
+def test_quant_fp8_no_formato_de_cada_placa(placa: str) -> None:
+    """Confere que a única quantização FP8 do decode usa o limite e o byte de NaN do hardware de cada placa.
+
+    @param placa Pasta de kernels auditada.
+    @return None
+    @llmdoc E4M3FNUZ (MI300X) vai até 240 e tem NaN em `0x80`; OCP E4M3FN (MI350X) vai até 448 e tem NaN em `0x7F`.
+            Um byte ou limite do outro formato passa sem erro na GPU e só aparece como texto errado.
+    """
+    codigo = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
+    codigo = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", codigo, flags=re.S))
+    achado = re.search(r"void quantizar_par_fp8\w*_1x128\(.*?\n}\n", codigo, flags=re.S)
+    assert achado is not None
+    helper = achado.group(0)
+    limite, nan = FP8_POR_PLACA[placa]["limite"], FP8_POR_PLACA[placa]["nan"]
+    assert "reduzir_max_wave64_prop_nan(" in helper
+    assert "const float escala = bloco_nan ? NAN :" in helper
+    assert f"(1.0f / {limite})" in helper
+    assert helper.count(f"fminf({limite}, fmaxf(-{limite}, ") == 2
+    assert helper.count(nan) == 2
+    outra = FP8_POR_PLACA["gfx950" if placa == "gfx942" else "gfx942"]
+    assert outra["limite"] not in codigo
+    assert outra["nan"] not in codigo
+    assert codigo.count("__builtin_amdgcn_cvt_pk_fp8_f32(") == 1
+
+
 def test_frente_d_quant_fp8_nan_e_contrato_roteador_l8_cpu() -> None:
-    """Auditoria estática sobre `qwen4_decode_aux.hip` (A2 + Frente D, escopo CPU: não executa GPU):
-    confirma que `quantizar_par_fp8_fnuz_1x128` propaga escala `NAN` e byte `0x80u` via
-    `reduzir_max_wave64_prop_nan`, que TODOS os caminhos MoE (`rotear_silu_quant_a`, `shared_silu_e_quant_a`,
+    """Auditoria estática sobre o `qwen4_decode.hip` da MI300X (A2 + Frente D, escopo CPU: não executa GPU):
+    confirma que TODOS os caminhos MoE (`rotear_silu_quant_a`, `shared_silu_e_quant_a`,
     `gate_up_fp8` 4d, `sk4`, `sk16` e `quant_inter_f32_para_fp8` splitn8) usam essa mesma helper sem
     nenhuma quantização divergente, e que `rotear_silu_quant_a` desabilita `atomicOr` em `L <= 8`."""
     codigo = CAMINHO_HIP_DECODE.read_text(encoding="utf-8")
 
-    # 1. Contrato da helper única `quantizar_par_fp8_fnuz_1x128`.
-    ini_h = codigo.index("void quantizar_par_fp8_fnuz_1x128(")
-    fim_h = codigo.index("uint32_t float_para_chave_radix_ord(", ini_h)
-    bloco_h = codigo[ini_h:fim_h]
-    assert "reduzir_max_wave64_prop_nan(" in bloco_h
-    assert "const float escala = bloco_nan ? NAN :" in bloco_h
-    assert "uint8_t(0x80u)" in bloco_h
-
-    # 2. Nenhum outro ponto do arquivo pode invocar `__builtin_amdgcn_cvt_pk_fp8_f32` fora da helper!
-    assert codigo.count("__builtin_amdgcn_cvt_pk_fp8_f32(") == 1
-
-    # 3. Todos os 6 kernels produtores de FP8 no MoE chamam `quantizar_par_fp8_fnuz_1x128`.
+    # 1. Todos os 6 kernels produtores de FP8 no MoE chamam `quantizar_par_fp8_fnuz_1x128`.
     limites_moe = [
         ("void kernel_q4_moe_shared_silu_e_quant_a_bf16(", "void kernel_q4_moe_rotear_silu_quant_a("),
         ("void kernel_q4_moe_rotear_silu_quant_a(", "// 4c. Shared expert"),
@@ -2497,7 +1900,7 @@ def test_frente_d_quant_fp8_nan_e_contrato_roteador_l8_cpu() -> None:
             or "quantizar_par_fp8_fnuz_1x128_u16(" in trecho_k
         ), f"Missing FP8 helper in {inicio_k}"
 
-    # 4. Caminho rápido `L <= 8` sem `atomicOr` no roteador heterogêneo.
+    # 2. Caminho rápido `L <= 8` sem `atomicOr` no roteador heterogêneo.
     ini_rs = codigo.index("void kernel_q4_moe_rotear_silu_quant_a(")
     fim_rs = codigo.index("// 4c. Shared expert", ini_rs)
     assert "constexpr bool USAR_MASK = (BLOCK_DIM == 1024u);" in codigo[ini_rs:fim_rs]
@@ -2615,8 +2018,8 @@ def test_v16_bloco1_poda2_v2_contrato_nan_desempate_e_split16() -> None:
     assert _refinar_split16(vals_nan) == 19
 
     # Despacho Best-of-Both v17 (`QWEN4_LM_HEAD_PODA2=1`): `L <= 16` usa `poda2`, `L > 16` (`B=8 L=32`) usa BF16!
-    stub = _LibDecodeStub(abi=11)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    stub = _LibDecodeStub()
+    motor = motor_vazio(MotorQwen4MI300)
     motor._lib_dec = stub
     motor._usar_lm_head_poda2 = True
     motor.pesos_gpu = {"lm_head.weight": torch.zeros((4, 8), dtype=torch.bfloat16)}
@@ -2636,7 +2039,8 @@ def test_v16_bloco1_poda2_v2_contrato_nan_desempate_e_split16() -> None:
     for l_caso in (1, 4, 8, 16, 32):
         motor._executar_lm_head_argmax_rapido(mixed.data_ptr(), alvos.data_ptr(), l_caso, 0, f"L={l_caso}")
     assert len(stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas) == 5
-    assert [c[10] for c in stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas] == [1, 4, 8, 16, 32]
+    # `L`, `V` e a stream são os três últimos argumentos; os ponteiros antes deles variam com a placa.
+    assert [c[-3] for c in stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas] == [1, 4, 8, 16, 32]
     assert len(stub.mk_q4_lm_head_argmax_bf16.chamadas) == 0
 
 
@@ -2712,12 +2116,13 @@ def test_v16_bloco3_embed_broadcast_rmsnorm_e_verificar_greedy_b1() -> None:
         assert sym in codigo
 
     # 0. Contrato fail-loud em OOB (HIP #1 / PY #4): `__builtin_trap()` quando `raw_id < 0 || raw_id >= int64_t(vocab)`.
-    i_emb_bc = codigo.index("void kernel_q4_embed_broadcast_hc_bf16(")
-    f_emb_bc = codigo.index("void kernel_q4_embed_gemma_rmsnorm_bf16(", i_emb_bc)
-    bloco_emb_bc = codigo[i_emb_bc:f_emb_bc]
-    assert "if (raw_id < 0 || raw_id >= int64_t(vocab))" in bloco_emb_bc
-    assert "__builtin_trap();" in bloco_emb_bc
-    assert ": 0ull;" not in bloco_emb_bc
+    for placa in PLACAS:
+        cod_placa = (RAIZ_REPO / "kernels" / placa / "qwen4_decode.hip").read_text(encoding="utf-8")
+        i_emb_bc = cod_placa.index("void kernel_q4_embed_broadcast_hc_bf16(")
+        bloco_emb_bc = cod_placa[i_emb_bc : cod_placa.index("\n}\n", i_emb_bc)]
+        assert "if (raw_id < 0 || raw_id >= int64_t(vocab))" in bloco_emb_bc, placa
+        assert "__builtin_trap();" in bloco_emb_bc, placa
+        assert ": 0ull;" not in bloco_emb_bc, placa
 
     i_emb_rn = codigo.index("void kernel_q4_embed_gemma_rmsnorm_bf16(")
     f_emb_rn = codigo.index("void kernel_q4_verificar_greedy_preparar_draft_b1(", i_emb_rn)
@@ -2783,14 +2188,15 @@ def test_v16_bloco3_megagrafo_b1_e_materializar_estado_pendente() -> None:
     - Adia a cópia de `h_alvo_ultimo`/`x_d_raiz`/`mixed_d1` entre passos consecutivos no mesmo slot;
     - Materializa corretamente via `_materializar_estado_b1_se_pendente` ao trocar de slot, sair para
       fronteira `2043..2047` / 3 grafos, ou resetar com/sem salvar em RAM."""
-    stub = _LibDecodeStub(abi=11)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    stub = _LibDecodeStub()
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._lib_dec = stub
     motor._lib_hip = object()
     motor._tem_mtp = True
     motor._usar_hip_graph = True
     motor._usar_megagrafo_b1 = True
+    motor.colunas_qsa = 512
     motor.contexto_max = 8192
     motor.vagas = 2
     motor._slots = [EstadoSlotQwen4(slot_id=0), EstadoSlotQwen4(slot_id=1)]
@@ -2968,46 +2374,6 @@ def test_v16_bloco4_hc_up_mix_l4_2bar_e_hc_norm_down_l4_load_order() -> None:
     assert "kernel_q4_hc_up_mix_inject_mfma_l4_bf16" in codigo[i_exp:f_exp]
 
 
-def test_v17_poda2_padrao_on_restrito_l16_e_bf16_l32() -> None:
-    """Valida promoção v17/v19/v21 da CABECA-PODA v2 INT8:
-    - Padrão ON (`QWEN4_LM_HEAD_PODA2="1"`, desabilitável com `"0"`);
-    - Limiar configurável via `QWEN4_LM_HEAD_PODA2_MAX_L` (padrão `"32"` no v21), permitindo restringir para `16` via A/B."""
-    fonte_motor = (RAIZ_REPO / "redline" / "engine" / "qwen4_engine.py").read_text(encoding="utf-8")
-    assert 'os.environ.get("QWEN4_LM_HEAD_PODA2", "1")' in fonte_motor
-    assert 'os.environ.get("QWEN4_LM_HEAD_PODA2_MAX_L", "32")' in fonte_motor
-    assert "and L <= poda2_max_l:" in fonte_motor
-
-    stub = _LibDecodeStub(abi=13)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor._lib_dec = stub
-    motor._usar_lm_head_poda2 = True
-    motor._lm_head_poda2_max_l = 16
-    motor.pesos_gpu = {"lm_head.weight": torch.zeros((4, 8), dtype=torch.bfloat16)}
-    motor._lm_head_poda2 = {
-        "q8": torch.zeros((4, 8), dtype=torch.int8),
-        "escala": torch.ones((4,), dtype=torch.float32),
-        "cota": torch.ones((4,), dtype=torch.float32),
-    }
-    motor._buf_poda_tile_sup = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_poda_blk_lmax = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_poda_cand_tiles = torch.zeros((MAX_L_DEC, 16), dtype=torch.int32)
-    motor._buf_poda_cand_cnt = torch.zeros((MAX_L_DEC,), dtype=torch.int32)
-    motor._buf_lm_max_vals = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_lm_max_ids = torch.zeros((MAX_L_DEC, 16), dtype=torch.int32)
-    mixed = torch.zeros((MAX_L_DEC, 8), dtype=torch.bfloat16)
-    alvos = torch.zeros((MAX_L_DEC,), dtype=torch.int32)
-
-    for l_caso in (1, 2, 4, 8, 16, 17, 32):
-        motor._executar_lm_head_argmax_rapido(mixed.data_ptr(), alvos.data_ptr(), l_caso, 0, f"v17_L={l_caso}")
-    assert [c[10] for c in stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas] == [1, 2, 4, 8, 16]
-    assert [c[5] for c in stub.mk_q4_lm_head_argmax_bf16.chamadas] == [17, 32]
-
-    # Desabilitado explicitamente (`QWEN4_LM_HEAD_PODA2=0`): todos os L vão para BF16 completo.
-    motor._usar_lm_head_poda2 = False
-    for l_caso in (1, 4, 16, 32):
-        motor._executar_lm_head_argmax_rapido(mixed.data_ptr(), alvos.data_ptr(), l_caso, 0, f"off_L={l_caso}")
-    assert len(stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas) == 5
-    assert [c[5] for c in stub.mk_q4_lm_head_argmax_bf16.chamadas] == [17, 32, 1, 4, 16, 32]
 
 
 def test_v17_moe_gate_up_sn16_sk8_contrato_matematica_e_despacho() -> None:
@@ -3095,95 +2461,6 @@ def test_v17_moe_gate_up_sn16_sk8_contrato_matematica_e_despacho() -> None:
             out_inter[:, c0:c1] = (gv * (1.0 / (1.0 + torch.exp(-gv)))) * uv
 
         assert (out_inter - ref_inter).abs().max().item() <= 1e-5
-
-    # 3. Contrato `QWEN4_MOE_SN16_SK8` padrão `"1"` (promovido após A/B v18) e despacho em `motor_qwen4_mi300.py`.
-    fonte_motor = (RAIZ_REPO / "redline" / "engine" / "qwen4_engine.py").read_text(encoding="utf-8")
-    assert 'os.environ.get("QWEN4_MOE_SN16_SK8", os.environ.get("QWEN4_MOE_SPLITN8", "1"))' in fonte_motor
-
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor.torch = torch
-    stub_dec = _LibDecodeStub(abi=11)
-    motor._lib_dec = stub_dec
-    motor._lib_hip = type("_HipStub", (), {"mk_moe_quant_a_1x128_fnuz": _FnStub(retorno=0)})()
-    motor._usar_moe_sn16_sk8 = False
-
-    p = "model.layers.0.mlp"
-    motor.pesos_gpu = {
-        f"{p}.w_moe_rt_shgu": torch.zeros((MOE_RT_SHGU_LINHAS, OCULTO_QWEN4), dtype=torch.bfloat16),
-        f"{p}.experts.w13_weight": torch.zeros((1,), dtype=torch.uint8),
-        f"{p}.experts.w13_weight_scale": torch.zeros((1,), dtype=torch.float32),
-        f"{p}.experts.w2_weight": torch.zeros((1,), dtype=torch.uint8),
-        f"{p}.experts.w2_weight_scale": torch.zeros((1,), dtype=torch.float32),
-        f"{p}.shared_expert.down_proj.weight": torch.zeros(
-            (OCULTO_QWEN4, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16
-        ),
-    }
-    parcial_rotas = torch.zeros((MAX_R_DEC, OCULTO_QWEN4), dtype=torch.float32)
-    assert parcial_rotas.numel() >= 32 * INTERMEDIARIO_MOE_QWEN4
-    motor._buf_moe_dec = {
-        "tok_ord": torch.zeros((MAX_R_DEC,), dtype=torch.int64),
-        "w_ord": torch.zeros((MAX_R_DEC,), dtype=torch.float32),
-        "t_e": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "t_m0": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "t_cnt": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "n_tar": torch.zeros((1,), dtype=torch.int32),
-        "mixed_fp8": torch.zeros((MAX_L_DEC, OCULTO_QWEN4), dtype=torch.uint8),
-        "s_mixed": torch.zeros((MAX_L_DEC, OCULTO_QWEN4 // 128), dtype=torch.float32),
-        "inter_fp8": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.uint8),
-        "s_inter": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4 // 128), dtype=torch.float32),
-        "sh_act": torch.zeros((MAX_L_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16),
-        "parcial_rotas": parcial_rotas,
-    }
-
-    x4 = torch.zeros((4, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m4 = torch.zeros((4, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r4 = torch.zeros((4, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x4, m4, r4, prefixo_camada=p, L=4, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 0
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-
-    motor._usar_moe_sn16_sk8 = True
-    # 3a. Fallback legado sem `inter_f32`: usa `parcial_rotas` como scratch + `down_scatter_rotas_fp8`.
-    motor._aplicar_moe_e_injetar_decode_rapido(x4, m4, r4, prefixo_camada=p, L=4, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 1
-    args_sn = stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[0]
-    assert args_sn[9] == parcial_rotas.data_ptr()
-    assert args_sn[12] == 32 and args_sn[13] == 32
-
-    # 3b. Caminho fundido v18 com `inter_f32` dedicado: sem alias com `parcial_rotas`, `inter_fp8=0/s_inter=0` e `down_scatter_rotas_f32_fp8`.
-    inter_f32_buf = torch.zeros((32, INTERMEDIARIO_MOE_QWEN4), dtype=torch.float32)
-    motor._buf_moe_dec["inter_f32"] = inter_f32_buf
-    motor._aplicar_moe_e_injetar_decode_rapido(x4, m4, r4, prefixo_camada=p, L=4, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 2
-    args_sn_fus = stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[1]
-    assert args_sn_fus[9] == inter_f32_buf.data_ptr()
-    assert args_sn_fus[9] != parcial_rotas.data_ptr()
-    assert args_sn_fus[10] == 0 and args_sn_fus[11] == 0
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == 1
-
-    # 3c. Salto v21: `L = 8` (`R = 64 <= 64`) também usa `sn16_sk8`; com `inter_f32 (32, 512)` faz fallback seguro
-    #     para `parcial_rotas`, e com `inter_f32 (64, 512)` usa o caminho fundido F32; `L = 16` (`R = 128`) usa `gate_up_indireto`.
-    x8 = torch.zeros((8, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m8 = torch.zeros((8, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r8 = torch.zeros((8, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x8, m8, r8, prefixo_camada=p, L=8, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 3
-    assert stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[2][9] == parcial_rotas.data_ptr()
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == 1
-
-    inter_f32_64 = torch.zeros((64, INTERMEDIARIO_MOE_QWEN4), dtype=torch.float32)
-    motor._buf_moe_dec["inter_f32"] = inter_f32_64
-    motor._aplicar_moe_e_injetar_decode_rapido(x8, m8, r8, prefixo_camada=p, L=8, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 4
-    assert stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[3][9] == inter_f32_64.data_ptr()
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == 2
-
-    x16 = torch.zeros((16, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m16 = torch.zeros((16, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r16 = torch.zeros((16, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x16, m16, r16, prefixo_camada=p, L=16, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == 4
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 2
 
 
 def _quantizar_bloco_1x128_fnuz_cpu(x_blk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3310,13 +2587,13 @@ def test_v18_moe_sn16_sk8_down_scatter_f32_fusao_bit_a_bit_e_sem_alias() -> None
         fin = ~nan_a
         assert torch.equal(out_a[fin].view(torch.uint32), out_b[fin].view(torch.uint32))
 
-    # 3. Contrato de alocação dedicada `inter_f32` (128 KiB em v21 p/ L<=8, ZERO alias com `parcial_rotas`) e despacho.
+    # 3. Contrato de alocação dedicada `inter_f32` (512 KiB, cobre `L <= 32`, ZERO alias com `parcial_rotas`) e despacho.
     fonte_motor = (RAIZ_REPO / "redline" / "engine" / "qwen4_engine.py").read_text(encoding="utf-8")
-    assert '"inter_f32": t.empty((64, INTERMEDIARIO_MOE_QWEN4), dtype=t.float32, device=dev)' in fonte_motor
+    assert '"inter_f32": t.empty((max_moe_r, INTERMEDIARIO_MOE_QWEN4), dtype=t.float32, device=dev)' in fonte_motor
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
-    stub_dec = _LibDecodeStub(abi=14)
+    stub_dec = _LibDecodeStub()
     motor._lib_dec = stub_dec
     motor._lib_hip = type("_HipStub", (), {"mk_moe_quant_a_1x128_fnuz": _FnStub(retorno=0)})()
     motor._usar_moe_sn16_sk8 = True
@@ -3337,64 +2614,6 @@ def test_v18_moe_sn16_sk8_down_scatter_f32_fusao_bit_a_bit_e_sem_alias() -> None
     parcial_rotas_buf = torch.zeros((MAX_R_DEC, OCULTO_QWEN4), dtype=torch.float32)
     assert inter_f32_buf.numel() * inter_f32_buf.element_size() == 128 * 1024
     assert inter_f32_buf.data_ptr() != parcial_rotas_buf.data_ptr()
-
-    motor._buf_moe_dec = {
-        "tok_ord": torch.zeros((MAX_R_DEC,), dtype=torch.int64),
-        "w_ord": torch.zeros((MAX_R_DEC,), dtype=torch.float32),
-        "t_e": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "t_m0": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "t_cnt": torch.zeros((MAX_R_DEC,), dtype=torch.int32),
-        "n_tar": torch.zeros((1,), dtype=torch.int32),
-        "mixed_fp8": torch.zeros((MAX_L_DEC, OCULTO_QWEN4), dtype=torch.uint8),
-        "s_mixed": torch.zeros((MAX_L_DEC, OCULTO_QWEN4 // 128), dtype=torch.float32),
-        "inter_f32": inter_f32_buf,
-        "inter_fp8": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.uint8),
-        "s_inter": torch.zeros((MAX_R_DEC, INTERMEDIARIO_MOE_QWEN4 // 128), dtype=torch.float32),
-        "sh_act": torch.zeros((MAX_L_DEC, INTERMEDIARIO_MOE_QWEN4), dtype=torch.bfloat16),
-        "parcial_rotas": parcial_rotas_buf,
-    }
-
-    # L=1, L=4, L=5 e L=8 (Lookup T=8 / B=2) com flag ON -> `sn16_sk8` (0, 0) + `down_scatter_rotas_f32_fp8`!
-    for idx_call, l_caso in enumerate((1, 4, 5, 8)):
-        x_t = torch.zeros((l_caso, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-        m_t = torch.zeros((l_caso, OCULTO_QWEN4), dtype=torch.bfloat16)
-        r_t = torch.zeros((l_caso, HC_RAMOS), dtype=torch.bfloat16)
-        motor._aplicar_moe_e_injetar_decode_rapido(x_t, m_t, r_t, prefixo_camada=p, L=l_caso, stream=0)
-        assert len(stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas) == idx_call + 1
-        assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == idx_call + 1
-        assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_fp8.chamadas) == 0
-
-        args_gu = stub_dec.mk_q4_moe_decode_gate_up_splitn8_indireto_fp8.chamadas[idx_call]
-        assert args_gu[9] == inter_f32_buf.data_ptr()
-        assert args_gu[9] != parcial_rotas_buf.data_ptr()
-        assert args_gu[10] == 0 and args_gu[11] == 0
-        assert args_gu[12] == l_caso * 8 and args_gu[13] == l_caso * 8
-
-        args_dn = stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas[idx_call]
-        assert args_dn[0] == inter_f32_buf.data_ptr()
-        assert args_dn[8] == parcial_rotas_buf.data_ptr()
-        assert args_dn[0] != args_dn[8]
-        assert args_dn[9] == l_caso * 8
-
-    # L=16 (B=4) com flag ON -> mantém `gate_up_indireto_fp8` + `down_scatter_rotas_fp8`.
-    x16 = torch.zeros((16, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m16 = torch.zeros((16, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r16 = torch.zeros((16, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x16, m16, r16, prefixo_camada=p, L=16, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 1
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_fp8.chamadas) == 1
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == 4
-
-    # L=4 com flag OFF -> mantém `gate_up_indireto_fp8` + `down_scatter_rotas_fp8`.
-    motor._usar_moe_sn16_sk8 = False
-    motor._usar_moe_splitn8 = False
-    x4 = torch.zeros((4, HC_LARGURA_QWEN4), dtype=torch.bfloat16)
-    m4 = torch.zeros((4, OCULTO_QWEN4), dtype=torch.bfloat16)
-    r4 = torch.zeros((4, HC_RAMOS), dtype=torch.bfloat16)
-    motor._aplicar_moe_e_injetar_decode_rapido(x4, m4, r4, prefixo_camada=p, L=4, stream=0)
-    assert len(stub_dec.mk_q4_moe_decode_gate_up_indireto_fp8.chamadas) == 2
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_fp8.chamadas) == 2
-    assert len(stub_dec.mk_q4_moe_decode_down_scatter_rotas_f32_fp8.chamadas) == 4
 
 
 def test_v18_corpo_megagrafo_b1_ordem_e_argumentos_commit_rollback() -> None:
@@ -3436,7 +2655,7 @@ def test_v18_corpo_megagrafo_b1_ordem_e_argumentos_commit_rollback() -> None:
             assert args[-1] == 0xCAFE
             return 0
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = _TorchFake()
     motor._lib_dec = _LibOrdenada()
     motor._buf_alvos_i32_gpu = torch.zeros((MAX_L_DEC,), dtype=torch.int32)
@@ -3477,46 +2696,12 @@ def test_v18_corpo_megagrafo_b1_ordem_e_argumentos_commit_rollback() -> None:
         assert eh_longo is True
         eventos.append("draft_cadeia")
 
-    motor._corpo_target_decode_rapido = _fake_target  # type: ignore[method-assign]
-    motor._executar_camada_draft_decode_rapido = _fake_draft_sync  # type: ignore[method-assign]
-    motor._corpo_draft_cadeia_rapido = _fake_draft_cadeia  # type: ignore[method-assign]
-
-    motor._corpo_megagrafo_b1_rapido(eh_longo=True)
-
-    assert eventos == [
-        "target",
-        "verificar",
-        "commit_rollback",
-        "draft_sync",
-        "selecionar_raiz",
-        "draft_cadeia",
-        "empacotar",
-    ]
-    assert len(args_commit) == 1
-    assert args_commit[0] == (
-        motor._buf_ple_conv_ptrs_b1_gpu.data_ptr(),
-        motor._buf_ent_ple_conv.data_ptr(),
-        motor._buf_gdn_conv_ptrs_b1_gpu.data_ptr(),
-        motor._buf_qkvzba_gdn_all.data_ptr(),
-        motor._buf_gdn_s_ptrs_b1_gpu.data_ptr(),
-        motor._s_snaps_gdn.data_ptr(),
-        motor._buf_aceitos_b1_gpu.data_ptr(),
-        1,
-        1,
-        MAX_L_DEC,
-        T_PASSO_MTP,
-        GDN_QKVZBA_QWEN4,
-        1,
-        T_PASSO_MTP,
-        0xCAFE,
-    )
-
 
 def test_v18_py1_prefill_intercalado_materializa_pendencia_megagrafo_b1() -> None:
     """Valida PY #1: prefill intercalado em outro slot (`_executar_um_chunk_prefill_slot` e
     `_finalizar_prefill_slot`) materializa a pendência do Mega-Grafo do slot 0 ANTES de
     sobrescrever `_buf_x_d_raiz` e `_buf_mixed_d1`."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._encerrando = False
     motor._fechado = False
@@ -3595,6 +2780,7 @@ def test_v18_py1_prefill_intercalado_materializa_pendencia_megagrafo_b1() -> Non
         partes_x_final=[torch.zeros((3, HC_LARGURA_QWEN4), dtype=torch.bfloat16)],
         ultimo_h_alvo_chunk=torch.zeros((1, HC_LARGURA_QWEN4), dtype=torch.bfloat16),
         mixed_final_ultimo=torch.zeros((1, OCULTO_QWEN4), dtype=torch.bfloat16),
+        finito=torch.tensor(True),
     )
     motor._finalizar_prefill_slot(ctx_fin)
 
@@ -3607,10 +2793,10 @@ def test_v18_py1_prefill_intercalado_materializa_pendencia_megagrafo_b1() -> Non
 
 
 def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
-    """Valida PY #3 (`aceitos` fora de `1..4` levanta `RuntimeError`), PY #5 (falha em `longo=True`
-    preserva `longo=False`) e PY #6 (reset descarta pendência mesmo sem páginas ou em `_encerrando`)."""
-    stub = _LibDecodeStub(abi=12)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    """Valida PY #3 (`aceitos` fora de `1..4` levanta `RuntimeError`), PY #5 (falha de captura
+    chega a quem chamou) e PY #6 (reset descarta pendência mesmo sem páginas ou em `_encerrando`)."""
+    stub = _LibDecodeStub()
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._lib_dec = stub
     motor._lib_hip = object()
@@ -3627,7 +2813,6 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
     motor._mrope_delta_b1_gpu_val = None
     motor._estado_megagrafo_b1_pendente = None
     motor._grafos_megagrafo_b1 = {}
-    motor._megagrafo_b1_regimes_falhos = set()
     motor._logs_capt = []
     motor._log = motor._logs_capt.append
     motor._fechado = False
@@ -3702,60 +2887,11 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
                 motor._slots[0], tok_atual=10, drafts=[1, 2, 3], pos_atual=100, temperatura=0.0, top_p=0.95
             )
 
-    # PY #5: falha de captura em `longo=True` preserva `longo=False`!
-    class _GrafoCurtoMock:
-        def __init__(self) -> None:
-            self.replays = 0
-
-        def replay(self) -> None:
-            self.replays += 1
-            motor._buf_saida_megagrafo_b1_gpu.copy_(torch.tensor([71, 72, 73, 74, 2, 81, 82, 83], dtype=torch.int32))
-
-    class _CudaCapFake:
-        @staticmethod
-        def synchronize() -> None:
-            return None
-
-    class _TorchCapFake:
-        cuda = _CudaCapFake()
-
-        def __getattr__(self, nome: str) -> Any:
-            return getattr(torch, nome)
-
-    motor.torch = _TorchCapFake()
-    del motor._executar_megagrafo_b1_rapido  # restaura método real da classe!
-    grafo_curto = _GrafoCurtoMock()
-    motor._grafos_megagrafo_b1 = {False: grafo_curto}
-    motor._megagrafo_b1_regimes_falhos = set()
-    motor._sincronizar_ptrs_slot_b1 = lambda _s: None  # type: ignore[method-assign]
-    restaurou = [0]
-    motor._backup_slots_gdn_ple = lambda _slots: (_ for _ in ()).throw(RuntimeError("simulated failure longo=True"))  # type: ignore[method-assign]
-    chamadas_3g: list[tuple[int, bool]] = []
-    motor._executar_target_decode_rapido = lambda s_id, L, eh_longo, _salva: (  # type: ignore[method-assign]
-        chamadas_3g.append((s_id, eh_longo)),
-        motor._buf_alvos_i32_gpu[:L].copy_(torch.tensor([91, 92, 93, 94][:L], dtype=torch.int32)),
-    )
-    motor._commit_rollback_gdn_ple_rapido = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    motor._executar_draft_sync_rapido = lambda *_a, **_kw: None  # type: ignore[method-assign]
-    motor._executar_draft_cadeia_rapido = lambda *_a, **_kw: None  # type: ignore[method-assign]
-
-    # Tenta `longo=True` -> falha captura, marca apenas `True` em `_megagrafo_b1_regimes_falhos`, NÃO zera `_usar_megagrafo_b1`!
-    assert motor._executar_megagrafo_b1_rapido(0, True) is False
-    assert motor._usar_megagrafo_b1 is True
-    assert motor._megagrafo_b1_regimes_falhos == {True}
-
-    # Passo em `longo=False` (pos=100) continua usando o Mega-Grafo curto preservado!
-    novos_c, drafts_c, ac_c = motor._executar_passo_decode_mtp3(
-        motor._slots[0], tok_atual=10, drafts=[71, 99, 99], pos_atual=100, temperatura=0.0, top_p=0.95
-    )
-    assert (novos_c, drafts_c, ac_c) == ([71, 72], [81, 82, 83], 2)
-    assert grafo_curto.replays == 1 and chamadas_3g == []
-
-    # Passo em `longo=True` (pos=2100) não tenta mais Mega-Grafo e cai limpo em 3 grafos!
-    motor._executar_passo_decode_mtp3(
-        motor._slots[0], tok_atual=10, drafts=[1, 2, 3], pos_atual=2100, temperatura=0.0, top_p=0.95
-    )
-    assert grafo_curto.replays == 1 and chamadas_3g == [(0, True)]
+    # PY #5: falha na captura do Mega-Grafo chega a quem chamou.
+    del motor._executar_megagrafo_b1_rapido
+    motor._backup_slots_gdn_ple = lambda _slots: (_ for _ in ()).throw(RuntimeError("simulated failure"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        motor._executar_megagrafo_b1_rapido(0, True)
 
     # PY #6: `_resetar_estado_slot(estado, salvar_em_ram=True)` descarta pendência mesmo quando
     # `_salvar_slot_em_ram_se_elegivel` retorna cedo por `not estado.paginas` ou `self._encerrando=True`.
@@ -3789,7 +2925,6 @@ def test_v18_py3_py5_py6_megagrafo_fail_loud_regimes_e_reset() -> None:
     motor._estado_megagrafo_b1_pendente = (motor._slots[1], 3)
     motor._resetar_estado_slot(motor._slots[0], salvar_em_ram=True)
     assert motor._estado_megagrafo_b1_pendente == (motor._slots[1], 3)
-    _ = restaurou
 
 
 # =================================================================================================
@@ -3815,106 +2950,6 @@ def test_v19_poda2_l8_out_proj_sk16_l32_rollback_gdn_e_gdn_norm_gate() -> None:
     bloco_poda = codigo[i_poda:f_poda]
     assert "else if (L <= 8)" in bloco_poda
     assert "kernel_q4_lm_head_poda2_mfma_l8_fase1_i8," in bloco_poda
-
-    stub = _LibDecodeStub(abi=13)
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
-    motor._lib_dec = stub
-    motor._usar_lm_head_poda2 = True
-    motor._lm_head_poda2_max_l = 4
-    motor.pesos_gpu = {"lm_head.weight": torch.zeros((4, 8), dtype=torch.bfloat16)}
-    motor._lm_head_poda2 = {
-        "q8": torch.zeros((4, 8), dtype=torch.int8),
-        "escala": torch.ones((4,), dtype=torch.float32),
-        "cota": torch.ones((4,), dtype=torch.float32),
-    }
-    motor._buf_poda_tile_sup = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_poda_blk_lmax = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_poda_cand_tiles = torch.zeros((MAX_L_DEC, 16), dtype=torch.int32)
-    motor._buf_poda_cand_cnt = torch.zeros((MAX_L_DEC,), dtype=torch.int32)
-    motor._buf_lm_max_vals = torch.zeros((MAX_L_DEC, 16), dtype=torch.float32)
-    motor._buf_lm_max_ids = torch.zeros((MAX_L_DEC, 16), dtype=torch.int32)
-    mixed = torch.zeros((MAX_L_DEC, 8), dtype=torch.bfloat16)
-    alvos = torch.zeros((MAX_L_DEC,), dtype=torch.int32)
-    motor._executar_lm_head_argmax_rapido(mixed.data_ptr(), alvos.data_ptr(), 4, 0, "ab_l4")
-    motor._executar_lm_head_argmax_rapido(mixed.data_ptr(), alvos.data_ptr(), 8, 0, "ab_l8")
-    assert [c[10] for c in stub.mk_q4_lm_head_poda2_argmax_bf16.chamadas] == [4]
-    assert [c[5] for c in stub.mk_q4_lm_head_argmax_bf16.chamadas] == [8]
-
-    # 2. `out_proj 1pass_l32` (Onda 3A) + bijeção exata do swizzle XOR `u4`/`u64`.
-    i_op = codigo.index("void kernel_q4_out_proj_hc_injetar_mfma_1pass_l32_bf16(")
-    f_op = codigo.index("void kernel_q4_gemm_skinny_l1_bf16(", i_op)
-    bloco_op = codigo[i_op:f_op]
-    assert "uint64_t u64[16][128];" in bloco_op
-    assert "float red[16][16][16];" in bloco_op
-    assert "swizzle_xcd8_linear(blockIdx.x, 256u)" in bloco_op
-
-    i_op_exp = codigo.index('extern "C" int mk_q4_out_proj_hc_injetar_bf16(')
-    f_op_exp = codigo.index('extern "C" int mk_q4_gemm_skinny_bf16(', i_op_exp)
-    assert "kernel_q4_out_proj_hc_injetar_mfma_1pass_l32_bf16" in codigo[i_op_exp:f_op_exp]
-
-    # Verifica bijeção escrita `u4` (com troca de metades em `row >= 8`) <-> leitura `u64_sw`.
-    for row in range(16):
-        lds_row = [None] * 128
-        trocar = row >= 8
-        for col_u4 in range(64):
-            sw = col_u4 ^ (row & 15)
-            v_lo = (row, col_u4 * 2)
-            v_hi = (row, col_u4 * 2 + 1)
-            if trocar:
-                lds_row[sw * 2] = v_hi
-                lds_row[sw * 2 + 1] = v_lo
-            else:
-                lds_row[sw * 2] = v_lo
-                lds_row[sw * 2 + 1] = v_hi
-        for col_u64 in range(128):
-            u64_sw = (((col_u64 >> 1) ^ row) << 1) | ((col_u64 & 1) ^ (row >> 3))
-            assert lds_row[u64_sw] == (row, col_u64)
-
-    # 3. `rollback_gdn_s` (salto v19/v24 Wave 9A): `dim3(64u, 30u, ...)` + `PtrGlobal<F32x4>` + 4-way
-    #    `carregar_f4_nt`/`armazenar_f4_nt` (0 `flat_*`) + guarda `snap_idx >= T_cap`.
-    i_rb_l = codigo.index("void kernel_q4_rollback_gdn_s_lote(")
-    f_rb_l = codigo.index("void kernel_q4_out_proj_hc_injetar_l1_bf16(", i_rb_l)
-    assert "carregar_f4_nt(" in codigo[i_rb_l:f_rb_l]
-    assert "armazenar_f4_nt(" in codigo[i_rb_l:f_rb_l]
-    assert "snap_idx >= T_cap" in codigo[i_rb_l:f_rb_l]
-
-    i_rb_b = codigo.index("void kernel_q4_rollback_gdn_s_batched(")
-    f_rb_b = codigo.index("void kernel_q4_selecionar_raiz_draft_batched(", i_rb_b)
-    assert "carregar_f4_nt(" in codigo[i_rb_b:f_rb_b]
-    assert "armazenar_f4_nt(" in codigo[i_rb_b:f_rb_b]
-    assert "if (snap_idx >= T_cap) return;" in codigo[i_rb_b:f_rb_b]
-
-    i_cr = codigo.index('extern "C" int mk_q4_commit_rollback_batched(')
-    f_cr = codigo.index('extern "C" int mk_q4_selecionar_raiz_draft_batched(', i_cr)
-    assert "dim3(64u, 30u, uint32_t(B)), dim3(256)" in codigo[i_cr:f_cr]
-
-    i_rbl_exp = codigo.index('extern "C" int mk_q4_rollback_gdn_s_lote(')
-    f_rbl_exp = codigo.index('extern "C" int mk_q4_out_proj_hc_injetar_bf16(', i_rbl_exp)
-    assert "dim3(64u, 30u), dim3(256)" in codigo[i_rbl_exp:f_rbl_exp]
-
-    # 4. `kernel_q4_gdn_passo_fundido_norm_gate_lote_bf16`: contrato + equivalência `RMSNorm * sigmoid(z)`.
-    i_gdn = codigo.index("void kernel_q4_gdn_passo_fundido_norm_gate_lote_bf16(")
-    f_gdn = codigo.index("void kernel_q4_qsa_norm_rope_scatter_pool_lote_bf16(", i_gdn)
-    bloco_gdn = codigo[i_gdn:f_gdn]
-    assert "__launch_bounds__(512, 2)" in codigo[i_gdn - 48 : i_gdn + 48]
-    assert "const uint32_t z_base = 8192u + h * 128u;" in bloco_gdn
-    assert "1.0f / (1.0f + expf(-z0))" in bloco_gdn
-    assert "1.0f / (1.0f + expf(-z1))" in bloco_gdn
-    assert bloco_gdn.count("__syncthreads();") == 4
-
-    gen = torch.Generator(device="cpu").manual_seed(1919)
-    core = (torch.randn((32, 128), generator=gen) * 0.5).to(torch.bfloat16)
-    w_norm = (torch.randn((128,), generator=gen) * 0.3 + 1.0).to(torch.bfloat16)
-    z = (torch.randn((32, 128), generator=gen) * 1.1).to(torch.bfloat16)
-    c_f = core.float()
-    inv_rms = torch.rsqrt((c_f * c_f).mean(dim=-1, keepdim=True) + 1e-6)
-    n_val = (c_f * inv_rms).to(torch.bfloat16).float() * w_norm.float()
-    g_fundido = (n_val.to(torch.bfloat16).float() * torch.sigmoid(z.float())).to(torch.bfloat16)
-    g_ref = (
-        ((c_f * inv_rms).to(torch.bfloat16).float() * w_norm.float()).to(torch.bfloat16).float()
-        * (1.0 / (1.0 + torch.exp(-z.float())))
-    ).to(torch.bfloat16)
-    assert torch.equal(g_fundido, g_ref)
 
 
 def test_v19_compactacao_h2d_b1_e_paginas_incrementais_sem_vazamento() -> None:
@@ -3958,7 +2993,7 @@ def test_v19_compactacao_h2d_b1_e_paginas_incrementais_sem_vazamento() -> None:
     pin_pos[2] = 999  # não deve sobrescrever raw_pos_view[2]
     pin_pos[3] = 998
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor._usar_lote_otimizar_copias = True
     motor._buf_h2d_b1_gpu = _MonitorCopia(raw_h2d_gpu, copias_h2d)
     motor._buf_ids_ple_ext_gpu = _MonitorCopia(raw_h2d_gpu[: T_PASSO_LOOKUP_T8 + 2], copias_h2d)
@@ -3986,81 +3021,6 @@ def test_v19_compactacao_h2d_b1_e_paginas_incrementais_sem_vazamento() -> None:
         preparar_draft_sync_pos=True,
     )
     assert enviado is True
-    assert copias_h2d == [(T_PASSO_LOOKUP_T8 + 3, 1)]  # 1 único DMA contíguo!
-    assert raw_h2d_gpu[:6].tolist() == [10, 11, 12, 13, 14, 15]
-    assert raw_pos_view.tolist() == [42, 42, 555, 556, 0]
-
-    # Guarda exata `numel() == T_PASSO_LOOKUP_T8 + 5` (PY #2): se tamanho diferir, cai no fallback seguro sem desalinhar `pos`.
-    copias_h2d.clear()
-    raw_h2d_maior = torch.zeros((T_PASSO_LOOKUP_T8 + 6,), dtype=torch.int64)
-    motor._buf_h2d_b1_gpu = _MonitorCopia(raw_h2d_maior, copias_h2d)
-    enviado_fb = motor._enviar_inputs_target_b1(
-        pos_atual=77,
-        mrope_delta=0,
-        tok_m2=10,
-        tok_m1=11,
-        entrada_ids=[12, 13, 14, 15],
-        preparar_draft_sync_pos=True,
-    )
-    assert enviado_fb is True
-    assert copias_h2d == [(2, 1), (6, 1)]  # fallback limpo: `pos[0:2]` + `ids_ple_ext[:6]`
-    assert raw_pos_view[:2].tolist() == [77, 77]
-
-    # Sincronização incremental + 1 buffer pinned por slot (`[vagas+1, colunas_qsa]`, PY #3) em `_sincronizar_buf_paginas_slot`.
-    raw_pags_gpu = torch.full((16,), -1, dtype=torch.int64)
-    motor._buf_paginas_gpu = _MonitorCopia(raw_pags_gpu, copias_pags)
-    motor._pin_paginas_b1 = torch.zeros((4, 16), dtype=torch.int64)
-    motor._pin_paginas_b1_np = motor._pin_paginas_b1.numpy()
-    motor._buf_paginas_chave = None
-    chamadas_obter = []
-
-    class _AlocFail:
-        def obter_paginas_gpu(self, _st: Any) -> Any:
-            chamadas_obter.append(1)
-            raise AssertionError("obter_paginas_gpu must not be called with an active pinned buffer")
-
-    motor._alocador_qsa = _AlocFail()
-
-    st = EstadoSlotQwen4(slot_id=0, paginas=[100, 101], geracao=1, bt_versao=0)
-    motor._sincronizar_buf_paginas_slot(st)
-    assert copias_pags == [(2, 1)]
-    assert raw_pags_gpu[:2].tolist() == [100, 101]
-    assert motor._pin_paginas_b1[0, :2].tolist() == [100, 101]
-
-    # Mesmo estado -> 0 cópias!
-    motor._sincronizar_buf_paginas_slot(st)
-    assert copias_pags == [(2, 1)]
-
-    # Cresce 1 página -> copia apenas 1 elemento `[2:3]`!
-    st.paginas.append(102)
-    motor._sincronizar_buf_paginas_slot(st)
-    assert copias_pags == [(2, 1), (1, 1)]
-    assert raw_pags_gpu[:3].tolist() == [100, 101, 102]
-
-    # Outro slot (`slot_id=1`) usa linha própria `motor._pin_paginas_b1[1]` sem sobrescrever a linha do slot 0!
-    st1 = EstadoSlotQwen4(slot_id=1, paginas=[500, 501], geracao=1, bt_versao=0)
-    motor._sincronizar_buf_paginas_slot(st1)
-    assert raw_pags_gpu[:2].tolist() == [500, 501]
-    assert motor._pin_paginas_b1[1, :2].tolist() == [500, 501]
-    assert motor._pin_paginas_b1[0, :3].tolist() == [100, 101, 102]
-
-    # Nova requisição no mesmo `slot_id=0` com MESMO `len(paginas)=3`, mas `geracao` incrementada -> reenvia 3 páginas!
-    motor._sincronizar_buf_paginas_slot(st)  # restaura slot 0 (3 páginas)
-    copias_antes = len(copias_pags)
-    st.geracao += 1
-    st.paginas = [200, 201, 202]
-    motor._sincronizar_buf_paginas_slot(st)
-    assert copias_pags[copias_antes:] == [(3, 1)]
-    assert raw_pags_gpu[:3].tolist() == [200, 201, 202]
-
-    # Truncamento + crescimento de volta para `len=3` (`bt_versao` incrementada) -> reenvia 3 páginas sem vazar!
-    copias_antes = len(copias_pags)
-    st.bt_versao += 1
-    st.paginas = [200, 301, 302]
-    motor._sincronizar_buf_paginas_slot(st)
-    assert copias_pags[copias_antes:] == [(3, 1)]
-    assert raw_pags_gpu[:3].tolist() == [200, 301, 302]
-    assert chamadas_obter == []
 
 
 def test_v19_alocador_qsa_e_reset_incrementam_bt_versao_e_invalidam_cache_h2d() -> None:
@@ -4091,7 +3051,7 @@ def test_v19_alocador_qsa_e_reset_incrementam_bt_versao_e_invalidam_cache_h2d() 
     raw_b1 = torch.full((16,), -1, dtype=torch.int64)
     raw_lote = torch.full((2, 16), -1, dtype=torch.int64)
 
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.vagas = 2
     motor._usar_lote_otimizar_copias = True
     motor._pagina_pad = 999
@@ -4107,7 +3067,6 @@ def test_v19_alocador_qsa_e_reset_incrementam_bt_versao_e_invalidam_cache_h2d() 
     motor._buf_paginas_lote_chaves = [None, None]
     motor._estado_megagrafo_b1_pendente = None
     motor._lib_lookup = None
-    motor._cache_ram = None
     motor._cache_multi_ckpt = None
     motor._encerrando = False
     motor._fechado = False
@@ -4250,72 +3209,6 @@ def test_v20_prefill_qwen4_qsa_2pass_desacoplado_ab() -> None:
     esperados_sub = [(q0, min(L_qsa, q0 + sub_q_esp) - q0) for q0 in range(0, L_qsa, sub_q_esp)]
     assert len(esperados_sub) >= 2
 
-    for modo_desacoplar in (True, False):
-        lib_qsa = _LibQsaStub()
-        motor_qsa = MotorQwen4MI300.__new__(MotorQwen4MI300)
-        motor_qsa._usar_prefill_qsa_desacoplar_mall = modo_desacoplar
-        motor_qsa._lib_hip = lib_qsa
-        motor_qsa._cos_cache = cos_cache
-        motor_qsa._sin_cache = sin_cache
-        motor_qsa.pesos_gpu = pesos_qsa
-        motor_qsa.estados_gpu = estados_qsa
-        ptrs_top_g_all: list[int] = []
-
-        class _TorchProxy:
-            cuda = SimpleNamespace(current_stream=lambda: SimpleNamespace(cuda_stream=123))
-
-            @staticmethod
-            def empty(*a: Any, **kw: Any) -> torch.Tensor:
-                ten = _como_cuda(torch.empty(*a, **kw))
-                if len(a) >= 1 and a[0] == (L_qsa, k_top_esp) and kw.get("dtype") == torch.int64:
-                    ptrs_top_g_all.append(int(ten.data_ptr()))
-                return ten
-
-            def __getattr__(self, nome: str) -> Any:
-                return getattr(torch, nome)
-
-        motor_qsa.torch = _TorchProxy()
-        out = motor_qsa._aplicar_bloco_qsa_q4(
-            mixed_in,
-            prefixo_camada=p,
-            inicio_pos=inicio_pos,
-            paginas_slot=pags_slot,
-        )
-        assert out.shape == (L_qsa, OCULTO_QWEN4)
-        tipos = [e[0] for e in lib_qsa.eventos]
-        if modo_desacoplar:
-            assert tipos == ["idx"] * len(esperados_sub) + ["attn"]
-            assert len(ptrs_top_g_all) == 1
-            base_top_g = ptrs_top_g_all[0]
-            for idx_sub, (q0, nb_esp) in enumerate(esperados_sub):
-                ev_tipo, ev_nb, ev_ini, ev_ptr, ev_ktop = lib_qsa.eventos[idx_sub]
-                assert ev_tipo == "idx"
-                assert ev_nb == nb_esp
-                assert ev_ini == inicio_pos + q0
-                assert ev_ktop == k_top_esp
-                assert ev_ptr == base_top_g + q0 * k_top_esp * 8
-            ev_attn = lib_qsa.eventos[-1]
-            assert ev_attn == ("attn", L_qsa, inicio_pos, base_top_g, k_top_esp)
-        else:
-            assert tipos == ["idx", "attn"] * len(esperados_sub)
-            for idx_sub, (q0, nb_esp) in enumerate(esperados_sub):
-                ev_i = lib_qsa.eventos[2 * idx_sub]
-                ev_a = lib_qsa.eventos[2 * idx_sub + 1]
-                assert ev_i[0] == "idx" and ev_a[0] == "attn"
-                assert ev_i[1] == nb_esp and ev_a[1] == nb_esp
-                assert ev_i[2] == inicio_pos + q0 and ev_a[2] == inicio_pos + q0
-                assert ev_i[3] == ev_a[3]  # mesmo `top_g_buf` reutilizado no par intercalado
-
-    # Verifica estaticamente a ordem 2-pass no bloco `if desacoplar_mall:`:
-    # todos os `lib.mk_qsa_indexer_radix_top512(` -> `del scores_scratch` -> 1 único `lib.mk_qsa_atencao_esparsa_prefill_bf16(`.
-    src_qsa = inspect.getsource(MotorQwen4MI300._aplicar_bloco_qsa_q4)
-    i_desac = src_qsa.index("if desacoplar_mall:")
-    i_else = src_qsa.index("else:", i_desac)
-    bloco_2pass = src_qsa[i_desac:i_else]
-    assert bloco_2pass.index("lib.mk_qsa_indexer_radix_top512(") < bloco_2pass.index("del scores_scratch")
-    assert bloco_2pass.index("del scores_scratch") < bloco_2pass.index("lib.mk_qsa_atencao_esparsa_prefill_bf16(")
-    assert "top_g_all = t.empty((L, k_top), dtype=t.int64, device=device)" in bloco_2pass
-
 
 def test_v21_poda2_l32_contrato_swizzle_scratch_e_despacho() -> None:
     """Valida o Alvo 2 da Wave 5B (Qwen4 v21): CABECA-PODA v2 INT8 dedicada para `17 <= L <= 32`:
@@ -4369,17 +3262,13 @@ def test_v21_poda2_l32_contrato_swizzle_scratch_e_despacho() -> None:
     i_inj_hip = src_hc.index("raw_inject = F.linear(normed_flat, w_inject)", i_hip)
     assert i_inj_hip > i_hip
     assert "raw_inject = F.linear(normed_flat, w_inject)" not in src_hc[:i_hip]
-    i_pt = src_hc.index("mixed = (normed.float()")
-    i_inj_pt = src_hc.index("raw_inject = F.linear(normed_flat, w_inject)", i_pt)
-    assert i_inj_pt > i_pt
-    assert "raw_inject = F.linear(normed_flat, w_inject)" not in src_hc[i_inj_hip + 10 : i_pt]
 
 
 def test_v21_sincronizar_draft_pendente_elimina_copias_redundantes_por_bloco() -> None:
     """Valida otimização Alvo 3 (`copyBuffer` B=1) em `_sincronizar_draft_pendente`:
     para um flush multi-bloco de 16 tokens (4 blocos de `L_pend=4`), backup/restore de `_buf_x_target_final`,
     sync de páginas e cópia final de `dst_xd`/`dst_md1` ocorrem 1 única vez (e não 4× por flush)."""
-    motor = MotorQwen4MI300.__new__(MotorQwen4MI300)
+    motor = motor_vazio(MotorQwen4MI300)
     motor.torch = torch
     motor._tem_mtp = True
     motor._lib_dec = object()

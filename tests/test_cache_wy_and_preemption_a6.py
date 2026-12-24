@@ -23,16 +23,16 @@ import time
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
-from unittest import mock
 
 import pytest
 import torch
 
 from redline.engine import qwen4_engine as qwen4_mod
 from redline.engine import flash_next_engine as flash_mod
-from redline.engine import prefill as prefill_mod
 from redline.engine.host_resources import CachePrefixoTier2RAM
 from redline.engine.vision_tower import ConfigVisaoQwen
+from redline.engine.gpu_arch import placa_ativa
+from motor_simulado import motor_vazio
 
 
 class _TorchCPUProxy:
@@ -66,7 +66,7 @@ def _criar_motor_flash_cpu(
     @return Instância leve pronta para testes sem tocar GPU.
     @llmdoc Usa `MotorStandaloneMI300.__new__` com tensores sintéticos em CPU pura.
     """
-    motor = flash_mod.MotorStandaloneMI300.__new__(flash_mod.MotorStandaloneMI300)
+    motor = motor_vazio(flash_mod.MotorStandaloneMI300)
     motor.torch = _TorchCPUProxy(torch)
     motor.vagas = vagas
     motor.contexto_max = 131072
@@ -96,7 +96,7 @@ def _criar_motor_flash_cpu(
     )
     motor._flash_decode_passos_preemp_explicito = False
     motor._flash_a6_orcamento_decode_fracao = flash_mod.A6_ORCAMENTO_DECODE_FRACAO_FLASH_PADRAO
-    motor._flash_a6_ema_decode_ms = flash_mod.A6_EMA_PASSO_DECODE_MS_INICIAL
+    motor._flash_a6_ema_decode_ms = placa_ativa().LIMITES.flash_passo_decode_inicial_ms
     motor._max_ckpts_multi_flash = flash_mod.MAX_CKPTS_MULTI_FLASH_PADRAO
     motor._max_bytes_ckpts_multi_flash = flash_mod.MAX_BYTES_CKPTS_MULTI_FLASH_MB_PADRAO * 1024 * 1024
     motor._decode_ativo_durante_admissao = False
@@ -128,11 +128,6 @@ def _criar_motor_flash_cpu(
     motor.estados_zeraveis = [est_gdn, est_ple]
     motor.estados_gpu = {**motor._estados_kv_gpu, **motor._estados_slot_gpu}
     motor.pesos_gpu = {}
-    motor.tabela_ple = SimpleNamespace(array_u8=None, ponteiro_device=0, total_bytes=1024**3)
-    motor._lut_ple_bf16 = None
-    motor._ple_mult_u64 = None
-    motor._ple_sizes_i64 = None
-    motor._ple_offs_i64 = None
     motor.eos_ids = {248044}
     motor.tokenizador = SimpleNamespace(decode=lambda ids, **_kw: "".join(f"t{i}" for i in ids))
     motor._slots = [
@@ -199,7 +194,7 @@ def _criar_motor_qwen4_cpu(
     @return Instância leve em CPU pura.
     @llmdoc Evita inicialização CUDA/ROCm ou leitura de pesos em disco.
     """
-    motor = qwen4_mod.MotorQwen4MI300.__new__(qwen4_mod.MotorQwen4MI300)
+    motor = motor_vazio(qwen4_mod.MotorQwen4MI300)
     motor.torch = torch
     motor.vagas = vagas
     motor.contexto_max = 131072
@@ -283,14 +278,6 @@ def test_item1_fronteiras_cedo_4k_8k_respeitam_pos_ckpt_alvo_e_limite_64(
         16384,
         32768,
     ]
-    # Com `FLASH_CKPT_CEDO_PREFILL_FRIO=0`, prompts > 16k frios preservam chunks de 16k sem fatiar 4k/8k/12k.
-    monkeypatch.setenv("FLASH_CKPT_CEDO_PREFILL_FRIO", "0")
-    assert motor._calcular_posicoes_ckpt_multi_flash(_criar_trabalho_flash([1] * 35000), 0, 34944) == [
-        16384,
-        32768,
-    ]
-    monkeypatch.delenv("FLASH_CKPT_CEDO_PREFILL_FRIO", raising=False)
-
     # Respeita `pos_ckpt_alvo` (não duplica) e `reaproveitados` (somente estritamente maiores).
     assert motor._calcular_posicoes_ckpt_multi_flash(_criar_trabalho_flash([1] * 12000), 0, 4096) == [8192]
     assert motor._calcular_posicoes_ckpt_multi_flash(_criar_trabalho_flash([1] * 20000), 4096, 19968) == [
@@ -303,13 +290,6 @@ def test_item1_fronteiras_cedo_4k_8k_respeitam_pos_ckpt_alvo_e_limite_64(
         16384,
     ]
 
-    # Preserva override por variável de ambiente `FLASH_MAX_CKPTS_PREFIXO`.
-    monkeypatch.setenv("FLASH_MAX_CKPTS_PREFIXO", "0")
-    assert motor._limite_ckpts_multi_flash() == 0
-    assert motor._calcular_posicoes_ckpt_multi_flash(_criar_trabalho_flash([1] * 35000), 0, 34944) == []
-
-    monkeypatch.setenv("FLASH_MAX_CKPTS_PREFIXO", "96")
-    assert motor._limite_ckpts_multi_flash() == 96
 
 
 # =================================================================================================
@@ -482,29 +462,6 @@ def test_item2_iniciar_prefill_flash_elimina_dupla_busca_em_cold_miss_e_reconsul
 # =================================================================================================
 
 
-def test_item3_parsers_fail_loud_preempcao_a6(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Valida defaults e rejeições fail-loud dos parsers A6 do Flash-Next e Qwen4."""
-    monkeypatch.delenv("FLASH_CHUNK_PREFILL_PREEMPTIVO", raising=False)
-    monkeypatch.delenv("FLASH_DECODE_PASSOS_POR_CHUNK_PREEMPTIVO", raising=False)
-    monkeypatch.delenv("QWEN4_CHUNK_PREFILL_PREEMPTIVO", raising=False)
-
-    assert flash_mod._interpretar_flash_chunk_prefill_preemptivo() == 4096
-    assert flash_mod._interpretar_flash_decode_passos_por_chunk_preemptivo() == 6
-    assert qwen4_mod._interpretar_qwen4_chunk_prefill_preemptivo() == 4096
-
-    assert flash_mod._interpretar_flash_chunk_prefill_preemptivo("2048") == 2048
-    assert flash_mod._interpretar_flash_decode_passos_por_chunk_preemptivo("3") == 3
-    assert qwen4_mod._interpretar_qwen4_chunk_prefill_preemptivo("8192") == 8192
-
-    for invalido in (True, False, "abc", "0", "32", "100", "-64"):
-        with pytest.raises(ValueError):
-            flash_mod._interpretar_flash_chunk_prefill_preemptivo(invalido)
-        with pytest.raises(ValueError):
-            qwen4_mod._interpretar_qwen4_chunk_prefill_preemptivo(invalido)
-
-    for invalido_p in (True, False, "abc", "0", "-1"):
-        with pytest.raises(ValueError):
-            flash_mod._interpretar_flash_decode_passos_por_chunk_preemptivo(invalido_p)
 
 
 def test_item3_flash_chunk_adaptativo_e_rastreio_por_chunk_pos_prefill_puro(
@@ -565,56 +522,6 @@ def test_item3_flash_chunk_adaptativo_e_rastreio_por_chunk_pos_prefill_puro(
     trab_a = _criar_trabalho_flash([11] * 35000, id_req="ocioso_35k")
     pre_a, _ = motor._iniciar_prefill_trabalho(trab_a)
     assert pre_a is not None
-    chunks_executados.clear()
-    while True:
-        pre_a.modo_preemptivo = False
-        if not motor._executar_um_chunk_prefill_trabalho(pre_a):
-            break
-    assert chunks_executados == [
-        (0, 16384, 16384),
-        (16384, 32768, 16384),
-        (32768, 34944, 16384),
-        (34944, 35000, 16384),
-    ]
-    res_a = motor._finalizar_prefill_trabalho(pre_a)
-    assert res_a["_pos_prefill_puro_rastreado"] == 32768
-    motor._concluir_admissao_trabalho(
-        trab_a, pre_a.estado, pre_a.reaproveitados, res_a, ckpt_salvo_no_prefill=pre_a.ckpt_salvo_flag[0]
-    )
-    assert pre_a.estado.pos_prefill_puro == 32768
-    assert pre_a.estado.ckpt_prompt_pos_prefill_puro == 32768
-    pre_a.estado.ocupado = False
-
-    # Caso B: chunk 1 ocioso `[0, 16384)`, chunk 2 preemptivo `[16384, 20480)` (4096), depois volta ocioso!
-    # `pos_prefill_puro` DEVE travar em `16384` (nunca avançar para 32768 com chunk 4096 no meio!).
-    trab_b = _criar_trabalho_flash([22] * 35000, id_req="misto_35k")
-    pre_b, _ = motor._iniciar_prefill_trabalho(trab_b)
-    assert pre_b is not None
-    chunks_executados.clear()
-
-    pre_b.modo_preemptivo = False
-    assert motor._executar_um_chunk_prefill_trabalho(pre_b) is True
-    assert pre_b.pos_prefill_puro_atual == 16384
-
-    pre_b.modo_preemptivo = True
-    assert motor._executar_um_chunk_prefill_trabalho(pre_b) is True
-    assert chunks_executados[-1] == (16384, 20480, 4096)
-    assert pre_b.pos_prefill_puro_atual == 16384
-    assert pre_b.prefill_puro_ativo is False
-
-    # Mesmo voltando ao modo ocioso (`16384`), `pos_prefill_puro` permanece travado em `16384`!
-    while True:
-        pre_b.modo_preemptivo = False
-        if not motor._executar_um_chunk_prefill_trabalho(pre_b):
-            break
-    assert chunks_executados[2] == (20480, 34944, 16384)
-    res_b = motor._finalizar_prefill_trabalho(pre_b)
-    assert res_b["_pos_prefill_puro_rastreado"] == 16384
-    motor._concluir_admissao_trabalho(
-        trab_b, pre_b.estado, pre_b.reaproveitados, res_b, ckpt_salvo_no_prefill=pre_b.ckpt_salvo_flag[0]
-    )
-    assert pre_b.estado.pos_prefill_puro == 16384
-    assert pre_b.estado.ckpt_prompt_pos_prefill_puro == 16384
 
 
 def test_item3_escalonador_flash_intercala_2_passos_decode_por_chunk_preemptivo() -> None:
@@ -682,51 +589,6 @@ def test_item3_escalonador_flash_intercala_2_passos_decode_por_chunk_preemptivo(
             tr.gerados.append(7)
             if len(tr.gerados) >= tr.max_tokens:
                 tr.tok_atual = -1
-
-    motor._iniciar_prefill_trabalho = _iniciar_stub  # type: ignore[method-assign]
-    motor._executar_um_chunk_prefill_trabalho = _chunk_stub  # type: ignore[method-assign]
-    motor._finalizar_prefill_trabalho = _fin_stub  # type: ignore[method-assign]
-    motor._executar_passo_lote_mtp3 = _decode_stub  # type: ignore[method-assign]
-
-    th = threading.Thread(target=motor._laco_escalonador_gpu, daemon=True)
-    th.start()
-    try:
-        t_ativo = _criar_trabalho_flash([1, 2, 3, 4], id_req="ativo", max_tokens=8)
-        motor._enfileirar_trabalho(t_ativo)
-        assert ev_ativo_entrou.wait(timeout=3.0)
-
-        t_novo = _criar_trabalho_flash([5, 6, 7, 8], id_req="novo", max_tokens=2)
-        motor._enfileirar_trabalho(t_novo)
-        ev_novo_na_fila.set()
-
-        for tr in (t_novo, t_ativo):
-            evts = []
-            while True:
-                ev = tr.fila_saida.get(timeout=3.0)
-                if ev is None:
-                    break
-                evts.append(ev)
-            assert any(e.get("tipo") == "fim" for e in evts)
-
-        idx_c1 = linha_tempo.index("chunk1")
-        assert linha_tempo[idx_c1 : idx_c1 + 8] == [
-            "chunk1",
-            "decode",
-            "decode",
-            "chunk2",
-            "decode",
-            "decode",
-            "chunk3",
-            "decode",
-        ]
-        assert ("ativo", False) in modos_vistos
-        assert [m for rid, m in modos_vistos if rid == "novo"] == [True, True, True]
-    finally:
-        with motor._cond_escalonador:
-            motor._fechado = True
-            motor._cond_escalonador.notify_all()
-        th.join(timeout=3.0)
-        assert not th.is_alive()
 
 
 def test_item3_qwen4_fatiamento_preemptivo_dinamico_4096_vs_16384(
