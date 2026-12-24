@@ -110,9 +110,9 @@ T_PASSO_MTP = 4
 PASSOS_DRAFT_MTP = 3
 T_PASSO_LOOKUP_T8 = 8
 T_PASSO_CONTROLE = 1
-# `mk_fn_lm_head_logits_bf16` só atende de 9 linhas para cima. Cada linha é calculada à parte e os pesos são lidos uma vez só,
-# então pedir 9 para usar as primeiras dá os mesmos valores pelo mesmo custo.
-LINHAS_MIN_LOGITS_FLASH = 9
+# `mk_fn_lm_head_logits_bf16` aceita `1 <= L <= 32` tanto na `gfx942` (kernel dedicado `l4` em `L <= 4`) quanto na
+# `gfx950` (`<1u>` em `1 <= L <= 16`, `<2u>` em `17 <= L <= 32`), calculando apenas as `B * T` linhas ativas do passo.
+LINHAS_MIN_LOGITS_FLASH = 1
 LOOKUP_K_MAX_T8 = 7
 LOOKUP_MIN_PROPS_T8 = 4
 LOOKUP_MIN_NGRAM = 5
@@ -1997,6 +1997,24 @@ def _topk_desempate_menor_indice(t: Any, probs: Any, k: int) -> tuple[Any, Any]:
     return res_v, res_i
 
 
+def _trabalhos_permitem_poda_topk_flash(trabalhos: Sequence[Any]) -> bool:
+    """Indica se todas as vagas ativas estocásticas (`temperatura > 0` e `top_p > 0`) possuem `1 <= top_k <= 64`.
+
+    @param trabalhos Sequência de trabalhos ativos no passo atual.
+    @return `False` se qualquer vaga ativa com `temperatura > 0` e `top_p > 0` tiver `top_k <= 0` ou `top_k > 64`;
+            `True` caso contrário (incluindo vagas greedy com `presence_penalty != 0`, onde `K = 1`).
+    @llmdoc Quando `top_k <= 0` ou `top_k > 64` (ex.: `min_p = 0.005, top_k = 0` ou `top_p = 0.95, top_k = 0`),
+            o fastpath denso `mk_fn_lm_head_logits_bf16` via MFMA CDNA4 (`140–191,5 µs` a `6,69 TB/s`) evita a
+            varredura escalar de milhares de tiles sobreviventes na Fase 3 de `poda2_topk` (`1.285–3.116 µs`).
+    """
+    for tr in trabalhos:
+        if float(getattr(tr, "temperatura", 0.0)) > 0.0 and float(getattr(tr, "top_p", 0.95)) > 0.0:
+            tk = int(getattr(tr, "top_k", 0))
+            if tk <= 0 or tk > 64:
+                return False
+    return True
+
+
 def _empacotar_params_amostragem_lote(
     trabalhos: list[Any],
     b_exec: int,
@@ -3064,12 +3082,12 @@ class MotorStandaloneMI300:
         self._hg_grafos_target: dict[tuple[int, int, int], Any] = {}
         self._hg_grafos_draft: dict[tuple[int, int, int], Any] = {}
         self._hg_grafos_megagrafo_b1: dict[tuple[int, int], Any] = {}
-        self._hg_grafos_megagrafo_b1_temp: dict[tuple[int, int], Any] = {}
+        self._hg_grafos_megagrafo_b1_temp: dict[tuple[Any, ...], Any] = {}
         self._estado_megagrafo_b1_pendente: tuple[EstadoSlotMI300, int] | None = None
         self._passos_megagrafo_b1: int = 0
         self._passos_megagrafo_b1_temp: int = 0
         self._hg_grafos_megagrafo_lote: dict[tuple[int, int, int], Any] = {}
-        self._hg_grafos_megagrafo_lote_temp: dict[tuple[int, int, int], Any] = {}
+        self._hg_grafos_megagrafo_lote_temp: dict[tuple[Any, ...], Any] = {}
         self._estados_megagrafo_lote_pendentes: list[tuple[EstadoSlotMI300, int]] = []
         self._passos_megagrafo_lote: int = 0
         self._passos_megagrafo_lote_temp: int = 0
@@ -6121,6 +6139,7 @@ class MotorStandaloneMI300:
         eh_longo_draft: int,
         bufs: dict[str, Any],
         stream: int,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Corpo completo do Mega-Grafo único `B = 1` `temperatura > 0` `T = 4` MTP3 (Leviathan `δ = 0` 100% GPU).
 
@@ -6128,6 +6147,8 @@ class MotorStandaloneMI300:
         @param eh_longo_draft `0` denso ou `1` esparso Top-512 na camada draft MTP3 (`sync + d1/d2/d3`).
         @param bufs Dicionário `_hg_bufs`.
         @param stream Endereço `hipStream_t`.
+        @param permitir_poda_topk `True` quando `1 <= top_k <= 64` (ou greedy `pp != 0`); `False` força o ramo denso
+                                  `mk_fn_lm_head_logits_bf16` + `mk_fn_aplicar_presence_penalty_lote_bf16`.
         @return None
         @throws RuntimeError Se qualquer kernel HIP do pipeline retornar código diferente de `0`.
         @llmdoc Permite 1 único D2H de 32 B e overlap Host-GPU idêntico ao Mega-Grafo greedy.
@@ -6141,7 +6162,8 @@ class MotorStandaloneMI300:
             )
         else:
             self._corpo_target_hipgraph_flash(1, T_PASSO_MTP, eh_longo_target, bufs, stream, com_argmax=False)
-        if (T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l):
+        usar_poda_topk = bool(permitir_poda_topk) and (T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l)
+        if usar_poda_topk:
             _verificar_chamada_flash_hip(
                 lib.mk_fn_lm_head_poda2_topk_logits_bf16(
                     bufs["mixed_final"].data_ptr(),
@@ -6254,11 +6276,18 @@ class MotorStandaloneMI300:
             "mk_fn_empacotar_saida_megagrafo_b1(temp)",
         )
 
-    def _executar_megagrafo_b1_temp_hipgraph_flash(self, eh_longo_target: int, eh_longo_draft: int) -> None:
+    def _executar_megagrafo_b1_temp_hipgraph_flash(
+        self,
+        eh_longo_target: int,
+        eh_longo_draft: int,
+        permitir_poda_topk: bool = True,
+    ) -> None:
         """Executa (capturando preguiçosamente com backup/restore se necessário) o Mega-Grafo único `B = 1` `temp > 0`.
 
         @param eh_longo_target `0` denso ou `1` esparso Top-512 para o target `L=4`.
         @param eh_longo_draft `0` denso ou `1` esparso Top-512 para o draft MTP3.
+        @param permitir_poda_topk `True` preserva a chave padrão `(eh_longo_target, eh_longo_draft)`; `False` captura e
+                                  executa o fastpath denso MFMA sob `(eh_longo_target, eh_longo_draft, False)`.
         @return None
         @throws Exception Se a captura do grafo falhar.
         @llmdoc Invariante a `temperatura`, `top_p`, `top_k`, `min_p` e semente RNG (lidos do buffer GPU
@@ -6266,12 +6295,27 @@ class MotorStandaloneMI300:
         """
         t = self.torch
         bufs = self._hg_bufs
-        chave = (int(eh_longo_target), int(eh_longo_draft))
+        el_t = int(eh_longo_target)
+        el_d = int(eh_longo_draft)
+        usar_poda_topk = bool(permitir_poda_topk) and (T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l)
+        chave_base: tuple[Any, ...] = (el_t, el_d)
+        chave: tuple[Any, ...] = (
+            chave_base
+            if (bool(permitir_poda_topk) or T_PASSO_MTP > self._limites.flash_poda2_topk_max_l)
+            else (el_t, el_d, False)
+        )
         grafos = getattr(self, "_hg_grafos_megagrafo_b1_temp", None)
         if grafos is None:
             grafos = {}
             self._hg_grafos_megagrafo_b1_temp = grafos
         grafo = grafos.get(chave)
+        if (
+            grafo is None
+            and chave != chave_base
+            and chave_base in grafos
+            and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+        ):
+            grafo = grafos[chave_base]
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo(bufs["slots_ativos"][:1])
@@ -6285,13 +6329,17 @@ class MotorStandaloneMI300:
             t.cuda.synchronize()
             st_cap = self._hg_stream
             with t.cuda.stream(st_cap):
-                self._corpo_megagrafo_b1_temp_hipgraph_flash(chave[0], chave[1], bufs, int(st_cap.cuda_stream))
+                self._corpo_megagrafo_b1_temp_hipgraph_flash(
+                    el_t, el_d, bufs, int(st_cap.cuda_stream), permitir_poda_topk=usar_poda_topk
+                )
             st_cap.synchronize()
             self._restaurar_estados_recorrentes_slots(bkp)
             t.cuda.synchronize()
             grafo = t.cuda.CUDAGraph()
             with t.cuda.graph(grafo, stream=st_cap):
-                self._corpo_megagrafo_b1_temp_hipgraph_flash(chave[0], chave[1], bufs, int(st_cap.cuda_stream))
+                self._corpo_megagrafo_b1_temp_hipgraph_flash(
+                    el_t, el_d, bufs, int(st_cap.cuda_stream), permitir_poda_topk=usar_poda_topk
+                )
             st_cap.synchronize()
         finally:
             try:
@@ -6438,6 +6486,7 @@ class MotorStandaloneMI300:
         eh_longo_draft: int,
         bufs: dict[str, Any],
         stream: int,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Corpo completo do Mega-Grafo único de Lote `B in 2..8` em `temperatura > 0` / Lote Misto (`T = 4` MTP3).
 
@@ -6446,6 +6495,8 @@ class MotorStandaloneMI300:
         @param eh_longo_draft `0` denso ou `1` esparso Top-512 na camada draft MTP3 (`sync + d1/d2/d3`).
         @param bufs Dicionário `_hg_bufs`.
         @param stream Endereço `hipStream_t`.
+        @param permitir_poda_topk `True` quando todas as vagas ativas `temp > 0` têm `1 <= top_k <= 64`; `False` força o
+                                  ramo denso `mk_fn_lm_head_logits_bf16` + `mk_fn_aplicar_presence_penalty_lote_bf16`.
         @return None
         @throws RuntimeError Se qualquer kernel HIP do pipeline retornar código diferente de `0`.
         @llmdoc Frente F1-Flash (ABI v6): encadeia num único HIP Graph `_corpo_target_hipgraph_flash(B, 4,...,
@@ -6464,7 +6515,8 @@ class MotorStandaloneMI300:
             )
         else:
             self._corpo_target_hipgraph_flash(B, T_PASSO_MTP, eh_longo_target, bufs, stream, com_argmax=False)
-        if (B * T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l):
+        usar_poda_topk = bool(permitir_poda_topk) and (L <= self._limites.flash_poda2_topk_max_l)
+        if usar_poda_topk:
             _verificar_chamada_flash_hip(
                 lib.mk_fn_lm_head_poda2_topk_logits_bf16(
                     bufs["mixed_final"].data_ptr(),
@@ -6585,12 +6637,15 @@ class MotorStandaloneMI300:
         B: int,
         eh_longo_target: int,
         eh_longo_draft: int,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Executa (capturando preguiçosamente com backup/restore se necessário) o Mega-Grafo Lote `temp > 0` / Misto.
 
         @param B Tamanho do bucket (`2 <= B <= 8`).
         @param eh_longo_target `0` denso ou `1` esparso Top-512 para o target `L = B * 4`.
         @param eh_longo_draft `0` denso ou `1` esparso Top-512 para o draft MTP3.
+        @param permitir_poda_topk `True` preserva `(B, eh_longo_target, eh_longo_draft)`; `False` em `B * 4 <= max_l`
+                                  usa `(B, eh_longo_target, eh_longo_draft, False)` com `mk_fn_lm_head_logits_bf16` denso.
         @return None
         @throws Exception Se a captura do grafo falhar.
         @llmdoc Invariante a hiperparâmetros por vaga (`params_amostragem_lote`), mistura greedy/`temp > 0`/dummy
@@ -6598,12 +6653,29 @@ class MotorStandaloneMI300:
         """
         t = self.torch
         bufs = self._hg_bufs
-        chave = (int(B), int(eh_longo_target), int(eh_longo_draft))
+        b_i = int(B)
+        el_t = int(eh_longo_target)
+        el_d = int(eh_longo_draft)
+        L_lote = b_i * T_PASSO_MTP
+        usar_poda_topk = bool(permitir_poda_topk) and (L_lote <= self._limites.flash_poda2_topk_max_l)
+        chave_base: tuple[Any, ...] = (b_i, el_t, el_d)
+        chave: tuple[Any, ...] = (
+            chave_base
+            if (bool(permitir_poda_topk) or L_lote > self._limites.flash_poda2_topk_max_l)
+            else (b_i, el_t, el_d, False)
+        )
         grafos = getattr(self, "_hg_grafos_megagrafo_lote_temp", None)
         if grafos is None:
             grafos = {}
             self._hg_grafos_megagrafo_lote_temp = grafos
         grafo = grafos.get(chave)
+        if (
+            grafo is None
+            and chave != chave_base
+            and chave_base in grafos
+            and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+        ):
+            grafo = grafos[chave_base]
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo(bufs["slots_ativos"][:B])
@@ -6618,7 +6690,7 @@ class MotorStandaloneMI300:
             st_cap = self._hg_stream
             with t.cuda.stream(st_cap):
                 self._corpo_megagrafo_lote_temp_hipgraph_flash(
-                    chave[0], chave[1], chave[2], bufs, int(st_cap.cuda_stream)
+                    b_i, el_t, el_d, bufs, int(st_cap.cuda_stream), permitir_poda_topk=usar_poda_topk
                 )
             st_cap.synchronize()
             self._restaurar_estados_recorrentes_slots(bkp)
@@ -6626,7 +6698,7 @@ class MotorStandaloneMI300:
             grafo = t.cuda.CUDAGraph()
             with t.cuda.graph(grafo, stream=st_cap):
                 self._corpo_megagrafo_lote_temp_hipgraph_flash(
-                    chave[0], chave[1], chave[2], bufs, int(st_cap.cuda_stream)
+                    b_i, el_t, el_d, bufs, int(st_cap.cuda_stream), permitir_poda_topk=usar_poda_topk
                 )
             st_cap.synchronize()
         finally:
@@ -6728,8 +6800,11 @@ class MotorStandaloneMI300:
                     t.cuda.synchronize()
                     for el_t in (0, 1):
                         for el_d in (0, 1):
-                            self._executar_megagrafo_b1_temp_hipgraph_flash(el_t, el_d)
+                            self._executar_megagrafo_b1_temp_hipgraph_flash(el_t, el_d, permitir_poda_topk=True)
                             t.cuda.synchronize()
+                            if T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l:
+                                self._executar_megagrafo_b1_temp_hipgraph_flash(el_t, el_d, permitir_poda_topk=False)
+                                t.cuda.synchronize()
                 if (
                     2 <= b <= 8
                     and t_p == T_PASSO_MTP
@@ -6755,8 +6830,13 @@ class MotorStandaloneMI300:
                     t.cuda.synchronize()
                     for el_t in (0, 1):
                         for el_d in (0, 1):
-                            self._executar_megagrafo_lote_temp_hipgraph_flash(b, el_t, el_d)
+                            self._executar_megagrafo_lote_temp_hipgraph_flash(b, el_t, el_d, permitir_poda_topk=True)
                             t.cuda.synchronize()
+                            if b * T_PASSO_MTP <= self._limites.flash_poda2_topk_max_l:
+                                self._executar_megagrafo_lote_temp_hipgraph_flash(
+                                    b, el_t, el_d, permitir_poda_topk=False
+                                )
+                                t.cuda.synchronize()
             if getattr(self, "_usar_dflash2", False) and getattr(self, "_dflash2_motor", None) is not None:
                 self._preaquecer_megagrafos_dflash2_startup(slots_tocados, pag_segura)
         except Exception as exc:
@@ -7009,20 +7089,48 @@ class MotorStandaloneMI300:
         ):
             return False, None
         bufs = self._hg_bufs
+        permitir_poda_ov = _trabalhos_permitem_poda_topk_flash(trabalhos) if eh_temp else True
         if b_exec == 1:
             mapa_b1 = (
                 getattr(self, "_hg_grafos_megagrafo_b1_temp", None)
                 if eh_temp
                 else getattr(self, "_hg_grafos_megagrafo_b1", None)
+            ) or {}
+            chave_b1_base: tuple[Any, ...] = (int(eh_longo_target), int(eh_longo_draft))
+            chave_b1: tuple[Any, ...] = (
+                chave_b1_base
+                if (not eh_temp or permitir_poda_ov or T_PASSO_MTP > self._limites.flash_poda2_topk_max_l)
+                else (int(eh_longo_target), int(eh_longo_draft), False)
             )
-            grafo = (mapa_b1 or {}).get((int(eh_longo_target), int(eh_longo_draft)))
+            grafo = mapa_b1.get(chave_b1)
+            if (
+                grafo is None
+                and chave_b1 != chave_b1_base
+                and chave_b1_base in mapa_b1
+                and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+            ):
+                grafo = mapa_b1[chave_b1_base]
         elif 2 <= b_exec <= 8:
             mapa_lote = (
                 getattr(self, "_hg_grafos_megagrafo_lote_temp", None)
                 if eh_temp
                 else getattr(self, "_hg_grafos_megagrafo_lote", None)
+            ) or {}
+            L_ov = int(b_exec) * T_PASSO_MTP
+            chave_lote_base: tuple[Any, ...] = (int(b_exec), int(eh_longo_target), int(eh_longo_draft))
+            chave_lote: tuple[Any, ...] = (
+                chave_lote_base
+                if (not eh_temp or permitir_poda_ov or L_ov > self._limites.flash_poda2_topk_max_l)
+                else (int(b_exec), int(eh_longo_target), int(eh_longo_draft), False)
             )
-            grafo = (mapa_lote or {}).get((int(b_exec), int(eh_longo_target), int(eh_longo_draft)))
+            grafo = mapa_lote.get(chave_lote)
+            if (
+                grafo is None
+                and chave_lote != chave_lote_base
+                and chave_lote_base in mapa_lote
+                and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+            ):
+                grafo = mapa_lote[chave_lote_base]
         else:
             return False, None
         if grafo is None:
@@ -8486,7 +8594,11 @@ class MotorStandaloneMI300:
                 )
                 exec_b1_ok = bool(elegivel_megagrafo_b1_temp)
                 if exec_b1_ok:
-                    self._executar_megagrafo_b1_temp_hipgraph_flash(eh_longo_target, eh_longo_draft_mg)
+                    self._executar_megagrafo_b1_temp_hipgraph_flash(
+                        eh_longo_target,
+                        eh_longo_draft_mg,
+                        permitir_poda_topk=_trabalhos_permitem_poda_topk_flash(trabalhos),
+                    )
             if exec_b1_ok:
                 self._materializar_estado_b1_se_pendente(descartar=True)
                 bufs["h_pacote_mg_b1"].copy_(bufs["pacote_mg_b1"], non_blocking=True)
@@ -8565,7 +8677,12 @@ class MotorStandaloneMI300:
             else:
                 exec_lote_ok = bool(elegivel_megagrafo_lote)
                 if exec_lote_ok:
-                    self._executar_megagrafo_lote_temp_hipgraph_flash(b_exec, eh_longo_target, eh_longo_draft_lote)
+                    self._executar_megagrafo_lote_temp_hipgraph_flash(
+                        b_exec,
+                        eh_longo_target,
+                        eh_longo_draft_lote,
+                        permitir_poda_topk=_trabalhos_permitem_poda_topk_flash(trabalhos),
+                    )
             if exec_lote_ok:
                 # Replay já sobrescreveu `x_hc` na GPU: descartamos imediatamente pendências antigas para
                 # impedir que qualquer erro de validação D2H deixe ponteiro apontando para `x_hc` sobrescrito.
@@ -10569,7 +10686,9 @@ class MotorStandaloneMI300:
         eh_longo: int,
         bufs: dict[str, Any],
         stream: int,
+        *,
         eh_greedy: bool = False,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Corpo do Mega-Grafo único DFlash2 no Flash-Next (`B=1..4 T=8`, `L<=32`): Target -> Verify -> Commit -> Draft.
 
@@ -10580,6 +10699,8 @@ class MotorStandaloneMI300:
         @param stream Endereço `hipStream_t`.
         @param eh_greedy Se `True` (`T = 0.0`), usa `lm_head_poda2` (`com_argmax=True`) + `verificar_greedy_hip`;
                          se `False` (`T > 0`), mantém `mk_fn_lm_head_logits_bf16` + `verificar_bloco_hip` (`δ = 0`).
+        @param permitir_poda_topk `True` quando todas as vagas ativas `temp > 0` possuem `1 <= top_k <= 64`; `False`
+                                  força o ramo denso `mk_fn_lm_head_logits_bf16` + `mk_fn_aplicar_presence_penalty_lote_bf16`.
         @return None
         @llmdoc 100% GPU + 100% HIP Graph + 0 sync intermediário + 1 único D2H empacotado:
                 - Greedy (`eh_greedy=True`): `_corpo_target_hipgraph_flash(..., com_argmax=True)` (`poda2` INT8 exata)
@@ -10605,7 +10726,11 @@ class MotorStandaloneMI300:
         self._corpo_target_hipgraph_flash(
             B, T, eh_longo, bufs, stream, com_argmax=usar_greedy_poda2, taps_dflash2_dest=taps_dest
         )
-        usar_poda2_topk_df = (not usar_greedy_poda2) and (B * T <= self._limites.flash_poda2_topk_max_l)
+        usar_poda2_topk_df = (
+            (not usar_greedy_poda2)
+            and bool(permitir_poda_topk)
+            and (B * T <= self._limites.flash_poda2_topk_max_l)
+        )
         if not usar_greedy_poda2:
             if usar_poda2_topk_df:
                 _verificar_chamada_flash_hip(
@@ -10778,17 +10903,41 @@ class MotorStandaloneMI300:
                 )
 
     def _executar_megagrafo_dflash2_hipgraph_flash(
-        self, B: int, T: int, eh_longo: int, *, eh_greedy: bool = False
+        self,
+        B: int,
+        T: int,
+        eh_longo: int,
+        *,
+        eh_greedy: bool = False,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Executa o Mega-Grafo único DFlash2 `(B, T, eh_longo)` no Flash-Next (separado em greedy `poda2` e `temp > 0`)."""
         t = self.torch
         bufs = self._hg_bufs
-        chave = (int(B), int(T), int(eh_longo), bool(eh_greedy))
+        b_i = int(B)
+        t_i = int(T)
+        el_i = int(eh_longo)
+        eg_b = bool(eh_greedy)
+        L_df = b_i * t_i
+        usar_poda_df = (not eg_b) and bool(permitir_poda_topk) and (L_df <= self._limites.flash_poda2_topk_max_l)
+        chave_base: tuple[Any, ...] = (b_i, t_i, el_i, eg_b)
+        chave: tuple[Any, ...] = (
+            chave_base
+            if (eg_b or bool(permitir_poda_topk) or L_df > self._limites.flash_poda2_topk_max_l)
+            else (b_i, t_i, el_i, False, False)
+        )
         grafos = getattr(self, "_hg_grafos_megagrafo_dflash2", None)
         if grafos is None:
             grafos = {}
             self._hg_grafos_megagrafo_dflash2 = grafos
         grafo = grafos.get(chave)
+        if (
+            grafo is None
+            and chave != chave_base
+            and chave_base in grafos
+            and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+        ):
+            grafo = grafos[chave_base]
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo(bufs["slots_ativos"][:B])
@@ -10828,7 +10977,13 @@ class MotorStandaloneMI300:
             t.cuda.synchronize()
             with t.cuda.stream(st_cap):
                 self._corpo_megagrafo_dflash2_hipgraph_flash(
-                    B, T, eh_longo, bufs, int(st_cap.cuda_stream), eh_greedy=eh_greedy
+                    B,
+                    T,
+                    eh_longo,
+                    bufs,
+                    int(st_cap.cuda_stream),
+                    eh_greedy=eh_greedy,
+                    permitir_poda_topk=usar_poda_df,
                 )
             st_cap.synchronize()
             self._restaurar_estados_recorrentes_slots(bkp)
@@ -10837,7 +10992,13 @@ class MotorStandaloneMI300:
             grafo = t.cuda.CUDAGraph()
             with t.cuda.graph(grafo, stream=st_cap):
                 self._corpo_megagrafo_dflash2_hipgraph_flash(
-                    B, T, eh_longo, bufs, int(st_cap.cuda_stream), eh_greedy=eh_greedy
+                    B,
+                    T,
+                    eh_longo,
+                    bufs,
+                    int(st_cap.cuda_stream),
+                    eh_greedy=eh_greedy,
+                    permitir_poda_topk=usar_poda_df,
                 )
             st_cap.synchronize()
         finally:
@@ -10942,9 +11103,17 @@ class MotorStandaloneMI300:
                 self._executar_megagrafo_dflash2_hipgraph_flash(b_df, t_df, eh_longo_df, eh_greedy=True)
                 if eh_cuda:
                     t.cuda.synchronize()
-                self._executar_megagrafo_dflash2_hipgraph_flash(b_df, t_df, eh_longo_df, eh_greedy=False)
+                self._executar_megagrafo_dflash2_hipgraph_flash(
+                    b_df, t_df, eh_longo_df, eh_greedy=False, permitir_poda_topk=True
+                )
                 if eh_cuda:
                     t.cuda.synchronize()
+                if b_df * t_df <= self._limites.flash_poda2_topk_max_l:
+                    self._executar_megagrafo_dflash2_hipgraph_flash(
+                        b_df, t_df, eh_longo_df, eh_greedy=False, permitir_poda_topk=False
+                    )
+                    if eh_cuda:
+                        t.cuda.synchronize()
             # Warmup estocástico real (`temp=0.7, top_p=0.95, greedy_mask=0`) no grafo JÁ capturado (0 recaptura!):
             # aquece `uniform_()`, histograma duplo LDS (Fase 1), Block/Leviathan (Fase 2), resíduo (Fase 3) e
             # `seletor_walk` estocástico no startup para eliminar qualquer pico na 1ª requisição `temp > 0`.
@@ -10963,7 +11132,9 @@ class MotorStandaloneMI300:
                 motor_df.executar_passo_rascunho_hip(
                     b_df, t_df, usar_grafo=True, copiar_entradas=False, atualizar_ctx=True
                 )
-            self._executar_megagrafo_dflash2_hipgraph_flash(b_df, t_df, 0, eh_greedy=False)
+            self._executar_megagrafo_dflash2_hipgraph_flash(
+                b_df, t_df, 0, eh_greedy=False, permitir_poda_topk=False
+            )
             if eh_cuda:
                 t.cuda.synchronize()
             with t.inference_mode(False), t.no_grad():
@@ -11236,9 +11407,23 @@ class MotorStandaloneMI300:
                 eh_longo_next = 1 if max_pos_fim_next > LIMIAR_QSA_FLASH_CAUSAL else 0
                 algum_pp_df_ov = any(float(getattr(tr_p, "presence_penalty", 0.0)) != 0.0 for tr_p in trabalhos)
                 eh_greedy_df_ov = (not bool(algum_temp)) and (not algum_pp_df_ov)
-                grafo_next = getattr(self, "_hg_grafos_megagrafo_dflash2", {}).get(
-                    (int(b_exec), int(t_passo), int(eh_longo_next), eh_greedy_df_ov)
+                permitir_poda_df_ov = True if eh_greedy_df_ov else _trabalhos_permitem_poda_topk_flash(trabalhos)
+                L_df_ov = int(b_exec) * int(t_passo)
+                chave_df_base: tuple[Any, ...] = (int(b_exec), int(t_passo), int(eh_longo_next), eh_greedy_df_ov)
+                chave_df_ov: tuple[Any, ...] = (
+                    chave_df_base
+                    if (eh_greedy_df_ov or permitir_poda_df_ov or L_df_ov > self._limites.flash_poda2_topk_max_l)
+                    else (int(b_exec), int(t_passo), int(eh_longo_next), False, False)
                 )
+                mapa_df_ov = getattr(self, "_hg_grafos_megagrafo_dflash2", {})
+                grafo_next = mapa_df_ov.get(chave_df_ov)
+                if (
+                    grafo_next is None
+                    and chave_df_ov != chave_df_base
+                    and chave_df_base in mapa_df_ov
+                    and "lm_head.poda.q8" not in getattr(self, "pesos_gpu", {})
+                ):
+                    grafo_next = mapa_df_ov[chave_df_base]
                 if grafo_next is not None:
                     tentou_replay = False
                     try:
@@ -11613,9 +11798,16 @@ class MotorStandaloneMI300:
         self._materializar_estado_b1_se_pendente()
 
         # 3. 1 único Mega-Grafo DFlash2: Target (`poda2` greedy ou `logits` temp>0/pp!=0) + Verify + Commit + Draft!
-        self._executar_megagrafo_dflash2_hipgraph_flash(
-            b_exec, t_passo, eh_longo_target, eh_greedy=(not algum_temp and not algum_pp_df)
-        )
+        eh_greedy_df = not algum_temp and not algum_pp_df
+        permitir_poda_df = True if eh_greedy_df else _trabalhos_permitem_poda_topk_flash(trabalhos)
+        if permitir_poda_df:
+            self._executar_megagrafo_dflash2_hipgraph_flash(
+                b_exec, t_passo, eh_longo_target, eh_greedy=eh_greedy_df
+            )
+        else:
+            self._executar_megagrafo_dflash2_hipgraph_flash(
+                b_exec, t_passo, eh_longo_target, eh_greedy=False, permitir_poda_topk=False
+            )
         self._passos_por_bucket[b_exec] = self._passos_por_bucket.get(b_exec, 0) + 1
         self._passos_hipgraph_por_bucket[b_exec] = self._passos_hipgraph_por_bucket.get(b_exec, 0) + 1
 

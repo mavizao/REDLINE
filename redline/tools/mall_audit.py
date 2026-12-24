@@ -8,7 +8,8 @@ Responsabilidades:
 - Acusar `NT` em peso de GEMM 2D que vários CTAs compartilham (`grid_m > 1`) e em ativação produtor->consumidor.
 
 @package redline.tools.mall_audit
-@llmdoc Análise de texto, sem GPU nem compilação. Os nomes de parâmetro são os de `gfx942`; não reconhece os do Mistral 5.
+@llmdoc Análise estática de texto, sem GPU nem compilação, cobrindo `kernels/gfx942/` (CDNA3) e `kernels/gfx950/`
+        (CDNA4, incluindo Mistral 5 e headers locais `.cuh` incluídos pelas unidades `.hip`).
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ _FUNCOES_LOAD_NT_PADRAO: frozenset[str] = frozenset(
     {
         "__builtin_nontemporal_load",
         "carregar_u4_nt",
+        "carregar_u8_nt",
         "carregar_f4_nt",
+        "carregar_f4_mall_nt",
         "carregar_ll_nt",
         "carregar_u2_nt",
         "carregar_u32_nt",
@@ -36,6 +39,7 @@ _FUNCOES_STORE_NT_PADRAO: frozenset[str] = frozenset(
         "__builtin_nontemporal_store",
         "armazenar_f4_nt",
         "armazenar_u4_nt",
+        "gravar_f4_mall_nt",
     }
 )
 
@@ -43,15 +47,17 @@ _FUNCOES_STORE_NT_PADRAO: frozenset[str] = frozenset(
 # as variantes especializadas `sk4*`/`sk8*`/`sk16*`/`1pass` estão ativas) que mantêm leitura temporal L2.
 _KERNELS_FALLBACK_TEMPORAL_PERMITIDOS: frozenset[str] = frozenset(
     {
+        "kernel_fn_gemm_skinny_l1_bf16",
         "kernel_fn_gemm_skinny_mfma_bf16",
         "kernel_fn_gemm_skinny_duplo_mfma_bf16",
+        "kernel_q4_gemm_skinny_l1_bf16",
         "kernel_q4_gemm_skinny_mfma_bf16",
         "kernel_q4_gemm_skinny_duplo_mfma_bf16",
     }
 )
 
-# Kernels de prefill longo (`L=8192..16384`) com dead-input streaming 1-para-1 validado em silício (Ciclo 8B / v19),
-# onde o buffer efêmero (`160–335 MiB > MALL 256 MiB`) é lido por 1 único CTA no ponto de morte e a saída viva é
+# Kernels de prefill longo (`L=8192..16384`) com dead-input streaming 1-para-1 validado em silício (Ciclo 8B / v19 / M5 WY),
+# onde o buffer efêmero (`160–440 MiB > MALL 256 MiB`) é lido por 1 único CTA no ponto de morte e a saída viva é
 # gravada 100% temporalmente no MALL. Qualquer ativação fora deste conjunto ou com escrita NT dispara ERRO GRAVE.
 _DEAD_INPUTS_PREFILL_PERMITIDOS: dict[str, frozenset[str]] = {
     "kernel_hc_mix_bf16": frozenset({"normed", "up"}),
@@ -60,6 +66,7 @@ _DEAD_INPUTS_PREFILL_PERMITIDOS: dict[str, frozenset[str]] = {
     "kernel_gdn_escalar_wy_bf16": frozenset({"q_in", "k_in", "v_in"}),
     "kernel_gdn_conv1d_silu_bf16_vec8": frozenset({"qkvzba"}),
     "kernel_gdn_gate_rmsnorm_bf16": frozenset({"core_bf16", "qkvzba"}),
+    "kernel_m5_gdp_wy_prep_f32": frozenset({"qkv_conv"}),
 }
 
 
@@ -138,74 +145,91 @@ def _encontrar_fechamento_balanceado(texto: str, pos_abertura: int, abre: str, f
     return -1
 
 
+def _mascarar_literais_string_preservando_linhas(codigo_sem_comentarios: str) -> str:
+    """Substitui o interior de literais de string/char C++ por espaços preservando quebras de linha e posições.
+
+    @param codigo_sem_comentarios Código C++/HIP já limpo de comentários.
+    @return Código com conteúdo de `"..."` e `'...'` neutralizado para evitar falsos casamentos léxicos.
+    @llmdoc Garante que menções a `__global__` dentro de strings não interfiram na extração fail-loud.
+    """
+    return re.sub(
+        r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+        lambda m: m.group(0)[0] + (" " * max(0, len(m.group(0)) - 2)) + m.group(0)[-1],
+        codigo_sem_comentarios,
+    )
+
+
 def _extrair_kernels_globais_hip(codigo_limpo: str) -> list[tuple[str, int, list[tuple[str, str]], str]]:
     """Extrai todos os kernels `__global__` (`nome`, `linha`, `[(tipo_decl, nome_param)]`, `corpo`) de um fonte `.hip`.
 
     @param codigo_limpo Código C++/HIP sem comentários (com quebras de linha preservadas).
     @return Lista de tuplas `(nome_kernel, linha_1based, parametros, corpo_kernel)`.
-    @llmdoc Faz parsing estrutural balanceado de `__launch_bounds__(...)`, lista de parâmetros `(...)` e corpo `{...}`.
+    @throws ValueError Se qualquer ocorrência real de `__global__` com corpo não puder ser interpretada (fail-loud).
+    @llmdoc Faz parsing estrutural balanceado de `__launch_bounds__(...)`, qualificadores (`static`, `inline`,
+            `__forceinline__`, `__attribute__((...))`), lista de parâmetros `(...)` e corpo `{...}`.
     """
+    codigo_scan = _mascarar_literais_string_preservando_linhas(codigo_limpo)
     kernels: list[tuple[str, int, list[tuple[str, str]], str]] = []
     padrao_global = re.compile(r"\b__global__\b")
     pos_busca = 0
     while True:
-        m = padrao_global.search(codigo_limpo, pos_busca)
+        m = padrao_global.search(codigo_scan, pos_busca)
         if m is None:
             break
-        linha = codigo_limpo.count("\n", 0, m.start()) + 1
+        linha = codigo_scan.count("\n", 0, m.start()) + 1
+        # Ignora diretivas de pré-processador `#define ... __global__ ...` na mesma linha lógica.
+        ini_linha = codigo_scan.rfind("\n", 0, m.start()) + 1
+        if re.match(r"\s*#\s*define\b", codigo_scan[ini_linha : m.start()]):
+            pos_busca = m.end()
+            continue
         cursor = m.end()
 
-        # Avança sobre `__launch_bounds__(...)` ou atributos opcionais antes do tipo de retorno `void`.
-        while cursor < len(codigo_limpo):
-            resto = codigo_limpo[cursor:]
+        # Avança sobre `__launch_bounds__(...)`, `__attribute__((...))` ou qualificadores válidos antes de `void`.
+        while cursor < len(codigo_scan):
+            resto = codigo_scan[cursor:]
             m_esp = re.match(r"\s+", resto)
             if m_esp:
                 cursor += m_esp.end()
                 continue
-            if resto.startswith("__launch_bounds__"):
-                p_abre = codigo_limpo.find("(", cursor)
-                if p_abre < 0:
-                    break
-                p_fecha = _encontrar_fechamento_balanceado(codigo_limpo, p_abre, "(", ")")
-                if p_fecha < 0:
-                    break
-                cursor = p_fecha + 1
+            m_qual = re.match(r"(?:static|inline|__inline__|__forceinline__)\b", resto)
+            if m_qual:
+                cursor += m_qual.end()
                 continue
-            if resto.startswith("__attribute__"):
-                p_abre = codigo_limpo.find("(", cursor)
+            if resto.startswith(("__launch_bounds__", "__attribute__")):
+                p_abre = codigo_scan.find("(", cursor)
                 if p_abre < 0:
-                    break
-                p_fecha = _encontrar_fechamento_balanceado(codigo_limpo, p_abre, "(", ")")
+                    raise ValueError(f"Malformed attribute after __global__ at line {linha}")
+                p_fecha = _encontrar_fechamento_balanceado(codigo_scan, p_abre, "(", ")")
                 if p_fecha < 0:
-                    break
+                    raise ValueError(f"Unbalanced attribute parentheses after __global__ at line {linha}")
                 cursor = p_fecha + 1
                 continue
             break
 
-        m_nome = re.match(r"void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", codigo_limpo[cursor:])
+        m_nome = re.match(r"void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", codigo_scan[cursor:])
         if m_nome is None:
-            pos_busca = m.end()
-            continue
+            trecho = codigo_limpo[m.start() : min(len(codigo_limpo), cursor + 64)].strip()
+            raise ValueError(f"Unparsed __global__ kernel declaration at line {linha}: {trecho!r}")
 
         nome_kernel = m_nome.group(1)
         pos_abre_par = cursor + m_nome.end() - 1
-        pos_fecha_par = _encontrar_fechamento_balanceado(codigo_limpo, pos_abre_par, "(", ")")
+        pos_fecha_par = _encontrar_fechamento_balanceado(codigo_scan, pos_abre_par, "(", ")")
         if pos_fecha_par < 0:
-            pos_busca = m.end()
-            continue
+            raise ValueError(f"Unbalanced parameter list in __global__ kernel {nome_kernel} at line {linha}")
 
         texto_params = codigo_limpo[pos_abre_par + 1 : pos_fecha_par]
-        pos_abre_corpo = codigo_limpo.find("{", pos_fecha_par + 1)
-        pos_ponto_virg = codigo_limpo.find(";", pos_fecha_par + 1)
-        # Ignora protótipos sem corpo `{ ... }`.
-        if pos_abre_corpo < 0 or (0 <= pos_ponto_virg < pos_abre_corpo):
-            pos_busca = pos_fecha_par + 1
+        pos_abre_corpo = codigo_scan.find("{", pos_fecha_par + 1)
+        pos_ponto_virg = codigo_scan.find(";", pos_fecha_par + 1)
+        # Ignora apenas protótipos explícitos terminados em `;` antes de `{`.
+        if 0 <= pos_ponto_virg and (pos_abre_corpo < 0 or pos_ponto_virg < pos_abre_corpo):
+            pos_busca = pos_ponto_virg + 1
             continue
+        if pos_abre_corpo < 0:
+            raise ValueError(f"Missing body '{{' in __global__ kernel {nome_kernel} at line {linha}")
 
-        pos_fecha_corpo = _encontrar_fechamento_balanceado(codigo_limpo, pos_abre_corpo, "{", "}")
+        pos_fecha_corpo = _encontrar_fechamento_balanceado(codigo_scan, pos_abre_corpo, "{", "}")
         if pos_fecha_corpo < 0:
-            pos_busca = pos_abre_corpo + 1
-            continue
+            raise ValueError(f"Unbalanced body '{{...}}' in __global__ kernel {nome_kernel} at line {linha}")
 
         parametros = _parsear_parametros_cpp(texto_params)
         corpo = codigo_limpo[pos_abre_corpo : pos_fecha_corpo + 1]
@@ -274,22 +298,28 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
     k = nome_kernel.lower()
     eh_const = "const " in f" {decl_tipo} " or "PtrGlobalConst" in decl_tipo
 
-    # 1. Estados persistentes (KV cache, SSM/GDN state S, conv history, rollback snapshots, replay rings).
+    # 1. Estados persistentes (KV cache, SSM/GDN/GDP state S, conv history, rollback snapshots, replay rings).
     padroes_estado = (
         "k_cache",
         "v_cache",
+        "kv_cache",
+        "idx_cache",
         "raw_key_cache",
         "comp_key_cache",
         "comp_cache",
         "comp_all",
         "estado_s",
         "s_pool",
+        "s_snap",
         "s_snaps",
         "s_pilha",
         "s_nos",
         "s_ptrs",
+        "s_base_ptrs",
+        "s_slot_ptrs",
         "conv_ptrs",
         "conv_state",
+        "conv_ring",
         "conv_pool",
         "conv_slot",
         "hist_in",
@@ -309,8 +339,8 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
     ):
         return "estado"
 
-    # 2. Metadados, índices, contadores, tabelas RoPE/LUT pequenas e escalas de quantização FP8/INT8.
-    if p == "w_ord":
+    # 2. Metadados, índices, contadores, tabelas RoPE/LUT pequenas e escalas de quantização FP8/INT8/MXFP4.
+    if p in ("w_ord", "w_ord_f32", "s_u8", "topk_w", "topk_w_f32", "topk_weights", "pesos"):
         return "metadados"
     padroes_meta = (
         "pos_",
@@ -321,11 +351,22 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
         "n_tarefas",
         "n_ativos",
         "cnts",
+        "sk_cnt",
+        "onorm_cnt",
+        "tile_meta",
+        "d_ntiles",
         "e_unicos",
+        "n_unicos",
+        "uniq_",
         "contagens",
         "inicios",
         "paginas_slot",
         "tab_pag",
+        "block_table",
+        "slot_map",
+        "tok_to_req",
+        "seq_lens",
+        "params_lote",
         "cos_",
         "sin_",
         "lut_",
@@ -335,11 +376,22 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
         "s13_banco",
         "s2_banco",
         "s_banco",
+        "s1_u8",
+        "s2_u8",
+        "z_sc",
+        "h_sc",
         "s_mixed",
         "s_inter",
         "sa_ord",
         "escala",
         "scale",
+        "row_err",
+        "w_err_l2",
+        "erro_out",
+        "err_out",
+        "d_err_acc",
+        "d_poda_err",
+        "d_block_err",
         "cota",
         "anc_mask",
         "pai",
@@ -351,6 +403,7 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
         "top_k",
         "top_p",
         "top_g",
+        "topk_",
         "cand_",
         "n_cand",
         "sobreviventes",
@@ -369,28 +422,59 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
 
     # Ponteiros `int32_t*` / `int64_t*` / `uint32_t*` / `uint64_t*` de índices ou tabelas de ponteiros de slot.
     if re.search(r"\b(?:u?int(?:32|64)_t|long\s+long)\b", decl_tipo) and not any(
-        w in p for w in ("w_", "peso", "lm_head", "tabela_ple", "codebook")
+        w in p for w in ("w_", "w1_", "w2_", "peso", "lm_head", "tabela_ple", "codebook")
     ):
         return "metadados"
 
-    # 3. Exceção algorítmica GDN WY (`w_all`, `u_all`) e buffers parciais Split-K (`parcial_*`) são ativações.
-    if ("gdn_wy_interchunk" in k and p in ("w_all", "u_all")) or p.startswith("parcial_"):
+    # 3. Exceções algorítmicas (GDN WY `w_all`/`u_all`, fatia de ativação `w_idx` do indexador DSA e parciais Split-K).
+    if (
+        ("gdn_wy_interchunk" in k and p in ("w_all", "u_all"))
+        or p == "w_idx"
+        or p.startswith(("parcial_", "splitk_parc"))
+        or p == "parciais"
+    ):
         return "ativacao"
 
-    # 4. Pesos 1D / conv1d / Hyper-Connection compactos (`<= 80 KiB`) residentes em L1/L2 com alto reuso intra-passo.
+    # 4. Pesos 1D / conv1d / Hyper-Connection / Wide Residual compactos (`<= 80 KiB`) residentes em L1/L2.
     if (
-        ("norm" in p and (p.startswith(("w_", "peso")) or p in ("w", "g_norm", "rms_w")))
-        or p in ("w_conv", "w_k_ln", "a_log", "a_log_bf16", "dt_bias", "dt_bias_bf16", "bias")
-        or ("norm" in k and p == "w")
+        (
+            "norm" in p
+            and (
+                p.startswith(("w_", "peso"))
+                or p.endswith(("_w", "_w1", "_w2", "_w_bf16"))
+                or p in ("w", "g_norm", "rms_w")
+            )
+        )
+        or p
+        in (
+            "w_conv",
+            "conv_w",
+            "conv_w_bf16",
+            "w_k_ln",
+            "ln_w",
+            "ln_b",
+            "a_log",
+            "a_log_bf16",
+            "dt_bias",
+            "dt_bias_bf16",
+            "bias",
+            "biases",
+            "write_logit",
+            "retention_logit",
+            "read_logit",
+            "read_logit1",
+            "read_logit2",
+        )
+        or ("norm" in k and p in ("w", "b"))
         or ("hc_" in k and p in ("w_down", "w_up", "w_inject"))
     ):
         return "peso_compacto_l2"
 
-    # 5. Pesos de streaming (matrizes 2D/3D grandes, codebooks, tabelas PLE/embedding e sombras INT8 PODA-2).
+    # 5. Pesos de streaming (matrizes 2D/3D grandes, MXFP4/BF16, codebooks, tabelas PLE/embedding e sombras INT8/INT4 PODA-2).
     if eh_const:
         eh_peso_explicito = (
-            p.startswith(("w_", "peso"))
-            or p in ("w", "w1", "w2", "w13", "qt_ptr", "q8_ptr")
+            p.startswith(("w_", "w1_", "w2_", "peso_"))
+            or p in ("w", "w1", "w2", "w13", "peso", "qt_ptr", "q8_ptr")
             or any(
                 chave in p
                 for chave in (
@@ -410,6 +494,7 @@ def _classificar_ponteiro_kernel_hip(nome_kernel: str, decl_tipo: str, nome_para
                     "embed_weight",
                     "tabela_embed",
                     "embed_tab",
+                    "tok_embeddings",
                 )
             )
         )
@@ -508,6 +593,7 @@ def _mapear_uso_nt_por_parametro(
     helpers_store_nt: Mapping[str, set[int] | None] | AbstractSet[str],
     *,
     tipos_ponteiro_extras: AbstractSet[str] = frozenset(),
+    indices_tpl_bool_nt: Mapping[str, int] = {},
 ) -> tuple[list[str], list[str]]:
     """Rastreia estaticamente quais parâmetros ponteiro do kernel sofrem loads ou stores non-temporais.
 
@@ -547,7 +633,7 @@ def _mapear_uso_nt_por_parametro(
 
             # Evita confundir retorno por valor de `carregar_*_nt(...)` ou lambda `[&](...)` com alias de ponteiro.
             if expr_rhs.startswith("[") or any(
-                re.search(rf"\b{re.escape(fn)}\s*\(", expr_rhs) for fn in mapa_loads
+                re.search(rf"\b{re.escape(fn)}(?:\s*<[^;{{}}()]*>)?\s*\(", expr_rhs) for fn in mapa_loads
             ):
                 continue
             # Ignora escritas em elemento/membro/desreferência no LHS (`arr[i] = ...`, `*p = ...`, `s.x = ...`).
@@ -649,7 +735,13 @@ def _mapear_uso_nt_por_parametro(
     def _coletar_argumentos_por_mapa(mapa_fn: Mapping[str, set[int] | None]) -> set[str]:
         atingidos: set[str] = set()
         for fn, indices_arg_alvo in mapa_fn.items():
-            for m_ch in re.finditer(rf"\b{re.escape(fn)}\s*\(", corpo_kernel):
+            idx_tpl_nt = indices_tpl_bool_nt.get(fn)
+            for m_ch in re.finditer(rf"\b{re.escape(fn)}(?:\s*<([^;{{}}()]*)>)?\s*\(", corpo_kernel):
+                args_tpl_str = m_ch.group(1)
+                if idx_tpl_nt is not None and args_tpl_str is not None:
+                    args_tpl = [a.strip() for a in _dividir_argumentos_topo_cpp(args_tpl_str)]
+                    if 0 <= idx_tpl_nt < len(args_tpl) and args_tpl[idx_tpl_nt] == "false":
+                        continue
                 p_abre = m_ch.end() - 1
                 p_fecha = _encontrar_fechamento_balanceado(corpo_kernel, p_abre, "(", ")")
                 if p_fecha < 0:
@@ -696,7 +788,7 @@ def _detectar_reuso_inter_cta_peso_gemm2d(nome_kernel: str, corpo_kernel: str, p
     k = nome_kernel.lower()
     if "moe_grouped_" in k or "_splitl_" in k:
         return True
-    if "fase3_refinar" in k:
+    if "fase3_refinar" in k or "refinar_argmax" in k:
         return False
 
     padrao_nomes_m = (
@@ -725,8 +817,12 @@ def _detectar_reuso_inter_cta_peso_gemm2d(nome_kernel: str, corpo_kernel: str, p
         "kb",
         "kt",
         "sk",
+        "sp",
         "split",
         "n_blk",
+        "n0",
+        "r0",
+        "r1",
         "sub_n",
         "n_sub",
         "nb",
@@ -851,14 +947,14 @@ def _coletar_codigos_includes_locais_hip(
 
 def _extrair_funcoes_device_hip(
     codigo_limpo: str,
-) -> list[tuple[str, list[tuple[str, str]], set[str], str]]:
+) -> list[tuple[str, list[tuple[str, str]], set[str], int | None, str]]:
     """Extrai todas as funções `__device__` (não-`__global__`) com assinatura completa, tipos template e corpo `{ ... }`.
 
     @param codigo_limpo Código C++/HIP sem comentários.
-    @return Lista de tuplas `(nome_funcao, parametros, tipos_template, corpo)`.
+    @return Lista de tuplas `(nome_funcao, parametros, tipos_template, idx_param_bool_nt, corpo)`.
     @llmdoc Aceita qualquer combinação/ordem de qualificadores (`__device__`, `__host__`, `static`, `inline`,
             `__forceinline__`, `constexpr`, `__attribute__((...))`), tipos de retorno compostos (`const uint4`,
-            `unsigned int`, templates, ponteiros/referências) e `template<typename T>`.
+            `unsigned int`, templates, ponteiros/referências) e `template<typename T, bool NT>`.
     """
     palavras_reservadas = {
         "if",
@@ -872,7 +968,7 @@ def _extrair_funcoes_device_hip(
         "__attribute__",
         "__launch_bounds__",
     }
-    funcoes: list[tuple[str, list[tuple[str, str]], set[str], str]] = []
+    funcoes: list[tuple[str, list[tuple[str, str]], set[str], int | None, str]] = []
     pos_busca = 0
     for m_dev in re.finditer(r"\b__device__\b", codigo_limpo):
         if m_dev.start() < pos_busca:
@@ -883,8 +979,13 @@ def _extrair_funcoes_device_hip(
         if re.search(r"\b__global__\b", prefixo_decl):
             continue
         tipos_tpl: set[str] = set()
+        idx_bool_nt: int | None = None
         for m_tpl in re.finditer(r"\btemplate\s*<([^>]*)>", prefixo_decl):
             tipos_tpl.update(re.findall(r"\b(?:typename|class)\s+([A-Za-z_][A-Za-z0-9_]*)", m_tpl.group(1)))
+            for idx_tp, parte_tp in enumerate(_dividir_argumentos_topo_cpp(m_tpl.group(1))):
+                decl_tp = parte_tp.split("=", 1)[0].strip()
+                if re.fullmatch(r"bool\s+NT", decl_tp):
+                    idx_bool_nt = idx_tp
 
         # Avança até o `(` da lista de parâmetros da função, pulando `__attribute__((...))` e `<...>`.
         cursor = m_dev.end()
@@ -937,7 +1038,7 @@ def _extrair_funcoes_device_hip(
 
         params_fn = _parsear_parametros_cpp(codigo_limpo[p_abre_par + 1 : p_fecha_par])
         corpo_fn = codigo_limpo[p_abre_c : p_fecha_c + 1]
-        funcoes.append((nome_fn, params_fn, tipos_tpl, corpo_fn))
+        funcoes.append((nome_fn, params_fn, tipos_tpl, idx_bool_nt, corpo_fn))
         pos_busca = p_fecha_c + 1
     return funcoes
 
@@ -945,33 +1046,38 @@ def _extrair_funcoes_device_hip(
 def _descobrir_helpers_nt_arquivo(
     codigo_limpo: str,
     pasta_base: Path | None = None,
-) -> tuple[dict[str, set[int] | None], dict[str, set[int] | None]]:
+) -> tuple[dict[str, set[int] | None], dict[str, set[int] | None], dict[str, int]]:
     """Descobre transitivamente funções `__device__` (no `.hip` e em `#include "..."`) que emitem load/store NT.
 
     @param codigo_limpo Código C++/HIP sem comentários.
     @param pasta_base Diretório opcional do arquivo `.hip` para resolver `#include "..."` locais.
-    @return Tupla `(mapa_helpers_load_nt, mapa_helpers_store_nt)` mapeando `nome_funcao -> indices_arg_ponteiro`.
+    @return Tupla `(mapa_helpers_load_nt, mapa_helpers_store_nt, mapa_idx_tpl_bool_nt)`.
     @llmdoc Resolve transitividade em ponto fixo (ex.: `ld_nt -> ler_bloco -> carregar_u4_nt`) e determina a posição
             exata do argumento ponteiro na assinatura do wrapper (ex.: `gravar_nt(valor, ptr)` -> `{1}`,
-            `armazenar_f4_nt(ptr, valor)` -> `{0}`).
+            `armazenar_f4_nt(ptr, valor)` -> `{0}`), além do índice de parâmetro template `bool NT` quando presente.
     """
     mapa_loads: dict[str, set[int] | None] = {fn: {0} for fn in _FUNCOES_LOAD_NT_PADRAO}
     mapa_stores: dict[str, set[int] | None] = {
         fn: ({1} if fn == "__builtin_nontemporal_store" else {0})
         for fn in _FUNCOES_STORE_NT_PADRAO
     }
+    mapa_idx_tpl_nt: dict[str, int] = {}
 
     unidades = _coletar_codigos_includes_locais_hip(codigo_limpo, pasta_base) + [codigo_limpo]
-    funcoes_device: list[tuple[str, list[tuple[str, str]], set[str], str]] = []
+    funcoes_device: list[tuple[str, list[tuple[str, str]], set[str], int | None, str]] = []
     for unid in unidades:
         funcoes_device.extend(_extrair_funcoes_device_hip(unid))
 
     if not funcoes_device:
-        return mapa_loads, mapa_stores
+        return mapa_loads, mapa_stores, mapa_idx_tpl_nt
+
+    for nome_fn, _params_fn, _tipos_tpl, idx_bool_nt, _corpo_fn in funcoes_device:
+        if idx_bool_nt is not None:
+            mapa_idx_tpl_nt[nome_fn] = idx_bool_nt
 
     for _ in range(8):
         mudou = False
-        for nome_fn, params_fn, tipos_tpl, corpo_fn in funcoes_device:
+        for nome_fn, params_fn, tipos_tpl, _idx_bool_nt, corpo_fn in funcoes_device:
             if not params_fn:
                 continue
             ptrs_fn: list[str] = []
@@ -992,6 +1098,7 @@ def _descobrir_helpers_nt_arquivo(
                 mapa_loads,
                 mapa_stores,
                 tipos_ponteiro_extras=tipos_tpl,
+                indices_tpl_bool_nt=mapa_idx_tpl_nt,
             )
             if ld_params:
                 novos_idxs_ld = {mapa_idx_param[p] for p in ld_params}
@@ -1012,7 +1119,7 @@ def _descobrir_helpers_nt_arquivo(
         if not mudou:
             break
 
-    return mapa_loads, mapa_stores
+    return mapa_loads, mapa_stores, mapa_idx_tpl_nt
 
 
 def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | Path]) -> dict[str, Any]:
@@ -1061,14 +1168,22 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
     kernels_peso_reuso_inter_cta_protegidos = 0
     kernels_peso_draft_compacto_mall = 0
 
+    tem_nomes_duplicados = len({p.name for p in arquivos_hip}) < len(arquivos_hip)
+
     for arq_hip in arquivos_hip:
-        nome_arq = arq_hip.name
-        eh_prefill = nome_arq == "prefill.hip"
-        eh_draft_compacto = nome_arq == "dflash2_draft.hip"
+        nome_base = arq_hip.name
+        nome_arq = f"{arq_hip.parent.name}/{nome_base}" if tem_nomes_duplicados else nome_base
+        eh_prefill = nome_base in ("prefill.hip", "mistral5_kernels.hip")
+        eh_draft_compacto = nome_base == "dflash2_draft.hip"
         codigo_bruto = arq_hip.read_text(encoding="utf-8")
         codigo_limpo = _remover_comentarios_preservando_linhas(codigo_bruto)
-        helpers_load_nt, helpers_store_nt = _descobrir_helpers_nt_arquivo(codigo_limpo, arq_hip.parent)
-        kernels_extraidos = _extrair_kernels_globais_hip(codigo_limpo)
+        helpers_load_nt, helpers_store_nt, mapa_idx_tpl_nt = _descobrir_helpers_nt_arquivo(
+            codigo_limpo, arq_hip.parent
+        )
+        kernels_extraidos: list[tuple[str, int, list[tuple[str, str]], str]] = []
+        for cod_inc in _coletar_codigos_includes_locais_hip(codigo_limpo, arq_hip.parent):
+            kernels_extraidos.extend(_extrair_kernels_globais_hip(cod_inc))
+        kernels_extraidos.extend(_extrair_kernels_globais_hip(codigo_limpo))
         if not kernels_extraidos:
             raise ValueError(f"No __global__ kernel extracted from HIP file: {arq_hip}")
 
@@ -1084,6 +1199,7 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
             pesos_l2: list[str] = []
             ativacoes: list[str] = []
             estados: list[str] = []
+            estados_mutaveis: set[str] = set()
             metadados: list[str] = []
             nomes_ptrs: list[str] = []
 
@@ -1091,6 +1207,7 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                 if not _eh_parametro_ponteiro(decl_t):
                     continue
                 nomes_ptrs.append(nome_p)
+                eh_const_p = "const " in f" {decl_t} " or "PtrGlobalConst" in decl_t
                 cat = _classificar_ponteiro_kernel_hip(nome_k, decl_t, nome_p)
                 if cat == "peso_streaming":
                     pesos_stream.append(nome_p)
@@ -1100,17 +1217,26 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                     ativacoes.append(nome_p)
                 elif cat == "estado":
                     estados.append(nome_p)
+                    if not eh_const_p:
+                        estados_mutaveis.add(nome_p)
                 else:
                     metadados.append(nome_p)
 
             loads_nt, stores_nt = _mapear_uso_nt_por_parametro(
-                corpo_k, nomes_ptrs, helpers_load_nt, helpers_store_nt
+                corpo_k,
+                nomes_ptrs,
+                helpers_load_nt,
+                helpers_store_nt,
+                indices_tpl_bool_nt=mapa_idx_tpl_nt,
             )
             reuso_inter_cta = _detectar_reuso_inter_cta_peso_gemm2d(nome_k, corpo_k, pesos_stream)
+            eh_kernel_1pass = "1pass" in nome_k.lower()
 
             # 1. Verificação de ERRO GRAVE: Non-Temporal Store em ativações produtor->consumidor (Regressão P9.3!).
             for p_st in stores_nt:
                 if p_st in ativacoes:
+                    if eh_kernel_1pass and p_st.lower().startswith(("parcial_", "splitk_parc")) and (p_st in loads_nt):
+                        continue
                     violacoes.append(
                         ViolacaoMALL(
                             arquivo=nome_arq,
@@ -1131,7 +1257,12 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
             for p_ld in loads_nt:
                 if p_ld in ativacoes:
                     eh_logits_terminal_1cta = ("topk16" in nome_k.lower()) and ("logits" in p_ld.lower())
-                    if p_ld in dead_inputs_ok or eh_logits_terminal_1cta:
+                    eh_parcial_1pass = (
+                        eh_kernel_1pass
+                        and p_ld.lower().startswith(("parcial_", "splitk_parc"))
+                        and (p_ld in stores_nt)
+                    )
+                    if p_ld in dead_inputs_ok or eh_logits_terminal_1cta or eh_parcial_1pass:
                         continue
                     violacoes.append(
                         ViolacaoMALL(
@@ -1143,6 +1274,108 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                             mensagem=(
                                 f"SEVERE ERROR (P9.3): __builtin_nontemporal_load applied to "
                                 f"producer->consumer activation '{p_ld}' in {nome_k}, destroying L2/MALL locality."
+                            ),
+                        )
+                    )
+                    stats_arq["severe_violations"] += 1
+
+            # 2b. Política estrita para `estados`, `pesos_compactos_l2` e `metadados` (A15):
+            # - Snapshots especulativos obrigatórios (`S_snap` / `s_snap` / `s_snaps` mutáveis não-`_opt`/`_ptrs`/`_all`)
+            #   DEVEM usar escrita non-temporal (`stores_nt`) para não despejar 210–839 MiB/passo no MALL de 256 MiB;
+            # - Estados quentes residentes no MALL (`k_cache`, `v_cache`, `kv_cache`, `raw_key_cache`, `s_pool`,
+            #   `conv_*`, `ple_*`, `hist_*`, `presenca*`) PROÍBEM qualquer load/store non-temporal;
+            # - Pesos 1D compactos residentes em L1/L2 (`w_norm`, `conv_w`, `a_log`, `dt_bias`, `bias`) PROÍBEM NT
+            #   (apenas projeções 2D HC `w_down`/`w_up`/`w_inject` admitem load NT, nunca store NT);
+            # - Metadados PROÍBEM escrita non-temporal (`stores_nt`).
+            k_low = nome_k.lower()
+            for p_est in estados:
+                p_est_low = p_est.lower()
+                eh_snap_obrigatorio = (
+                    p_est in estados_mutaveis
+                    and p_est_low.startswith("s_snap")
+                    and not p_est_low.endswith(("_opt", "_ptrs", "_all"))
+                )
+                if eh_snap_obrigatorio and p_est not in stores_nt:
+                    violacoes.append(
+                        ViolacaoMALL(
+                            arquivo=nome_arq,
+                            kernel=nome_k,
+                            linha=linha_k,
+                            codigo="VIOLACAO_ESTADO_SNAP_SEM_NT",
+                            parametro=p_est,
+                            mensagem=(
+                                f"SEVERE ERROR (MALL 256 MiB): write-once speculative snapshot '{p_est}' in "
+                                f"{nome_k} lacks non-temporal store (armazenar_f4_nt / __builtin_nontemporal_store)."
+                            ),
+                        )
+                    )
+                    stats_arq["severe_violations"] += 1
+                eh_estado_streaming_permitido = (
+                    p_est_low in ("s_in", "s_out", "s_base", "estado_s", "s_snap", "s_snaps")
+                    or p_est_low.startswith(
+                        (
+                            "s_in_",
+                            "s_out_",
+                            "s_ptrs",
+                            "gdn_s_",
+                            "s_slot_ptrs",
+                            "s_base_ptrs",
+                            "s_snap",
+                            "replay",
+                            "gdn_replay",
+                            "comp_cache",
+                            "comp_key_cache",
+                            "comp_all",
+                        )
+                    )
+                    or (("rollback" in k_low or "espalhar_estados" in k_low) and p_est_low in ("src", "dst", "s_base"))
+                )
+                if not eh_estado_streaming_permitido and ((p_est in loads_nt) or (p_est in stores_nt)):
+                    violacoes.append(
+                        ViolacaoMALL(
+                            arquivo=nome_arq,
+                            kernel=nome_k,
+                            linha=linha_k,
+                            codigo="VIOLACAO_NT_ESTADO_QUENTE",
+                            parametro=p_est,
+                            mensagem=(
+                                f"SEVERE ERROR (MALL 256 MiB): non-temporal access applied to hot cache/state "
+                                f"'{p_est}' in {nome_k}, bypassing L2/MALL locality."
+                            ),
+                        )
+                    )
+                    stats_arq["severe_violations"] += 1
+
+            for p_l2 in pesos_l2:
+                eh_hc_2d_load_ok = ("hc_" in k_low) and (p_l2.lower() in ("w_down", "w_up", "w_inject"))
+                if (p_l2 in stores_nt) or ((p_l2 in loads_nt) and not eh_hc_2d_load_ok):
+                    violacoes.append(
+                        ViolacaoMALL(
+                            arquivo=nome_arq,
+                            kernel=nome_k,
+                            linha=linha_k,
+                            codigo="VIOLACAO_NT_PESO_COMPACTO_L2",
+                            parametro=p_l2,
+                            mensagem=(
+                                f"SEVERE ERROR (L1/L2): non-temporal access applied to compact L1/L2 weight "
+                                f"'{p_l2}' in {nome_k}."
+                            ),
+                        )
+                    )
+                    stats_arq["severe_violations"] += 1
+
+            for p_meta in metadados:
+                if p_meta in stores_nt:
+                    violacoes.append(
+                        ViolacaoMALL(
+                            arquivo=nome_arq,
+                            kernel=nome_k,
+                            linha=linha_k,
+                            codigo="VIOLACAO_NT_STORE_METADADOS",
+                            parametro=p_meta,
+                            mensagem=(
+                                f"SEVERE ERROR (L2/MALL): non-temporal store applied to metadata '{p_meta}' "
+                                f"in {nome_k}."
                             ),
                         )
                     )
@@ -1174,7 +1407,8 @@ def auditar_kernels_hip_mall(diretorio_ou_arquivos: str | Path | Sequence[str | 
                     regime = "TEMPORAL_REUSO_INTER_CTA_OK"
             elif pesos_stream:
                 eh_gather_esparso = any(
-                    tag in nome_k.lower() for tag in ("embed", "ple_hash_gather", "seletor_walk", "fallback")
+                    tag in nome_k.lower()
+                    for tag in ("embed", "combinar_eh", "ple_hash_gather", "seletor_walk", "fallback")
                 )
                 if all(p in loads_nt for p in pesos_stream):
                     kernels_peso_streaming_nt += 1
@@ -1314,6 +1548,20 @@ def formatar_relatorio_markdown(resultado_mall: Mapping[str, Any]) -> str:
     return "\n".join(linhas)
 
 
+def _obter_diretorios_hip_padrao() -> tuple[Path, Path]:
+    """Resolve os diretórios padrão `kernels/gfx942` e `kernels/gfx950` do repositório REDLINE.
+
+    @return Par `(dir_gfx942, dir_gfx950)` apontando para as duas árvores de kernels HIP.
+    @llmdoc Usa caminhos relativos ao diretório atual quando presentes, ou relativos à raiz do pacote `redline`.
+    """
+    raiz_repo = Path(__file__).resolve().parents[2]
+    rel_942 = Path("kernels/gfx942")
+    rel_950 = Path("kernels/gfx950")
+    if rel_942.exists() and rel_950.exists():
+        return (rel_942, rel_950)
+    return (raiz_repo / "kernels" / "gfx942", raiz_repo / "kernels" / "gfx950")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI `python3 -m redline.tools.mall_audit`.
 
@@ -1321,19 +1569,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     @return `0` sem violações graves; `1` se houver alguma.
     @throws FileNotFoundError Se `--hip-dir` não existir.
     @throws ValueError Se `--hip-dir` não tiver `.hip` com kernels `__global__`.
-    @llmdoc Aceita `--hip-dir` e `--json-out`.
+    @llmdoc Quando `--hip-dir` é omitido, audita conjuntamente `kernels/gfx942` e `kernels/gfx950`.
     """
     parser = argparse.ArgumentParser(description="REDLINE static audit of the Non-Temporal shield of the 256 MiB MALL.")
     parser.add_argument(
         "--hip-dir",
         type=Path,
-        default=Path("kernels/gfx942"),
-        help="Directory (or .hip file) containing the gfx942 kernels to audit.",
+        action="append",
+        default=None,
+        help="Directory (or .hip file) containing HIP kernels to audit (may be repeated; defaults to kernels/gfx942 + kernels/gfx950).",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to save the full report as JSON.")
     args = parser.parse_args(argv)
 
-    resultado = auditar_kernels_hip_mall(args.hip_dir)
+    alvos_hip: Path | Sequence[Path]
+    if args.hip_dir is None:
+        alvos_hip = _obter_diretorios_hip_padrao()
+    elif len(args.hip_dir) == 1:
+        alvos_hip = args.hip_dir[0]
+    else:
+        alvos_hip = args.hip_dir
+
+    resultado = auditar_kernels_hip_mall(alvos_hip)
     print(formatar_relatorio_markdown(resultado))
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

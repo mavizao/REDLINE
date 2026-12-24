@@ -16,15 +16,15 @@
  *      lendo `pos_ctx_dev`, `n_acc_dev`, `slot_ids_dev` na GPU (inclui modo `prefill_n` quando `n_acc > W`);
  *    - `mk_dflash2_qkv_norm_rope_dev_bf16`: separa `qkv`, aplica `q_norm`/`k_norm` + RoPE NeoX lendo
  *      `pos_bloco_dev[b] + (t % T)` em 1 kernel;
- *    - `mk_dflash2_attn_swa_splitkv_dev_bf16` (ABI v5): atenção GQA agrupada por cabeça KV com MFMA `16×16×16`
- *      BF16 + Split-KV em 2 fases (lê `K/V` 1× por grupo `gqa×T` em vez de `32×..64×`, software-pipelined `uint4`,
+ *    - `mk_dflash2_attn_swa_splitkv_dev_bf16` (ABI v5): atenção GQA agrupada por cabeça KV com MFMA `16×16×32`
+ *      BF16 (`Q @ K^T`) + Split-KV em 2 fases (lê `K/V` 1× por grupo `gqa×T` em vez de `32×..64×`, software-pipelined `uint4`,
  *      redução L2 em Fase 2, máscara SWA-2048 `(pos_q - pos_k) < W` e propagação exata de `NaN`).
  * 5. Caminhada do `CandidateSelector`:
  *    - `mk_dflash2_seletor_walk_dev`: 1 CTA por vaga `b`, caminhada `pos = 0..gamma-1` (`rank=256, top_k=16`),
  *      greedy ou amostragem por CDF FP32, gravando `ids_bloco_out [B, T]` e `q_probs_out [B, gamma, 16]`.
  * 6. Preparo de entrada do bloco em HIP Graph (`mk_dflash2_preparar_entrada_bloco_dev`):
  *    monta `[ancora_dev[b], mask_id, ..., mask_id]` e faz gather vetorizado de `embed_tokens` sem H2D.
- * 7. GEMM skinny BF16 MFMA `16×16×16` nativo (`mk_dflash2_gemm_skinny_bf16`, `1 <= M <= 32`, `K` múltiplo de 512):
+ * 7. GEMM skinny BF16 MFMA `16×16×32` nativo (`mk_dflash2_gemm_skinny_bf16`, `1 <= M <= 32`, `K` múltiplo de 512):
  *    substitui os `torch.mm` rocBLAS skinny (`w_fc`, `w_kv_ctx`, `w_conv_*`, `w_qkv`, `w_o`, `w_down`,
  *    `w_hidden_proj`) com Split-K intra-CTA, swizzle XOR 0-conflito, leituras NT streaming (`carregar_u4_nt`)
  *    nos pesos `W` (preservando ativações e cache SWA-2048 no MALL de 256 MiB) e `swizzle_xcd8_linear`.
@@ -53,8 +53,8 @@
  *
  * @package megakernel.native.gfx950
  * @llmdoc Compilado com `hipcc -O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17`
- *         gerando `dflash2_draft.so` (ABI v6, 17 símbolos `extern "C"`, usando `__builtin_amdgcn_mfma_f32_16x16x32_bf16`
- *         em `poda2_fn_l8/l16` e `kDFlash2MaxBlksLmHead = 256u`).
+ *         gerando `dflash2_draft.so` (ABI v7, 17 símbolos `extern "C"`, usando `__builtin_amdgcn_mfma_f32_16x16x32_bf16`
+ *         em todos os laços `K >= 32` e `kDFlash2MaxBlksLmHead = 256u`).
  *         Zero `ds_bpermute` global, zero spill VGPR/SGPR, zero `private_seg`, `max_vgpr <= 128` em todos os kernels, 100% das
  *         entradas C protegidas por `try/catch` com validação fail-loud em CPU.
  */
@@ -104,6 +104,27 @@ __device__ __forceinline__ F32x4 mfma_f32_16x16x32_bf16_par_cdna4(
     const uint2 hi = __builtin_bit_cast(uint2, b_hi);
     const U32x4 va = {a_u4.x, a_u4.y, a_u4.z, a_u4.w};
     const U32x4 vb = {lo.x, lo.y, hi.x, hi.y};
+    return __builtin_amdgcn_mfma_f32_16x16x32_bf16(
+        __builtin_bit_cast(BF16x8, va),
+        __builtin_bit_cast(BF16x8, vb),
+        acc, 0, 0, 0
+    );
+}
+
+// @llmdoc MFMA nativa CDNA4 (`gfx950`) BF16 `16x16x32` aceitando pares `BF16x4` para A e B (`2x` throughput, `0-ULP`).
+__device__ __forceinline__ F32x4 mfma_par_bf16x4_16x16x32_cdna4(
+    BF16x4 a_lo,
+    BF16x4 a_hi,
+    BF16x4 b_lo,
+    BF16x4 b_hi,
+    F32x4 acc
+) {
+    const uint2 alo = __builtin_bit_cast(uint2, a_lo);
+    const uint2 ahi = __builtin_bit_cast(uint2, a_hi);
+    const uint2 blo = __builtin_bit_cast(uint2, b_lo);
+    const uint2 bhi = __builtin_bit_cast(uint2, b_hi);
+    const U32x4 va = {alo.x, alo.y, ahi.x, ahi.y};
+    const U32x4 vb = {blo.x, blo.y, bhi.x, bhi.y};
     return __builtin_amdgcn_mfma_f32_16x16x32_bf16(
         __builtin_bit_cast(BF16x8, va),
         __builtin_bit_cast(BF16x8, vb),
@@ -802,10 +823,11 @@ __global__ void kernel_dflash2_qkv_norm_rope_dev_bf16(
 // =================================================================================================
 
 // =================================================================================================
-// (g2) Atenção GQA agrupada MFMA `16×16×16` BF16 + Split-KV em 2 fases sobre cache SWA-2048 (ABI v5)
+// (g2) Atenção GQA agrupada MFMA CDNA4 (`16×16×32` em `Q @ K^T` + `16×16×16` em `P @ V`) + Split-KV em 2 fases sobre SWA-2048
 // =================================================================================================
 
-// @llmdoc Fase 1 Split-KV GQA MFMA `16×16×16` BF16 (`Block=256`, 4 waves = 2×M × 2×KV, 0 `ds_bpermute`):
+// @llmdoc Fase 1 Split-KV GQA MFMA CDNA4 (`16×16×32` BF16 em `Q @ K^T` e `16×16×16` BF16 em `P @ V`, `Block=256`,
+//         4 waves = 2×M × 2×KV, 0 `ds_bpermute`):
 //         agrupa até 32 linhas de query `(gqa × T)` por `(b, h_kv)` lendo `K/V` 1× via `uint4` com
 //         software-pipelining, máscara exata SWA-2048 `(pos_q - pos_k) < W` e causal/bidirecional.
 //         Quando `n_splits == 1`, grava diretamente em `saida` BF16 pulando a Fase 2.
@@ -1038,14 +1060,17 @@ __global__ __launch_bounds__(256, 2) void kernel_dflash2_attn_swa_splitkv_fase1_
         if ((s + wave_k < n_loc) && (m_base_wave < M_Q)) {
             const int32_t k_tile_base = int32_t((tile_ini + s + wave_k) << 4);
 
-            // 1) `S = Q @ K^T` [16, 16] em FP32 via 8 MFMAs `16×16×16` BF16 (leituras 0-conflito em `s_q` e `s_k`).
+            // 1) `S = Q @ K^T` [16, 16] em FP32 via 4 MFMAs CDNA4 `16×16×32` BF16 (leituras 0-conflito em `s_q` e `s_k`).
             F32x4 acc_s = F32x4{0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
-            for (uint32_t dt = 0u; dt < 8u; ++dt) {
-                const uint32_t col_d = (dt << 2) + grupo;
-                const BF16x4 a_q = __builtin_bit_cast(BF16x4, s_q[wave_m][off16][col_d]);
-                const BF16x4 b_k = __builtin_bit_cast(BF16x4, lds.kv.k[wave_k][off16][col_d]);
-                acc_s = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_q, b_k, acc_s, 0, 0, 0);
+            for (uint32_t dt = 0u; dt < 8u; dt += 2u) {
+                const uint32_t col_d0 = (dt << 2) + grupo;
+                const uint32_t col_d1 = ((dt + 1u) << 2) + grupo;
+                const BF16x4 a_q0 = __builtin_bit_cast(BF16x4, s_q[wave_m][off16][col_d0]);
+                const BF16x4 a_q1 = __builtin_bit_cast(BF16x4, s_q[wave_m][off16][col_d1]);
+                const BF16x4 b_k0 = __builtin_bit_cast(BF16x4, lds.kv.k[wave_k][off16][col_d0]);
+                const BF16x4 b_k1 = __builtin_bit_cast(BF16x4, lds.kv.k[wave_k][off16][col_d1]);
+                acc_s = mfma_par_bf16x4_16x16x32_cdna4(a_q0, a_q1, b_k0, b_k1, acc_s);
             }
 
             // 2) Escala FP32 + máscara SWA-2048/causal exata + softmax online DPP (0 LDS, NaN-safe).
@@ -1466,7 +1491,7 @@ __global__ void kernel_dflash2_preparar_entrada_bloco_dev(
 }
 
 // =================================================================================================
-// (l) GEMM skinny BF16 MFMA `16×16×16` nativo para `1 <= M <= 64` (0 rocBLAS skinny, 0 spill)
+// (l) GEMM skinny BF16 MFMA CDNA4 `16×16×32` nativo para `1 <= M <= 32` (`kDFlash2MaxMSkinny`, 0 rocBLAS skinny, 0 spill)
 // =================================================================================================
 
 // @llmdoc GEMM skinny `M == 1` (`Grid = ceil(N / 4)`, `Block = 256`, 1 wave64/coluna, redução DPP 0 `ds_bpermute`).
@@ -1604,15 +1629,18 @@ __global__ __launch_bounds__(1024, 1) void kernel_dflash2_gemm_sk16_bf16(
             w_pref = carregar_u4_nt(&w_ptr[k_w_pref >> 3]);
         }
 
-        #pragma unroll
-        for (uint32_t mk = 0u; mk < 2u; ++mk) {
-            const uint32_t col_u64 = wave_u64_base + (mk << 2) + grupo;
-            const uint32_t u64_sw = (((col_u64 >> 1) ^ off16) << 1) | ((col_u64 & 1u) ^ (off16 >> 3));
-            const BF16x4 b_w = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_sw]);
+        {
+            const uint32_t col_u64_0 = wave_u64_base + grupo;
+            const uint32_t col_u64_1 = wave_u64_base + 4u + grupo;
+            const uint32_t u64_sw0 = (((col_u64_0 >> 1) ^ off16) << 1) | ((col_u64_0 & 1u) ^ (off16 >> 3));
+            const uint32_t u64_sw1 = (((col_u64_1 >> 1) ^ off16) << 1) | ((col_u64_1 & 1u) ^ (off16 >> 3));
+            const BF16x4 b_w0 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_sw0]);
+            const BF16x4 b_w1 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_sw1]);
             #pragma unroll
             for (uint32_t mt = 0u; mt < M_BLKS; ++mt) {
-                const BF16x4 a_x = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw]);
-                acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc[mt], 0, 0, 0);
+                const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw0]);
+                const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw1]);
+                acc[mt] = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc[mt]);
             }
         }
         __syncthreads();
@@ -1772,13 +1800,18 @@ __global__ __launch_bounds__(512, (L_CAP == 4u) ? 3 : 2) void kernel_dflash2_gem
         if (tem_w_pref) carregar_w(k_w_pref, w_pref);
 
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const uint32_t col_u64 = wave_u64_base + (mk << 2) + grupo;
-            const uint32_t u64_w = (((col_u64 >> 1) ^ off16_sw7) << 1) | ((col_u64 & 1u) ^ off16_hi);
-            const uint32_t u64_a = (((col_u64 >> 1) ^ a_row_sw7) << 1) | ((col_u64 & 1u) ^ a_row_hi);
-            const BF16x4 b_w = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_w]);
-            const BF16x4 a_x = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[a_row][u64_a]);
-            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc, 0, 0, 0);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const uint32_t col_u64_0 = wave_u64_base + (mk << 2) + grupo;
+            const uint32_t col_u64_1 = wave_u64_base + ((mk + 1u) << 2) + grupo;
+            const uint32_t u64_w0 = (((col_u64_0 >> 1) ^ off16_sw7) << 1) | ((col_u64_0 & 1u) ^ off16_hi);
+            const uint32_t u64_w1 = (((col_u64_1 >> 1) ^ off16_sw7) << 1) | ((col_u64_1 & 1u) ^ off16_hi);
+            const uint32_t u64_a0 = (((col_u64_0 >> 1) ^ a_row_sw7) << 1) | ((col_u64_0 & 1u) ^ a_row_hi);
+            const uint32_t u64_a1 = (((col_u64_1 >> 1) ^ a_row_sw7) << 1) | ((col_u64_1 & 1u) ^ a_row_hi);
+            const BF16x4 b_w0 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_w0]);
+            const BF16x4 b_w1 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[off16][u64_w1]);
+            const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[a_row][u64_a0]);
+            const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[a_row][u64_a1]);
+            acc = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc);
         }
         __syncthreads();
     };
@@ -1833,7 +1866,7 @@ __global__ __launch_bounds__(512, (L_CAP == 4u) ? 3 : 2) void kernel_dflash2_gem
 // =================================================================================================
 
 // @llmdoc Funde `W_gate_up` + `SwiGLU` para `1 <= M <= 32`, `I % 16 == 0`, `K % 256 == 0`:
-//         `Grid = I/16` (`384/480 <= 608` slots = 1 onda cheia!), `Block = 512` (`4 SK × 2 (gate,up)`), `Occ = 2`, 0 spill.
+//         `Grid = I/16` (`384/480 <= 512` slots em 256 CUs = 1 onda cheia!), `Block = 512` (`4 SK × 2 (gate,up)`), `Occ = 2`, 0 spill.
 template <uint32_t M_BLKS>
 __global__ __launch_bounds__(512, 2) void kernel_dflash2_gate_up_swiglu_sk4_k256_bf16(
     const uint16_t* __restrict__ A,
@@ -1940,14 +1973,18 @@ __global__ __launch_bounds__(512, 2) void kernel_dflash2_gate_up_swiglu_sk4_k256
         }
 
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const uint32_t col_u64 = wk_u64_base + (mk << 2) + grupo;
-            const uint32_t u64_sw = (((col_u64 >> 1) ^ off16) << 1) | ((col_u64 & 1u) ^ (off16 >> 3));
-            const BF16x4 b_w = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[wp_row_base + off16][u64_sw]);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const uint32_t col_u64_0 = wk_u64_base + (mk << 2) + grupo;
+            const uint32_t col_u64_1 = wk_u64_base + ((mk + 1u) << 2) + grupo;
+            const uint32_t u64_sw0 = (((col_u64_0 >> 1) ^ off16) << 1) | ((col_u64_0 & 1u) ^ (off16 >> 3));
+            const uint32_t u64_sw1 = (((col_u64_1 >> 1) ^ off16) << 1) | ((col_u64_1 & 1u) ^ (off16 >> 3));
+            const BF16x4 b_w0 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[wp_row_base + off16][u64_sw0]);
+            const BF16x4 b_w1 = __builtin_bit_cast(BF16x4, lds.tiles.w.u64[wp_row_base + off16][u64_sw1]);
             #pragma unroll
             for (uint32_t mt = 0u; mt < M_BLKS; ++mt) {
-                const BF16x4 a_x = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw]);
-                acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc[mt], 0, 0, 0);
+                const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw0]);
+                const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, lds.tiles.a.u64[(mt << 4) + off16][u64_sw1]);
+                acc[mt] = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc[mt]);
             }
         }
         __syncthreads();
@@ -1991,7 +2028,7 @@ __global__ __launch_bounds__(512, 2) void kernel_dflash2_gate_up_swiglu_sk4_k256
 // (n) `lm_head + Top-16` fundido em 2 estágios leves (0 `buf.logits` na HBM3, 0 `ds_bpermute`, 0 spill)
 // =================================================================================================
 
-// @llmdoc Estágio 2 `lm_head + Top-16`: `Grid = M`, `Block = 512`, reduz `n_blks * 16` (`<= 4864`) chaves
+// @llmdoc Estágio 2 `lm_head + Top-16`: `Grid = M`, `Block = 512`, reduz `n_blks * 16` (`<= 4096` em 256 CUs) chaves
 //         da L2 para Top-16 final exato (`cand_ids`, `cand_vals`) e grava `*erro_out` sem `atomicOr` nem `zero_()`.
 __global__ __launch_bounds__(512, 2) void kernel_dflash2_lm_head_topk16_fase2(
     const uint64_t* __restrict__ workspace_chaves,
@@ -3684,7 +3721,7 @@ constexpr float kPoda2Piso = 7.888609052210118e-31f;         // 2^-100
 constexpr float kPoda2Folga = 1.0000152587890625f;           // 1 + 2^-16
 constexpr float kPoda2MaxFinitoBf16 = 3.0e38f;               // Margem segura abaixo de 3.3895e38 (max finito BF16)
 
-// @llmdoc Converte 4 `int8_t` empacotados em `uint32_t` para `BF16x4` bit-exato para MFMA `16x16x16bf16_1k`.
+// @llmdoc Converte 4 `int8_t` empacotados em `uint32_t` para `BF16x4` bit-exato para MFMA `16x16x32_bf16`.
 __device__ __forceinline__ BF16x4 i8x4_para_bf16x4_mfma(uint32_t d) {
     const float f0 = float(int32_t(d << 24) >> 24);
     const float f1 = float(int32_t(d << 16) >> 24);
@@ -4344,16 +4381,20 @@ __global__ __launch_bounds__(1024, 1) void kernel_dflash2_lm_head_poda2_q4_l8_fa
             ax1[mk] = lds_x[a_row][col_x ^ a_row];
         }
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const BF16x4 b_w = i8x4_para_bf16x4_mfma(qw0[mk]);
-            const BF16x4 a_x = __builtin_bit_cast(BF16x4, ax0[mk]);
-            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc, 0, 0, 0);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const BF16x4 b_w0 = i8x4_para_bf16x4_mfma(qw0[mk]);
+            const BF16x4 b_w1 = i8x4_para_bf16x4_mfma(qw0[mk + 1u]);
+            const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, ax0[mk]);
+            const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, ax0[mk + 1u]);
+            acc = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc);
         }
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const BF16x4 b_w = i8x4_para_bf16x4_mfma(qw1[mk]);
-            const BF16x4 a_x = __builtin_bit_cast(BF16x4, ax1[mk]);
-            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc, 0, 0, 0);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const BF16x4 b_w0 = i8x4_para_bf16x4_mfma(qw1[mk]);
+            const BF16x4 b_w1 = i8x4_para_bf16x4_mfma(qw1[mk + 1u]);
+            const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, ax1[mk]);
+            const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, ax1[mk + 1u]);
+            acc = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc);
         }
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_wave_barrier();
@@ -4554,11 +4595,14 @@ __global__ __launch_bounds__(512, 1) void kernel_dflash2_lm_head_poda2_q4_l16_fa
         __builtin_amdgcn_wave_barrier();
 
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const uint32_t col_w = (mk << 2) + grupo;
-            const BF16x4 b_w = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w ^ off16]);
-            const BF16x4 a_x = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_w ^ off16]);
-            acc_nt = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc_nt, 0, 0, 0);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const uint32_t col_w0 = (mk << 2) + grupo;
+            const uint32_t col_w1 = ((mk + 1u) << 2) + grupo;
+            const BF16x4 b_w0 = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w0 ^ off16]);
+            const BF16x4 b_w1 = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w1 ^ off16]);
+            const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_w0 ^ off16]);
+            const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_w1 ^ off16]);
+            acc_nt = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc_nt);
         }
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_wave_barrier();
@@ -4577,12 +4621,16 @@ __global__ __launch_bounds__(512, 1) void kernel_dflash2_lm_head_poda2_q4_l16_fa
         __builtin_amdgcn_wave_barrier();
 
         #pragma unroll
-        for (uint32_t mk = 0u; mk < 4u; ++mk) {
-            const uint32_t col_w = (mk << 2) + grupo;
-            const uint32_t col_x = 16u + col_w;
-            const BF16x4 b_w = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w ^ off16]);
-            const BF16x4 a_x = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_x ^ off16]);
-            acc_nt = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a_x, b_w, acc_nt, 0, 0, 0);
+        for (uint32_t mk = 0u; mk < 4u; mk += 2u) {
+            const uint32_t col_w0 = (mk << 2) + grupo;
+            const uint32_t col_w1 = ((mk + 1u) << 2) + grupo;
+            const uint32_t col_x0 = 16u + col_w0;
+            const uint32_t col_x1 = 16u + col_w1;
+            const BF16x4 b_w0 = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w0 ^ off16]);
+            const BF16x4 b_w1 = __builtin_bit_cast(BF16x4, lds.w[wave_s][off16][col_w1 ^ off16]);
+            const BF16x4 a_x0 = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_x0 ^ off16]);
+            const BF16x4 a_x1 = __builtin_bit_cast(BF16x4, lds_x[buf_x][off16][col_x1 ^ off16]);
+            acc_nt = mfma_par_bf16x4_16x16x32_cdna4(a_x0, a_x1, b_w0, b_w1, acc_nt);
         }
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_wave_barrier();

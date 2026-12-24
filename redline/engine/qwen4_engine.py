@@ -702,6 +702,38 @@ def _gerar_poda2_lm_head_q4(torch: Any, w_lm: Any, *, bloco: int = 16384) -> dic
     }
 
 
+def _permite_poda_topk_req_q4(temperatura: float, top_p: float, top_k: int) -> bool:
+    """Indica se uma vaga ativa permite `mk_q4_lm_head_poda2_topk_logits_bf16` sem explodir a Fase 3 escalar.
+
+    @param temperatura Temperatura da vaga (`<= 0.0` indica greedy `K = 1`).
+    @param top_p Limiar `top_p` (`<= 0.0` indica greedy `K = 1`).
+    @param top_k Limiar `top_k` (`<= 0` ou `> 64` exige `lm_head_logits_lote_bf16` MFMA denso a `6,69 TB/s`).
+    @return `True` quando a vaga é greedy ou possui `1 <= top_k <= 64`; `False` quando é estocástica sem `top_k <= 64`.
+    @llmdoc Em `top_k <= 0` (ex.: `min_p = 0.005, top_k = 0`), a janela logarítmica deixa milhares de linhas vivas na
+            Fase 3 escalar (`~1,3-3,1 ms`), enquanto `mk_q4_lm_head_logits_lote_bf16` MFMA CDNA4 roda em `~140-190 µs`.
+    """
+    if temperatura <= 0.0 or top_p <= 0.0:
+        return True
+    return 1 <= int(top_k) <= 64
+
+
+def _trabalhos_permitem_poda_topk_q4(trabalhos: Any) -> bool:
+    """Verifica se todas as vagas ativas do passo permitem `mk_q4_lm_head_poda2_topk_logits_bf16`.
+
+    @param trabalhos Iterável de `_TrabalhoQwen4` ativos no passo atual.
+    @return `True` se nenhuma vaga estocástica tiver `top_k <= 0` ou `top_k > 64`; `False` caso contrário.
+    @llmdoc Seleciona em `O(B)` entre o grafo esparso `poda2_topk` (`1 <= top_k <= 64`) e o grafo MFMA denso.
+    """
+    for tr in trabalhos:
+        if not _permite_poda_topk_req_q4(
+            float(getattr(tr, "temperatura", 0.0)),
+            float(getattr(tr, "top_p", 1.0)),
+            int(getattr(tr, "top_k", 0)),
+        ):
+            return False
+    return True
+
+
 def _shuffle_fp8_16x16_lote(peso_u8_3d: Any) -> Any:
     """Reordena em lote matrizes FP8 `[B, N, K]` (`uint8`) para o layout `shuffle16x16` de `gemm_fp8.h`.
 
@@ -2684,6 +2716,9 @@ class MotorQwen4MI300:
         self._qwen4_a6_ema_decode_ms: float = self._limites.qwen4_passo_decode_inicial_ms
         # DFlash2 HIP Graph (`MK_QWEN4_DFLASH2`: `0` desativa, `1` exige checkpoint fail-loud, `auto` ativa se checkpoint existir).
         self._usar_dflash2, self._dflash2_sonda_rapida_1passo = _resolver_flags_dflash2_qwen4_env(self._log)
+        self._usar_gemm_duplo_zero_rocblas: bool = _interpretar_flag_bool_qwen4(
+            "QWEN4_GEMM_DUPLO_ZERO_ROCBLAS", padrao=True
+        )
         self._dflash2_max_b: int = _ler_dflash2_max_b_qwen4()
         self._dflash2_al_min: float = _ler_dflash2_al_min_qwen4()
         self._dflash2_histerese_passos_min: int = _ler_dflash2_histerese_passos_min()
@@ -2701,8 +2736,8 @@ class MotorQwen4MI300:
         self._pin_dflash2_ids_ple_ext_lote_t8: Any = None
         self._pin_dflash2_ids_ple_ext_lote_t8_np: Any = None
         self._buf_dflash2_ent_ple_conv_lote_t8: Any = None
-        self._grafos_megagrafo_dflash2_b1: dict[tuple[int, bool, bool], Any] = {}
-        self._grafos_megagrafo_dflash2_lote: dict[tuple[int, int, bool, bool], Any] = {}
+        self._grafos_megagrafo_dflash2_b1: dict[Any, Any] = {}
+        self._grafos_megagrafo_dflash2_lote: dict[Any, Any] = {}
         self._dflash2_staging: dict[tuple[int, int], _StagingDFlash2Qwen4] = {}
         self._total_passos_dflash2: int = 0
         self._total_tokens_aceitos_dflash2: int = 0
@@ -3065,6 +3100,7 @@ class MotorQwen4MI300:
             else 0
         )
         max_l_logits_temp = max(
+            int(self._limites.qwen4_poda2_topk_max_l),
             T_PASSO_LOOKUP_T8,
             self._b_max_lote * T_PASSO_MTP,
             b_t8_df_cap * T_PASSO_LOOKUP_T8,
@@ -4033,7 +4069,7 @@ class MotorQwen4MI300:
         contexto: str,
         linhas_invalidas_ptr: int = 0,
     ) -> None:
-        """Despacha `lm_head + argmax` greedy usando `poda2` INT8 exata em `L <= _lm_head_poda2_max_l` (padrão `32`).
+        """Despacha `mk_q4_lm_head_poda2_argmax_bf16` (`poda2` INT8 `0-ULP`) em `L <= 32`.
 
         @param mixed_ptr Endereço GPU BF16 `[L, 2048]` da entrada misturada.
         @param alvos_out_ptr Endereço GPU `int32 [L]` onde gravar os IDs vencedores.
@@ -4190,18 +4226,27 @@ class MotorQwen4MI300:
         @param fallback_skinny Se `True`, faz fallback para 2× `_executar_gemm_skinny_bf16`; se `False`, para 2× `F.linear`.
         @return Tupla `(C1 [L, N1], C2 [L, N2])` contígua em BF16.
         @throws RuntimeError Se `mk_q4_gemm_skinny_duplo_bf16` retornar código diferente de `0`.
-                - QSA `qkv+idx` (`L=1..32`) e `eh_longo` Top-512 nas `10/10` camadas QSA: **`native_dentro`**.
-                - `PLE val` (`L=1..32`) e `PLE key` (`L=1, 4`): **`native_dentro`**.
-                - `PLE key` (`L=8, 16, 32`): estrito **`native_fora`** no teto `<=4 ULP` por `1` elemento de
-                  cancelamento próximo a zero (`cnt_gt_4=1` em `65.536..262.144`, `frac_gt_0ulp<=0,024%`,
-                  `max_abs=9,77e-4`, `max_ulp=5..16`; contra FP32 em `L=32`, Native `24 ULP` vs rocBLAS `40 ULP`). No
-                  PLE (`fallback_skinny=False`), mantém fallback deliberado para `F.linear` caso alguma pré-condição
-                  de alinhamento, contiguidade ou limite `L <= 32` não seja atendida.
+        @llmdoc Respeita o opt-out de runtime `QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0` (`self._usar_gemm_duplo_zero_rocblas`),
+                desviando para `F.linear` (`rocBLAS`) bit a bit e copiando para `out_buf1[:L]`/`out_buf2[:L]` quando
+                fornecidos para preservar endereços estáticos capturáveis em HIP Graph.
         """
         L = int(a.shape[0])
         K = int(a.shape[1])
         N1 = int(w1.shape[0])
         N2 = int(w2.shape[0])
+        if not getattr(self, "_usar_gemm_duplo_zero_rocblas", True):
+            F = self.torch.nn.functional
+            c1 = F.linear(a, w1)
+            c2 = F.linear(a, w2)
+            if out_buf1 is not None and int(out_buf1.shape[0]) >= L and int(out_buf1.shape[1]) == N1:
+                dst1 = out_buf1[:L]
+                dst1.copy_(c1)
+                c1 = dst1
+            if out_buf2 is not None and int(out_buf2.shape[0]) >= L and int(out_buf2.shape[1]) == N2:
+                dst2 = out_buf2[:L]
+                dst2.copy_(c2)
+                c2 = dst2
+            return c1, c2
         lib_dec = self._lib_dec
         bf16 = self.torch.bfloat16
         if (
@@ -9146,10 +9191,11 @@ class MotorQwen4MI300:
         g.replay()
         self._registrar_gdn_replay_sujo([s])
 
-    def _corpo_megagrafo_b1_temp_rapido(self, eh_longo: bool) -> None:
+    def _corpo_megagrafo_b1_temp_rapido(self, eh_longo: bool, *, permitir_poda_topk: bool = True) -> None:
         """Corpo unificado do Mega-Grafo único `B = 1` em `temperatura > 0` (Leviathan `δ = 0` 100% GPU, ABI v15).
 
         @param eh_longo `False` para QSA denso (`<= 2048`), `True` para esparso Radix Top-512 (`> 2048`).
+        @param permitir_poda_topk `True` para `1 <= top_k <= 64`; `False` usa `mk_q4_lm_head_logits_lote_bf16` MFMA denso.
         @return None
         @throws RuntimeError Se qualquer kernel HIP do pipeline retornar erro diferente de `0`.
         """
@@ -9159,7 +9205,11 @@ class MotorQwen4MI300:
         stream = t.cuda.current_stream().cuda_stream
 
         taps_dest = self._taps_dest_mtp3_se_ativo(1, T)
-        usar_poda2_topk = (T <= self._limites.qwen4_poda2_topk_max_l)
+        usar_poda2_topk = (
+            permitir_poda_topk
+            and T <= self._limites.qwen4_poda2_topk_max_l
+            and self.__dict__.get("_lm_head_poda2") is not None
+        )
         kwargs_tgt_b1: dict[str, Any] = {"usar_logits_hip": not usar_poda2_topk}
         if taps_dest is not None:
             kwargs_tgt_b1["taps_dflash2_dest"] = taps_dest
@@ -9324,11 +9374,14 @@ class MotorQwen4MI300:
         ):
             raise RuntimeError("mk_q4_empacotar_saida_megagrafo_b1 (temp) failed")
 
-    def _executar_megagrafo_b1_temp_rapido(self, s: int, eh_longo: bool) -> None:
+    def _executar_megagrafo_b1_temp_rapido(
+        self, s: int, eh_longo: bool, *, permitir_poda_topk: bool = True
+    ) -> None:
         """Executa o Mega-Grafo único `B = 1` em `temperatura > 0` via HIP Graph (agnóstico a slot e parâmetros).
 
         @param s Índice do slot ativo (`0..vagas-1`).
         @param eh_longo `False` para QSA denso (`<= 2048`), `True` para esparso Radix Top-512 (`> 2048`).
+        @param permitir_poda_topk `True` para `1 <= top_k <= 64`; `False` seleciona o grafo MFMA denso.
         @return None
         @llmdoc Invariante a `temperatura`, `top_p`, `top_k`, `min_p` e `seed64` via `_buf_params_amostragem_b1_gpu`.
         """
@@ -9338,7 +9391,11 @@ class MotorQwen4MI300:
         if grafos is None:
             grafos = {}
             self._grafos_megagrafo_b1_temp = grafos
-        grafo = grafos.get(eh_longo)
+        usar_chave_densa = (not permitir_poda_topk) and (T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l)
+        chave: Any = (eh_longo, False) if usar_chave_densa else eh_longo
+        grafo = grafos.get(chave)
+        if grafo is None and usar_chave_densa and self.__dict__.get("_lm_head_poda2") is None:
+            grafo = grafos.get(eh_longo)
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo([s])
@@ -9350,17 +9407,17 @@ class MotorQwen4MI300:
         s_cap.wait_stream(cur_stream)
         with t.cuda.stream(s_cap):
             for _ in range(2):
-                self._corpo_megagrafo_b1_temp_rapido(eh_longo)
+                self._corpo_megagrafo_b1_temp_rapido(eh_longo, permitir_poda_topk=permitir_poda_topk)
                 restaurar_bkp()
             g = t.cuda.CUDAGraph()
             with t.cuda.graph(g, pool=self._pool_grafos, stream=s_cap):
-                self._corpo_megagrafo_b1_temp_rapido(eh_longo)
+                self._corpo_megagrafo_b1_temp_rapido(eh_longo, permitir_poda_topk=permitir_poda_topk)
         cur_stream.wait_stream(s_cap)
         restaurar_bkp()
-        grafos[eh_longo] = g
+        grafos[chave] = g
         self._log(
             f"[engine-q4] Single B=1 temp>0 Leviathan δ=0 Mega-Graph captured "
-            f"(slot-agnostic, longo={eh_longo}; total={len(grafos)})."
+            f"(slot-agnostic, longo={eh_longo}, poda_topk={permitir_poda_topk}; total={len(grafos)})."
         )
         g.replay()
         self._registrar_gdn_replay_sujo([s])
@@ -10499,11 +10556,14 @@ class MotorQwen4MI300:
         g.replay()
         self._registrar_gdn_replay_sujo(slot_ids)
 
-    def _corpo_megagrafo_lote_temp_rapido(self, B: int, eh_longo: bool) -> None:
+    def _corpo_megagrafo_lote_temp_rapido(
+        self, B: int, eh_longo: bool, *, permitir_poda_topk: bool = True
+    ) -> None:
         """Corpo unificado do Mega-Grafo batched `B in 2..8` em `temperatura > 0` e lotes mistos (ABI v15).
 
         @param B Tamanho do bucket (`2..8`, sem pad para `B=3, 5, 6, 7`).
         @param eh_longo `False` para QSA denso (`<= 2048`), `True` para esparso Radix Top-512 (`> 2048`).
+        @param permitir_poda_topk `True` quando todas as vagas estocásticas têm `1 <= top_k <= 64`; `False` usa MFMA denso.
         @return None
         @throws RuntimeError Se qualquer kernel HIP do pipeline retornar erro diferente de `0`.
         @llmdoc Encadeia num ÚNICO HIP Graph: `_corpo_target_lote_rapido(B, eh_longo, usar_logits_hip=True)` (1 única
@@ -10515,7 +10575,11 @@ class MotorQwen4MI300:
         stream = t.cuda.current_stream().cuda_stream
 
         taps_dest = self._taps_dest_mtp3_se_ativo(B, T_PASSO_MTP)
-        usar_poda2_topk = (B * T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l)
+        usar_poda2_topk = (
+            permitir_poda_topk
+            and B * T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l
+            and self.__dict__.get("_lm_head_poda2") is not None
+        )
         kwargs_tgt_lote: dict[str, Any] = {"usar_logits_hip": not usar_poda2_topk}
         if taps_dest is not None:
             kwargs_tgt_lote["taps_dflash2_dest"] = taps_dest
@@ -10636,22 +10700,28 @@ class MotorQwen4MI300:
         ):
             raise RuntimeError("mk_q4_empacotar_saida_megagrafo_batched (temp) failed")
 
-    def _executar_megagrafo_lote_temp_rapido(self, B: int, eh_longo: bool, slot_ids: list[int]) -> None:
+    def _executar_megagrafo_lote_temp_rapido(
+        self, B: int, eh_longo: bool, slot_ids: list[int], *, permitir_poda_topk: bool = True
+    ) -> None:
         """Executa o Mega-Grafo único batched `B in 2..8` em `temperatura > 0` / misto via HIP Graph.
 
         @param B Tamanho do bucket (`2..8`).
         @param eh_longo `False` para QSA denso (`<= 2048`), `True` para esparso Radix Top-512 (`> 2048`).
         @param slot_ids Lista de slots do bucket usada para backup/restore GDN+PLE na primeira captura.
+        @param permitir_poda_topk `True` quando todas as vagas estocásticas têm `1 <= top_k <= 64`; `False` usa MFMA denso.
         @return None
         @llmdoc Invariante a slots e a combinações de greedy/`temp > 0`/`top_p`/`top_k`/`min_p`/seeds por vaga.
         """
         t = self.torch
-        chave = (B, eh_longo)
+        usar_chave_densa = (not permitir_poda_topk) and (B * T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l)
+        chave: Any = (B, eh_longo, False) if usar_chave_densa else (B, eh_longo)
         grafos = getattr(self, "_grafos_megagrafo_lote_temp", None)
         if grafos is None:
             grafos = {}
             self._grafos_megagrafo_lote_temp = grafos
         grafo = grafos.get(chave)
+        if grafo is None and usar_chave_densa and self.__dict__.get("_lm_head_poda2") is None:
+            grafo = grafos.get((B, eh_longo))
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo(slot_ids)
@@ -10664,17 +10734,17 @@ class MotorQwen4MI300:
         s_cap.wait_stream(cur_stream)
         with t.cuda.stream(s_cap):
             for _ in range(2):
-                self._corpo_megagrafo_lote_temp_rapido(B, eh_longo)
+                self._corpo_megagrafo_lote_temp_rapido(B, eh_longo, permitir_poda_topk=permitir_poda_topk)
                 restaurar()
             g = t.cuda.CUDAGraph()
             with t.cuda.graph(g, pool=self._pool_grafos, stream=s_cap):
-                self._corpo_megagrafo_lote_temp_rapido(B, eh_longo)
+                self._corpo_megagrafo_lote_temp_rapido(B, eh_longo, permitir_poda_topk=permitir_poda_topk)
         cur_stream.wait_stream(s_cap)
         restaurar()
         grafos[chave] = g
         self._log(
             f"[engine-q4] Single batch temp>0 Mega-Graph captured (B={B}, L={B * T_PASSO_MTP}, "
-            f"longo={eh_longo}; total_megagrafo_lote_temp={len(grafos)})."
+            f"longo={eh_longo}, poda_topk={permitir_poda_topk}; total_megagrafo_lote_temp={len(grafos)})."
         )
         g.replay()
         self._registrar_gdn_replay_sujo(slot_ids)
@@ -10854,7 +10924,9 @@ class MotorQwen4MI300:
                 )
                 self._buf_pp_b1_gpu.zero_()
                 for eh_longo_mg in (False, True):
-                    self._executar_megagrafo_b1_temp_rapido(0, eh_longo_mg)
+                    self._executar_megagrafo_b1_temp_rapido(0, eh_longo_mg, permitir_poda_topk=True)
+                    if T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l:
+                        self._executar_megagrafo_b1_temp_rapido(0, eh_longo_mg, permitir_poda_topk=False)
 
                 # 4. Buckets Continuous Batching `B = 2..8` (`eh_longo = False`) sobre o slot dummy `_slot_pad`!
                 if (
@@ -10915,7 +10987,13 @@ class MotorQwen4MI300:
                                     self._pin_params_amostragem_lote[:B_bkt], non_blocking=True
                                 )
                                 self._buf_pp_lote_gpu[:B_bkt].zero_()
-                                self._executar_megagrafo_lote_temp_rapido(B_bkt, eh_longo_lote, [s_pad])
+                                self._executar_megagrafo_lote_temp_rapido(
+                                    B_bkt, eh_longo_lote, [s_pad], permitir_poda_topk=True
+                                )
+                                if L_bkt <= self._limites.qwen4_poda2_topk_max_l:
+                                    self._executar_megagrafo_lote_temp_rapido(
+                                        B_bkt, eh_longo_lote, [s_pad], permitir_poda_topk=False
+                                    )
 
                 # 5. Pré-captura dos Mega-Grafos DFlash2 (0 overhead quando `MK_QWEN4_DFLASH2=0`).
                 if getattr(self, "_usar_dflash2", False) and self._dflash2_motor is not None:
@@ -12162,7 +12240,11 @@ class MotorQwen4MI300:
                 )
                 self._pin_pp_b1_np[0] = float(pp_ef)
                 self._buf_pp_b1_gpu.copy_(self._pin_pp_b1, non_blocking=True)
-                self._executar_megagrafo_b1_temp_rapido(s, eh_longo_mg_min)
+                self._executar_megagrafo_b1_temp_rapido(
+                    s,
+                    eh_longo_mg_min,
+                    permitir_poda_topk=_permite_poda_topk_req_q4(temperatura, top_p, top_k),
+                )
                 mg_b1_rodou = True
 
             if mg_b1_rodou:
@@ -13715,9 +13797,17 @@ class MotorQwen4MI300:
         pp_next_b1 = float(getattr(trab, "presence_penalty", 0.0))
         eh_temp_next = bool((trab.temperatura > 0.0 and trab.top_p > 0.0) or pp_next_b1 != 0.0)
         if eh_temp_next:
-            grafo_next = (
-                getattr(self, "_grafos_megagrafo_b1_temp", {}).get(eh_longo_min_next)
+            perm_poda_b1_next = _permite_poda_topk_req_q4(
+                float(trab.temperatura),
+                float(trab.top_p),
+                int(getattr(trab, "top_k", 0)),
             )
+            usar_denso_b1_next = (not perm_poda_b1_next) and (T_PASSO_MTP <= self._limites.qwen4_poda2_topk_max_l)
+            grafos_b1_t = getattr(self, "_grafos_megagrafo_b1_temp", {})
+            chave_b1_next: Any = (eh_longo_min_next, False) if usar_denso_b1_next else eh_longo_min_next
+            grafo_next = grafos_b1_t.get(chave_b1_next)
+            if grafo_next is None and usar_denso_b1_next and self.__dict__.get("_lm_head_poda2") is None:
+                grafo_next = grafos_b1_t.get(eh_longo_min_next)
         else:
             grafo_next = getattr(self, "_grafos_megagrafo_b1", {}).get(eh_longo_min_next)
         ctx_max = self.contexto_max
@@ -14165,9 +14255,18 @@ class MotorQwen4MI300:
 
         grafo_next = None
         if pode_launch_ahead:
-            chave_next = (B_bkt, eh_longo_next)
+            chave_next: Any = (B_bkt, eh_longo_next)
             if tem_temp_next:
-                grafo_next = getattr(self, "_grafos_megagrafo_lote_temp", {}).get(chave_next)
+                perm_poda_lote_next = _trabalhos_permitem_poda_topk_q4(ativos)
+                usar_denso_lote_next = (
+                    (not perm_poda_lote_next)
+                    and (B_bkt * T <= self._limites.qwen4_poda2_topk_max_l)
+                )
+                grafos_lt = getattr(self, "_grafos_megagrafo_lote_temp", {})
+                chave_lt: Any = (B_bkt, eh_longo_next, False) if usar_denso_lote_next else chave_next
+                grafo_next = grafos_lt.get(chave_lt)
+                if grafo_next is None and usar_denso_lote_next and self.__dict__.get("_lm_head_poda2") is None:
+                    grafo_next = grafos_lt.get(chave_next)
                 if grafo_next is None:
                     pode_launch_ahead = False
             else:
@@ -15416,7 +15515,12 @@ class MotorQwen4MI300:
         return blocos
 
     def _corpo_megagrafo_dflash2_b1(
-        self, T: int, eh_longo: bool, eh_greedy: bool = False
+        self,
+        T: int,
+        eh_longo: bool,
+        eh_greedy: bool = False,
+        *,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Corpo do Mega-Grafo único DFlash2 `B = 1` (`T = 8`): Target -> Verify GPU -> Commit -> DFlash2 Draft ABI v4.
 
@@ -15424,6 +15528,7 @@ class MotorQwen4MI300:
         @param eh_longo `True` para QSA esparso Radix Top-512 (`> 2048`).
         @param eh_greedy Se `True` (`T = 0.0`), usa `lm_head_poda2` INT8 exato + `verificar_greedy_hip` (`-190 µs`);
                          se `False` (`T > 0`), mantém `lm_head_logits_bf16` completos + `verificar_bloco_hip` (`δ = 0`).
+        @param permitir_poda_topk `True` quando `1 <= top_k <= 64`; `False` usa `mk_q4_lm_head_logits_lote_bf16` MFMA denso.
         @return None
         @llmdoc 100% GPU + 100% HIP Graph + 0 sync intermediário + 1 único D2H empacotado:
                 - Greedy (`eh_greedy=True`): `usar_logits_hip=False` (`mk_q4_lm_head_poda2_argmax_bf16`) ->
@@ -15440,7 +15545,12 @@ class MotorQwen4MI300:
         zero_copia_taps = int(gbuf.T_max_ctx) == int(T)
         taps_dest = gbuf.taps_aceitos_dev if zero_copia_taps else self._buf_dflash2_taps_b1[:T]
         usar_greedy_poda2 = bool(eh_greedy and hasattr(motor_df, "verificar_greedy_hip"))
-        usar_poda2_topk_df = (not usar_greedy_poda2) and (T <= self._limites.qwen4_poda2_topk_max_l)
+        usar_poda2_topk_df = (
+            (not usar_greedy_poda2)
+            and permitir_poda_topk
+            and (T <= self._limites.qwen4_poda2_topk_max_l)
+            and self.__dict__.get("_lm_head_poda2") is not None
+        )
 
         kwargs_df_b1: dict[str, Any] = {
             "usar_logits_hip": (not usar_greedy_poda2) and (not usar_poda2_topk_df),
@@ -15609,17 +15719,31 @@ class MotorQwen4MI300:
                 )
 
     def _executar_megagrafo_dflash2_b1(
-        self, s: int, T: int, eh_longo: bool, *, eh_greedy: bool = False
+        self,
+        s: int,
+        T: int,
+        eh_longo: bool,
+        *,
+        eh_greedy: bool = False,
+        permitir_poda_topk: bool = True,
     ) -> None:
-        """Executa o Mega-Grafo único DFlash2 `B = 1` via HIP Graph (separado em greedy `poda2` e `temp > 0`)."""
+        """Executa o Mega-Grafo único DFlash2 `B = 1` via HIP Graph (separado em greedy `poda2`, `poda2_topk` e MFMA denso)."""
         t = self.torch
         self._sincronizar_ptrs_slot_b1(s)
-        chave = (int(T), bool(eh_longo), bool(eh_greedy))
+        usar_denso_df = (
+            (not eh_greedy)
+            and (not permitir_poda_topk)
+            and (int(T) <= self._limites.qwen4_poda2_topk_max_l)
+        )
+        chave_base = (int(T), bool(eh_longo), bool(eh_greedy))
+        chave: Any = (int(T), bool(eh_longo), False, False) if usar_denso_df else chave_base
         grafos = getattr(self, "_grafos_megagrafo_dflash2_b1", None)
         if grafos is None:
             grafos = {}
             self._grafos_megagrafo_dflash2_b1 = grafos
         grafo = grafos.get(chave)
+        if grafo is None and usar_denso_df and self.__dict__.get("_lm_head_poda2") is None:
+            grafo = grafos.get(chave_base)
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo([s])
@@ -15684,24 +15808,34 @@ class MotorQwen4MI300:
         s_cap.wait_stream(cur_stream)
         with t.cuda.stream(s_cap):
             for _ in range(2):
-                self._corpo_megagrafo_dflash2_b1(T, eh_longo, eh_greedy=eh_greedy)
+                self._corpo_megagrafo_dflash2_b1(
+                    T, eh_longo, eh_greedy=eh_greedy, permitir_poda_topk=permitir_poda_topk
+                )
                 restaurar_bkp(incluir_slot_df=False)
             g = t.cuda.CUDAGraph()
             with t.cuda.graph(g, pool=self._pool_grafos, stream=s_cap):
-                self._corpo_megagrafo_dflash2_b1(T, eh_longo, eh_greedy=eh_greedy)
+                self._corpo_megagrafo_dflash2_b1(
+                    T, eh_longo, eh_greedy=eh_greedy, permitir_poda_topk=permitir_poda_topk
+                )
         cur_stream.wait_stream(s_cap)
         restaurar_bkp(incluir_slot_df=True)
         grafos[chave] = g
         self._log(
             f"[engine-q4] Single DFlash2 B=1 Mega-Graph captured (T={T}, longo={eh_longo}, "
-            f"greedy={eh_greedy}; total={len(grafos)})."
+            f"greedy={eh_greedy}, poda_topk={permitir_poda_topk}; total={len(grafos)})."
         )
         g.replay()
         self._registrar_gdn_replay_sujo([s])
         self._total_passos_megagrafo_dflash2 = int(getattr(self, "_total_passos_megagrafo_dflash2", 0)) + 1
 
     def _corpo_megagrafo_dflash2_lote(
-        self, B: int, T: int, eh_longo: bool, eh_greedy: bool = False
+        self,
+        B: int,
+        T: int,
+        eh_longo: bool,
+        eh_greedy: bool = False,
+        *,
+        permitir_poda_topk: bool = True,
     ) -> None:
         """Corpo do Mega-Grafo único DFlash2 Lote `(B, T)` (`B=2..4 T=8`, `L<=32`): Target -> Verify -> Commit -> Draft."""
         t = self.torch
@@ -15716,7 +15850,12 @@ class MotorQwen4MI300:
         ids_ple_buf = self._buf_dflash2_ids_ple_ext_lote_t8 if T == T_PASSO_LOOKUP_T8 else None
         ent_ple_buf = self._buf_dflash2_ent_ple_conv_lote_t8 if T == T_PASSO_LOOKUP_T8 else None
         usar_greedy_poda2 = bool(eh_greedy and hasattr(motor_df, "verificar_greedy_hip"))
-        usar_poda2_topk_df = (not usar_greedy_poda2) and (L <= self._limites.qwen4_poda2_topk_max_l)
+        usar_poda2_topk_df = (
+            (not usar_greedy_poda2)
+            and permitir_poda_topk
+            and (L <= self._limites.qwen4_poda2_topk_max_l)
+            and self.__dict__.get("_lm_head_poda2") is not None
+        )
 
         self._corpo_target_lote_rapido(
             B,
@@ -15903,15 +16042,24 @@ class MotorQwen4MI300:
         slot_ids: list[int],
         *,
         eh_greedy: bool = False,
+        permitir_poda_topk: bool = True,
     ) -> None:
-        """Executa o Mega-Grafo único DFlash2 lote `(B, T)` via HIP Graph (separado em greedy `poda2` e `temp > 0`)."""
+        """Executa o Mega-Grafo único DFlash2 lote `(B, T)` via HIP Graph (separado em greedy `poda2`, `poda2_topk` e MFMA denso)."""
         t = self.torch
-        chave = (int(B), int(T), bool(eh_longo), bool(eh_greedy))
+        usar_denso_df_lote = (
+            (not eh_greedy)
+            and (not permitir_poda_topk)
+            and (int(B) * int(T) <= self._limites.qwen4_poda2_topk_max_l)
+        )
+        chave_base = (int(B), int(T), bool(eh_longo), bool(eh_greedy))
+        chave: Any = (int(B), int(T), bool(eh_longo), False, False) if usar_denso_df_lote else chave_base
         grafos = getattr(self, "_grafos_megagrafo_dflash2_lote", None)
         if grafos is None:
             grafos = {}
             self._grafos_megagrafo_dflash2_lote = grafos
         grafo = grafos.get(chave)
+        if grafo is None and usar_denso_df_lote and self.__dict__.get("_lm_head_poda2") is None:
+            grafo = grafos.get(chave_base)
         if grafo is not None:
             grafo.replay()
             self._registrar_gdn_replay_sujo(slot_ids)
@@ -15954,19 +16102,23 @@ class MotorQwen4MI300:
         s_cap.wait_stream(cur_stream)
         with t.cuda.stream(s_cap):
             for _ in range(2):
-                self._corpo_megagrafo_dflash2_lote(B, T, eh_longo, eh_greedy=eh_greedy)
+                self._corpo_megagrafo_dflash2_lote(
+                    B, T, eh_longo, eh_greedy=eh_greedy, permitir_poda_topk=permitir_poda_topk
+                )
                 restaurar()
                 restaurar_df(incluir_slot_df=False)
             g = t.cuda.CUDAGraph()
             with t.cuda.graph(g, pool=self._pool_grafos, stream=s_cap):
-                self._corpo_megagrafo_dflash2_lote(B, T, eh_longo, eh_greedy=eh_greedy)
+                self._corpo_megagrafo_dflash2_lote(
+                    B, T, eh_longo, eh_greedy=eh_greedy, permitir_poda_topk=permitir_poda_topk
+                )
         cur_stream.wait_stream(s_cap)
         restaurar()
         restaurar_df(incluir_slot_df=True)
         grafos[chave] = g
         self._log(
             f"[engine-q4] Single DFlash2 batch Mega-Graph captured (B={B}, T={T}, longo={eh_longo}, "
-            f"greedy={eh_greedy}; total={len(grafos)})."
+            f"greedy={eh_greedy}, poda_topk={permitir_poda_topk}; total={len(grafos)})."
         )
         g.replay()
         self._registrar_gdn_replay_sujo(slot_ids)
@@ -16028,7 +16180,13 @@ class MotorQwen4MI300:
                 self._buf_ids_target_gpu.zero_()
                 for eh_longo_df in (False, True):
                     self._executar_megagrafo_dflash2_b1(0, t_df, eh_longo_df, eh_greedy=True)
-                    self._executar_megagrafo_dflash2_b1(0, t_df, eh_longo_df, eh_greedy=False)
+                    self._executar_megagrafo_dflash2_b1(
+                        0, t_df, eh_longo_df, eh_greedy=False, permitir_poda_topk=True
+                    )
+                    if t_df <= self._limites.qwen4_poda2_topk_max_l:
+                        self._executar_megagrafo_dflash2_b1(
+                            0, t_df, eh_longo_df, eh_greedy=False, permitir_poda_topk=False
+                        )
             else:
                 L_df = b_df * t_df
                 if getattr(self, "_buf_pos_lote_gpu", None) is not None:
@@ -16066,7 +16224,13 @@ class MotorQwen4MI300:
                         )
                 for eh_longo_df in (False, True):
                     self._executar_megagrafo_dflash2_lote(b_df, t_df, eh_longo_df, [s_pad], eh_greedy=True)
-                    self._executar_megagrafo_dflash2_lote(b_df, t_df, eh_longo_df, [s_pad], eh_greedy=False)
+                    self._executar_megagrafo_dflash2_lote(
+                        b_df, t_df, eh_longo_df, [s_pad], eh_greedy=False, permitir_poda_topk=True
+                    )
+                    if L_df <= self._limites.qwen4_poda2_topk_max_l:
+                        self._executar_megagrafo_dflash2_lote(
+                            b_df, t_df, eh_longo_df, [s_pad], eh_greedy=False, permitir_poda_topk=False
+                        )
 
             # Warmup estocástico real (`temp=0.7, top_p=0.95, greedy_mask=0`) no grafo JÁ capturado (0 recaptura!):
             # aquece `uniform_()`, histograma duplo LDS (Fase 1), Block/Leviathan (Fase 2), resíduo (Fase 3) e
@@ -16087,9 +16251,13 @@ class MotorQwen4MI300:
                     b_df, t_df, usar_grafo=True, copiar_entradas=False, atualizar_ctx=True
                 )
             if b_df == 1:
-                self._executar_megagrafo_dflash2_b1(0, t_df, False, eh_greedy=False)
+                self._executar_megagrafo_dflash2_b1(
+                    0, t_df, False, eh_greedy=False, permitir_poda_topk=False
+                )
             else:
-                self._executar_megagrafo_dflash2_lote(b_df, t_df, False, [s_pad], eh_greedy=False)
+                self._executar_megagrafo_dflash2_lote(
+                    b_df, t_df, False, [s_pad], eh_greedy=False, permitir_poda_topk=False
+                )
             if eh_cuda:
                 t.cuda.synchronize()
             with t.inference_mode(False), t.no_grad():
@@ -16279,9 +16447,18 @@ class MotorQwen4MI300:
             eh_longo_next = (pos_next + T) > LIMIAR_QSA_FLASH_CAUSAL
             pp_b1_ov_df = float(getattr(trab, "presence_penalty", 0.0))
             eh_greedy_df_ov = (not bool(algum_temp)) and (pp_b1_ov_df == 0.0)
-            grafo_next = getattr(self, "_grafos_megagrafo_dflash2_b1", {}).get(
-                (int(T), bool(eh_longo_next), eh_greedy_df_ov)
+            perm_poda_df_ov = _trabalhos_permitem_poda_topk_q4((trab,))
+            usar_denso_df_ov = (
+                (not eh_greedy_df_ov)
+                and (not perm_poda_df_ov)
+                and (int(T) <= self._limites.qwen4_poda2_topk_max_l)
             )
+            grafos_df_b1 = getattr(self, "_grafos_megagrafo_dflash2_b1", {})
+            chave_df_ov_base = (int(T), bool(eh_longo_next), eh_greedy_df_ov)
+            chave_df_ov: Any = (int(T), bool(eh_longo_next), False, False) if usar_denso_df_ov else chave_df_ov_base
+            grafo_next = grafos_df_b1.get(chave_df_ov)
+            if grafo_next is None and usar_denso_df_ov and self.__dict__.get("_lm_head_poda2") is None:
+                grafo_next = grafos_df_b1.get(chave_df_ov_base)
             if grafo_next is not None:
                 tentou_replay = False
                 try:
@@ -16483,7 +16660,11 @@ class MotorQwen4MI300:
             self._pin_pp_b1_np[0] = pp_b1_df
             self._buf_pp_b1_gpu.copy_(self._pin_pp_b1, non_blocking=nb)
             self._executar_megagrafo_dflash2_b1(
-                s, T, eh_longo, eh_greedy=(not algum_temp and pp_b1_df == 0.0)
+                s,
+                T,
+                eh_longo,
+                eh_greedy=(not algum_temp and pp_b1_df == 0.0),
+                permitir_poda_topk=_trabalhos_permitem_poda_topk_q4((trab,)),
             )
 
         self._enfileirar_d2h_dflash2_qwen4(st_df, gbuf, vbuf, self._buf_aceitos_b1_gpu, 1, nb)
@@ -16668,9 +16849,22 @@ class MotorQwen4MI300:
                         st_u.paginas_min_uso = pags_min_u
                 algum_pp_df_ov = any(float(getattr(tr_p, "presence_penalty", 0.0)) != 0.0 for tr_p in ativos)
                 eh_greedy_df_lote_ov = (not bool(algum_temp)) and (not algum_pp_df_ov)
-                grafo_next = getattr(self, "_grafos_megagrafo_dflash2_lote", {}).get(
-                    (int(B_bkt), int(T), bool(eh_longo_next), eh_greedy_df_lote_ov)
+                perm_poda_df_lote_ov = _trabalhos_permitem_poda_topk_q4(ativos)
+                usar_denso_df_lote_ov = (
+                    (not eh_greedy_df_lote_ov)
+                    and (not perm_poda_df_lote_ov)
+                    and (int(B_bkt) * int(T) <= self._limites.qwen4_poda2_topk_max_l)
                 )
+                grafos_df_lt = getattr(self, "_grafos_megagrafo_dflash2_lote", {})
+                chave_df_lt_base = (int(B_bkt), int(T), bool(eh_longo_next), eh_greedy_df_lote_ov)
+                chave_df_lt: Any = (
+                    (int(B_bkt), int(T), bool(eh_longo_next), False, False)
+                    if usar_denso_df_lote_ov
+                    else chave_df_lt_base
+                )
+                grafo_next = grafos_df_lt.get(chave_df_lt)
+                if grafo_next is None and usar_denso_df_lote_ov and self.__dict__.get("_lm_head_poda2") is None:
+                    grafo_next = grafos_df_lt.get(chave_df_lt_base)
                 if grafo_next is not None:
                     tentou_replay = False
                     try:
@@ -17030,7 +17224,12 @@ class MotorQwen4MI300:
                 )
             self._buf_pp_lote_gpu[:B_bkt].copy_(self._pin_pp_lote[:B_bkt], non_blocking=nb)
             self._executar_megagrafo_dflash2_lote(
-                B_bkt, T, eh_longo_target, slot_ids_bkt, eh_greedy=(not algum_temp and not algum_pp_df_lote)
+                B_bkt,
+                T,
+                eh_longo_target,
+                slot_ids_bkt,
+                eh_greedy=(not algum_temp and not algum_pp_df_lote),
+                permitir_poda_topk=_trabalhos_permitem_poda_topk_q4(ativos),
             )
 
         # 4+5.
@@ -17259,7 +17458,15 @@ class MotorQwen4MI300:
                                 )
                                 self._pin_pp_b1_np[0] = pp_b1_ov
                                 self._buf_pp_b1_gpu.copy_(self._pin_pp_b1, non_blocking=True)
-                                self._executar_megagrafo_b1_temp_rapido(s, eh_longo_mg_min)
+                                self._executar_megagrafo_b1_temp_rapido(
+                                    s,
+                                    eh_longo_mg_min,
+                                    permitir_poda_topk=_permite_poda_topk_req_q4(
+                                        float(trab.temperatura),
+                                        float(trab.top_p),
+                                        int(getattr(trab, "top_k", 0)),
+                                    ),
+                                )
                                 mg_ok_ov = True
                             else:
                                 self._executar_megagrafo_b1_rapido(s, eh_longo_mg_min)
@@ -17579,7 +17786,12 @@ class MotorQwen4MI300:
                                 float(getattr(ativos[r_p], "presence_penalty", 0.0)) if r_p < n_ativos else 0.0
                             )
                         self._buf_pp_lote_gpu[:B_bkt].copy_(self._pin_pp_lote[:B_bkt], non_blocking=True)
-                        self._executar_megagrafo_lote_temp_rapido(B_bkt, eh_longo_mg, slot_ids_bkt)
+                        self._executar_megagrafo_lote_temp_rapido(
+                            B_bkt,
+                            eh_longo_mg,
+                            slot_ids_bkt,
+                            permitir_poda_topk=_trabalhos_permitem_poda_topk_q4(ativos),
+                        )
                     else:
                         self._executar_megagrafo_lote_rapido(B_bkt, eh_longo_mg, slot_ids_bkt)
                 except Exception:

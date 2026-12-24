@@ -149,6 +149,20 @@ __device__ __forceinline__ uint8_t carregar_u8_nt(const uint8_t* ptr) {
 }
 
 /**
+ * @brief Escrita global non-temporal de 16 bytes (4 floats alinhados a 16 B) para blindar o MALL de 256 MiB.
+ * @param ptr Ponteiro alinhado a 16 bytes em memória global.
+ * @param v0 Primeiro float32.
+ * @param v1 Segundo float32.
+ * @param v2 Terceiro float32.
+ * @param v3 Quarto float32.
+ * @llmdoc Evita write-allocate em snapshots especulativos (`S_snap`, 210–839 MiB/passo) preservando pesos/ativações no MALL.
+ */
+__device__ __forceinline__ void armazenar_f4_nt(float* ptr, float v0, float v1, float v2, float v3) {
+    const F32x4 fv = {v0, v1, v2, v3};
+    __builtin_nontemporal_store(fv, reinterpret_cast<F32x4*>(ptr));
+}
+
+/**
  * @brief Converte 1 par FP4 E2M1 de `dword_fp4` (`op_sel=false`: bits [7:0], `op_sel=true`: bits [15:8]) em 2 BF16 via builtin CDNA4.
  * @param dword_fp4 Palavra contendo pares E2M1 nos bytes 0 e 1.
  * @param scale_f32 Escala E8M0 convertida em float32 (`2^(exp - 127)`).
@@ -2731,37 +2745,56 @@ __global__ void kernel_m5_poda2_construir_sombra_i8(
     int8_t* dst = W_i8 + static_cast<int64_t>(row) * kDimOcultaM5;
 
     float amax = 0.0f;
+    uint32_t bad_loc = 0u;
     for (int k = tid; k < kDimOcultaM5; k += 256) {
-        amax = fmaxf(amax, fabsf(bf16_para_f32(wr[k])));
+        const float wf = bf16_para_f32(__builtin_nontemporal_load(wr + k));
+        if (!isfinite(wf)) {
+            bad_loc = 1u;
+        } else {
+            amax = fmaxf(amax, fabsf(wf));
+        }
     }
     __shared__ float lds_m[4];
     __shared__ float lds_em[4];
+    __shared__ uint32_t lds_bad[4];
+    const uint32_t bad_wave = (__ballot(bad_loc != 0u) != 0ULL) ? 1u : 0u;
     float wm = reduzir_max_wave64(amax);
-    if (lane == 0) lds_m[wid] = wm;
+    if (lane == 0) {
+        lds_m[wid] = wm;
+        lds_bad[wid] = bad_wave;
+    }
     __syncthreads();
+    const bool linha_invalida = ((lds_bad[0] | lds_bad[1] | lds_bad[2] | lds_bad[3]) != 0u);
     float gmax = fmaxf(fmaxf(lds_m[0], lds_m[1]), fmaxf(lds_m[2], lds_m[3]));
-    float sc = (gmax > 0.0f) ? (gmax / 127.0f) : 0.0f;
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    float sc = (!linha_invalida && isfinite(gmax) && gmax > 0.0f) ? (gmax / 127.0f) : 0.0f;
+    float inv = (sc > 0.0f && isfinite(1.0f / sc)) ? (1.0f / sc) : 0.0f;
 
     float esum2 = 0.0f;
     for (int k = tid; k < kDimOcultaM5; k += 256) {
-        float wf = bf16_para_f32(wr[k]);
-        int qi = static_cast<int>(rintf(wf * inv));
-        if (qi > 127) qi = 127;
-        if (qi < -127) qi = -127;
+        float wf = bf16_para_f32(__builtin_nontemporal_load(wr + k));
+        int qi = 0;
+        if (!linha_invalida && isfinite(wf)) {
+            const float qf = rintf(wf * inv);
+            qi = (qf >= 127.0f) ? 127 : ((qf <= -127.0f) ? -127 : static_cast<int>(qf));
+            float err = wf - static_cast<float>(qi) * sc;
+            esum2 = fmaf(err, err, esum2);
+        }
         dst[k] = static_cast<int8_t>(qi);
-        float err = wf - static_cast<float>(qi) * sc;
-        esum2 = fmaf(err, err, esum2);
     }
     float wem = reduzir_soma_wave64(esum2);
     if (lane == 0) lds_em[wid] = wem;
     __syncthreads();
     if (tid == 0) {
         float gesum2 = (lds_em[0] + lds_em[2]) + (lds_em[1] + lds_em[3]);
-        // Cota L2 Cauchy-Schwarz (||e||_2) com margem conservadora +1% + 1e-6: 100% lossless (0 falsos negativos)
-        // e ~10% mais justa que L1*Linf no suporte min_p em T>0!
-        row_scale[row] = sc;
-        row_err_max[row] = sqrtf(fmaxf(0.0f, gesum2)) * 1.01f + 1e-6f;
+        // D-R32-1 fail-loud: qualquer peso não finito na linha marca `row_scale` e `row_err_max` como `NAN`,
+        // forçando coleta na Fase 1 (`hi = NAN`) e erro 3 no refino BF16 (ou `err_out = 1` no draft 1-estágio).
+        if (linha_invalida || !isfinite(gesum2)) {
+            row_scale[row] = NAN;
+            row_err_max[row] = NAN;
+        } else {
+            row_scale[row] = sc;
+            row_err_max[row] = sqrtf(fmaxf(0.0f, gesum2)) * 1.01f + 1e-6f;
+        }
     }
 }
 
@@ -6289,7 +6322,7 @@ __global__ void kernel_m5_poda2_refinar_eval_cands_bf16(
         float acc = 0.0f;
         for (int i = tid; i < kU4; i += 256) {
             const uint4 xv = x4[i];
-            const uint4 wv = w4[i];
+            const uint4 wv = carregar_u4_nt(w4 + i);
             acc = dot2_bf16x2_f32(xv.x, wv.x, acc);
             acc = dot2_bf16x2_f32(xv.y, wv.y, acc);
             acc = dot2_bf16x2_f32(xv.z, wv.z, acc);

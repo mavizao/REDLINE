@@ -202,6 +202,21 @@ def test_gemm_skinny_duplo_particionamento_e_despacho() -> None:
     assert len(stub.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 1
     assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 0
 
+    # Opt-out `QWEN4_GEMM_DUPLO_ZERO_ROCBLAS=0` (`_usar_gemm_duplo_zero_rocblas=False`) deve voltar ao `F.linear` bit a bit.
+    motor._usar_gemm_duplo_zero_rocblas = False
+    c1_ref = torch.nn.functional.linear(a, w1)
+    c2_ref = torch.nn.functional.linear(a, w2)
+    b1.zero_()
+    b2.zero_()
+    c1_opt, c2_opt = motor._executar_gemm_skinny_duplo_bf16(
+        a, w1, w2, b1, b2, 55, "QSA qkv+idx", fallback_skinny=True
+    )
+    assert len(stub.mk_q4_gemm_skinny_duplo_bf16.chamadas) == 1
+    assert len(stub.mk_q4_gemm_skinny_bf16.chamadas) == 0
+    assert torch.equal(c1_opt.view(torch.int16), c1_ref.view(torch.int16))
+    assert torch.equal(c2_opt.view(torch.int16), c2_ref.view(torch.int16))
+    assert c1_opt.data_ptr() == b1.data_ptr() and c2_opt.data_ptr() == b2.data_ptr()
+
 
 # =================================================================================================
 # 3. Zero rocBLAS (`F.linear` / `torch.mm`) no caminho completo Mega-Grafo B=1 e lote B=2/B=8

@@ -1300,20 +1300,21 @@ __global__ void kernel_m5_gdp_conv1d_spec_strided_bf16(
 /**
  * @brief Recorrência GDP Householder-3 especulativa em FP32 lendo diretamente `qkv_gate_db [B * T, stride_cols]` (zero unpack!).
  *
- * NÃO muta `S_pool`; grava snapshot exato em `S_snap [B, T, 40, 64, 128]` após cada passo `t` para commit O(1).
+ * NÃO muta `S_pool`; grava snapshot exato em `S_snap [B, T, 40, 64, 128]` após cada passo `t` via `armazenar_f4_nt`
+ * (escrita non-temporal que blinda os `256 MiB` do MALL contra write-allocate de snapshots especulativos) para commit O(1).
  *
  * @param qkv_gate_db Tensor fundido `[B * T, stride_cols]` BF16 pós-conv1d+SiLU nas colunas `0..28159`.
  * @param a_log Parâmetro `A_log` `[40]` BF16.
  * @param dt_bias Parâmetro `dt_bias` `[40]` BF16.
  * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (somente leitura).
- * @param S_snap Snapshots por passo `[B, T, 40, 64, 128]` FP32.
+ * @param S_snap Snapshots por passo `[B, T, 40, 64, 128]` FP32 (escrita non-temporal via `armazenar_f4_nt`).
  * @param slot_ids Índices dos slots `[B]` int32.
- * @param out_f32 Saída `[B * T, 40, 64]` FP32.
+ * @param out_f32 Saída `[B * T, 40, 64]` FP32 (consumida em sequência por `kernel_m5_mamba2_onorm_bf16`).
  * @param B Número de sequências.
  * @param T Passos especulativos (`1..8`).
  * @param stride_cols Passo em elementos BF16 entre linhas (`>= 30880`, múltiplo de 8).
  * @param lower_bound Piso do log-decaimento (`-20.0f`).
- * @llmdoc `0 B` LDS, `0` `__syncthreads()`, `0` `ds_bpermute`.
+ * @llmdoc `0 B` LDS, `0` `__syncthreads()`, `0` `ds_bpermute`, gravação NT de `S_snap` blindando o MALL de `256 MiB`.
  */
 __launch_bounds__(64, 4)
 __global__ void kernel_m5_gdp_hh3_spec_strided_fp32(
@@ -1452,12 +1453,12 @@ __global__ void kernel_m5_gdp_hh3_spec_strided_fp32(
         }
 
         const int64_t snap_head_base = ((static_cast<int64_t>(b) * T + t) * kGdpCabecasM5 + h) * kGdpDimVM5;
-        float4* snap4_0 = reinterpret_cast<float4*>(S_snap + (snap_head_base + v_glob0) * kGdpDimKM5 + k_lane * 8);
-        float4* snap4_1 = reinterpret_cast<float4*>(S_snap + (snap_head_base + v_glob1) * kGdpDimKM5 + k_lane * 8);
-        snap4_0[0] = make_float4(s0[0], s0[1], s0[2], s0[3]);
-        snap4_0[1] = make_float4(s0[4], s0[5], s0[6], s0[7]);
-        snap4_1[0] = make_float4(s1[0], s1[1], s1[2], s1[3]);
-        snap4_1[1] = make_float4(s1[4], s1[5], s1[6], s1[7]);
+        float* snap_0 = S_snap + (snap_head_base + v_glob0) * kGdpDimKM5 + k_lane * 8;
+        float* snap_1 = S_snap + (snap_head_base + v_glob1) * kGdpDimKM5 + k_lane * 8;
+        armazenar_f4_nt(snap_0 + 0, s0[0], s0[1], s0[2], s0[3]);
+        armazenar_f4_nt(snap_0 + 4, s0[4], s0[5], s0[6], s0[7]);
+        armazenar_f4_nt(snap_1 + 0, s1[0], s1[1], s1[2], s1[3]);
+        armazenar_f4_nt(snap_1 + 4, s1[4], s1[5], s1[6], s1[7]);
 
         float qv[8];
         unpack_u4_bf16(e.q, qv);
@@ -1537,7 +1538,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
     float eps,
     void* stream
 ) {
-    if (B < 0 || T < 0) return -1;
+    if (B < 0 || T < 0 || T > 8) return -1;
     if (B == 0 || T == 0) return 0;
     if (!qkv_gate_db || !conv_state || !conv_w || !a_log || !dt_bias ||
         !S_pool || !slot_ids || !out_f32 || !o_norm_w || !out_bf16) {
@@ -1600,7 +1601,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
  * @param a_log `A_log` `[40]` BF16.
  * @param dt_bias `dt_bias` `[40]` BF16.
  * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (somente leitura).
- * @param S_snap Snapshots `[B, T, 40, 64, 128]` FP32.
+ * @param S_snap Snapshots `[B, T, 40, 64, 128]` FP32 (gravados com `armazenar_f4_nt` sem poluir o MALL).
  * @param slot_ids Slots `[B]` int32.
  * @param out_f32 Intermediário `[B * T, 40, 64]` FP32.
  * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
@@ -1611,7 +1612,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
  * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
  * @param stream Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc 100% HIP-Graph-safe.
+ * @llmdoc 100% HIP-Graph-safe, encadeia `conv1d_spec_strided` -> `hh3_spec_strided` (escrita non-temporal de `S_snap`) -> `kernel_m5_mamba2_onorm_bf16`.
  */
 extern "C" int mk_m5_gdp_spec_strided_bf16(
     void* qkv_gate_db,
@@ -1632,7 +1633,7 @@ extern "C" int mk_m5_gdp_spec_strided_bf16(
     float eps,
     void* stream
 ) {
-    if (B < 0 || T < 0) return -1;
+    if (B < 0 || T < 0 || T > 8) return -1;
     if (B == 0 || T == 0) return 0;
     if (!qkv_gate_db || !conv_state || !conv_ring || !conv_w || !a_log || !dt_bias ||
         !S_pool || !S_snap || !slot_ids || !out_f32 || !o_norm_w || !out_bf16) {
@@ -2553,11 +2554,11 @@ __global__ void kernel_m5_poda2_draft_argmax_fase2(
  * @param h_bf16 Estados ocultos `[M, 5632]` BF16.
  * @param w_i8 Sombra INT8 `[V, 5632]` int8.
  * @param w_scale Escalas por linha `[V]` FP32.
- * @param scratch_vals Scratch FP32 com capacidade `>= M * ceil(V / 256)` floats (`<= 128 KiB` em `M=32, V=262144`).
- * @param scratch_ids Scratch int32 com capacidade `>= M * ceil(V / 256)` int32 (`<= 128 KiB` em `M=32, V=262144`).
+ * @param scratch_vals Scratch FP32 com capacidade `>= M * ceil(V / 256)` floats (`<= 64 KiB` em `M=16, V=262144`).
+ * @param scratch_ids Scratch int32 com capacidade `>= M * ceil(V / 256)` int32 (`<= 64 KiB` em `M=16, V=262144`).
  * @param tok_out Saída argmax `[M]` int32 (`-1` se erro D-R32-1).
  * @param err_out Bandeiras D-R32-1 `[M]` int32 (`0` = OK, `1` = NaN/Inf).
- * @param M Número de tokens (`1..32`).
+ * @param M Número de tokens (`1..16`; `0` retorna `0` sem lançar kernels, `M > 16` retorna `-1`).
  * @param V Vocabulário (`> 0`, ex.: `262144`).
  * @param stream Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`0` = sucesso ou `M == 0`, `-1` se ponteiros/parâmetros inválidos).
@@ -2820,7 +2821,7 @@ __global__ void kernel_m5_poda2_construir_sombra_i4(
 
     #pragma unroll 1
     for (int b = 0; b < kPodaI4NumEscalasM5; ++b) {
-        const float wf = bf16_para_f32(wr[b * 32 + lane32]);
+        const float wf = bf16_para_f32(__builtin_nontemporal_load(wr + (b * 32 + lane32)));
         if ((__ballot(!isfinite(wf)) & hw_mask) != 0ULL) {
             linha_invalida = true;
         }

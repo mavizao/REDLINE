@@ -19,6 +19,7 @@ import pytest
 from redline.tools.mall_audit import auditar_kernels_hip_mall, main
 
 DIRETORIO_KERNELS_GFX942 = Path(__file__).resolve().parents[1] / "kernels" / "gfx942"
+DIRETORIO_KERNELS_GFX950 = Path(__file__).resolve().parents[1] / "kernels" / "gfx950"
 
 
 def test_auditoria_mall_real_cinco_arquivos_hip_gfx942() -> None:
@@ -338,3 +339,47 @@ def test_blindagens_auditoria_a11_a15_regressao(tmp_path: Path) -> None:
     assert ("kernel_gemv_sem_nt_regressao", "VIOLACAO_PESO_STREAMING_SEM_NT") in codigos_por_k
     assert ("kernel_gemm2d_swizzle_nt_invalido", "VIOLACAO_NT_PESO_REUSO_INTER_CTA") in codigos_por_k
     assert ("kernel_falso_sk4_gemm2d_nt_invalido", "VIOLACAO_NT_PESO_REUSO_INTER_CTA") in codigos_por_k
+
+    # 5. Árvore real `kernels/gfx950` (6 arquivos `.hip` + `.cuh` incluídos), CLI padrão (gfx942 + gfx950)
+    #    e blindagens fail-loud de `S_snap`, caches quentes (`k_cache`/`v_cache`) e `__global__` malformado.
+    assert DIRETORIO_KERNELS_GFX950.is_dir(), f"HIP directory not found: {DIRETORIO_KERNELS_GFX950}"
+    res_950 = auditar_kernels_hip_mall(DIRETORIO_KERNELS_GFX950)
+    assert res_950["audited_hip_files"] == 6
+    assert res_950["passed_without_violations"] is True
+    assert res_950["total_severe_violations"] == 0
+    por_k_950 = {rk["name"]: rk for rk in res_950["kernels"]}
+    assert "S_snap" in por_k_950["kernel_m5_gdp_hh3_spec_strided_fp32"]["stores_nt_in"]
+    assert "W_bf16" in por_k_950["kernel_m5_poda2_refinar_eval_cands_bf16"]["loads_nt_in"]
+    assert main([]) == 0
+
+    hip_snap_e_cache = tmp_path / "neg_snap_e_cache_quente.hip"
+    hip_snap_e_cache.write_text(
+        """
+        __device__ __forceinline__ uint4 carregar_u4_nt(const uint4* p) { return __builtin_nontemporal_load(p); }
+        __global__ void kernel_snap_sem_nt(const float* S_pool, float* S_snap, uint32_t n) {
+            uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) S_snap[i] = S_pool[i];
+        }
+        __global__ void kernel_kv_cache_com_nt(const uint16_t* k_cache, uint16_t* out) {
+            uint4 v = carregar_u4_nt(reinterpret_cast<const uint4*>(k_cache));
+            out[threadIdx.x] = uint16_t(v.x);
+        }
+        """,
+        encoding="utf-8",
+    )
+    res_snap = auditar_kernels_hip_mall(hip_snap_e_cache)
+    assert res_snap["passed_without_violations"] is False
+    cods_snap = {(v["kernel"], v["code"], v["parameter"]) for v in res_snap["severe_violations"]}
+    assert ("kernel_snap_sem_nt", "VIOLACAO_ESTADO_SNAP_SEM_NT", "S_snap") in cods_snap
+    assert ("kernel_kv_cache_com_nt", "VIOLACAO_NT_ESTADO_QUENTE", "k_cache") in cods_snap
+
+    hip_global_invalido = tmp_path / "neg_global_nao_parseado.hip"
+    hip_global_invalido.write_text(
+        """
+        __global__ void kernel_valido(const float* x, float* y) { y[threadIdx.x] = x[threadIdx.x]; }
+        __global__ int kernel_retorno_nao_void(float* y) { return int(y != nullptr); }
+        """,
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unparsed __global__"):
+        auditar_kernels_hip_mall(hip_global_invalido)
