@@ -9,7 +9,7 @@ Responsibilities:
   so the switcher survives the HTTP service restart cleanly, with the queue reserved while it runs.
 
 @package redline.server.core.model_catalog
-@llmdoc Controlador multi-modelo MI300X (gfx942, 100% lossless FP8/BF16) no contrato
+@llmdoc Controlador multi-modelo MI300X (gfx942, FP8/BF16) no contrato
         `llm_http_server.contract.SwitchController`. O que os métodos do contrato devolvem chega ao cliente como está
         aqui, em inglês; `MODELOS_CATALOGO` e o arquivo de estado da troca têm nomes próprios.
 """

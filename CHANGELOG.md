@@ -55,8 +55,21 @@ the browser.
 - OpenAI answers have `timings`.
 - The metrics have the total GPU memory and the GPU clock.
 
+### Fixed
+
+- **On MI350X, results could be corrupted when the GPU refused a memory allocation** or when another process read the GPU
+  counters. The worker now requires `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0` and reserves the counters of the card.
+- **On MI350X, a repeated greedy request gives the same text on the Qwen models.** The previous version could change it from
+  one run to the next. In a batch, the text can still differ: see section 6 of
+  [NUMERICAL-CONTRACT.md](NUMERICAL-CONTRACT.md).
+
 ### Changed
 
+- **On MI350X, a conversation restored from host RAM answers sooner.** With 60k tokens of context and 3k new ones, the first
+  token takes 40% less time on Qwen4, 32% less on Qwen3.8-Flash-Next and 20% less on Mistral 5.
+- **On MI350X, new prompts are read faster.** With 16k tokens, the first token takes 15% less time on Qwen4,
+  10% less on Qwen3.8-Flash-Next and 12% less on Mistral 5. Section 6.4 of
+  [BENCHMARKS.md](BENCHMARKS.md) has all the measurements.
 - **On MI350X, the worker uses 4 hardware queues instead of 8.** Mistral 5 with one user takes 22% to 39% less time per
   decode step. `deploy/install.sh` writes the value of each GPU to the systemd unit; run it again to update the unit.
 - **On MI350X, the batched experts of Qwen4 take 1.4% to 3.1% less time per decode step.** Batched answers can differ from

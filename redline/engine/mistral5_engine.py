@@ -17,7 +17,7 @@ Responsabilidades:
   `gerar_streaming_requisicao`, `_metricas_cache_radix`, `fechar`).
 
 @package redline.engine.mistral5_engine
-@llmdoc Motor principal 100% lossless (`δ=0` na especulação, MXFP4/BF16 `0-ULP / <=1 ULP`, FlashAttention BF16 MFMA com partição exata da unidade) para Mistral 5 Flash MXFP4 na MI350X.
+@llmdoc Motor principal na precisão original do checkpoint (`δ=0` na especulação, MXFP4/BF16, FlashAttention BF16 MFMA com partição exata da unidade) para Mistral 5 Flash MXFP4 na MI350X.
 """
 
 from __future__ import annotations
@@ -167,7 +167,7 @@ def _atualizar_prof_mtp_adaptativa(prof_atual: int, prof_max: int, al_janela: de
     @param prof_atual Profundidade atual (`3`, `5` ou `7`).
     @param prof_max Teto de profundidade habilitado (`3`, `5` ou `7`).
     @param al_janela Janela deslizante com tokens aceitos nos últimos passos MTP.
-    @return Nova profundidade em `(3, 5, 7)` (100% lossless `δ=0`).
+    @return Nova profundidade em `(3, 5, 7)` (não altera a distribuição, `δ=0`).
     @llmdoc Em CDNA4 MFMA `16x16x32`, `T=6` e `T=8` pagam o mesmo tile `M=16`, portanto saltar direto `3 <-> 7`
             (promovendo em `al >= 3.35` sobre `>= 3` passos e recuando em `al < 3.6` no `prof=7` / `< 2.8` no `prof=5`)
             maximiza vazão em Code/Math/Edit sem qualquer penalidade em QA.
@@ -673,7 +673,7 @@ class _VooM5:
 class MotorMistral5MI350:
     """Motor residente CDNA4 (`gfx950`) para Mistral 5 Flash MXFP4 (422B-A24B).
 
-    @llmdoc Implementa carregamento paralelo em HBM3E, inferência 100% lossless (`δ=0`), HIP Graph
+    @llmdoc Implementa carregamento paralelo em HBM3E, especulação exata (`δ=0`), HIP Graph
             no decode, cache KV paginado FP8 + indexador DSA + CABECA-PODA INT8 0-ULP e contrato
             IPC de streaming para `worker_daemon.py`.
     """
@@ -1491,7 +1491,7 @@ class MotorMistral5MI350:
         @param top_p Nucleus sampling (`<= 0.0` equivale a argmax determinístico).
         @param min_p Filtro relativo ao pico (`> 0.0` habilita margem de poda exata `-T * log(min_p)`).
         @param presence_penalty Penalidade de presença (`0.0` exigido no caminho GPU).
-        @return `True` se o caminho GPU `mk_m5_poda2_amostrar_leviathan_bf16` for 100% lossless (`δ=0`).
+        @return `True` se o caminho GPU `mk_m5_poda2_amostrar_leviathan_bf16` for exato (`δ=0`).
         @llmdoc Pedidos com `presence_penalty != 0.0` ou `T > 0` com `min_p == 0.0` e `top_p > 0.0` permanecem no
                 caminho de fallback exato em FP32 (`F.linear` + `_verificar_bloco_estocastico_delta0`).
         """
@@ -1501,7 +1501,7 @@ class MotorMistral5MI350:
         """Indica se `trab` pode executar CABECA-PODA2 + amostrador/Leviathan `δ=0` dentro do HIP Graph.
 
         @param trab Descritor da requisição ativa no escalonador contínuo.
-        @return `True` se `trab` atende a todas as pré-condições de 100% lossless (`δ=0`) em GPU.
+        @return `True` se `trab` atende a todas as pré-condições da amostragem exata (`δ=0`) em GPU.
         @llmdoc Delega a `_elegivel_poda2_gpu_params` garantindo critério único no escalonador.
         """
         return self._elegivel_poda2_gpu_params(
@@ -1530,7 +1530,7 @@ class MotorMistral5MI350:
         @param min_p Parâmetro `min_p` (`0.0` desativa).
         @param seq_base Contador monotônico do passo corrente.
         @return None
-        @llmdoc `margem_poda = -T * log(min_p) + 1e-4` garante cobertura 100% lossless do suporte ativo de `min_p`.
+        @llmdoc `margem_poda = -T * log(min_p) + 1e-4` garante cobertura completa do suporte ativo de `min_p`.
         """
         eh_estoc = (temperatura > 0.0) and (top_p > 0.0)
         if eh_estoc:
@@ -3707,7 +3707,8 @@ class MotorMistral5MI350:
         @param mtp_profundidade Profundidade do MTP (`1..3`, padrão `3` -> `T=4`).
         @param usar_radix Habilita reutilização de prefixo Radix alinhado a 64 tokens.
         @return Dicionário com texto, IDs gerados, TTFT, vazões, aceitação média e contagens spec.
-        @llmdoc Em `modo_spec != "none"`, garante saída 100% lossless (`δ=0`, bit-idêntica em greedy contra `none`).
+        @llmdoc Em `modo_spec != "none"`, a verificação é exata (`δ=0`) em relação à passada do alvo. Em greedy, o texto pode diferir
+                de `none`, porque o tamanho do passo muda o arredondamento.
         """
         resumo: dict[str, Any] | None = None
         for ev in self._submeter_trabalho_streaming(
@@ -4647,7 +4648,7 @@ class MotorMistral5MI350:
         @param ativos Lista atual de trabalhos ativos.
         @param pode_continuar_lote `True` quando não há prefill preemptivo nem mudança de composição pendente.
         @return Tupla `(consumiu_voo_e_relancou, finalizados)`. Se `False`, o chamador deve drenar via `_drenar_voo_m5`.
-        @llmdoc 100% lossless `δ=0`: verifica `err == 0` e ausência de EOS/término em `pp0` (~2 us) antes de
+        @llmdoc Exato (`δ=0`): verifica `err == 0` e ausência de EOS/término em `pp0` (~2 us) antes de
                 lançar `N+1` em `pp1`, mantendo a publicação em `fila_saida`, `vistos` e `_IndiceSufixoM5`
                 100% sobreposta ao processamento GPU de `N+1`.
         """
@@ -5359,7 +5360,7 @@ class MotorMistral5MI350:
         @param parar_em_eos Trunca imediatamente no primeiro `eos_token_id` quando True.
         @param lim_passo Máximo de tokens emitíveis neste passo.
         @return Lista não-vazia de `1..min(T_spec, lim_passo)` tokens aceitos/corrigidos.
-        @llmdoc Garante fallback 100% lossless (`δ = 0`) quando `mk_m5_poda2_amostrar_leviathan_bf16` reporta
+        @llmdoc Garante fallback exato (`δ = 0`) quando `mk_m5_poda2_amostrar_leviathan_bf16` reporta
                 overflow `err == 2` ou quando `presence_penalty != 0.0` / `min_p == 0.0`.
         """
         T_blk = len(bloco_toks)

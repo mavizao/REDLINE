@@ -1,0 +1,260 @@
+{
+ "commit": "4c74898",
+ "gpu": "AMD Instinct MI350X (gfx950)",
+ "date": "2026-12-24 (UTC)",
+ "method": "The same 8 prompts, greedy, up to 300 tokens: alone twice, then in 5 batches of 8 simultaneous requests.",
+ "models": {
+  "Qwen4-35B-A3B": {
+   "alone_repeated_equal": 8,
+   "alone_total": 8,
+   "batch_equal_to_alone": 0,
+   "batch_total": 40,
+   "batch_repeated_equal": 12,
+   "batch_repeated_total": 32,
+   "text_sha256": {
+    "alone": [
+     [
+      "f3513cc8220b9ccb",
+      "dcef109635c32a40",
+      "804f6d4221525a8f",
+      "e5b6d9888976520b",
+      "cfe15c5719f48542",
+      "6cd65858b3de5677",
+      "08b58ba1ffce2cbd",
+      "d1fd081218156871"
+     ],
+     [
+      "f3513cc8220b9ccb",
+      "dcef109635c32a40",
+      "804f6d4221525a8f",
+      "e5b6d9888976520b",
+      "cfe15c5719f48542",
+      "6cd65858b3de5677",
+      "08b58ba1ffce2cbd",
+      "d1fd081218156871"
+     ]
+    ],
+    "batch": [
+     [
+      "1cf56ab62be0ef85",
+      "8935689485c07e5f",
+      "9f4b95b3ce39686c",
+      "40e783237b95101b",
+      "0198090edc281bbf",
+      "f51365e9f9f1c2ef",
+      "97037a65ba51b7e3",
+      "40383dabb5ab4905"
+     ],
+     [
+      "1cf56ab62be0ef85",
+      "8935689485c07e5f",
+      "edceeca254220a65",
+      "3693fd07963bd353",
+      "9af01d755b245378",
+      "febdd69e4c00372c",
+      "f1141bf232d88c97",
+      "40383dabb5ab4905"
+     ],
+     [
+      "1cf56ab62be0ef85",
+      "8935689485c07e5f",
+      "8832c4112a0af5f0",
+      "3693fd07963bd353",
+      "ca0b0dbe6f853b49",
+      "febdd69e4c00372c",
+      "964b6d8ffa94bae2",
+      "40383dabb5ab4905"
+     ],
+     [
+      "1cf56ab62be0ef85",
+      "8935689485c07e5f",
+      "e9964ff0f251008d",
+      "3693fd07963bd353",
+      "ca0b0dbe6f853b49",
+      "febdd69e4c00372c",
+      "964b6d8ffa94bae2",
+      "40383dabb5ab4905"
+     ],
+     [
+      "1cf56ab62be0ef85",
+      "8935689485c07e5f",
+      "40762e33caf34da7",
+      "3693fd07963bd353",
+      "ca0b0dbe6f853b49",
+      "febdd69e4c00372c",
+      "964b6d8ffa94bae2",
+      "40383dabb5ab4905"
+     ]
+    ]
+   }
+  },
+  "Qwen3.8-Flash-Next": {
+   "alone_repeated_equal": 8,
+   "alone_total": 8,
+   "batch_equal_to_alone": 5,
+   "batch_total": 40,
+   "batch_repeated_equal": 28,
+   "batch_repeated_total": 32,
+   "text_sha256": {
+    "alone": [
+     [
+      "93af755c35fb788b",
+      "a00f677d7347c137",
+      "073bdd5bdf2fd28d",
+      "fa11de8509af1fb6",
+      "aece1a74840bebbe",
+      "af9d381b3f105ff4",
+      "26a6080d8bea3e42",
+      "ff186ca1f0bd1a98"
+     ],
+     [
+      "93af755c35fb788b",
+      "a00f677d7347c137",
+      "073bdd5bdf2fd28d",
+      "fa11de8509af1fb6",
+      "aece1a74840bebbe",
+      "af9d381b3f105ff4",
+      "26a6080d8bea3e42",
+      "ff186ca1f0bd1a98"
+     ]
+    ],
+    "batch": [
+     [
+      "93af755c35fb788b",
+      "82e4ff1c5ecc02f1",
+      "1673ed23a0e33fb9",
+      "0566b44b004da26c",
+      "731924516be6362e",
+      "c79ee47e38068557",
+      "12eadb85e7240d71",
+      "bd04b3138a32aea1"
+     ],
+     [
+      "93af755c35fb788b",
+      "82e4ff1c5ecc02f1",
+      "02531bb8b2636f66",
+      "0566b44b004da26c",
+      "731924516be6362e",
+      "c79ee47e38068557",
+      "12eadb85e7240d71",
+      "bd04b3138a32aea1"
+     ],
+     [
+      "93af755c35fb788b",
+      "82e4ff1c5ecc02f1",
+      "8648b6c4388d4c29",
+      "0566b44b004da26c",
+      "731924516be6362e",
+      "c79ee47e38068557",
+      "12eadb85e7240d71",
+      "bd04b3138a32aea1"
+     ],
+     [
+      "93af755c35fb788b",
+      "82e4ff1c5ecc02f1",
+      "8648b6c4388d4c29",
+      "0566b44b004da26c",
+      "731924516be6362e",
+      "c79ee47e38068557",
+      "12eadb85e7240d71",
+      "bd04b3138a32aea1"
+     ],
+     [
+      "93af755c35fb788b",
+      "82e4ff1c5ecc02f1",
+      "8648b6c4388d4c29",
+      "0566b44b004da26c",
+      "731924516be6362e",
+      "c79ee47e38068557",
+      "12eadb85e7240d71",
+      "bd04b3138a32aea1"
+     ]
+    ]
+   }
+  },
+  "Mistral5-Flash-422B": {
+   "alone_repeated_equal": 8,
+   "alone_total": 8,
+   "batch_equal_to_alone": 40,
+   "batch_total": 40,
+   "batch_repeated_equal": 32,
+   "batch_repeated_total": 32,
+   "text_sha256": {
+    "alone": [
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ],
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ]
+    ],
+    "batch": [
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ],
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ],
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ],
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ],
+     [
+      "86d8ca9c52e09cdf",
+      "01381cdbec02ebae",
+      "8c3dba487621e732",
+      "2b8d4c23d24fdbe1",
+      "10c01d6b661c8f19",
+      "91fc7c0661f4927b",
+      "495fc5f8054adedd",
+      "9d17b4b43a9aef55"
+     ]
+    ]
+   }
+  }
+ }
+}

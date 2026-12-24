@@ -1,0 +1,2409 @@
+{
+ "gpu": "AMD Instinct MI350X (gfx950)",
+ "date": "2026-12-24 (UTC)",
+ "previous_commit": "6e2be87",
+ "current_commit": "4c74898",
+ "method": "48 different prompts (16 code, 16 Portuguese, 16 English), one request at a time, greedy, 256 tokens, one process per version.",
+ "models": {
+  "Qwen4-35B-A3B": {
+   "previous_mean_tok_s": 671.7,
+   "current_mean_tok_s": 719.4,
+   "mean_paired_change": 0.0846,
+   "ci95": [
+    0.0552,
+    0.1179
+   ],
+   "tokens_per_step": [
+    2.959,
+    3.025
+   ],
+   "same_text": 18,
+   "runs": {
+    "previous": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 854.675,
+       "tokens_per_step": 3.984,
+       "steps": 64,
+       "text_sha256": "9d01e0ec19ae3510"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 819.146,
+       "tokens_per_step": 3.486,
+       "steps": 74,
+       "text_sha256": "e7898f64cd6bdd09"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 791.693,
+       "tokens_per_step": 3.413,
+       "steps": 75,
+       "text_sha256": "e72655baa0c26fcf"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 695.532,
+       "tokens_per_step": 3.0,
+       "steps": 85,
+       "text_sha256": "9b4589dfa9014591"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 256,
+       "tok_s": 811.672,
+       "tokens_per_step": 3.62,
+       "steps": 71,
+       "text_sha256": "70dcfb2450a10564"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 799.777,
+       "tokens_per_step": 3.696,
+       "steps": 69,
+       "text_sha256": "3cfa50b1be89369c"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 678.773,
+       "tokens_per_step": 2.909,
+       "steps": 84,
+       "text_sha256": "29fd75390f1a1061"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 756.2,
+       "tokens_per_step": 3.266,
+       "steps": 77,
+       "text_sha256": "a6091d73d1ee5d84"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 736.477,
+       "tokens_per_step": 3.253,
+       "steps": 78,
+       "text_sha256": "3e28d838dee595a7"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 764.71,
+       "tokens_per_step": 3.269,
+       "steps": 78,
+       "text_sha256": "68ecedd58621c747"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 735.844,
+       "tokens_per_step": 3.325,
+       "steps": 74,
+       "text_sha256": "b1fa5db538c85285"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 256,
+       "tok_s": 816.559,
+       "tokens_per_step": 3.71,
+       "steps": 69,
+       "text_sha256": "d3757a079fd1570d"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 1329.569,
+       "tokens_per_step": 6.564,
+       "steps": 38,
+       "text_sha256": "f2bda2a0b38404db"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 737.399,
+       "tokens_per_step": 3.146,
+       "steps": 82,
+       "text_sha256": "28442b0e66ee7ed9"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 843.074,
+       "tokens_per_step": 3.606,
+       "steps": 71,
+       "text_sha256": "8c904fed0d2dc820"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 783.006,
+       "tokens_per_step": 3.382,
+       "steps": 76,
+       "text_sha256": "2aa3fb23840ac09f"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 507.687,
+       "tokens_per_step": 2.09,
+       "steps": 119,
+       "text_sha256": "43ddc3ddb8c7cdff"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 525.165,
+       "tokens_per_step": 2.169,
+       "steps": 118,
+       "text_sha256": "2deada088eab498b"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 527.474,
+       "tokens_per_step": 2.179,
+       "steps": 117,
+       "text_sha256": "06e0b755b665ca02"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 552.719,
+       "tokens_per_step": 2.318,
+       "steps": 110,
+       "text_sha256": "160329352ddfd16a"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 561.844,
+       "tokens_per_step": 2.367,
+       "steps": 107,
+       "text_sha256": "021172387e36347e"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 395.839,
+       "tokens_per_step": 1.645,
+       "steps": 155,
+       "text_sha256": "e0781a3ccd452651"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 539.076,
+       "tokens_per_step": 2.297,
+       "steps": 110,
+       "text_sha256": "4d37a45ad925b908"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 555.079,
+       "tokens_per_step": 2.295,
+       "steps": 112,
+       "text_sha256": "765cc2f5a35d68c5"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 401.289,
+       "tokens_per_step": 1.667,
+       "steps": 153,
+       "text_sha256": "fdbb524fc8d75215"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 531.631,
+       "tokens_per_step": 2.217,
+       "steps": 115,
+       "text_sha256": "88584001d5507d24"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 244,
+       "tok_s": 388.842,
+       "tokens_per_step": 1.614,
+       "steps": 152,
+       "text_sha256": "c7a62e7109559a19"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 590.562,
+       "tokens_per_step": 2.429,
+       "steps": 105,
+       "text_sha256": "53a12334eb8c3dc4"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 553.657,
+       "tokens_per_step": 2.306,
+       "steps": 111,
+       "text_sha256": "8cc1bb3099aaebe5"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 442.456,
+       "tokens_per_step": 1.861,
+       "steps": 137,
+       "text_sha256": "5e920d2948cfc392"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 477.88,
+       "tokens_per_step": 2.016,
+       "steps": 127,
+       "text_sha256": "98defce34baee5dd"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 652.564,
+       "tokens_per_step": 2.713,
+       "steps": 92,
+       "text_sha256": "73ff0085a9ed68eb"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 955.358,
+       "tokens_per_step": 4.424,
+       "steps": 59,
+       "text_sha256": "6f0ece4017b3b2d9"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 666.828,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "61060c6d986ff625"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 535.704,
+       "tokens_per_step": 2.277,
+       "steps": 112,
+       "text_sha256": "7e2a326bcc9c25c8"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 673.367,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "357dad1e3bd8fb33"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 256,
+       "tok_s": 624.615,
+       "tokens_per_step": 2.695,
+       "steps": 95,
+       "text_sha256": "2efc4e5d226466ea"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 287.302,
+       "tokens_per_step": 1.848,
+       "steps": 138,
+       "text_sha256": "59e2f83513a010e5"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 669.369,
+       "tokens_per_step": 2.909,
+       "steps": 88,
+       "text_sha256": "4fc01eb1ec6c99ac"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 1259.651,
+       "tokens_per_step": 6.22,
+       "steps": 41,
+       "text_sha256": "03781f1155302924"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 197,
+       "tok_s": 679.051,
+       "tokens_per_step": 2.985,
+       "steps": 66,
+       "text_sha256": "2a9abcb76eccfa34"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 627.683,
+       "tokens_per_step": 2.695,
+       "steps": 95,
+       "text_sha256": "21ffd425be3d91b8"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 246,
+       "tok_s": 668.646,
+       "tokens_per_step": 2.884,
+       "steps": 86,
+       "text_sha256": "4fc0b2dfaf5aabdb"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 669.159,
+       "tokens_per_step": 2.898,
+       "steps": 88,
+       "text_sha256": "9f7e2bba54e73417"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 631.403,
+       "tokens_per_step": 2.734,
+       "steps": 94,
+       "text_sha256": "5ce48238f3afcc03"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 628.065,
+       "tokens_per_step": 2.705,
+       "steps": 95,
+       "text_sha256": "119aa55be7776fd4"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 1038.118,
+       "tokens_per_step": 5.1,
+       "steps": 50,
+       "text_sha256": "fefdf321931c8b5b"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 250,
+       "tok_s": 471.131,
+       "tokens_per_step": 1.976,
+       "steps": 127,
+       "text_sha256": "df7022c5510629ee"
+      }
+     ]
+    },
+    "current": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 908.253,
+       "tokens_per_step": 4.063,
+       "steps": 63,
+       "text_sha256": "b7f746dd5b835d55"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 854.862,
+       "tokens_per_step": 3.486,
+       "steps": 74,
+       "text_sha256": "e1982a2b348c98bf"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 876.269,
+       "tokens_per_step": 3.671,
+       "steps": 68,
+       "text_sha256": "58438cdb84f083a8"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 726.203,
+       "tokens_per_step": 3.0,
+       "steps": 85,
+       "text_sha256": "9b4589dfa9014591"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 256,
+       "tok_s": 928.431,
+       "tokens_per_step": 4.161,
+       "steps": 62,
+       "text_sha256": "b55ab3c26cdf439a"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 832.296,
+       "tokens_per_step": 3.696,
+       "steps": 69,
+       "text_sha256": "3cfa50b1be89369c"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 728.351,
+       "tokens_per_step": 3.108,
+       "steps": 77,
+       "text_sha256": "9f376e192a4a8e0d"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 795.8,
+       "tokens_per_step": 3.308,
+       "steps": 76,
+       "text_sha256": "a6091d73d1ee5d84"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 767.337,
+       "tokens_per_step": 3.253,
+       "steps": 78,
+       "text_sha256": "3e28d838dee595a7"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 973.452,
+       "tokens_per_step": 4.356,
+       "steps": 59,
+       "text_sha256": "277b1aa7476df26a"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 861.385,
+       "tokens_per_step": 3.851,
+       "steps": 67,
+       "text_sha256": "5727ac397ec32878"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 256,
+       "tok_s": 889.443,
+       "tokens_per_step": 3.864,
+       "steps": 66,
+       "text_sha256": "55d372cf09ec8348"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 1458.035,
+       "tokens_per_step": 6.946,
+       "steps": 36,
+       "text_sha256": "4646c201605c130d"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 778.077,
+       "tokens_per_step": 3.212,
+       "steps": 80,
+       "text_sha256": "d99594c657e1b418"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 822.076,
+       "tokens_per_step": 3.368,
+       "steps": 76,
+       "text_sha256": "040f91abe99e0d9d"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 832.529,
+       "tokens_per_step": 3.459,
+       "steps": 74,
+       "text_sha256": "f6355f7b2b4c85d1"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 641.225,
+       "tokens_per_step": 2.56,
+       "steps": 96,
+       "text_sha256": "8b4f20b78a58ad36"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 700.717,
+       "tokens_per_step": 2.802,
+       "steps": 91,
+       "text_sha256": "d1950a7909b6d67d"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 602.283,
+       "tokens_per_step": 2.406,
+       "steps": 106,
+       "text_sha256": "202a0dbc381d23cd"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 557.977,
+       "tokens_per_step": 2.237,
+       "steps": 114,
+       "text_sha256": "a735480441b14829"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 590.032,
+       "tokens_per_step": 2.383,
+       "steps": 106,
+       "text_sha256": "1bae3d3324c6cc05"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 422.944,
+       "tokens_per_step": 1.684,
+       "steps": 152,
+       "text_sha256": "f6e98b80065310b4"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 580.635,
+       "tokens_per_step": 2.37,
+       "steps": 107,
+       "text_sha256": "14aac80594a4b287"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 580.03,
+       "tokens_per_step": 2.297,
+       "steps": 111,
+       "text_sha256": "bf5d841db5a977a4"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 458.782,
+       "tokens_per_step": 1.848,
+       "steps": 138,
+       "text_sha256": "6f90cd447df53e25"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 618.858,
+       "tokens_per_step": 2.5,
+       "steps": 102,
+       "text_sha256": "ce18da8503b839d3"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 256,
+       "tok_s": 462.914,
+       "tokens_per_step": 1.848,
+       "steps": 138,
+       "text_sha256": "228903a85a2c96b1"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 617.199,
+       "tokens_per_step": 2.429,
+       "steps": 105,
+       "text_sha256": "53a12334eb8c3dc4"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 598.045,
+       "tokens_per_step": 2.383,
+       "steps": 106,
+       "text_sha256": "ccc9d4c6ab7be03a"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 495.942,
+       "tokens_per_step": 1.977,
+       "steps": 129,
+       "text_sha256": "46f82f4b882c42c1"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 475.69,
+       "tokens_per_step": 1.917,
+       "steps": 133,
+       "text_sha256": "214704f9b4fceebb"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 657.502,
+       "tokens_per_step": 2.633,
+       "steps": 97,
+       "text_sha256": "817b8a0cbf86bcc1"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 857.048,
+       "tokens_per_step": 3.62,
+       "steps": 71,
+       "text_sha256": "04a376fc5adf1460"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 729.29,
+       "tokens_per_step": 3.036,
+       "steps": 84,
+       "text_sha256": "61060c6d986ff625"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 559.516,
+       "tokens_per_step": 2.277,
+       "steps": 112,
+       "text_sha256": "7e2a326bcc9c25c8"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 703.223,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "357dad1e3bd8fb33"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 256,
+       "tok_s": 651.941,
+       "tokens_per_step": 2.695,
+       "steps": 95,
+       "text_sha256": "2efc4e5d226466ea"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 462.637,
+       "tokens_per_step": 1.848,
+       "steps": 138,
+       "text_sha256": "59e2f83513a010e5"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 691.506,
+       "tokens_per_step": 2.876,
+       "steps": 89,
+       "text_sha256": "4fc01eb1ec6c99ac"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 1338.848,
+       "tokens_per_step": 6.366,
+       "steps": 41,
+       "text_sha256": "7e932931eb127027"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 197,
+       "tok_s": 729.591,
+       "tokens_per_step": 3.03,
+       "steps": 65,
+       "text_sha256": "2a9abcb76eccfa34"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 657.058,
+       "tokens_per_step": 2.695,
+       "steps": 95,
+       "text_sha256": "21ffd425be3d91b8"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 246,
+       "tok_s": 697.448,
+       "tokens_per_step": 2.884,
+       "steps": 86,
+       "text_sha256": "4fc0b2dfaf5aabdb"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 697.101,
+       "tokens_per_step": 2.898,
+       "steps": 88,
+       "text_sha256": "9f7e2bba54e73417"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 658.109,
+       "tokens_per_step": 2.734,
+       "steps": 94,
+       "text_sha256": "5ce48238f3afcc03"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 656.76,
+       "tokens_per_step": 2.705,
+       "steps": 95,
+       "text_sha256": "119aa55be7776fd4"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 851.946,
+       "tokens_per_step": 3.569,
+       "steps": 72,
+       "text_sha256": "6209c1933bfc50d9"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 250,
+       "tok_s": 493.419,
+       "tokens_per_step": 1.976,
+       "steps": 127,
+       "text_sha256": "df7022c5510629ee"
+      }
+     ]
+    }
+   }
+  },
+  "Qwen3.8-Flash-Next": {
+   "previous_mean_tok_s": 534.7,
+   "current_mean_tok_s": 555.8,
+   "mean_paired_change": 0.0466,
+   "ci95": [
+    0.0227,
+    0.0712
+   ],
+   "tokens_per_step": [
+    3.666,
+    3.711
+   ],
+   "same_text": 8,
+   "runs": {
+    "previous": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 761.86,
+       "tokens_per_step": 5.689,
+       "steps": 45,
+       "text_sha256": "22f6b72c30e61a3f"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 691.126,
+       "tokens_per_step": 4.849,
+       "steps": 53,
+       "text_sha256": "a0637d89adf23423"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 739.413,
+       "tokens_per_step": 5.511,
+       "steps": 47,
+       "text_sha256": "af4119abc668748f"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 494.856,
+       "tokens_per_step": 3.275,
+       "steps": 80,
+       "text_sha256": "9e380d3523f7c1de"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 195,
+       "tok_s": 720.497,
+       "tokens_per_step": 5.324,
+       "steps": 37,
+       "text_sha256": "b729495d1a8903eb"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 500.969,
+       "tokens_per_step": 3.212,
+       "steps": 80,
+       "text_sha256": "10e80db482988787"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 847.117,
+       "tokens_per_step": 6.425,
+       "steps": 40,
+       "text_sha256": "ae523023498bb246"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 482.866,
+       "tokens_per_step": 3.134,
+       "steps": 82,
+       "text_sha256": "b299ed825a1cea34"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 473.389,
+       "tokens_per_step": 3.183,
+       "steps": 82,
+       "text_sha256": "c6a1324123a87288"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 860.488,
+       "tokens_per_step": 6.4,
+       "steps": 40,
+       "text_sha256": "9c54a1f6402c5cba"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 650.322,
+       "tokens_per_step": 4.491,
+       "steps": 57,
+       "text_sha256": "3c37df1c07464f1d"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 77,
+       "tok_s": 820.943,
+       "tokens_per_step": 6.0,
+       "steps": 12,
+       "text_sha256": "255e9faf7d3b257d"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 639.254,
+       "tokens_per_step": 4.474,
+       "steps": 57,
+       "text_sha256": "8ff94686d83a2d73"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 785.798,
+       "tokens_per_step": 5.886,
+       "steps": 44,
+       "text_sha256": "23a845ad019e0001"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 739.915,
+       "tokens_per_step": 5.447,
+       "steps": 47,
+       "text_sha256": "9be919f9de0b56e5"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 863.173,
+       "tokens_per_step": 6.5,
+       "steps": 40,
+       "text_sha256": "6d47c5f8a10cc74a"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 360.486,
+       "tokens_per_step": 2.297,
+       "steps": 105,
+       "text_sha256": "aa2affc5bbbc4e68"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 451.093,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "c352372710e2a938"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 466.639,
+       "tokens_per_step": 2.988,
+       "steps": 86,
+       "text_sha256": "89016b46b08cedd5"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 385.238,
+       "tokens_per_step": 2.448,
+       "steps": 105,
+       "text_sha256": "e37419d9861b5c01"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 445.959,
+       "tokens_per_step": 2.876,
+       "steps": 89,
+       "text_sha256": "10e0f20fb47d8276"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 346.251,
+       "tokens_per_step": 2.179,
+       "steps": 117,
+       "text_sha256": "9a101cd038693f59"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 419.05,
+       "tokens_per_step": 2.713,
+       "steps": 94,
+       "text_sha256": "6d8c3d4b596c546c"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 474.088,
+       "tokens_per_step": 3.048,
+       "steps": 84,
+       "text_sha256": "cc1f3b32e6dd8c2f"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 376.42,
+       "tokens_per_step": 2.389,
+       "steps": 108,
+       "text_sha256": "0c911e3d4ef3c9c5"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 446.274,
+       "tokens_per_step": 2.844,
+       "steps": 90,
+       "text_sha256": "cd02f7b98f6731b7"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 256,
+       "tok_s": 354.461,
+       "tokens_per_step": 2.257,
+       "steps": 113,
+       "text_sha256": "7425b1aa2b59cd6e"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 437.247,
+       "tokens_per_step": 2.802,
+       "steps": 91,
+       "text_sha256": "24f8e0e81808816c"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 394.557,
+       "tokens_per_step": 2.525,
+       "steps": 101,
+       "text_sha256": "21efecf68a8f047b"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 365.234,
+       "tokens_per_step": 2.283,
+       "steps": 113,
+       "text_sha256": "181c9c27fe34a8cf"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 355.105,
+       "tokens_per_step": 2.277,
+       "steps": 112,
+       "text_sha256": "186265d879e9ad40"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 439.537,
+       "tokens_per_step": 2.763,
+       "steps": 90,
+       "text_sha256": "6b64cb6d3045a8c4"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 786.036,
+       "tokens_per_step": 5.841,
+       "steps": 44,
+       "text_sha256": "b722b7533da44132"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 434.655,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "b992883b01e1c214"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 454.664,
+       "tokens_per_step": 2.865,
+       "steps": 89,
+       "text_sha256": "16002caa5f575353"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 453.884,
+       "tokens_per_step": 2.92,
+       "steps": 88,
+       "text_sha256": "b358f7f86ffe716b"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 256,
+       "tok_s": 444.003,
+       "tokens_per_step": 2.856,
+       "steps": 90,
+       "text_sha256": "b9823f11760f7d34"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 338.187,
+       "tokens_per_step": 2.179,
+       "steps": 117,
+       "text_sha256": "0c619c2c4b2d6bff"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 493.443,
+       "tokens_per_step": 3.21,
+       "steps": 81,
+       "text_sha256": "e3db6a783b75e897"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 846.929,
+       "tokens_per_step": 6.366,
+       "steps": 41,
+       "text_sha256": "ebb6a978500a6e2f"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 198,
+       "tok_s": 429.993,
+       "tokens_per_step": 2.703,
+       "steps": 74,
+       "text_sha256": "0685863827a7af02"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 448.029,
+       "tokens_per_step": 2.943,
+       "steps": 87,
+       "text_sha256": "04387a94cb8aa640"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 256,
+       "tok_s": 495.431,
+       "tokens_per_step": 3.225,
+       "steps": 80,
+       "text_sha256": "be284744f3edfc6b"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 434.101,
+       "tokens_per_step": 2.802,
+       "steps": 91,
+       "text_sha256": "6afecf2a43544bd6"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 423.907,
+       "tokens_per_step": 2.753,
+       "steps": 92,
+       "text_sha256": "1b67c80c3291ff78"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 450.918,
+       "tokens_per_step": 2.932,
+       "steps": 88,
+       "text_sha256": "c22d1590830b94c4"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 720.061,
+       "tokens_per_step": 5.375,
+       "steps": 48,
+       "text_sha256": "e42ea400dfc6a48b"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 256,
+       "tok_s": 422.478,
+       "tokens_per_step": 2.66,
+       "steps": 96,
+       "text_sha256": "762f2c06c6fc3292"
+      }
+     ]
+    },
+    "current": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 783.674,
+       "tokens_per_step": 5.689,
+       "steps": 45,
+       "text_sha256": "22f6b72c30e61a3f"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 719.505,
+       "tokens_per_step": 4.887,
+       "steps": 53,
+       "text_sha256": "d3ca6f026eefdb0d"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 761.422,
+       "tokens_per_step": 5.543,
+       "steps": 46,
+       "text_sha256": "af4119abc668748f"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 562.789,
+       "tokens_per_step": 3.824,
+       "steps": 68,
+       "text_sha256": "6a4e97ac6f477a60"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 147,
+       "tok_s": 707.358,
+       "tokens_per_step": 5.103,
+       "steps": 29,
+       "text_sha256": "5c6c1919d0f7c65f"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 502.708,
+       "tokens_per_step": 3.11,
+       "steps": 82,
+       "text_sha256": "a82d0911ca3693d6"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 928.094,
+       "tokens_per_step": 6.868,
+       "steps": 38,
+       "text_sha256": "10ddbdf99a1ddf6b"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 499.176,
+       "tokens_per_step": 3.148,
+       "steps": 81,
+       "text_sha256": "28900de48aedc08a"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 480.388,
+       "tokens_per_step": 3.145,
+       "steps": 83,
+       "text_sha256": "c6a1324123a87288"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 807.136,
+       "tokens_per_step": 5.864,
+       "steps": 44,
+       "text_sha256": "77412da9d84692c0"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 685.748,
+       "tokens_per_step": 4.655,
+       "steps": 55,
+       "text_sha256": "f23269342b2b2224"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 77,
+       "tok_s": 840.933,
+       "tokens_per_step": 6.0,
+       "steps": 12,
+       "text_sha256": "255e9faf7d3b257d"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 488.963,
+       "tokens_per_step": 3.188,
+       "steps": 80,
+       "text_sha256": "7c1ef36dbe48172b"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 788.338,
+       "tokens_per_step": 5.756,
+       "steps": 45,
+       "text_sha256": "3f27d67bd0885247"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 792.629,
+       "tokens_per_step": 5.689,
+       "steps": 45,
+       "text_sha256": "9be919f9de0b56e5"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 903.903,
+       "tokens_per_step": 6.667,
+       "steps": 39,
+       "text_sha256": "cc6be4fd3411d6b2"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 479.531,
+       "tokens_per_step": 3.0,
+       "steps": 81,
+       "text_sha256": "bf6bb827aa8e83e0"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 487.782,
+       "tokens_per_step": 3.06,
+       "steps": 84,
+       "text_sha256": "411d68faa34d4ecf"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 533.539,
+       "tokens_per_step": 3.325,
+       "steps": 77,
+       "text_sha256": "072b768dd293a284"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 403.509,
+       "tokens_per_step": 2.525,
+       "steps": 101,
+       "text_sha256": "17821b0b3f1c363a"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 463.043,
+       "tokens_per_step": 2.876,
+       "steps": 89,
+       "text_sha256": "10e0f20fb47d8276"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 356.324,
+       "tokens_per_step": 2.169,
+       "steps": 118,
+       "text_sha256": "abc95e470e7a524c"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 395.692,
+       "tokens_per_step": 2.476,
+       "steps": 103,
+       "text_sha256": "806751942081b53b"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 439.658,
+       "tokens_per_step": 2.684,
+       "steps": 95,
+       "text_sha256": "e58c358264a92f77"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 409.467,
+       "tokens_per_step": 2.525,
+       "steps": 101,
+       "text_sha256": "db3a5677a960805c"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 457.682,
+       "tokens_per_step": 2.833,
+       "steps": 90,
+       "text_sha256": "0b9718583795eecd"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 256,
+       "tok_s": 377.926,
+       "tokens_per_step": 2.339,
+       "steps": 109,
+       "text_sha256": "c6b90af195e20c9f"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 478.803,
+       "tokens_per_step": 2.965,
+       "steps": 86,
+       "text_sha256": "56f94148fd9010bc"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 434.686,
+       "tokens_per_step": 2.716,
+       "steps": 95,
+       "text_sha256": "6e4079fe9fd61e16"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 381.407,
+       "tokens_per_step": 2.306,
+       "steps": 111,
+       "text_sha256": "54c8f947de01d0e2"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 386.799,
+       "tokens_per_step": 2.402,
+       "steps": 107,
+       "text_sha256": "7e12f55a44154320"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 432.768,
+       "tokens_per_step": 2.66,
+       "steps": 95,
+       "text_sha256": "f2e69af09b9bb780"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 808.006,
+       "tokens_per_step": 5.841,
+       "steps": 44,
+       "text_sha256": "b722b7533da44132"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 454.517,
+       "tokens_per_step": 2.988,
+       "steps": 86,
+       "text_sha256": "9810bab002d121df"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 478.918,
+       "tokens_per_step": 2.954,
+       "steps": 87,
+       "text_sha256": "2a4de1de359b62db"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 584.208,
+       "tokens_per_step": 3.985,
+       "steps": 65,
+       "text_sha256": "ef7a7af72e8da073"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 256,
+       "tok_s": 477.494,
+       "tokens_per_step": 2.977,
+       "steps": 86,
+       "text_sha256": "b9af477ffbe1425b"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 361.887,
+       "tokens_per_step": 2.217,
+       "steps": 115,
+       "text_sha256": "df0039db8a468aad"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 451.743,
+       "tokens_per_step": 2.833,
+       "steps": 90,
+       "text_sha256": "2478f96b25e5f6ee"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 885.094,
+       "tokens_per_step": 6.525,
+       "steps": 40,
+       "text_sha256": "ebb6a978500a6e2f"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 197,
+       "tok_s": 459.462,
+       "tokens_per_step": 2.803,
+       "steps": 71,
+       "text_sha256": "1f2a24c6316fca1a"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 468.437,
+       "tokens_per_step": 3.108,
+       "steps": 83,
+       "text_sha256": "59d476f2b910f9d0"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 256,
+       "tok_s": 523.64,
+       "tokens_per_step": 3.269,
+       "steps": 78,
+       "text_sha256": "c8b2e4ef53a0c476"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 460.932,
+       "tokens_per_step": 2.888,
+       "steps": 89,
+       "text_sha256": "38ecaf6adca16b22"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 435.681,
+       "tokens_per_step": 2.695,
+       "steps": 93,
+       "text_sha256": "15a059e60597202c"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 478.401,
+       "tokens_per_step": 3.0,
+       "steps": 86,
+       "text_sha256": "2637d03ad246d6ce"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 717.594,
+       "tokens_per_step": 5.224,
+       "steps": 49,
+       "text_sha256": "801ae99d1fd188b9"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 256,
+       "tok_s": 461.918,
+       "tokens_per_step": 2.824,
+       "steps": 89,
+       "text_sha256": "92471454ab61b71f"
+      }
+     ]
+    }
+   }
+  },
+  "Mistral5-Flash-422B": {
+   "previous_mean_tok_s": 160.8,
+   "current_mean_tok_s": 246.9,
+   "mean_paired_change": 0.5952,
+   "ci95": [
+    0.5406,
+    0.6505
+   ],
+   "tokens_per_step": [
+    2.958,
+    2.926
+   ],
+   "same_text": 48,
+   "runs": {
+    "previous": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 196.173,
+       "tokens_per_step": 3.6429,
+       "steps": 63,
+       "text_sha256": "c694dd76130539d3"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 176.482,
+       "tokens_per_step": 3.3117,
+       "steps": 69,
+       "text_sha256": "d039ba751f44654b"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 162.447,
+       "tokens_per_step": 2.9651,
+       "steps": 78,
+       "text_sha256": "7db30d3d0254a43b"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 183.345,
+       "tokens_per_step": 3.2692,
+       "steps": 69,
+       "text_sha256": "459bb93b31653a1b"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 256,
+       "tok_s": 266.486,
+       "tokens_per_step": 4.6364,
+       "steps": 51,
+       "text_sha256": "beb42d801b8bd10b"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 205.641,
+       "tokens_per_step": 3.806,
+       "steps": 62,
+       "text_sha256": "6265ccaa133ee133"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 144.1,
+       "tokens_per_step": 2.7128,
+       "steps": 87,
+       "text_sha256": "3930179efe76b883"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 114.39,
+       "tokens_per_step": 2.2174,
+       "steps": 113,
+       "text_sha256": "ce15b8cbbd3eccb7"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 142.438,
+       "tokens_per_step": 2.6289,
+       "steps": 90,
+       "text_sha256": "0eaa3b79786c8870"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 182.735,
+       "tokens_per_step": 3.3553,
+       "steps": 68,
+       "text_sha256": "48704b365f80461e"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 244.079,
+       "tokens_per_step": 4.1803,
+       "steps": 54,
+       "text_sha256": "92e0df53da40a9fb"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 256,
+       "tok_s": 146.05,
+       "tokens_per_step": 2.7419,
+       "steps": 83,
+       "text_sha256": "56c3d0161b761610"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 297.794,
+       "tokens_per_step": 5.0,
+       "steps": 47,
+       "text_sha256": "47b84f9292ea275f"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 202.922,
+       "tokens_per_step": 3.5417,
+       "steps": 65,
+       "text_sha256": "7f28923917ea2c84"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 258.655,
+       "tokens_per_step": 4.3966,
+       "steps": 51,
+       "text_sha256": "0a46bbec6ba5832b"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 144.897,
+       "tokens_per_step": 2.7419,
+       "steps": 87,
+       "text_sha256": "55ff15ce654ceeba"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 123.815,
+       "tokens_per_step": 2.3611,
+       "steps": 106,
+       "text_sha256": "54403259a8123a8e"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 126.406,
+       "tokens_per_step": 2.4057,
+       "steps": 103,
+       "text_sha256": "e953524c3e1994f4"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 133.947,
+       "tokens_per_step": 2.4057,
+       "steps": 98,
+       "text_sha256": "5e604c2c0b1936d9"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 117.032,
+       "tokens_per_step": 2.2174,
+       "steps": 110,
+       "text_sha256": "eb4fabf7d4528d6b"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 120.136,
+       "tokens_per_step": 2.2973,
+       "steps": 109,
+       "text_sha256": "cc3db7d901fb171c"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 106.928,
+       "tokens_per_step": 2.0565,
+       "steps": 123,
+       "text_sha256": "3ff0c92b29b2e9da"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 119.963,
+       "tokens_per_step": 2.3182,
+       "steps": 108,
+       "text_sha256": "581fd571bfa1c76c"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 118.731,
+       "tokens_per_step": 2.3182,
+       "steps": 108,
+       "text_sha256": "d7f0248f43ec0d2e"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 118.698,
+       "tokens_per_step": 2.3182,
+       "steps": 104,
+       "text_sha256": "8ae9e053da8724c5"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 116.674,
+       "tokens_per_step": 2.2368,
+       "steps": 110,
+       "text_sha256": "58e3e19b83e230ec"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 118,
+       "tok_s": 100.0,
+       "tokens_per_step": 1.95,
+       "steps": 59,
+       "text_sha256": "c584df4f75cecc89"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 128.497,
+       "tokens_per_step": 2.4757,
+       "steps": 98,
+       "text_sha256": "94088a910a86b7a1"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 136.504,
+       "tokens_per_step": 2.6289,
+       "steps": 90,
+       "text_sha256": "ae8ca82357e35a5c"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 100.794,
+       "tokens_per_step": 1.9767,
+       "steps": 127,
+       "text_sha256": "205f1c5f56910823"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 114.847,
+       "tokens_per_step": 2.2368,
+       "steps": 110,
+       "text_sha256": "590d290105d121ca"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 154.455,
+       "tokens_per_step": 2.7717,
+       "steps": 86,
+       "text_sha256": "c7ff73fd0a72400d"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 260.246,
+       "tokens_per_step": 4.3966,
+       "steps": 51,
+       "text_sha256": "691b3944d5dddd24"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 165.536,
+       "tokens_per_step": 3.0723,
+       "steps": 74,
+       "text_sha256": "341de604bb9fe7da"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 134.047,
+       "tokens_per_step": 2.55,
+       "steps": 91,
+       "text_sha256": "894138b00f69d00d"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 231.412,
+       "tokens_per_step": 4.0476,
+       "steps": 54,
+       "text_sha256": "b21bd2b827a209ff"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 201,
+       "tok_s": 178.548,
+       "tokens_per_step": 3.2787,
+       "steps": 54,
+       "text_sha256": "d8e180f61d4aa7f1"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 110.379,
+       "tokens_per_step": 2.1429,
+       "steps": 118,
+       "text_sha256": "83ab5dde3586051a"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 156.917,
+       "tokens_per_step": 2.931,
+       "steps": 77,
+       "text_sha256": "6fdfc99f03665415"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 228.436,
+       "tokens_per_step": 3.9844,
+       "steps": 56,
+       "text_sha256": "1b2453f1d469e1f5"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 187,
+       "tok_s": 153.731,
+       "tokens_per_step": 3.0,
+       "steps": 58,
+       "text_sha256": "4b47b0dc2879771c"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 140.325,
+       "tokens_per_step": 2.7128,
+       "steps": 90,
+       "text_sha256": "73364c15ebf448a7"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 256,
+       "tok_s": 127.92,
+       "tokens_per_step": 2.5,
+       "steps": 94,
+       "text_sha256": "4b0217a912c7b85e"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 116.176,
+       "tokens_per_step": 2.2368,
+       "steps": 108,
+       "text_sha256": "461b334bcb3e80e0"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 163.981,
+       "tokens_per_step": 3.0723,
+       "steps": 71,
+       "text_sha256": "831004434ccb7d16"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 157.783,
+       "tokens_per_step": 3.0357,
+       "steps": 73,
+       "text_sha256": "4fca8fe3ad504ab0"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 265.928,
+       "tokens_per_step": 4.5536,
+       "steps": 50,
+       "text_sha256": "3c029b276c367eec"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 256,
+       "tok_s": 122.507,
+       "tokens_per_step": 2.3611,
+       "steps": 106,
+       "text_sha256": "9d3da858b19cf527"
+      }
+     ]
+    },
+    "current": {
+     "code": [
+      {
+       "prompt": "Write a Python class for an LRU cache.",
+       "out": 256,
+       "tok_s": 289.089,
+       "tokens_per_step": 3.6429,
+       "steps": 70,
+       "text_sha256": "c694dd76130539d3"
+      },
+      {
+       "prompt": "Write a Rust function that parses a CSV line.",
+       "out": 256,
+       "tok_s": 278.018,
+       "tokens_per_step": 3.2278,
+       "steps": 79,
+       "text_sha256": "d039ba751f44654b"
+      },
+      {
+       "prompt": "Write a Java method that validates a binary search tree.",
+       "out": 256,
+       "tok_s": 242.2,
+       "tokens_per_step": 2.931,
+       "steps": 87,
+       "text_sha256": "7db30d3d0254a43b"
+      },
+      {
+       "prompt": "Write a JavaScript debounce function with an example.",
+       "out": 256,
+       "tok_s": 248.765,
+       "tokens_per_step": 3.2278,
+       "steps": 79,
+       "text_sha256": "459bb93b31653a1b"
+      },
+      {
+       "prompt": "Write a C function that reverses a linked list.",
+       "out": 256,
+       "tok_s": 347.487,
+       "tokens_per_step": 4.5536,
+       "steps": 56,
+       "text_sha256": "beb42d801b8bd10b"
+      },
+      {
+       "prompt": "Write a Go worker pool.",
+       "out": 256,
+       "tok_s": 291.366,
+       "tokens_per_step": 3.75,
+       "steps": 68,
+       "text_sha256": "6265ccaa133ee133"
+      },
+      {
+       "prompt": "Write a SQL schema for a library with books, authors and loans.",
+       "out": 256,
+       "tok_s": 230.9,
+       "tokens_per_step": 2.7128,
+       "steps": 94,
+       "text_sha256": "3930179efe76b883"
+      },
+      {
+       "prompt": "Write a Bash script that rotates log files.",
+       "out": 256,
+       "tok_s": 200.525,
+       "tokens_per_step": 2.1983,
+       "steps": 116,
+       "text_sha256": "ce15b8cbbd3eccb7"
+      },
+      {
+       "prompt": "Write a TypeScript type-safe event emitter.",
+       "out": 256,
+       "tok_s": 223.808,
+       "tokens_per_step": 2.602,
+       "steps": 98,
+       "text_sha256": "0eaa3b79786c8870"
+      },
+      {
+       "prompt": "Write a Python script that counts words in a file.",
+       "out": 256,
+       "tok_s": 267.565,
+       "tokens_per_step": 3.3117,
+       "steps": 77,
+       "text_sha256": "48704b365f80461e"
+      },
+      {
+       "prompt": "Write a C++ RAII wrapper for a file handle.",
+       "out": 256,
+       "tok_s": 312.856,
+       "tokens_per_step": 4.0476,
+       "steps": 63,
+       "text_sha256": "92e0df53da40a9fb"
+      },
+      {
+       "prompt": "Write a Kotlin data class and a function that groups orders by customer.",
+       "out": 256,
+       "tok_s": 230.051,
+       "tokens_per_step": 2.7128,
+       "steps": 94,
+       "text_sha256": "56c3d0161b761610"
+      },
+      {
+       "prompt": "Write an HTML page with a responsive two-column layout.",
+       "out": 256,
+       "tok_s": 365.309,
+       "tokens_per_step": 5.0,
+       "steps": 51,
+       "text_sha256": "47b84f9292ea275f"
+      },
+      {
+       "prompt": "Write a Python decorator that retries with backoff.",
+       "out": 256,
+       "tok_s": 265.148,
+       "tokens_per_step": 3.4932,
+       "steps": 73,
+       "text_sha256": "7f28923917ea2c84"
+      },
+      {
+       "prompt": "Write a regular expression for ISO dates and explain it.",
+       "out": 256,
+       "tok_s": 315.389,
+       "tokens_per_step": 4.3966,
+       "steps": 58,
+       "text_sha256": "0a46bbec6ba5832b"
+      },
+      {
+       "prompt": "Write a unit test in pytest for a stack class.",
+       "out": 256,
+       "tok_s": 236.244,
+       "tokens_per_step": 2.7128,
+       "steps": 94,
+       "text_sha256": "55ff15ce654ceeba"
+      }
+     ],
+     "portuguese": [
+      {
+       "prompt": "Explique a fotoss\u00edntese para uma crian\u00e7a.",
+       "out": 256,
+       "tok_s": 217.727,
+       "tokens_per_step": 2.3182,
+       "steps": 109,
+       "text_sha256": "54403259a8123a8e"
+      },
+      {
+       "prompt": "Conte a hist\u00f3ria da independ\u00eancia do Brasil.",
+       "out": 256,
+       "tok_s": 225.35,
+       "tokens_per_step": 2.3832,
+       "steps": 107,
+       "text_sha256": "e953524c3e1994f4"
+      },
+      {
+       "prompt": "Escreva uma carta de apresenta\u00e7\u00e3o para uma vaga de enfermagem.",
+       "out": 256,
+       "tok_s": 215.412,
+       "tokens_per_step": 2.4057,
+       "steps": 106,
+       "text_sha256": "5e604c2c0b1936d9"
+      },
+      {
+       "prompt": "Descreva como funciona um cons\u00f3rcio.",
+       "out": 256,
+       "tok_s": 204.096,
+       "tokens_per_step": 2.1795,
+       "steps": 117,
+       "text_sha256": "eb4fabf7d4528d6b"
+      },
+      {
+       "prompt": "D\u00ea dicas para economizar energia em casa.",
+       "out": 256,
+       "tok_s": 214.706,
+       "tokens_per_step": 2.2768,
+       "steps": 112,
+       "text_sha256": "cc3db7d901fb171c"
+      },
+      {
+       "prompt": "Escreva um conto curto sobre um farol abandonado.",
+       "out": 256,
+       "tok_s": 191.489,
+       "tokens_per_step": 2.04,
+       "steps": 125,
+       "text_sha256": "3ff0c92b29b2e9da"
+      },
+      {
+       "prompt": "Compare o clima do Nordeste e do Sul do Brasil.",
+       "out": 256,
+       "tok_s": 215.661,
+       "tokens_per_step": 2.3182,
+       "steps": 110,
+       "text_sha256": "581fd571bfa1c76c"
+      },
+      {
+       "prompt": "Explique o que \u00e9 infla\u00e7\u00e3o e como ela afeta o sal\u00e1rio.",
+       "out": 256,
+       "tok_s": 216.038,
+       "tokens_per_step": 2.3182,
+       "steps": 110,
+       "text_sha256": "d7f0248f43ec0d2e"
+      },
+      {
+       "prompt": "Escreva um roteiro de viagem de tr\u00eas dias em Salvador.",
+       "out": 256,
+       "tok_s": 216.274,
+       "tokens_per_step": 2.3182,
+       "steps": 110,
+       "text_sha256": "8ae9e053da8724c5"
+      },
+      {
+       "prompt": "Explique a diferen\u00e7a entre v\u00edrus e bact\u00e9ria.",
+       "out": 256,
+       "tok_s": 208.014,
+       "tokens_per_step": 2.2368,
+       "steps": 114,
+       "text_sha256": "58e3e19b83e230ec"
+      },
+      {
+       "prompt": "Escreva um discurso curto de formatura.",
+       "out": 118,
+       "tok_s": 182.772,
+       "tokens_per_step": 1.95,
+       "steps": 60,
+       "text_sha256": "c584df4f75cecc89"
+      },
+      {
+       "prompt": "Descreva o ciclo da \u00e1gua.",
+       "out": 256,
+       "tok_s": 227.964,
+       "tokens_per_step": 2.4519,
+       "steps": 104,
+       "text_sha256": "94088a910a86b7a1"
+      },
+      {
+       "prompt": "Explique como declarar imposto de renda pela primeira vez.",
+       "out": 256,
+       "tok_s": 236.436,
+       "tokens_per_step": 2.5758,
+       "steps": 99,
+       "text_sha256": "ae8ca82357e35a5c"
+      },
+      {
+       "prompt": "Escreva um texto argumentativo sobre leitura na inf\u00e2ncia.",
+       "out": 256,
+       "tok_s": 186.031,
+       "tokens_per_step": 1.9615,
+       "steps": 130,
+       "text_sha256": "205f1c5f56910823"
+      },
+      {
+       "prompt": "Resuma a obra Dom Casmurro.",
+       "out": 256,
+       "tok_s": 207.996,
+       "tokens_per_step": 2.2368,
+       "steps": 114,
+       "text_sha256": "590d290105d121ca"
+      },
+      {
+       "prompt": "D\u00ea uma receita de moqueca e explique cada etapa.",
+       "out": 256,
+       "tok_s": 241.544,
+       "tokens_per_step": 2.7419,
+       "steps": 93,
+       "text_sha256": "c7ff73fd0a72400d"
+      }
+     ],
+     "english": [
+      {
+       "prompt": "Prove that the square root of two is irrational.",
+       "out": 256,
+       "tok_s": 311.935,
+       "tokens_per_step": 4.25,
+       "steps": 60,
+       "text_sha256": "691b3944d5dddd24"
+      },
+      {
+       "prompt": "Explain how a transistor works.",
+       "out": 256,
+       "tok_s": 251.58,
+       "tokens_per_step": 3.0357,
+       "steps": 84,
+       "text_sha256": "341de604bb9fe7da"
+      },
+      {
+       "prompt": "Summarize the plot of Hamlet.",
+       "out": 256,
+       "tok_s": 229.524,
+       "tokens_per_step": 2.5248,
+       "steps": 101,
+       "text_sha256": "894138b00f69d00d"
+      },
+      {
+       "prompt": "Explain compound interest with an example.",
+       "out": 256,
+       "tok_s": 299.1,
+       "tokens_per_step": 3.9844,
+       "steps": 64,
+       "text_sha256": "b21bd2b827a209ff"
+      },
+      {
+       "prompt": "Describe the water cycle.",
+       "out": 201,
+       "tok_s": 270.743,
+       "tokens_per_step": 3.2787,
+       "steps": 61,
+       "text_sha256": "d8e180f61d4aa7f1"
+      },
+      {
+       "prompt": "Write a short story about a lost dog.",
+       "out": 256,
+       "tok_s": 198.547,
+       "tokens_per_step": 2.125,
+       "steps": 120,
+       "text_sha256": "83ab5dde3586051a"
+      },
+      {
+       "prompt": "Explain the difference between TCP and UDP.",
+       "out": 256,
+       "tok_s": 249.324,
+       "tokens_per_step": 2.8977,
+       "steps": 88,
+       "text_sha256": "6fdfc99f03665415"
+      },
+      {
+       "prompt": "Solve x^2 - 5x + 6 = 0 step by step.",
+       "out": 256,
+       "tok_s": 293.491,
+       "tokens_per_step": 3.8636,
+       "steps": 66,
+       "text_sha256": "1b2453f1d469e1f5"
+      },
+      {
+       "prompt": "Write a polite email asking for a refund.",
+       "out": 187,
+       "tok_s": 261.059,
+       "tokens_per_step": 3.0,
+       "steps": 62,
+       "text_sha256": "4b47b0dc2879771c"
+      },
+      {
+       "prompt": "Explain how vaccines work.",
+       "out": 256,
+       "tok_s": 243.853,
+       "tokens_per_step": 2.6842,
+       "steps": 95,
+       "text_sha256": "73364c15ebf448a7"
+      },
+      {
+       "prompt": "List the planets with one fact about each.",
+       "out": 256,
+       "tok_s": 222.315,
+       "tokens_per_step": 2.5,
+       "steps": 102,
+       "text_sha256": "4b0217a912c7b85e"
+      },
+      {
+       "prompt": "Explain the causes of the French Revolution.",
+       "out": 256,
+       "tok_s": 203.448,
+       "tokens_per_step": 2.2174,
+       "steps": 114,
+       "text_sha256": "461b334bcb3e80e0"
+      },
+      {
+       "prompt": "Describe how to change a flat tire.",
+       "out": 256,
+       "tok_s": 261.697,
+       "tokens_per_step": 3.0723,
+       "steps": 83,
+       "text_sha256": "831004434ccb7d16"
+      },
+      {
+       "prompt": "Explain what a black hole is.",
+       "out": 256,
+       "tok_s": 259.785,
+       "tokens_per_step": 3.0,
+       "steps": 85,
+       "text_sha256": "4fca8fe3ad504ab0"
+      },
+      {
+       "prompt": "Compute the derivative of x^3 sin(x) and explain each step.",
+       "out": 256,
+       "tok_s": 324.442,
+       "tokens_per_step": 4.4737,
+       "steps": 57,
+       "text_sha256": "3c029b276c367eec"
+      },
+      {
+       "prompt": "Write a product description for a ceramic mug.",
+       "out": 256,
+       "tok_s": 217.144,
+       "tokens_per_step": 2.3182,
+       "steps": 110,
+       "text_sha256": "9d3da858b19cf527"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

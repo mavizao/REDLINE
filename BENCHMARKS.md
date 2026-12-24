@@ -3,12 +3,13 @@
 > **Measured & Evidence Artifacts:**  
 > - **Sections 1 & 5 (MI300X `gfx942` with Structural `0-ULP` Package):** December 18, 2026 (`benchmarks/evidence/mi300x/elf_stats_final_mi300x.json` + `structural_0ulp_and_live_b8_mi300x.json`)  
 > - **Sections 2–4 (MI300X Controlled Fixed-Length Baseline Sweeps, Pre-Section-5 Upgrade):** `benchmarks/evidence/mi300x/benchmark_mi300x_final_{qwen4,flash}.json` (captured on the pre-upgrade resident layout: `112.04 GiB` HBM3 on Qwen4, `161.32 GiB` `100%`-RAM PLE on Flash-Next)  
-> - **Section 6 (MI350X `gfx950` CDNA4 — Qwen4, Flash-Next & Mistral 5 Flash MXFP4):** December 22, 2026 (`mi350x_bench_qwen4_cdna4.json`, `mi350x_bench_flash_cdna4_ram.json`, `cycle6_results.json`, 3× isolated Qwen4 `B=1` Code A/B, and `gfx950` 6-binary ELF/ISA gate)  
+> - **Sections 6.2 & 6.3 (MI350X `gfx950` CDNA4 — Qwen4, Flash-Next & Mistral 5 Flash MXFP4, previous version):** December 22, 2026 (`mi350x_bench_qwen4_cdna4.json`, `mi350x_bench_flash_cdna4_ram.json`, `cycle6_results.json`, and 3× isolated Qwen4 `B=1` Code A/B; these files are not in this repository)  
+> - **Sections 6.1 & 6.4 (MI350X, current version):** December 24, 2026 (`benchmarks/evidence/mi350x/`, and the ELF/ISA gate that `deploy/install.sh` runs)  
 > **Hardware:**  
 > - **MI300X (`gfx942` CDNA3):** 304 CUs, 192 GiB HBM3 @ 5.3 TB/s, 64 KiB LDS/CU, 235.95 GiB Host RAM, 20 vCPUs, ROCm 10.2  
 > - **MI350X (`gfx950` CDNA4):** 256 CUs, 287.69 GiB HBM3E, 160 KiB LDS/CU, 251.70 GiB Host RAM, 24 vCPUs, ROCm 10.2  
 > **Stack:** 100% Native Custom HIP Kernels + Full-Step HIP Graphs (`Occ = 4`) — zero vLLM, zero SGLang, zero aiter, zero lossy shortcuts  
-> **Precision:** 100% Lossless FP8 (`E4M3FNUZ` on CDNA3 / OCP `E4M3FN` on CDNA4), Hardware MXFP4 (`E2M1 + E8M0` on CDNA4 for `Mistral5-Flash-422B`), and BF16 (`δ = 0` Leviathan / Sun et al. Block Verification + `0-ULP` `CABECA-PODA` Top-K at `T > 0` + native HIP `presence_penalty`)
+> **Precision:** Original checkpoint formats: FP8 (`E4M3FNUZ` on CDNA3 / OCP `E4M3FN` on CDNA4), Hardware MXFP4 (`E2M1 + E8M0` on CDNA4 for `Mistral5-Flash-422B`), and BF16 (`δ = 0` Leviathan / Sun et al. Block Verification + `0-ULP` `CABECA-PODA` Top-K at `T > 0` + native HIP `presence_penalty`)
 
 ---
 
@@ -185,17 +186,17 @@ Measured on quiet **single MI350X silicon** (`gfx950` CDNA4, `256` CUs, `287.69 
 
 ### 6.1 Native CDNA4 (`gfx950`) ELF / ISA Gate Attestation (All 6 `.so` Libraries)
 
-Compiled with `-O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17` (**`0` warnings**) and audited via `redline/tools/elf_audit.py --arch gfx950`:
+Compiled with `-O3 -shared -fPIC --offload-arch=gfx950 -Wall -Wextra -Werror -Wno-unused-parameter -std=c++17 -mllvm -amdgpu-kernarg-preload-count=16` (**`0` warnings**) and audited via `redline/tools/elf_audit.py --arch gfx950`:
 
 | Binary (`build/gfx950/`) | Size | Native Kernels | Max VGPR | Max AGPR | Max SGPR | Max LDS | VGPR / SGPR Spill | Private Seg | `ds_bpermute_b32` | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `flash_decode.so` | 1,288.8 KB | **148** | **128** *(Occ=4)* | **0** | 100 | **92.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `qwen4_decode.so` | 1,538.6 KB | **173** | **128** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `dflash2_draft.so` | 391.7 KB | **45** | **124** *(Occ=4)* | **0** | 105 | **64.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `mistral5.so` | 814.6 KB | **120** | **128** *(Occ=4)* | **0** | 84 | **69.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
-| `prefill.so` | 636.4 KB | **84** | `<= 128` *(hot)* | 82 | 95 | **32.0 KiB** | **0 / 0** | **0 B** | aux only (`5`) | **PASS** |
-| `speculative_tree.so` | 178.0 KB | **5** | 338 *(GDN reg state)* | 82 | 68 | **2.8 KiB** | **0 / 0** | **0 B** | **0** *(CDNA4 gate)* | **PASS** |
-| **Total Engine (All 6 `.so`)** | **4,848.1 KB** | **575** | **100% `<=128` Decode** | **0** *(decode)* | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode + tree + M5)* | **PASS** |
+| `flash_decode.so` | 870.4 KB | **98** | **128** *(Occ=4)* | **0** | 100 | **92.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `qwen4_decode.so` | 992.2 KB | **105** | **124** *(Occ=4)* | **0** | 106 | **104.3 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `dflash2_draft.so` | 278.5 KB | **30** | **124** *(Occ=4)* | **0** | 102 | **64.0 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `mistral5.so` | 897.9 KB | **110** | **128** *(Occ=4)* | **0** | 84 | **69.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| `prefill.so` | 528.9 KB | **69** | 232 | **0** | 98 | **50.1 KiB** | **0 / 0** | **0 B** | `4` | **PASS** |
+| `speculative_tree.so` | 48.4 KB | **1** | 178 | **0** | 106 | **2.5 KiB** | **0 / 0** | **0 B** | **0** | **PASS** |
+| **Total Engine (All 6 `.so`)** | **3,616.3 KB** | **413** | **`<= 128` in decode** | **0** | — | `<= 160 KiB` | **0 / 0** | **0 B** | **0** *(decode, draft and Mistral 5)* | **PASS** |
 
 ### 6.2 Mistral 5 Flash MXFP4 (`Mistral5-Flash-422B` / `NemoChonk-Flash-422B-A24B-Preview` · ~229–235 GiB HBM3E · up to `8 × 1,048,576`)
 
@@ -273,3 +274,31 @@ Head-to-head A/B on quiet MI350X silicon (`mi350x_bench_qwen4_{base,cdna4}.json`
 | — `B=8` Controlled `160 KiB LDS` A/B (`decode` / `wall`) | `1,643.2` / `1,380.9 tok/s` | **`1,789.4`** / **`1,480.5 tok/s`** (`8/8` bit-exact) | **`+8.9%`** decode / **`+7.2%`** wall (`fn_poda2 L=16` `1.11×`, `fn_moe_shared_down L=32` `1.15×`) |
 | — `B=8` Staggered `1k` (`decode_interno_sum`) | `1,361.3 tok/s` | **`1,405.0 tok/s`** | **`+3.2%`** decode |
 | — `B=8` Cold `64k` (`decode_interno_sum` / prefill) | `1,088.7` / `25,466.7 tok/s` | **`1,023.2`** / **`26,082.8 tok/s`** | `-6.0%` decode (`PLE=ram` at `524k` KV), **`+2.4%`** prefill |
+
+### 6.4 Current Version vs the Previous One (`4c74898` vs `6e2be87`)
+
+All three models on the same MI350X, December 24, 2026 (UTC). The numbers of Sections 6.2 and 6.3 are from December 22, before this version, and their raw files are not in this repository.
+
+- **Requests:** through the worker socket, greedy, thinking off, `8` slots. Prompts are Python standard library sources, the same for both versions. Real sizes are close to the names in the table and are in the evidence files.
+- **Runs:** three worker processes per version, in the order previous, current, current, previous, previous, current. The row with 48 prompts has one process per version.
+- **Numbers:** medians. The change is the mean of the paired ratios, and *inconclusive* means that its 95% interval includes zero. For times, lower is better.
+- **Environment:** each version with the `GPU_MAX_HW_QUEUES` of its own systemd unit, `8` before and `4` now, and `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0` on both.
+
+| Measure (previous → current) | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral5-Flash-422B |
+| :--- | :---: | :---: | :---: |
+| New prompt, 2k tokens: first token (ms) | `66.9` → **`61.9`** **`-8.9%`** | `117` → **`112`** **`-5.3%`** | `212` → **`175`** **`-15.3%`** |
+| New prompt, 16k: first token (ms) | `430` → **`368`** **`-14.8%`** | `745` → **`680`** **`-10.4%`** | `1,291` → **`1,162`** **`-11.5%`** |
+| New prompt, 60k: first token (ms) | `1,219` → **`1,104`** **`-10.1%`** | `2,127` → **`1,969`** **`-7.5%`** | `4,904` → **`4,417`** **`-9.7%`** |
+| 60k conversation + 3k new tokens, still in HBM: first token (ms) | `97.4` → **`87.8`** **`-9.9%`** | `164` → **`154`** **`-7.1%`** | `371` → **`308`** **`-18.1%`** |
+| 60k conversation + 3k new tokens, restored from host RAM: first token (ms) | `279` → **`169`** **`-39.5%`** | `472` → **`337`** **`-31.9%`** | `415` → **`329`** **`-20.2%`** |
+| Decode step, 1 short request (ms) | `4.20` → **`4.02`** **`-2.5%`** | `7.12` → **`6.88`** **`-4.0%`** | `19.23` → **`11.11`** **`-33.6%`** |
+| Decode step, 5 requests of 60k (ms) | `7.17` → **`6.68`** **`-6.8%`** | `11.15` → **`10.68`** **`-4.3%`** | `26.70` → **`23.83`** **`-10.5%`** |
+| Decode step, 8 short requests (ms) | `7.51` → **`7.07`** **`-6.0%`** | `13.43` → **`12.94`** **`-3.8%`** | `32.3` → **`31.3`** **`-3.0%`** |
+| Decode, 1 request, mean of 48 prompts (tok/s) | `672` → **`719`** **`+8.5%`** | `535` → **`556`** **`+4.7%`** | `161` → **`247`** **`+59.5%`** |
+| Decode, 5 requests of 60k (tok/s, sum)¹ | `1,936` → **`2,090`** | `1,195` → **`1,644`** | `464` → **`554`** **`+23.9%`** |
+| Decode, 8 short requests (tok/s, sum)¹ | `3,158` → **`3,819`** | `1,949` → **`2,220`** | `717` → **`751`** **`+3.6%`** |
+| Answers equal in the 3 processes (previous / current) | `14` / **`70`** of `80` | `14` / **`80`** of `80` | `80` / **`80`** of `80` |
+
+¹ *The tokens per second also depend on how many draft tokens each answer accepts. On the Qwen models the two versions do not write the same text and these cases have few different answers, so there is no percentage: compare the decode step. On Mistral 5 both versions write the same text.*
+
+Evidence: [`current_vs_previous_qwen4.json`](benchmarks/evidence/mi350x/current_vs_previous_qwen4.json), [`current_vs_previous_flash.json`](benchmarks/evidence/mi350x/current_vs_previous_flash.json), [`current_vs_previous_mistral.json`](benchmarks/evidence/mi350x/current_vs_previous_mistral.json), [`single_request_48_prompts.json`](benchmarks/evidence/mi350x/single_request_48_prompts.json).

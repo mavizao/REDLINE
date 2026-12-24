@@ -1,6 +1,6 @@
-# REDLINE v1.0 — Numerical Contract & Lossless Verification
+# REDLINE — Numerical Contract
 
-> **Policy:** **100% Full Checkpoint Precision (`FP8 E4M3FNUZ` / `BF16`, zero 4-bit re-quantization or lossy KV/attention compression) & Exact `δ = 0` Speculative Verification.** Zero `MXFP4`/`INT4` weight quantization, zero lossy KV eviction or approximate attention, zero `-fast` approximate math flags, `0-ULP` exact `CABECA-PODA` vocabulary pruning, bounded Split-K FP32 tree accumulation (`D-R28-2` / `D-R29-2` below), and zero speculative distribution distortion (`δ = 0` relative to the executing target forward pass).
+> **Policy:** **Original Checkpoint Precision (`FP8` / `MXFP4` / `BF16`, no re-quantization and no lossy KV or attention compression) & Exact `δ = 0` Speculative Verification.** Weights keep the format they were published in, zero lossy KV eviction or approximate attention, zero `-fast` approximate math flags, `0-ULP` exact `CABECA-PODA` vocabulary pruning, bounded Split-K FP32 tree accumulation (`D-R28-2` / `D-R29-2` below), and zero speculative distribution distortion (`δ = 0` relative to the executing target forward pass).
 
 ---
 
@@ -72,3 +72,20 @@ Measured on MI350X with the real weights and activations of Qwen4-35B-A3B, in `2
 - **Effect on the text:** batched answers can differ from those of the previous version. In `40` texts of `160` tokens, `6` were identical to the same request running alone, against `3` before.
 - **Single request:** the code of the kernels it uses did not change, and the output was identical in the `22` requests tested.
 - **Fallback:** there is no switch for the previous route.
+
+---
+
+## 6. Not Promised: The Same Greedy Text in Every Batch Size
+
+A request that runs alone gives the same greedy text every time. On the Qwen models, the same request inside a batch can give another text.
+
+| MI350X, `8` prompts, greedy, up to `300` tokens | Alone, repeated | In a batch of 8, equal to alone |
+| :--- | :---: | :---: |
+| Qwen4-35B-A3B | `8` of `8` | `0` of `40` |
+| Qwen3.8-Flash-Next | `8` of `8` | `5` of `40` |
+| Mistral5-Flash-422B | `8` of `8` | `40` of `40` |
+
+- **Cause:** for speed, the Qwen kernels split the work in a different way for each batch size. The partial sums are added in another order, and the last bit of some values changes.
+- **`δ = 0`:** speculation is exact relative to the target pass that runs. It does not make the passes of two batch sizes equal.
+
+Evidence: [`batch_vs_alone.json`](benchmarks/evidence/mi350x/batch_vs_alone.json).
