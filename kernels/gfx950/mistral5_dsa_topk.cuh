@@ -1,14 +1,14 @@
 /**
  * @file mistral5_dsa_topk.cuh
- * @brief Top-K exato (`0-ULP`) do indexador DSA com recorte dinâmico por `seq_lens` na GPU e até `32` fatias adaptativas.
+ * @brief Top-K exato (`0-ULP`) do indexador DSA com recorte dinâmico por `seq_lens`, até `32` fatias adaptativas e junção em árvore 2-níveis.
  *
  * Um workgroup de 1024 threads guarda as chaves da linha inteira, ou de uma fatia dela, em registradores (até 64 por thread)
  * e acha o pivô exato por histogramas de 2048 faixas sobre o intervalo real das chaves, que se estreita a cada nível.
  * Linhas maiores são divididas em `2..32` fatias contíguas; cada fatia emite as suas `topk` melhores em ordem crescente de índice,
- * e o mesmo kernel no papel de junção escolhe entre as candidatas (lendo `entrada_idx` apenas nos quartetos vencedores do epílogo,
- * o que mantém `<= 128` VGPRs mesmo em `NB = 16` / `32` fatias). Quando `seq_lens` é fornecido (`mk_m5_dsa_topk_seq_f32`),
- * cada token `m` varre estritamente `[0, min(n_linha, seq_lens[m]))`, preservando `0-ULP` 100% bit-exato inclusive em
- * lotes mistos onde alguma vaga tem `seq_lens[m] <= topk`.
+ * e o mesmo kernel nos papéis de junção intermediária (`kTopkJuncaoFatia`) e junção final (`kTopkJuncao`) escolhe entre as candidatas
+ * (com árvore `nf -> 4 -> 1` em `mk_m5_dsa_topk_seq_arvore_f32` quando `M <= 8`, `nf >= 12` e o buffer comporta `nf + 4` fatias).
+ * Quando `seq_lens` é fornecido, cada token `m` varre estritamente `[0, min(n_linha, seq_lens[m]))`, preservando `0-ULP`
+ * 100% bit-exato inclusive em lotes mistos onde alguma vaga tem `seq_lens[m] <= topk`.
  *
  * @package kernels.gfx950.mistral5_dsa_topk
  * @llmdoc Maiores pontuações, empate pelo menor índice, saída em ordem crescente de índice, NaN no topo (D-R32-1).
@@ -54,26 +54,26 @@ __device__ __forceinline__ uint32_t maximo_u32_wave64(uint32_t v) {
 /// Quatro valores de 32 bits a partir de qualquer endereço múltiplo de 4 bytes, que é o que a carga de 16 bytes da placa exige.
 typedef uint32_t QuadSolto __attribute__((ext_vector_type(4), aligned(4)));
 
-/// Papel do lançamento: linha inteira, uma fatia dela (emite chave e índice) ou junção das fatias (lê chave e índice).
-enum : int { kTopkLinha = 0, kTopkFatia = 1, kTopkJuncao = 2 };
+/// Papel do lançamento: linha inteira, fatia da linha, junção final ou sub-fatia intermediária de junção em árvore.
+enum : int { kTopkLinha = 0, kTopkFatia = 1, kTopkJuncao = 2, kTopkJuncaoFatia = 3 };
 
 /**
- * @brief Top-K exato de uma linha, ou de uma fatia dela, por workgroup (`1..32` fatias, com `seq_lens` dinâmico opcional).
+ * @brief Top-K exato de uma linha, fatia ou etapa de junção por workgroup (`1..32` fatias, com `seq_lens` dinâmico opcional).
  *
  * @tparam NB Blocos de 4096 posições por token (`1..16`); cada thread segura `4 * NB` chaves.
- * @tparam Papel `kTopkLinha`, `kTopkFatia` ou `kTopkJuncao`.
- * @param entrada Pontuações `[M, n_linha]` FP32 ou, na junção, chaves `[M, n_linha]` uint32.
- * @param entrada_idx Índices `[M, n_linha]` das candidatas (lidos sob demanda no epílogo da junção).
+ * @tparam Papel `kTopkLinha`, `kTopkFatia`, `kTopkJuncao` ou `kTopkJuncaoFatia`.
+ * @param entrada Pontuações `[M, n_linha]` FP32 ou, nas junções, chaves `[M, n_linha]` uint32.
+ * @param entrada_idx Índices `[M, n_linha]` das candidatas (lidos sob demanda no epílogo das junções).
  * @param seq_lens Comprimentos causais por token `[M]` int32 (`nullptr` = usa a linha inteira `n_cols_orig`).
- * @param saida_chave Chaves `[M, n_fatias, topk]` das candidatas (só na fatia).
- * @param saida_idx Índices `[M, topk]`, ou `[M, n_fatias, topk]` na fatia, em ordem crescente.
- * @param n_linha Passo entre linhas de `entrada` (`n_cols` em `Linha`/`Fatia`, `n_fatias_orig * topk` em `Juncao`).
+ * @param saida_chave Chaves `[M, n_fatias, topk]` das candidatas (em `kTopkFatia` e `kTopkJuncaoFatia`).
+ * @param saida_idx Índices `[M, topk]`, ou `[M, n_fatias, topk]` em `kTopkFatia`/`kTopkJuncaoFatia`, em ordem crescente.
+ * @param n_linha Passo entre linhas de `entrada` (`n_cols` em `Linha`/`Fatia`, `n_slots_in * topk` nas junções).
  * @param topk Quantidade selecionada.
- * @param passo Posições máximas por fatia quando `seq_lens == nullptr`, múltiplo de 4.
- * @param n_fatias Fatias deste lançamento (`1` em `Linha`/`Juncao`, `2..32` em `Fatia`).
+ * @param passo Posições máximas por fatia/sub-fatia em `kTopkFatia` e `kTopkJuncaoFatia`, múltiplo de 4.
+ * @param n_fatias Fatias deste lançamento (`1` em `Linha`/`Juncao`, `2..32` em `Fatia`, `4` em `JuncaoFatia`).
  * @param n_cols_orig Largura original do bucket `scores` (usada para clampar `seq_lens[m]`).
- * @param n_fatias_orig Número de fatias geradoras das candidatas (usado na junção quando `seq_lens != nullptr`).
- * @llmdoc `8,3 KiB` LDS, `<= 128` VGPRs em todos os `NB = 1..16` (inclusive `kTopkJuncao`), zero `ds_bpermute`, zero spill.
+ * @param n_fatias_orig Número de fatias da Fase 1 sobre `scores` (usado nas junções quando `seq_lens != nullptr`).
+ * @llmdoc `8,3 KiB` LDS, `<= 128` VGPRs em todos os `NB = 1..16`, zero `ds_bpermute`, zero spill.
  */
 template <int NB, int Papel>
 __launch_bounds__(1024, 1)
@@ -90,6 +90,8 @@ __global__ void kernel_m5_dsa_topk_f32(
     int n_cols_orig,
     int n_fatias_orig
 ) {
+    constexpr bool kLeChaves   = (Papel == kTopkJuncao || Papel == kTopkJuncaoFatia);
+    constexpr bool kEmiteFatia = (Papel == kTopkFatia  || Papel == kTopkJuncaoFatia);
     constexpr uint32_t kFaixas = 2048u;
     constexpr uint32_t kZero = 0x80000000u;  // chave de +0.0f, comum depois da ReLU do indexador
     constexpr uint32_t kNinf = 0x007FFFFFu;  // chave de -INF, usada nas posições além da sequência
@@ -102,9 +104,9 @@ __global__ void kernel_m5_dsa_topk_f32(
     uint32_t n = 0u;
     const int64_t ini_saida = (static_cast<int64_t>(tok) * n_fatias + blockIdx.y) * topk;
     int32_t* saida = saida_idx + ini_saida;
-    uint32_t* chaves = (Papel == kTopkFatia) ? (saida_chave + ini_saida) : nullptr;
+    uint32_t* chaves = kEmiteFatia ? (saida_chave + ini_saida) : nullptr;
 
-    int n_real = (Papel == kTopkJuncao) ? n_cols_orig : n_linha;
+    int n_real = kLeChaves ? n_cols_orig : n_linha;
     if (seq_lens != nullptr) {
         n_real = seq_lens[tok];
         if (n_real < 0) n_real = 0;
@@ -114,7 +116,7 @@ __global__ void kernel_m5_dsa_topk_f32(
     // Lote misto com vaga curta (n_real <= topk): no contrato baseline (-Inf na cauda >= n_real),
     // todas as posições 0..topk-1 vencem estritamente qualquer posição >= topk por valor ou desempate de menor índice!
     if (n_real <= topk) {
-        if constexpr (Papel != kTopkFatia) {
+        if constexpr (!kEmiteFatia) {
             for (int i = static_cast<int>(tid); i < topk; i += 1024) {
                 saida[i] = i;
             }
@@ -152,14 +154,49 @@ __global__ void kernel_m5_dsa_topk_f32(
             }
             return;
         }
+    } else if constexpr (Papel == kTopkJuncaoFatia) {
+        ini_fatia = static_cast<int>(blockIdx.y) * passo;
+        int n_tot_cand = n_linha;
+        if (seq_lens != nullptr) {
+            const int passo_f = ((n_cols_orig + n_fatias_orig - 1) / n_fatias_orig + 3) & ~3;
+            const int n_fatias_ativas = (n_real + passo_f - 1) / passo_f;
+            n_tot_cand = n_fatias_ativas * topk;
+        }
+        if (ini_fatia >= n_tot_cand) {
+            if (seq_lens == nullptr) {
+                for (uint32_t i = tid; i < static_cast<uint32_t>(topk); i += 1024u) {
+                    chaves[i] = 0u;
+                    saida[i]  = -1;
+                }
+            }
+            return;
+        }
+        const int rest = n_tot_cand - ini_fatia;
+        n = static_cast<uint32_t>((rest < passo) ? rest : passo);
+        const int64_t ini_f = static_cast<int64_t>(tok) * n_linha + ini_fatia;
+        if (n <= static_cast<uint32_t>(topk)) {
+            for (uint32_t i = tid; i < static_cast<uint32_t>(topk); i += 1024u) {
+                if (i < n) {
+                    chaves[i] = entrada[ini_f + i];
+                    saida[i]  = entrada_idx[ini_f + i];
+                } else {
+                    chaves[i] = 0u;
+                    saida[i]  = -1;
+                }
+            }
+            return;
+        }
     } else {
-        // Papel == kTopkJuncao: lê apenas as fatias [0 .. n_fatias_ativas-1] que cobrem [0, n_real)!
+        // Papel == kTopkJuncao: lê apenas os slots ativos [0 .. n_slots_ativos-1] que cobrem [0, n_real)!
         if (seq_lens == nullptr) {
             n = static_cast<uint32_t>(n_linha);
         } else {
             const int passo_f = ((n_cols_orig + n_fatias_orig - 1) / n_fatias_orig + 3) & ~3;
             const int n_fatias_ativas = (n_real + passo_f - 1) / passo_f;
-            n = static_cast<uint32_t>(n_fatias_ativas * topk);
+            const int n_slots_in = n_linha / topk;
+            const int f_por_slot = (n_fatias_orig + n_slots_in - 1) / n_slots_in;
+            const int n_slots_ativos = (n_fatias_ativas + f_por_slot - 1) / f_por_slot;
+            n = static_cast<uint32_t>(n_slots_ativos * topk);
             if (n <= static_cast<uint32_t>(topk)) {
                 const int64_t ini_j = static_cast<int64_t>(tok) * n_linha;
                 for (uint32_t i = tid; i < static_cast<uint32_t>(topk); i += 1024u) {
@@ -216,7 +253,7 @@ __global__ void kernel_m5_dsa_topk_f32(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t pos_el = p * 4u + static_cast<uint32_t>(i);
-            const uint32_t lida = (Papel == kTopkJuncao) ? c[i] : f32_para_chave_topk(__uint_as_float(c[i]));
+            const uint32_t lida = kLeChaves ? c[i] : f32_para_chave_topk(__uint_as_float(c[i]));
             const uint32_t masc = (n >= 4u)
                 ? mascara_menor(repetidas, static_cast<uint32_t>(i) + 1u)
                 : mascara_menor(pos_el, n);
@@ -401,7 +438,7 @@ __global__ void kernel_m5_dsa_topk_f32(
         const uint32_t m = (sel[j >> 3] >> (4 * (j & 7))) & 15u;
         if (m != 0u) {
             int32_t ci[4] = {0, 0, 0, 0};
-            if constexpr (Papel == kTopkJuncao) {
+            if constexpr (kLeChaves) {
                 if (n >= 4u) {
                     const QuadSolto b = *reinterpret_cast<const QuadSolto*>(entrada_idx + ini + off_q);
                     ci[0] = static_cast<int32_t>(b.x);
@@ -418,8 +455,8 @@ __global__ void kernel_m5_dsa_topk_f32(
             for (uint32_t i = 0u; i < 4u; ++i) {
                 if (m & (1u << i)) {
                     const uint32_t o = antes_de[j] + static_cast<uint32_t>(__popc(m & ((1u << i) - 1u)));
-                    saida[o] = (Papel == kTopkJuncao) ? ci[i] : (p + static_cast<int32_t>(i));
-                    if constexpr (Papel == kTopkFatia) chaves[o] = k[j][i];
+                    saida[o] = kLeChaves ? ci[i] : (p + static_cast<int32_t>(i));
+                    if constexpr (kEmiteFatia) chaves[o] = k[j][i];
                 }
             }
         }
@@ -446,22 +483,22 @@ static int lancar_topk(
     else if (nb <= 4) lancar(std::integral_constant<int, 4>{});
     else if (nb <= 6) lancar(std::integral_constant<int, 6>{});
     else if (nb <= 8) lancar(std::integral_constant<int, 8>{});
-    else if (Papel != kTopkLinha && nb <= 16) lancar(std::integral_constant<int, 16>{});
+    else if (Papel != kTopkLinha && Papel != kTopkJuncaoFatia && nb <= 16) lancar(std::integral_constant<int, 16>{});
     else return -1;
     return static_cast<int>(hipGetLastError());
 }
 
 /**
- * @brief Escolhe o número ótimo de fatias (`1..32`) para `mk_m5_dsa_topk_seq_f32` visando saturar os 256 CUs da MI350X.
+ * @brief Escolhe o número ótimo de fatias (`1..32`) para o Top-K DSA visando saturar os 256 CUs da MI350X.
  *
  * Equilibra o paralelismo da Fase 1 (`M * n_fatias` CTAs, `Occ=1` com `1024` threads/CTA) contra o custo da junção
- * (`M` CTAs processando `n_fatias * topk` candidatas), garantindo que cada fatia no limite `n_linha` filtre ao menos
- * `2x` (`passo >= 2 * topk = 4096`) sempre que possível e respeitando o teto `max_fatias` do buffer `cand_*`.
+ * (`nf -> 1` quando `max_fatias < 20` ou `nf -> 4 -> 1` quando `max_fatias >= 20` em `M <= 8`), evitando `NB >= 8`
+ * na junção single-CTA sem árvore e deixando folga de `4` slots (`nf <= 24` em buffers de `32` fatias) para a junção em árvore.
  *
  * @param M Número de tokens no lote (`>= 1`).
  * @param n_linha Largura do bucket `scores` (`>= topk`).
  * @param topk Quantidade selecionada (`2048`).
- * @param max_fatias Teto permitido pelo buffer de candidatas por linha (`1..32`, ex.: `16` ou `32`).
+ * @param max_fatias Teto permitido pelo buffer de candidatas por linha (`1..32`, ex.: `16` sem árvore ou `32` com árvore).
  * @return Número de fatias recomendado (`1..min(32, max_fatias)`).
  * @llmdoc Pura aritmética O(1) determinística; segura para consulta na montagem de HIP Graphs.
  */
@@ -477,22 +514,22 @@ extern "C" int mk_m5_dsa_topk_fatias_otimo(int M, int n_linha, int topk, int max
     const int min_f = (n_linha <= 32768) ? 1 : ((n_linha + 65535) / 65536);
     if (min_f > teto) return min_f;
 
-    // Calibrado no silício MI350X (gfx950): `passo` alvo de `8192` (`NB = 2`) maximiza throughput da Fase 1
-    // sem inflar `NB` da junção (`nf = 4` em `24k..32k`, `nf = 8` em `49k..64k`, `nf = 8..16` em `128k`, `16..32` em `256k..1M`).
     if (n_linha <= 16384) {
-        return (M <= 2 && n_linha >= 8192 && teto >= 2) ? 2 : 1;
+        return (M <= 4 && n_linha >= 8192 && n_linha < 16384 && teto >= 2) ? 2 : 1;
     }
     int alvo_f = 1;
-    if (n_linha <= 32768) {
-        alvo_f = (M <= 8) ? 4 : 2;
+    if (n_linha <= 24576) {
+        alvo_f = (M <= 8) ? 8 : 2;
+    } else if (n_linha <= 32768) {
+        alvo_f = (M <= 16) ? 4 : 2;
     } else if (n_linha <= 65536) {
         alvo_f = (M >= 32 && n_linha >= 57344) ? 4 : 8;
     } else if (n_linha <= 131072) {
-        alvo_f = (M <= 8) ? 16 : 8;
+        alvo_f = (M <= 8 && teto >= 20) ? 16 : 8;
     } else if (n_linha <= 262144) {
-        alvo_f = (M <= 8 && teto >= 32) ? 32 : 16;
+        alvo_f = (M <= 8 && teto >= 28) ? 24 : 16;
     } else {
-        alvo_f = (teto >= 32) ? 32 : 16;
+        alvo_f = (M <= 8 && teto >= 28 && min_f <= 24) ? 24 : ((teto >= 32) ? 32 : 16);
     }
     if (alvo_f < min_f) alvo_f = min_f;
     if (alvo_f > teto)  alvo_f = teto;
@@ -503,6 +540,88 @@ extern "C" int mk_m5_dsa_topk_fatias_otimo(int M, int n_linha, int topk, int max
         --alvo_f;
     }
     return (alvo_f < min_f) ? min_f : alvo_f;
+}
+
+/**
+ * @brief Top-K exato por linha com limite dinâmico `seq_lens[m]` e junção em árvore 2-níveis (`nf -> 4 -> 1`) quando há folga no buffer.
+ *
+ * Quando `nf >= 12` (`M <= 8`) ou `nf >= 16 && n_linha >= 262144` (`M <= 16`), e `cap_fatias_buf >= nf + 4`, particiona a redução
+ * das `nf` fatias da Fase 1 em `4` sub-fatias paralelas (`kTopkJuncaoFatia`, gravando na região disjunta `cand_* + M * nf * topk`)
+ * seguidas de uma junção final compacta `4 -> 1` (`NB = 2`, `8192` elementos em L2), preservando `0-ULP` 100% bit-idêntico em todos
+ * os cenários (empates, `NaN`, `-Inf` e lotes mistos com `seq_lens[m] <= topk`).
+ *
+ * @param scores Pontuações `[M, n_linha]` FP32.
+ * @param seq_lens Comprimentos causais `[M]` int32 na GPU (`nullptr` = varre todas as `n_linha` colunas).
+ * @param cand_chave Rascunho com capacidade para ao menos `M * cap_fatias_buf * topk` uint32 (quando `nf > 1`).
+ * @param cand_idx Rascunho com capacidade para ao menos `M * cap_fatias_buf * topk` int32 (quando `nf > 1`).
+ * @param topk_idx Saída `[M, topk]` int32 em ordem estritamente crescente de índice.
+ * @param M Número de tokens (`>= 1`).
+ * @param n_linha Passo entre linhas de `scores` (`>= max(topk, 4)`).
+ * @param topk Quantidade selecionada (`1..32768`, ex.: `2048`).
+ * @param n_fatias Fatias por linha (`1..32`, ou `0` para escolha automática ciente de `cap_fatias_buf`).
+ * @param cap_fatias_buf Capacidade em fatias por token alocada em `cand_chave` e `cand_idx` (ex.: `32`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros inválidos).
+ * @llmdoc Paridade `0-ULP` garantida para qualquer `n_fatias in 1..32`, qualquer `cap_fatias_buf >= nf` e qualquer `seq_lens[m]`.
+ */
+extern "C" int mk_m5_dsa_topk_seq_arvore_f32(
+    const void* scores,
+    const void* seq_lens,
+    void* cand_chave,
+    void* cand_idx,
+    void* topk_idx,
+    int M,
+    int n_linha,
+    int topk,
+    int n_fatias,
+    int cap_fatias_buf,
+    void* stream
+) {
+    if (!scores || !topk_idx || M < 1 || topk < 1 || topk > n_linha || n_linha < 4 ||
+        n_fatias < 0 || n_fatias > 32 || cap_fatias_buf < 1) {
+        return -1;
+    }
+    const int teto_auto = (cap_fatias_buf > 32) ? 32 : cap_fatias_buf;
+    const int min_f = (n_linha + 65535) / 65536;
+    int nf = (n_fatias == 0) ? mk_m5_dsa_topk_fatias_otimo(M, n_linha, topk, teto_auto) : n_fatias;
+    const bool usar_arvore = ((M <= 8 && nf >= 12) || (M <= 16 && nf >= 16 && n_linha >= 262144));
+    if (n_fatias == 0 && usar_arvore && cap_fatias_buf >= 16 &&
+        nf > cap_fatias_buf - 4 && (cap_fatias_buf - 4) >= min_f) {
+        nf = cap_fatias_buf - 4;
+    }
+    const hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const uint32_t* e = static_cast<const uint32_t*>(scores);
+    const int32_t* sl = static_cast<const int32_t*>(seq_lens);
+    int32_t* o = static_cast<int32_t*>(topk_idx);
+    if (nf == 1) {
+        return lancar_topk<kTopkLinha>(e, nullptr, sl, nullptr, o, M, n_linha, topk, n_linha, 1, n_linha, 1, st);
+    }
+    if (cap_fatias_buf < nf) return -1;
+    const int passo = ((n_linha + nf - 1) / nf + 3) & ~3;
+    if (!cand_chave || !cand_idx || passo < 4 || passo > 65536 || nf * topk > 65536) return -1;
+    uint32_t* cc = static_cast<uint32_t*>(cand_chave);
+    int32_t* ci = static_cast<int32_t*>(cand_idx);
+    const int rc = lancar_topk<kTopkFatia>(e, nullptr, sl, cc, ci, M, n_linha, topk, passo, nf, n_linha, nf, st);
+    if (rc) return rc;
+
+    constexpr int kFatiasInterm = 4;
+    const int f_por_grupo = (nf + kFatiasInterm - 1) / kFatiasInterm;
+    const int passo_interm = f_por_grupo * topk;
+    if (usar_arvore && cap_fatias_buf >= nf + kFatiasInterm &&
+        passo_interm <= 32768 && kFatiasInterm * topk <= 32768) {
+        uint32_t* cc_interm = cc + static_cast<int64_t>(M) * nf * topk;
+        int32_t*  ci_interm = ci + static_cast<int64_t>(M) * nf * topk;
+        const int rc_int = lancar_topk<kTopkJuncaoFatia>(
+            cc, ci, sl, cc_interm, ci_interm,
+            M, nf * topk, topk, passo_interm, kFatiasInterm, n_linha, nf, st
+        );
+        if (rc_int) return rc_int;
+        return lancar_topk<kTopkJuncao>(
+            cc_interm, ci_interm, sl, nullptr, o,
+            M, kFatiasInterm * topk, topk, kFatiasInterm * topk, 1, n_linha, nf, st
+        );
+    }
+    return lancar_topk<kTopkJuncao>(cc, ci, sl, nullptr, o, M, nf * topk, topk, nf * topk, 1, n_linha, nf, st);
 }
 
 /**

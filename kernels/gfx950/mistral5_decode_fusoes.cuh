@@ -10,16 +10,17 @@
  *      de `128` CTAs para `dim3(128, 4) = 512` CTAs (`2.0` CTAs/CU exatos em 256 CUs), suportando `M = 1..32`
  *      com double-buffer LDS (`33.5 KiB`, `Occ=4`), emitindo `logits_f32 [M, 512]` FP32 e `z_bf16 [M, 1536]` BF16.
  *    - `kernel_m5_moe_rotear_rapido_w256`, `kernel_m5_moe_agrupar_rapido_m16`, `kernel_m5_moe_agrupar_rapido_m32`,
- *      `kernel_m5_moe_rotear_agrupar_rapido_m16` e launchers C `mk_m5_moe_rotear_agrupar_fast` (`M >= 2`) e
- *      `mk_m5_moe_rotear_rapido_w256` (`M = 1`):
- *      roteamento `WG=256` (2 experts/thread) e agrupamento `WG=256` via bitmap de 512 bits (`uint64_t mask[8]` +
- *      `__ballot` + `__popcll` + prefix-sum em registradores, 100% determinístico em ordem crescente de `eid`),
- *      com fusão em 1 único disparo para `M = 1..4`.
+ *      `kernel_m5_moe_rotear_agrupar_rapido_m16`, `kernel_m5_moe_rotear_agrupar_rapido_multi_m16` e launchers C
+ *      `mk_m5_moe_rotear_agrupar_fast` (`M >= 2`) e `mk_m5_moe_rotear_rapido_w256` (`M = 1`):
+ *      roteamento `WG=256` (2 experts/thread, 1 barreira por iteração `k`) e agrupamento via bitmap de 512 bits
+ *      (`uint64_t mask[8]` + `__ballot` + `__popcll` + prefix-sum em registradores, 100% determinístico em ordem
+ *      crescente de `eid`), com fusão em 1 único disparo para `M = 1..16`.
  * 2. **Leitura Strided Zero-Unpack para GDP (`qkv_gate_db [M, 30880]`) e DSA (`qkv_idx [M, 8840]`)**:
- *    - GDP strided: `kernel_m5_gdp_conv1d_silu_strided_dec_bf16`, `kernel_m5_gdp_hh3_fp32`,
+ *    - GDP strided: `kernel_m5_gdp_conv1d_silu_strided_dec_bf16`, `kernel_m5_gdp_hh3_onorm_strided_bf16`,
  *      `kernel_m5_gdp_conv1d_spec_strided_bf16`, `kernel_m5_gdp_hh3_spec_strided_fp32`,
- *      `mk_m5_gdp_completo_strided_bf16` e `mk_m5_gdp_spec_strided_bf16` lendo diretamente a matriz fundida
- *      `[M, 30880]` (`28160 qkv | 2560 gate | 40 decay | 120 beta`), eliminando `unpack_gdp_qkv` e o 2º GEMM `w_decay_beta`.
+ *      `kernel_m5_gdp_hh3_onorm_spec_strided_bf16`, `mk_m5_gdp_completo_strided_bf16` e
+ *      `mk_m5_gdp_spec_strided_bf16` lendo diretamente a matriz fundida `[M, 30880]`
+ *      (`28160 qkv | 2560 gate | 40 decay | 120 beta`) com normalização Mamba2 fundida no epílogo.
  *    - DSA strided: `kernel_m5_dsa_kv_write_strided_fp8`, `kernel_m5_dsa_kv_write_strided_bf16`,
  *      `kernel_m5_dsa_indexer_k_write_strided_fp8` e seus launchers `mk_m5_dsa_*_strided_*` lendo diretamente
  *      `qkv_idx [M, 8840]` (`8192 Q | 256 K | 256 V | 128 ik | 8 iw`).
@@ -459,11 +460,65 @@ __device__ __forceinline__ void m5_reduzir_max_roteador_wave64(uint32_t& bo, uin
 }
 
 /**
- * @brief Roteador MoE sigmoide normalizado top-10 acelerado com `WG = 256` (4 waves/CTA = apenas 2 experts/thread!).
+ * @brief Helper de redução máxima `(ord, tie, lg)` intra-wave64 usando exclusivamente DPP16 + `readlane` constante.
+ *
+ * @param bo Chave ordenada uint32 da lane (atualizada com o máximo da wave).
+ * @param bt Chave de desempate `511 - e` da lane (atualizada com o vencedor da wave).
+ * @param blg Logit bruto FP32 do especialista da lane (atualizado com o logit do vencedor da wave).
+ * @llmdoc Zero `ds_bpermute`; propaga o logit exato do especialista vencedor na mesma redução para eliminar barreiras/reduções extras.
+ */
+__device__ __forceinline__ void m5_reduzir_max_roteador_lg_wave64(uint32_t& bo, uint32_t& bt, float& blg) {
+    {
+        const uint32_t o2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bo), 0x111, 0xF, 0xF, false));
+        const uint32_t t2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bt), 0x111, 0xF, 0xF, false));
+        const float   lg2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(blg), 0x111, 0xF, 0xF, false));
+        if (o2 > bo || (o2 == bo && t2 > bt)) { bo = o2; bt = t2; blg = lg2; }
+    }
+    {
+        const uint32_t o2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bo), 0x112, 0xF, 0xF, false));
+        const uint32_t t2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bt), 0x112, 0xF, 0xF, false));
+        const float   lg2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(blg), 0x112, 0xF, 0xF, false));
+        if (o2 > bo || (o2 == bo && t2 > bt)) { bo = o2; bt = t2; blg = lg2; }
+    }
+    {
+        const uint32_t o2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bo), 0x114, 0xF, 0xF, false));
+        const uint32_t t2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bt), 0x114, 0xF, 0xF, false));
+        const float   lg2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(blg), 0x114, 0xF, 0xF, false));
+        if (o2 > bo || (o2 == bo && t2 > bt)) { bo = o2; bt = t2; blg = lg2; }
+    }
+    {
+        const uint32_t o2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bo), 0x118, 0xF, 0xF, false));
+        const uint32_t t2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(bt), 0x118, 0xF, 0xF, false));
+        const float   lg2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(blg), 0x118, 0xF, 0xF, false));
+        if (o2 > bo || (o2 == bo && t2 > bt)) { bo = o2; bt = t2; blg = lg2; }
+    }
+
+    uint32_t o0 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bo), 15));
+    uint32_t t0 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bt), 15));
+    float   lg0 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(blg), 15));
+    const uint32_t o1 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bo), 31));
+    const uint32_t t1 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bt), 31));
+    const float   lg1 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(blg), 31));
+    uint32_t o2 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bo), 47));
+    uint32_t t2 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bt), 47));
+    float   lg2 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(blg), 47));
+    const uint32_t o3 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bo), 63));
+    const uint32_t t3 = static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(bt), 63));
+    const float   lg3 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(blg), 63));
+    if (o1 > o0 || (o1 == o0 && t1 > t0)) { o0 = o1; t0 = t1; lg0 = lg1; }
+    if (o3 > o2 || (o3 == o2 && t3 > t2)) { o2 = o3; t2 = t3; lg2 = lg3; }
+    if (o2 > o0 || (o2 == o0 && t2 > t0)) { o0 = o2; t0 = t2; lg0 = lg2; }
+    bo  = o0;
+    bt  = t0;
+    blg = lg0;
+}
+
+/**
+ * @brief Roteador MoE sigmoide normalizado top-10 acelerado com `WG = 256` (4 waves/CTA = 2 experts/thread e 1 barreira/k).
  *
  * Grid: `dim3(M)`, Block: `dim3(256)` (`4` waves cooperam nos 512 especialistas do token `blockIdx.x`).
- * Corta 4× o trabalho sequencial por thread em relação à versão 1-wave (`8 -> 2` experts/thread),
- * usando apenas `36 B` de LDS e `<= 24` VGPRs.
+ * Propaga `(ord, tie, lg)` simultaneamente em double-buffer `lds_w*[2][4]`, exigindo apenas 1 `__syncthreads()` por
+ * iteração `k` (`10` barreiras totais) e `96 B` de LDS.
  *
  * @param logits Logits FP32 `[M, 512]`.
  * @param biases Vieses FP32 `[512]`.
@@ -471,7 +526,7 @@ __device__ __forceinline__ void m5_reduzir_max_roteador_wave64(uint32_t& bo, uin
  * @param topk_weights Saída float32 `[M, 10]`.
  * @param routed_scale Fator de escala (`3.16f`).
  * @param M Número de tokens.
- * @llmdoc `36 B` LDS (`Occ=4`), `<= 24` VGPRs, `0` spill, `0` `private_seg`, `0` `ds_bpermute`, `0-ULP` determinístico.
+ * @llmdoc `96 B` LDS (`Occ=4`), `<= 28` VGPRs, `0` spill, `0` `private_seg`, `0` `ds_bpermute`, `0-ULP` determinístico.
  */
 __launch_bounds__(256, 4)
 __global__ void kernel_m5_moe_rotear_rapido_w256(
@@ -504,52 +559,57 @@ __global__ void kernel_m5_moe_rotear_rapido_w256(
     uint32_t tie0 = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e0);
     uint32_t tie1 = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e1);
 
-    __shared__ uint32_t lds_wo[4];  // 16 B
-    __shared__ uint32_t lds_wt[4];  // 16 B
-    __shared__ float    lds_win_lg; //  4 B (Total = 36 B!)
+    __shared__ uint32_t lds_wo[2][4];  // 32 B
+    __shared__ uint32_t lds_wt[2][4];  // 32 B
+    __shared__ float    lds_wlg[2][4]; // 32 B (Total = 96 B!)
 
-    int32_t my_id  = 0;
-    float   my_sig = 0.0f;
+    int32_t my_id    = 0;
+    float   my_sig   = 0.0f;
     float   soma_sig = 0.0f;
 
     #pragma unroll 1
     for (int k = 0; k < kTopKMoeM5; ++k) {
-        uint32_t bo = ord0;
-        uint32_t bt = tie0;
+        const int buf = k & 1;
+        uint32_t bo  = ord0;
+        uint32_t bt  = tie0;
+        float    blg = lg0;
         if (ord1 > bo || (ord1 == bo && tie1 > bt)) {
-            bo = ord1;
-            bt = tie1;
+            bo  = ord1;
+            bt  = tie1;
+            blg = lg1;
         }
-        m5_reduzir_max_roteador_wave64(bo, bt);
+        m5_reduzir_max_roteador_lg_wave64(bo, bt, blg);
         if (lane == 0) {
-            lds_wo[wid] = bo;
-            lds_wt[wid] = bt;
+            lds_wo[buf][wid]  = bo;
+            lds_wt[buf][wid]  = bt;
+            lds_wlg[buf][wid] = blg;
         }
         __syncthreads();
 
-        uint32_t o0 = lds_wo[0], t0 = lds_wt[0];
-        const uint32_t o1 = lds_wo[1], t1 = lds_wt[1];
-        uint32_t o2 = lds_wo[2], t2 = lds_wt[2];
-        const uint32_t o3 = lds_wo[3], t3 = lds_wt[3];
-        if (o1 > o0 || (o1 == o0 && t1 > t0)) { o0 = o1; t0 = t1; }
-        if (o3 > o2 || (o3 == o2 && t3 > t2)) { o2 = o3; t2 = t3; }
-        if (o2 > o0 || (o2 == o0 && t2 > t0)) { o0 = o2; t0 = t2; }
+        uint32_t o0 = lds_wo[buf][0], t0 = lds_wt[buf][0];
+        float   wlg = lds_wlg[buf][0];
+        const uint32_t o1 = lds_wo[buf][1], t1 = lds_wt[buf][1];
+        const float  wlg1 = lds_wlg[buf][1];
+        uint32_t o2 = lds_wo[buf][2], t2 = lds_wt[buf][2];
+        float  wlg2 = lds_wlg[buf][2];
+        const uint32_t o3 = lds_wo[buf][3], t3 = lds_wt[buf][3];
+        const float  wlg3 = lds_wlg[buf][3];
+        if (o1 > o0 || (o1 == o0 && t1 > t0)) { o0 = o1; t0 = t1; wlg = wlg1; }
+        if (o3 > o2 || (o3 == o2 && t3 > t2)) { o2 = o3; t2 = t3; wlg2 = wlg3; }
+        if (o2 > o0 || (o2 == o0 && t2 > t0)) { o0 = o2; t0 = t2; wlg = wlg2; }
 
         const int win_e = kNumEspMoeM5 - 1 - static_cast<int>(t0);
         if (tid == (win_e & 255)) {
             if (win_e < 256) {
                 ord0 = 0u;
                 tie0 = 0u;
-                lds_win_lg = lg0;
             } else {
                 ord1 = 0u;
                 tie1 = 0u;
-                lds_win_lg = lg1;
             }
         }
-        __syncthreads();
 
-        const float sg = 1.0f / (1.0f + expf(-lds_win_lg));
+        const float sg = 1.0f / (1.0f + expf(-wlg));
         soma_sig += sg;
         if (tid == k) {
             my_id  = win_e;
@@ -798,7 +858,7 @@ __global__ void kernel_m5_moe_agrupar_rapido_m32(
  * @param d_n_unicos Saída escalar `[1]` int32.
  * @param routed_scale Fator de escala (`3.16f`).
  * @param M Número de tokens (`1..4`).
- * @llmdoc `10,340 B` (`10.10 KiB`) LDS (`Occ=4`), `<= 48` VGPRs, `0` spill, `0` `private_seg`, `0` `ds_bpermute`, 1 único launch.
+ * @llmdoc `10,400 B` (`10.16 KiB`) LDS (`Occ=4`), `<= 48` VGPRs, `0` spill, `0` `private_seg`, `0` `ds_bpermute`, 1 único launch.
  */
 __launch_bounds__(256, 4)
 __global__ void kernel_m5_moe_rotear_agrupar_rapido_m16(
@@ -820,9 +880,9 @@ __global__ void kernel_m5_moe_rotear_agrupar_rapido_m16(
     __shared__ uint32_t lds_cnt[kNumEspMoeM5];     // 2048 B
     __shared__ uint8_t  lds_tks[kNumEspMoeM5][16]; // 8192 B
     __shared__ uint64_t lds_mask[8];               //   64 B
-    __shared__ uint32_t lds_wo[4];                 //   16 B
-    __shared__ uint32_t lds_wt[4];                 //   16 B
-    __shared__ float    lds_win_lg;                //    4 B (Total = 10340 B = 10.10 KiB -> Occ=4!)
+    __shared__ uint32_t lds_wo[2][4];              //   32 B
+    __shared__ uint32_t lds_wt[2][4];              //   32 B
+    __shared__ float    lds_wlg[2][4];             //   32 B (Total = 10400 B = 10.16 KiB -> Occ=4!)
 
     lds_cnt[tid]       = 0u;
     lds_cnt[tid + 256] = 0u;
@@ -843,45 +903,49 @@ __global__ void kernel_m5_moe_rotear_agrupar_rapido_m16(
         uint32_t tie0 = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e0);
         uint32_t tie1 = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e1);
 
-        int32_t my_id = 0;
-        float my_sig  = 0.0f;
-        float soma_sig = 0.0f;
+        int32_t my_id    = 0;
+        float   my_sig   = 0.0f;
+        float   soma_sig = 0.0f;
 
         #pragma unroll 1
         for (int k = 0; k < kTopKMoeM5; ++k) {
-            uint32_t bo = ord0;
-            uint32_t bt = tie0;
-            if (ord1 > bo || (ord1 == bo && tie1 > bt)) { bo = ord1; bt = tie1; }
-            m5_reduzir_max_roteador_wave64(bo, bt);
+            const int buf = k & 1;
+            uint32_t bo  = ord0;
+            uint32_t bt  = tie0;
+            float    blg = lg0;
+            if (ord1 > bo || (ord1 == bo && tie1 > bt)) { bo = ord1; bt = tie1; blg = lg1; }
+            m5_reduzir_max_roteador_lg_wave64(bo, bt, blg);
             if (lane == 0) {
-                lds_wo[wid] = bo;
-                lds_wt[wid] = bt;
+                lds_wo[buf][wid]  = bo;
+                lds_wt[buf][wid]  = bt;
+                lds_wlg[buf][wid] = blg;
             }
             __syncthreads();
 
-            uint32_t o0 = lds_wo[0], t0 = lds_wt[0];
-            const uint32_t o1 = lds_wo[1], t1 = lds_wt[1];
-            uint32_t o2 = lds_wo[2], t2 = lds_wt[2];
-            const uint32_t o3 = lds_wo[3], t3 = lds_wt[3];
-            if (o1 > o0 || (o1 == o0 && t1 > t0)) { o0 = o1; t0 = t1; }
-            if (o3 > o2 || (o3 == o2 && t3 > t2)) { o2 = o3; t2 = t3; }
-            if (o2 > o0 || (o2 == o0 && t2 > t0)) { o0 = o2; t0 = t2; }
+            uint32_t o0 = lds_wo[buf][0], t0 = lds_wt[buf][0];
+            float   wlg = lds_wlg[buf][0];
+            const uint32_t o1 = lds_wo[buf][1], t1 = lds_wt[buf][1];
+            const float  wlg1 = lds_wlg[buf][1];
+            uint32_t o2 = lds_wo[buf][2], t2 = lds_wt[buf][2];
+            float  wlg2 = lds_wlg[buf][2];
+            const uint32_t o3 = lds_wo[buf][3], t3 = lds_wt[buf][3];
+            const float  wlg3 = lds_wlg[buf][3];
+            if (o1 > o0 || (o1 == o0 && t1 > t0)) { o0 = o1; t0 = t1; wlg = wlg1; }
+            if (o3 > o2 || (o3 == o2 && t3 > t2)) { o2 = o3; t2 = t3; wlg2 = wlg3; }
+            if (o2 > o0 || (o2 == o0 && t2 > t0)) { o0 = o2; t0 = t2; wlg = wlg2; }
 
             const int win_e = kNumEspMoeM5 - 1 - static_cast<int>(t0);
             if (tid == (win_e & 255)) {
                 if (win_e < 256) {
                     ord0 = 0u;
                     tie0 = 0u;
-                    lds_win_lg = lg0;
                 } else {
                     ord1 = 0u;
                     tie1 = 0u;
-                    lds_win_lg = lg1;
                 }
             }
-            __syncthreads();
 
-            const float sg = 1.0f / (1.0f + expf(-lds_win_lg));
+            const float sg = 1.0f / (1.0f + expf(-wlg));
             soma_sig += sg;
             if (tid == k) {
                 my_id  = win_e;
@@ -914,37 +978,35 @@ __global__ void kernel_m5_moe_rotear_agrupar_rapido_m16(
                 tie_loc[j]  = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e);
             }
 
-            int32_t my_id = 0;
-            float my_sig  = 0.0f;
-            float soma_sig = 0.0f;
+            int32_t my_id    = 0;
+            float   my_sig   = 0.0f;
+            float   soma_sig = 0.0f;
             #pragma unroll 1
             for (int k = 0; k < kTopKMoeM5; ++k) {
                 uint32_t bo = 0u, bt = 0u;
+                float blg = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (ord_loc[j] > bo || (ord_loc[j] == bo && tie_loc[j] > bt)) {
-                        bo = ord_loc[j];
-                        bt = tie_loc[j];
+                        bo  = ord_loc[j];
+                        bt  = tie_loc[j];
+                        blg = logs_loc[j];
                     }
                 }
-                m5_reduzir_max_roteador_wave64(bo, bt);
+                m5_reduzir_max_roteador_lg_wave64(bo, bt, blg);
                 const int win_e    = kNumEspMoeM5 - 1 - static_cast<int>(bt);
                 const int win_lane = win_e & 63;
                 const int win_j    = win_e >> 6;
-                float win_lg = 0.0f;
                 if (lane == win_lane) {
-                    // Loop desenrolado evita 100% indexação dinâmica em private_segment!
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (j == win_j) {
                             ord_loc[j] = 0u;
                             tie_loc[j] = 0u;
-                            win_lg = logs_loc[j];
                         }
                     }
                 }
-                const float lg_bcast = reduzir_soma_wave64(win_lg);
-                const float sg = 1.0f / (1.0f + expf(-lg_bcast));
+                const float sg = 1.0f / (1.0f + expf(-blg));
                 soma_sig += sg;
                 if (lane == k) {
                     my_id  = win_e;
@@ -1026,6 +1088,531 @@ __global__ void kernel_m5_moe_rotear_agrupar_rapido_m16(
 }
 
 /**
+ * @brief Kernel fundido 1-disparo `rotear + agrupar` multi-wave (`NWAVES in {8, 16}`, `stride_tks = 16`) para `5 <= M <= 16`.
+ *
+ * Cada uma das `M` waves (`1` wave64 por token) roteia os `512` especialistas em paralelo com ZERO `__syncthreads()`
+ * durante as 10 iterações do top-10, popula `lds_cnt`/`lds_tks` direto em LDS e agrupa via bitmap de 512 bits
+ * (`__ballot` + `__popcll`, 1 especialista por thread nas 8 primeiras waves), eliminando o 2º kernel launch
+ * `agrupar_rapido_m16` e o round-trip global de `topk_ids`.
+ *
+ * @tparam NWAVES Número de waves do CTA (`8` -> `512` threads para `M <= 8`; `16` -> `1024` threads para `M <= 16`).
+ * @param logits Logits FP32 `[M, 512]`.
+ * @param biases Vieses FP32 `[512]`.
+ * @param topk_ids Saída `[M, 10]` int32.
+ * @param topk_weights Saída `[M, 10]` float32.
+ * @param uniq_eid Saída `[M * 10]` int32 em ordem crescente de `eid`.
+ * @param uniq_cnt Saída `[M * 10]` int32 (`1..16`).
+ * @param uniq_tks Saída `[M * 10, 16]` int32.
+ * @param d_n_unicos Saída escalar `[1]` int32.
+ * @param routed_scale Fator de escala (`3.16f`).
+ * @param M Número de tokens (`1..NWAVES`).
+ * @llmdoc `10,304 B` (`10.06 KiB`) LDS, `16` waves/CU (`<= 48` VGPRs), `0` spill, `0` `private_seg`, `0` `ds_bpermute`, 3 barreiras totais.
+ */
+template <int NWAVES>
+__launch_bounds__(64 * NWAVES, 16 / NWAVES)
+__global__ void kernel_m5_moe_rotear_agrupar_rapido_multi_m16(
+    const float* __restrict__ logits,
+    const float* __restrict__ biases,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ uniq_eid,
+    int32_t* __restrict__ uniq_cnt,
+    int32_t* __restrict__ uniq_tks,
+    int32_t* __restrict__ d_n_unicos,
+    float routed_scale,
+    int M
+) {
+    static_assert(NWAVES == 8 || NWAVES == 16, "NWAVES deve ser 8 ou 16");
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 6;
+    const int lane = tid & 63;
+
+    __shared__ uint32_t lds_cnt[kNumEspMoeM5];     // 2048 B
+    __shared__ uint8_t  lds_tks[kNumEspMoeM5][16]; // 8192 B
+    __shared__ uint64_t lds_mask[8];               //   64 B (Total = 10304 B!)
+
+    if (tid < kNumEspMoeM5) {
+        lds_cnt[tid] = 0u;
+    }
+    __syncthreads();
+
+    auto chave_ord = [](float key) -> uint32_t {
+        const uint32_t u = isnan(key) ? 0x7F800000u : __float_as_uint(key);
+        return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+    };
+
+    if (wid < M) {
+        const int tok = wid;
+        const float* row = logits + static_cast<int64_t>(tok) * kNumEspMoeM5;
+        uint32_t ord_loc[8];
+        uint32_t tie_loc[8];
+        float logs_loc[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = lane + j * 64;
+            const float lg = row[e];
+            logs_loc[j] = lg;
+            ord_loc[j]  = chave_ord(lg + biases[e]);
+            tie_loc[j]  = static_cast<uint32_t>(kNumEspMoeM5 - 1 - e);
+        }
+
+        int32_t my_id    = 0;
+        float   my_sig   = 0.0f;
+        float   soma_sig = 0.0f;
+        #pragma unroll 1
+        for (int k = 0; k < kTopKMoeM5; ++k) {
+            uint32_t bo = 0u, bt = 0u;
+            float blg = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (ord_loc[j] > bo || (ord_loc[j] == bo && tie_loc[j] > bt)) {
+                    bo  = ord_loc[j];
+                    bt  = tie_loc[j];
+                    blg = logs_loc[j];
+                }
+            }
+            m5_reduzir_max_roteador_lg_wave64(bo, bt, blg);
+            const int win_e    = kNumEspMoeM5 - 1 - static_cast<int>(bt);
+            const int win_lane = win_e & 63;
+            const int win_j    = win_e >> 6;
+            if (lane == win_lane) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (j == win_j) {
+                        ord_loc[j] = 0u;
+                        tie_loc[j] = 0u;
+                    }
+                }
+            }
+            const float sg = 1.0f / (1.0f + expf(-blg));
+            soma_sig += sg;
+            if (lane == k) {
+                my_id  = win_e;
+                my_sig = sg;
+            }
+        }
+        if (lane < kTopKMoeM5) {
+            const float inv_s = (soma_sig > 0.0f) ? (routed_scale / soma_sig) : 0.0f;
+            const int tk = tok * kTopKMoeM5 + lane;
+            topk_ids[tk]     = my_id;
+            topk_weights[tk] = my_sig * inv_s;
+            const uint32_t pos = atomicAdd(&lds_cnt[my_id], 1u);
+            if (pos < 16u) {
+                lds_tks[my_id][pos] = static_cast<uint8_t>(tk);
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t c_e = 0u;
+    uint64_t m_w = 0ULL;
+    if (wid < 8) {
+        c_e = lds_cnt[tid];
+        m_w = __ballot(c_e > 0u);
+        if (lane == 0) {
+            lds_mask[wid] = m_w;
+        }
+    }
+    __syncthreads();
+
+    if (wid < 8) {
+        const uint32_t p0 = static_cast<uint32_t>(__popcll(lds_mask[0]));
+        const uint32_t p1 = static_cast<uint32_t>(__popcll(lds_mask[1]));
+        const uint32_t p2 = static_cast<uint32_t>(__popcll(lds_mask[2]));
+        const uint32_t p3 = static_cast<uint32_t>(__popcll(lds_mask[3]));
+        const uint32_t p4 = static_cast<uint32_t>(__popcll(lds_mask[4]));
+        const uint32_t p5 = static_cast<uint32_t>(__popcll(lds_mask[5]));
+        const uint32_t p6 = static_cast<uint32_t>(__popcll(lds_mask[6]));
+        const uint32_t p7 = static_cast<uint32_t>(__popcll(lds_mask[7]));
+
+        const uint32_t o1 = p0;
+        const uint32_t o2 = o1 + p1;
+        const uint32_t o3 = o2 + p2;
+        const uint32_t o4 = o3 + p3;
+        const uint32_t o5 = o4 + p4;
+        const uint32_t o6 = o5 + p5;
+        const uint32_t o7 = o6 + p6;
+        if (tid == 0) {
+            d_n_unicos[0] = static_cast<int32_t>(o7 + p7);
+        }
+
+        if (c_e > 0u) {
+            const uint32_t off_w = (wid == 0) ? 0u : ((wid == 1) ? o1 : ((wid == 2) ? o2 : ((wid == 3) ? o3 :
+                                  ((wid == 4) ? o4 : ((wid == 5) ? o5 : ((wid == 6) ? o6 : o7))))));
+            const uint64_t below = (1ULL << lane) - 1ULL;
+            const uint32_t u = off_w + static_cast<uint32_t>(__popcll(m_w & below));
+            const uint32_t c = (c_e > 16u) ? 16u : c_e;
+            uniq_eid[u] = tid;
+            uniq_cnt[u] = static_cast<int32_t>(c);
+            int32_t* dst = uniq_tks + static_cast<int64_t>(u) * 16;
+            for (uint32_t j = 0u; j < c; ++j) {
+                dst[j] = static_cast<int32_t>(lds_tks[tid][j]);
+            }
+        }
+    }
+}
+
+/**
+ * @brief Redução máxima intra-wave64 de chave empacotada `(ord << 32) | tie` em 64 bits via `mov_dpp` + `readlane`.
+ *
+ * @param kv Chave `uint64_t` da lane (atualizada com o máximo da wave64).
+ * @llmdoc Zero `ds_bpermute`; colapsa comparação lexicográfica dupla em `v_max_u64` determinístico.
+ */
+__device__ __forceinline__ void m5_reduzir_max_roteador_u64_wave64(uint64_t& kv) {
+    {
+        const uint32_t lo  = static_cast<uint32_t>(kv);
+        const uint32_t hi  = static_cast<uint32_t>(kv >> 32);
+        const uint32_t lo2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(lo), 0x111, 0xF, 0xF, false));
+        const uint32_t hi2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(hi), 0x111, 0xF, 0xF, false));
+        const uint64_t kv2 = (static_cast<uint64_t>(hi2) << 32) | static_cast<uint64_t>(lo2);
+        if (kv2 > kv) kv = kv2;
+    }
+    {
+        const uint32_t lo  = static_cast<uint32_t>(kv);
+        const uint32_t hi  = static_cast<uint32_t>(kv >> 32);
+        const uint32_t lo2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(lo), 0x112, 0xF, 0xF, false));
+        const uint32_t hi2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(hi), 0x112, 0xF, 0xF, false));
+        const uint64_t kv2 = (static_cast<uint64_t>(hi2) << 32) | static_cast<uint64_t>(lo2);
+        if (kv2 > kv) kv = kv2;
+    }
+    {
+        const uint32_t lo  = static_cast<uint32_t>(kv);
+        const uint32_t hi  = static_cast<uint32_t>(kv >> 32);
+        const uint32_t lo2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(lo), 0x114, 0xF, 0xF, false));
+        const uint32_t hi2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(hi), 0x114, 0xF, 0xF, false));
+        const uint64_t kv2 = (static_cast<uint64_t>(hi2) << 32) | static_cast<uint64_t>(lo2);
+        if (kv2 > kv) kv = kv2;
+    }
+    {
+        const uint32_t lo  = static_cast<uint32_t>(kv);
+        const uint32_t hi  = static_cast<uint32_t>(kv >> 32);
+        const uint32_t lo2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(lo), 0x118, 0xF, 0xF, false));
+        const uint32_t hi2 = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(hi), 0x118, 0xF, 0xF, false));
+        const uint64_t kv2 = (static_cast<uint64_t>(hi2) << 32) | static_cast<uint64_t>(lo2);
+        if (kv2 > kv) kv = kv2;
+    }
+
+    const uint32_t lo = static_cast<uint32_t>(kv);
+    const uint32_t hi = static_cast<uint32_t>(kv >> 32);
+    uint64_t k0 = (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(hi), 15))) << 32) |
+                  static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(lo), 15)));
+    const uint64_t k1 = (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(hi), 31))) << 32) |
+                        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(lo), 31)));
+    uint64_t k2 = (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(hi), 47))) << 32) |
+                  static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(lo), 47)));
+    const uint64_t k3 = (static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(hi), 63))) << 32) |
+                        static_cast<uint64_t>(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(lo), 63)));
+    if (k1 > k0) k0 = k1;
+    if (k3 > k2) k2 = k3;
+    if (k2 > k0) k0 = k2;
+    kv = k0;
+}
+
+/**
+ * @brief Roteamento Top-10 paralelo em `M` CTAs (`1` CTA de `256` threads = `4` waves por token em `M` CUs distintas) + agrupamento bitmap last-CTA em 1 lançamento (`0-ULP`).
+ *
+ * Elimina o gargalo single-CTA (`CTAs = 1`, `Occ = 1`, `23 us/chamada` em `M = 16`):
+ * - Cada token `tok = blockIdx.x` roda em sua própria CU dedicada (`WG = 256`, `2` especialistas/thread, `Occ = 4`),
+ *   reduzindo apenas a chave `uint64_t` `(ord << 32) | (512 - e)` via `v_max_u64` (zero `expf` e zero transporte de `lg`
+ *   durante as 10 iterações!).
+ * - Ao fim das 10 iterações, as 10 primeiras lanes da wave 0 buscam `lds.lg[my_id]`, avaliam `1 / (1 + expf(-lg))` em
+ *   1 única instrução `expf` SIMD paralela e somam `soma_sig` na ordem estrita `k = 0..9` via `readlane` (`100% 0-ULP`).
+ * - O último dos `M` CTAs (via contador atômico auto-zerado `tile_cnt_u32`) agrupa `topk_ids [M, 10]` em LDS com bitmap
+ *   de 512 bits (`__ballot` + `__popcll`) em `< 1,5 us`, emitindo `uniq_eid` em ordem estritamente crescente.
+ *
+ * @tparam STRIDE_TKS Passo da matriz `uniq_tks` (`16` para `M <= 16`, `32` para `17 <= M <= 32`).
+ * @param logits Logits FP32 `[M, 512]`.
+ * @param biases Vieses FP32 `[512]`.
+ * @param tile_cnt_u32 Contador escalar `[1]` uint32 inicializado com `0` e auto-zerado pelo último CTA.
+ * @param topk_ids Saída `[M, 10]` int32.
+ * @param topk_weights Saída `[M, 10]` float32.
+ * @param uniq_eid Saída `[M * 10]` int32 em ordem crescente de `eid`.
+ * @param uniq_cnt Saída `[M * 10]` int32.
+ * @param uniq_tks Saída `[M * 10, STRIDE_TKS]` int32.
+ * @param d_n_unicos Saída escalar `[1]` int32.
+ * @param routed_scale Fator de escala (`3.16f`).
+ * @param M Número de tokens (`1..STRIDE_TKS`).
+ * @llmdoc `10,4 KiB` (`STRIDE_TKS=16`) ou `35,0 KiB` (`STRIDE_TKS=32`) LDS (`Occ = 4`), `0` spill, `0` `ds_bpermute`, `0-ULP`.
+ */
+template <int STRIDE_TKS>
+__launch_bounds__(256, 4)
+__global__ void kernel_m5_moe_rotear_agrupar_1launch(
+    const float* __restrict__ logits,
+    const float* __restrict__ biases,
+    uint32_t* __restrict__ tile_cnt_u32,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ uniq_eid,
+    int32_t* __restrict__ uniq_cnt,
+    int32_t* __restrict__ uniq_tks,
+    int32_t* __restrict__ d_n_unicos,
+    float routed_scale,
+    int M
+) {
+    static_assert(STRIDE_TKS == 16 || STRIDE_TKS == 32, "STRIDE_TKS deve ser 16 ou 32");
+    using ElemTk = typename std::conditional<STRIDE_TKS == 16, uint8_t, uint16_t>::type;
+
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= M) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..255
+    const int wid  = tid >> 6;                      // 0..3
+    const int lane = tid & 63;                      // 0..63
+    const float* row = logits + static_cast<int64_t>(tok) * kNumEspMoeM5;
+
+    __shared__ uint32_t lds_cnt[kNumEspMoeM5];
+    __shared__ union {
+        float  lg[kNumEspMoeM5];
+        ElemTk tks[kNumEspMoeM5][STRIDE_TKS];
+    } lds;
+    __shared__ uint64_t lds_wkv[2][4];
+    __shared__ uint64_t lds_mask[8];
+    __shared__ uint32_t lds_ultimo;
+
+    auto chave_ord = [](float key) -> uint32_t {
+        const uint32_t u = isnan(key) ? 0x7F800000u : __float_as_uint(key);
+        return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+    };
+
+    const int e0 = tid;
+    const int e1 = tid + 256;
+    const float lg0 = row[e0];
+    const float lg1 = row[e1];
+    lds.lg[e0] = lg0;
+    lds.lg[e1] = lg1;
+
+    uint64_t kv0 = (static_cast<uint64_t>(chave_ord(lg0 + biases[e0])) << 32) |
+                   static_cast<uint64_t>(static_cast<uint32_t>(kNumEspMoeM5 - e0));
+    uint64_t kv1 = (static_cast<uint64_t>(chave_ord(lg1 + biases[e1])) << 32) |
+                   static_cast<uint64_t>(static_cast<uint32_t>(kNumEspMoeM5 - e1));
+
+    int32_t my_id = 0;
+    #pragma unroll 1
+    for (int k = 0; k < kTopKMoeM5; ++k) {
+        const int buf = k & 1;
+        uint64_t bkv = (kv1 > kv0) ? kv1 : kv0;
+        m5_reduzir_max_roteador_u64_wave64(bkv);
+        if (lane == 0) {
+            lds_wkv[buf][wid] = bkv;
+        }
+        __syncthreads();
+
+        uint64_t w0 = lds_wkv[buf][0];
+        const uint64_t w1 = lds_wkv[buf][1];
+        uint64_t w2 = lds_wkv[buf][2];
+        const uint64_t w3 = lds_wkv[buf][3];
+        if (w1 > w0) w0 = w1;
+        if (w3 > w2) w2 = w3;
+        if (w2 > w0) w0 = w2;
+
+        const int win_e = kNumEspMoeM5 - static_cast<int>(w0 & 0xFFFFFFFFULL);
+        if (tid == (win_e & 255)) {
+            if (win_e < 256) kv0 = 0ULL;
+            else             kv1 = 0ULL;
+        }
+        if (tid == k) {
+            my_id = win_e;
+        }
+    }
+
+    if (wid == 0) {
+        float my_sig = 0.0f;
+        if (lane < kTopKMoeM5) {
+            const float wlg = lds.lg[my_id];
+            my_sig = 1.0f / (1.0f + expf(-wlg));
+        }
+        float soma_sig = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < kTopKMoeM5; ++k) {
+            soma_sig += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_sig), k));
+        }
+        if (lane < kTopKMoeM5) {
+            const float inv_s = (soma_sig > 0.0f) ? (routed_scale / soma_sig) : 0.0f;
+            const int64_t dst_off = static_cast<int64_t>(tok) * kTopKMoeM5 + lane;
+            if (M > 1) {
+                m5_armazenar_i32_mall(topk_ids + dst_off, my_id);
+            } else {
+                topk_ids[dst_off] = my_id;
+            }
+            topk_weights[dst_off] = my_sig * inv_s;
+        }
+        if (M > 1) {
+            m5_aguardar_vmcnt0();
+            __builtin_amdgcn_wave_barrier();
+            if (lane == 0) {
+                const uint32_t prev = __hip_atomic_fetch_add(
+                    tile_cnt_u32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+                );
+                lds_ultimo = (prev == static_cast<uint32_t>(M - 1)) ? 1u : 0u;
+            }
+        } else if (lane == 0) {
+            lds_ultimo = 1u;
+        }
+    }
+    __syncthreads();
+
+    if (lds_ultimo == 0u) return;
+
+    if (M > 1 && tid == 0) {
+        __hip_atomic_store(tile_cnt_u32, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    lds_cnt[tid]       = 0u;
+    lds_cnt[tid + 256] = 0u;
+    __syncthreads();
+
+    if (M == 1) {
+        if (tid < kTopKMoeM5) {
+            lds_cnt[my_id]    = 1u;
+            lds.tks[my_id][0] = static_cast<ElemTk>(tid);
+        }
+    } else {
+        const int total = M * kTopKMoeM5;
+        for (int tk = tid; tk < total; tk += 256) {
+            const int e = m5_carregar_i32_mall(topk_ids + tk);
+            if (e >= 0 && e < kNumEspMoeM5) {
+                const uint32_t pos = atomicAdd(&lds_cnt[e], 1u);
+                if (pos < static_cast<uint32_t>(STRIDE_TKS)) {
+                    lds.tks[e][pos] = static_cast<ElemTk>(tk);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int e_lo = wid * 64 + lane;
+    const int e_hi = 256 + e_lo;
+    const uint32_t c_lo = lds_cnt[e_lo];
+    const uint32_t c_hi = lds_cnt[e_hi];
+    const uint64_t m_lo = __ballot(c_lo > 0u);
+    const uint64_t m_hi = __ballot(c_hi > 0u);
+    if (lane == 0) {
+        lds_mask[wid]     = m_lo;
+        lds_mask[4 + wid] = m_hi;
+    }
+    __syncthreads();
+
+    const uint32_t p0 = static_cast<uint32_t>(__popcll(lds_mask[0]));
+    const uint32_t p1 = static_cast<uint32_t>(__popcll(lds_mask[1]));
+    const uint32_t p2 = static_cast<uint32_t>(__popcll(lds_mask[2]));
+    const uint32_t p3 = static_cast<uint32_t>(__popcll(lds_mask[3]));
+    const uint32_t p4 = static_cast<uint32_t>(__popcll(lds_mask[4]));
+    const uint32_t p5 = static_cast<uint32_t>(__popcll(lds_mask[5]));
+    const uint32_t p6 = static_cast<uint32_t>(__popcll(lds_mask[6]));
+    const uint32_t p7 = static_cast<uint32_t>(__popcll(lds_mask[7]));
+
+    const uint32_t o1 = p0;
+    const uint32_t o2 = o1 + p1;
+    const uint32_t o3 = o2 + p2;
+    const uint32_t o4 = o3 + p3;
+    const uint32_t o5 = o4 + p4;
+    const uint32_t o6 = o5 + p5;
+    const uint32_t o7 = o6 + p6;
+    if (tid == 0) {
+        d_n_unicos[0] = static_cast<int32_t>(o7 + p7);
+    }
+
+    const uint64_t below = (1ULL << lane) - 1ULL;
+    const uint32_t off_lo = (wid == 0) ? 0u : ((wid == 1) ? o1 : ((wid == 2) ? o2 : o3));
+    const uint32_t off_hi = (wid == 0) ? o4 : ((wid == 1) ? o5 : ((wid == 2) ? o6 : o7));
+    constexpr uint32_t kMaxC = static_cast<uint32_t>(STRIDE_TKS);
+
+    if (c_lo > 0u) {
+        const uint32_t u = off_lo + static_cast<uint32_t>(__popcll(m_lo & below));
+        const uint32_t c = (c_lo > kMaxC) ? kMaxC : c_lo;
+        uniq_eid[u] = e_lo;
+        uniq_cnt[u] = static_cast<int32_t>(c);
+        int32_t* dst = uniq_tks + static_cast<int64_t>(u) * STRIDE_TKS;
+        for (uint32_t j = 0u; j < c; ++j) {
+            dst[j] = static_cast<int32_t>(lds.tks[e_lo][j]);
+        }
+    }
+    if (c_hi > 0u) {
+        const uint32_t u = off_hi + static_cast<uint32_t>(__popcll(m_hi & below));
+        const uint32_t c = (c_hi > kMaxC) ? kMaxC : c_hi;
+        uniq_eid[u] = e_hi;
+        uniq_cnt[u] = static_cast<int32_t>(c);
+        int32_t* dst = uniq_tks + static_cast<int64_t>(u) * STRIDE_TKS;
+        for (uint32_t j = 0u; j < c; ++j) {
+            dst[j] = static_cast<int32_t>(lds.tks[e_hi][j]);
+        }
+    }
+}
+
+/**
+ * @brief Lança roteamento Top-10 paralelo (`M` CTAs em `M` CUs) + agrupamento bitmap last-CTA em 1 único lançamento (`0-ULP`).
+ *
+ * @param logits_f32 Logits FP32 `[M, 512]`.
+ * @param biases_f32 Vieses FP32 `[512]`.
+ * @param tile_cnt_u32 Contador GPU `[1]` uint32 inicializado com `0` e auto-zerado pelo último CTA.
+ * @param topk_ids Saída `[M, 10]` int32.
+ * @param topk_w Saída `[M, 10]` float32.
+ * @param uniq_eid Saída `[M * 10]` int32 em ordem crescente de `eid`.
+ * @param uniq_cnt Saída `[M * 10]` int32.
+ * @param uniq_tks Saída `[M * 10, 16]` (`M <= 16`) ou `[M * 10, 32]` (`M > 16`) int32.
+ * @param d_n_unicos Saída escalar `[1]` int32.
+ * @param routed_scale Fator de escala (`3.16f`).
+ * @param M Número de tokens (`0..32`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso ou `M == 0`, `-1` se parâmetros/ponteiros inválidos).
+ * @llmdoc 1 único lançamento para todo `1 <= M <= 32`, `M` CUs paralelas, `0-ULP` bit-idêntico e HIP-Graph-safe.
+ */
+extern "C" int mk_m5_moe_rotear_agrupar_1launch(
+    const void* logits_f32,
+    const void* biases_f32,
+    void* tile_cnt_u32,
+    void* topk_ids,
+    void* topk_w,
+    void* uniq_eid,
+    void* uniq_cnt,
+    void* uniq_tks,
+    void* d_n_unicos,
+    float routed_scale,
+    int M,
+    void* stream
+) {
+    if (M < 0 || M > 32) return -1;
+    if (M == 0) return 0;
+    if (!logits_f32 || !biases_f32 || !tile_cnt_u32 || !topk_ids || !topk_w ||
+        !uniq_eid || !uniq_cnt || !uniq_tks || !d_n_unicos) {
+        return -1;
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    if (M <= 16) {
+        hipLaunchKernelGGL(
+            (kernel_m5_moe_rotear_agrupar_1launch<16>),
+            dim3(static_cast<unsigned int>(M)), dim3(256), 0, st,
+            static_cast<const float*>(logits_f32),
+            static_cast<const float*>(biases_f32),
+            static_cast<uint32_t*>(tile_cnt_u32),
+            static_cast<int32_t*>(topk_ids),
+            static_cast<float*>(topk_w),
+            static_cast<int32_t*>(uniq_eid),
+            static_cast<int32_t*>(uniq_cnt),
+            static_cast<int32_t*>(uniq_tks),
+            static_cast<int32_t*>(d_n_unicos),
+            routed_scale, M
+        );
+    } else {
+        hipLaunchKernelGGL(
+            (kernel_m5_moe_rotear_agrupar_1launch<32>),
+            dim3(static_cast<unsigned int>(M)), dim3(256), 0, st,
+            static_cast<const float*>(logits_f32),
+            static_cast<const float*>(biases_f32),
+            static_cast<uint32_t*>(tile_cnt_u32),
+            static_cast<int32_t*>(topk_ids),
+            static_cast<float*>(topk_w),
+            static_cast<int32_t*>(uniq_eid),
+            static_cast<int32_t*>(uniq_cnt),
+            static_cast<int32_t*>(uniq_tks),
+            static_cast<int32_t*>(d_n_unicos),
+            routed_scale, M
+        );
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+/**
  * @brief Lança roteamento rápido `WG = 256` (2 experts/thread) isoladamente.
  *
  * @param logits_f32 Logits FP32 `[M, 512]`.
@@ -1063,11 +1650,11 @@ extern "C" int mk_m5_moe_rotear_rapido_w256(
 }
 
 /**
- * @brief Lança roteamento + agrupamento MoE ultra-rápido (`WG = 256`) para `M = 1..32` (100% compatível com `uniq_*`).
+ * @brief Lança roteamento + agrupamento MoE ultra-rápido para `M = 1..32` (100% compatível com `uniq_*`).
  *
- * Para `M = 1..4`, despacha o kernel fundido em 1 único lançamento (`kernel_m5_moe_rotear_agrupar_rapido_m16`),
- * eliminando 1 kernel launch e o round-trip global de `topk_ids`. Para `5 <= M <= 32`, despacha `rotear_rapido_w256`
- * em `M` CUs paralelos seguido de `agrupar_rapido_m16`/`_m32` (`WG = 256`, bitmap 512 bits + `__popcll`).
+ * Para `M = 1..16`, despacha o kernel fundido em 1 único lançamento (`WG = 256` em `M <= 4`, `WG = 512` em `5 <= M <= 8`,
+ * `WG = 1024` em `9 <= M <= 16`), eliminando o 2º kernel launch e o round-trip global de `topk_ids`. Para `17 <= M <= 32`,
+ * despacha `rotear_rapido_w256` (10 barreiras) em `M` CUs paralelos seguido de `agrupar_rapido_m32`.
  *
  * @param logits_f32 Logits FP32 `[M, 512]`.
  * @param biases_f32 Vieses FP32 `[512]`.
@@ -1081,7 +1668,7 @@ extern "C" int mk_m5_moe_rotear_rapido_w256(
  * @param M Número de tokens (`1..32`).
  * @param stream Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc 100% determinístico e HIP-Graph-safe; reduz `rotear + agrupar` de `~17 us` para `~5–6 us` por camada MoE.
+ * @llmdoc 100% determinístico (`0-ULP`) e HIP-Graph-safe; 1 único lançamento para todo `1 <= M <= 16`.
  */
 extern "C" int mk_m5_moe_rotear_agrupar_fast(
     const void* logits_f32,
@@ -1119,6 +1706,38 @@ extern "C" int mk_m5_moe_rotear_agrupar_fast(
         );
         return static_cast<int>(hipGetLastError());
     }
+    if (M <= 8) {
+        hipLaunchKernelGGL(
+            (kernel_m5_moe_rotear_agrupar_rapido_multi_m16<8>),
+            dim3(1), dim3(512), 0, st,
+            static_cast<const float*>(logits_f32),
+            static_cast<const float*>(biases_f32),
+            static_cast<int32_t*>(topk_ids),
+            static_cast<float*>(topk_w),
+            static_cast<int32_t*>(uniq_eid),
+            static_cast<int32_t*>(uniq_cnt),
+            static_cast<int32_t*>(uniq_tks),
+            static_cast<int32_t*>(d_n_unicos),
+            routed_scale, M
+        );
+        return static_cast<int>(hipGetLastError());
+    }
+    if (M <= 16) {
+        hipLaunchKernelGGL(
+            (kernel_m5_moe_rotear_agrupar_rapido_multi_m16<16>),
+            dim3(1), dim3(1024), 0, st,
+            static_cast<const float*>(logits_f32),
+            static_cast<const float*>(biases_f32),
+            static_cast<int32_t*>(topk_ids),
+            static_cast<float*>(topk_w),
+            static_cast<int32_t*>(uniq_eid),
+            static_cast<int32_t*>(uniq_cnt),
+            static_cast<int32_t*>(uniq_tks),
+            static_cast<int32_t*>(d_n_unicos),
+            routed_scale, M
+        );
+        return static_cast<int>(hipGetLastError());
+    }
 
     hipLaunchKernelGGL(
         kernel_m5_moe_rotear_rapido_w256,
@@ -1132,29 +1751,16 @@ extern "C" int mk_m5_moe_rotear_agrupar_fast(
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return static_cast<int>(err);
 
-    if (M <= 16) {
-        hipLaunchKernelGGL(
-            kernel_m5_moe_agrupar_rapido_m16,
-            dim3(1), dim3(256), 0, st,
-            static_cast<const int32_t*>(topk_ids),
-            static_cast<int32_t*>(uniq_eid),
-            static_cast<int32_t*>(uniq_cnt),
-            static_cast<int32_t*>(uniq_tks),
-            static_cast<int32_t*>(d_n_unicos),
-            M
-        );
-    } else {
-        hipLaunchKernelGGL(
-            kernel_m5_moe_agrupar_rapido_m32,
-            dim3(1), dim3(256), 0, st,
-            static_cast<const int32_t*>(topk_ids),
-            static_cast<int32_t*>(uniq_eid),
-            static_cast<int32_t*>(uniq_cnt),
-            static_cast<int32_t*>(uniq_tks),
-            static_cast<int32_t*>(d_n_unicos),
-            M
-        );
-    }
+    hipLaunchKernelGGL(
+        kernel_m5_moe_agrupar_rapido_m32,
+        dim3(1), dim3(256), 0, st,
+        static_cast<const int32_t*>(topk_ids),
+        static_cast<int32_t*>(uniq_eid),
+        static_cast<int32_t*>(uniq_cnt),
+        static_cast<int32_t*>(uniq_tks),
+        static_cast<int32_t*>(d_n_unicos),
+        M
+    );
     return static_cast<int>(hipGetLastError());
 }
 
@@ -1498,10 +2104,450 @@ __global__ void kernel_m5_gdp_hh3_spec_strided_fp32(
 }
 
 /**
+ * @brief Recorrência GDP Householder-3 em FP32 fundida com normalização Mamba2 (`norm(o * silu(gate))`) no epílogo.
+ *
+ * Grid: `dim3(40, B)`, Block: `dim3(512)` (`8` waves por cabeça `h`: cada wave `wid = 0..7` mantém `8` linhas de `D_V = 64`
+ * em registradores). Ao final dos `T <= 8` passos, um único `__syncthreads()` publica `lds_y[8][64]` (`2 KiB` LDS) e as waves
+ * `wid = 0..T-1` normalizam cada passo `t = wid` simultaneamente, eliminando `out_f32` e `kernel_m5_mamba2_onorm_bf16`.
+ *
+ * @param qkv_gate_db Tensor fundido `[B * T, stride_cols]` BF16 pós-conv1d+SiLU nas colunas `0..28159`.
+ * @param a_log Parâmetro `A_log` `[40]` BF16.
+ * @param dt_bias Parâmetro `dt_bias` `[40]` BF16.
+ * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (lido e atualizado ao final).
+ * @param slot_ids Índices dos slots `[B]` int32.
+ * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
+ * @param out_bf16 Saída normalizada pronta para `wo` `[B * T, 2560]` BF16.
+ * @param B Número de sequências.
+ * @param T Passos por sequência (`1..8`).
+ * @param stride_cols Passo em elementos BF16 entre linhas (`>= 30880`, múltiplo de 8).
+ * @param lower_bound Piso do log-decaimento (`-20.0f`).
+ * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
+ * @llmdoc `2,048 B` (`2.0 KiB`) LDS (`Occ=2` com 512t = 16 waves/CU), `1` único `__syncthreads()`, `0` `ds_bpermute`, `0-ULP`.
+ */
+__launch_bounds__(512, 2)
+__global__ void kernel_m5_gdp_hh3_onorm_strided_bf16(
+    const uint16_t* __restrict__ qkv_gate_db,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    float* __restrict__ S_pool,
+    const int32_t* __restrict__ slot_ids,
+    const uint16_t* __restrict__ o_norm_w,
+    uint16_t* __restrict__ out_bf16,
+    int B,
+    int T,
+    int stride_cols,
+    float lower_bound,
+    float eps
+) {
+    const int h = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= B || h >= kGdpCabecasM5 || T <= 0) return;
+
+    const int slot = slot_ids[b];
+    if (slot < 0) return;
+
+    const int tid     = static_cast<int>(threadIdx.x); // 0..511
+    const int v_tile  = tid >> 6;                      // 0..7
+    const int lane    = tid & 63;                      // 0..63
+    const int v_loc   = lane >> 4;                     // 0..3
+    const int k_lane  = lane & 15;                     // 0..15
+    const int v_glob0 = v_tile * 8 + v_loc;
+    const int v_glob1 = v_glob0 + 4;
+
+    __shared__ float lds_y[8][kGdpDimVM5]; // 2048 B
+
+    const int64_t s_head_base = (static_cast<int64_t>(slot) * kGdpCabecasM5 + h) * kGdpDimVM5;
+    float* S_row0 = S_pool + (s_head_base + v_glob0) * kGdpDimKM5;
+    float* S_row1 = S_pool + (s_head_base + v_glob1) * kGdpDimKM5;
+
+    struct Entradas {
+        uint4 k[3];
+        uint4 q;
+        uint32_t v[3][2];
+        uint32_t beta[3];
+        uint32_t decay;
+    };
+    auto ler_u4 = [](const uint16_t* e) __attribute__((always_inline)) {
+        const uint4 u = *reinterpret_cast<const uint4*>(e);
+        return make_uint4(u.x, u.y, u.z, u.w);
+    };
+    auto emitir = [&](Entradas& e, int t) __attribute__((always_inline)) {
+        const uint16_t* row = qkv_gate_db + static_cast<int64_t>(b * T + (t < T ? t : T - 1)) * stride_cols;
+        e.decay = row[kGdpOffDecayM5 + h];
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            e.k[hh]    = ler_u4(row + 5120 + (h * 3 + hh) * 128 + k_lane * 8);
+            e.beta[hh] = row[kGdpOffBetaM5 + h * 3 + hh];
+            e.v[hh][0] = row[20480 + (h * 3 + hh) * 64 + v_glob0];
+            e.v[hh][1] = row[20480 + (h * 3 + hh) * 64 + v_glob1];
+        }
+        e.q = ler_u4(row + h * 128 + k_lane * 8);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    Entradas ea, eb;
+    emitir(ea, 0);
+
+    float s0[8], s1[8];
+    {
+        const float4* src0 = reinterpret_cast<const float4*>(S_row0 + k_lane * 8);
+        const float4* src1 = reinterpret_cast<const float4*>(S_row1 + k_lane * 8);
+        const float4 p00 = src0[0], p01 = src0[1];
+        const float4 p10 = src1[0], p11 = src1[1];
+        s0[0] = p00.x; s0[1] = p00.y; s0[2] = p00.z; s0[3] = p00.w;
+        s0[4] = p01.x; s0[5] = p01.y; s0[6] = p01.z; s0[7] = p01.w;
+        s1[0] = p10.x; s1[1] = p10.y; s1[2] = p10.z; s1[3] = p10.w;
+        s1[4] = p11.x; s1[5] = p11.y; s1[6] = p11.z; s1[7] = p11.w;
+    }
+
+    __builtin_amdgcn_sched_barrier(0);
+    if (T > 1) {
+        emitir(eb, 1);
+    }
+
+    const float exp_alog = expf(bf16_para_f32(a_log[h]));
+    const float dtb      = bf16_para_f32(dt_bias[h]);
+    constexpr float kQScale = 0.08838834764831844f;
+
+    auto unpack_u4_bf16 = [](uint4 u, float dst[8]) {
+        dst[0] = bf16_para_f32(static_cast<uint16_t>(u.x & 0xFFFFu));
+        dst[1] = bf16_para_f32(static_cast<uint16_t>(u.x >> 16));
+        dst[2] = bf16_para_f32(static_cast<uint16_t>(u.y & 0xFFFFu));
+        dst[3] = bf16_para_f32(static_cast<uint16_t>(u.y >> 16));
+        dst[4] = bf16_para_f32(static_cast<uint16_t>(u.z & 0xFFFFu));
+        dst[5] = bf16_para_f32(static_cast<uint16_t>(u.z >> 16));
+        dst[6] = bf16_para_f32(static_cast<uint16_t>(u.w & 0xFFFFu));
+        dst[7] = bf16_para_f32(static_cast<uint16_t>(u.w >> 16));
+    };
+
+    auto passo = [&](const Entradas& e, int t) __attribute__((always_inline)) {
+        const float dx    = bf16_para_f32(static_cast<uint16_t>(e.decay)) + dtb;
+        const float sp    = (dx <= 20.0f) ? logf(1.0f + expf(dx)) : dx;
+        const float g_dec = expf(fmaxf(-exp_alog * sp, lower_bound));
+
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            if (hh == 0) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s0[i] *= g_dec;
+                    s1[i] *= g_dec;
+                }
+            }
+            float kv[8];
+            unpack_u4_bf16(e.k[hh], kv);
+
+            float kn2 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kn2 = fmaf(kv[i], kv[i], kn2);
+            const float k_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(kn2)) + 1e-6f);
+
+            float pred0 = 0.0f;
+            float pred1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv[i] *= k_inv;
+                pred0 = fmaf(s0[i], kv[i], pred0);
+                pred1 = fmaf(s1[i], kv[i], pred1);
+            }
+            const float pred0_tot = broadcast_dpp16(reduzir_soma_dpp16(pred0));
+            const float pred1_tot = broadcast_dpp16(reduzir_soma_dpp16(pred1));
+
+            const float bh     = 1.0f / (1.0f + expf(-bf16_para_f32(static_cast<uint16_t>(e.beta[hh]))));
+            const float delta0 = (bf16_para_f32(static_cast<uint16_t>(e.v[hh][0])) - pred0_tot) * bh;
+            const float delta1 = (bf16_para_f32(static_cast<uint16_t>(e.v[hh][1])) - pred1_tot) * bh;
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s0[i] = fmaf(delta0, kv[i], s0[i]);
+                s1[i] = fmaf(delta1, kv[i], s1[i]);
+            }
+        }
+
+        float qv[8];
+        unpack_u4_bf16(e.q, qv);
+
+        float qn2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) qn2 = fmaf(qv[i], qv[i], qn2);
+        const float q_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(qn2)) + 1e-6f) * kQScale;
+
+        float ot0 = 0.0f;
+        float ot1 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float qhat = qv[i] * q_inv;
+            ot0 = fmaf(s0[i], qhat, ot0);
+            ot1 = fmaf(s1[i], qhat, ot1);
+        }
+        ot0 = reduzir_soma_dpp16(ot0);
+        ot1 = reduzir_soma_dpp16(ot1);
+        if (k_lane == 15) {
+            lds_y[t][v_glob0] = ot0;
+            lds_y[t][v_glob1] = ot1;
+        }
+    };
+
+    #pragma unroll 1
+    for (int t = 0;; t += 2) {
+        passo(ea, t);
+        if (t + 1 >= T) break;
+        emitir(ea, t + 2);
+        passo(eb, t + 1);
+        if (t + 2 >= T) break;
+        emitir(eb, t + 3);
+    }
+
+    float4* dst0 = reinterpret_cast<float4*>(S_row0 + k_lane * 8);
+    float4* dst1 = reinterpret_cast<float4*>(S_row1 + k_lane * 8);
+    dst0[0] = make_float4(s0[0], s0[1], s0[2], s0[3]);
+    dst0[1] = make_float4(s0[4], s0[5], s0[6], s0[7]);
+    dst1[0] = make_float4(s1[0], s1[1], s1[2], s1[3]);
+    dst1[1] = make_float4(s1[4], s1[5], s1[6], s1[7]);
+
+    __syncthreads();
+
+    if (v_tile < T) {
+        const int tok_out      = b * T + v_tile;
+        const int64_t off_out  = (static_cast<int64_t>(tok_out) * kGdpCabecasM5 + h) * kGdpDimVM5 + lane;
+        const int64_t off_gate = static_cast<int64_t>(tok_out) * stride_cols + kGdpOffGateM5 + h * kGdpDimVM5 + lane;
+        const float o   = lds_y[v_tile][lane];
+        const float g   = bf16_para_f32(qkv_gate_db[off_gate]);
+        const float ga  = o * (g / (1.0f + expf(-g)));
+        const float ss  = reduzir_soma_wave64(ga * ga);
+        const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
+        const float w   = bf16_para_f32(o_norm_w[h * kGdpDimVM5 + lane]);
+        out_bf16[off_out] = f32_para_bf16(ga * inv * w);
+    }
+}
+
+/**
+ * @brief Recorrência GDP Householder-3 especulativa em FP32 fundida com normalização Mamba2 (`norm(o * silu(gate))`) no epílogo.
+ *
+ * Grid: `dim3(40, B)`, Block: `dim3(512)` (`8` waves por cabeça `h`). NÃO muta `S_pool`; grava snapshot exato em
+ * `S_snap [B, T, 40, 64, 128]` após cada passo `t` via `armazenar_f4_nt`, acumula `y` em `lds_y[8][64]` (`2 KiB` LDS)
+ * e, após um único `__syncthreads()`, normaliza até `8` passos `t = 0..T-1` simultaneamente nas waves `wid = 0..T-1`.
+ *
+ * @param qkv_gate_db Tensor fundido `[B * T, stride_cols]` BF16 pós-conv1d+SiLU nas colunas `0..28159`.
+ * @param a_log Parâmetro `A_log` `[40]` BF16.
+ * @param dt_bias Parâmetro `dt_bias` `[40]` BF16.
+ * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (somente leitura).
+ * @param S_snap Snapshots por passo `[B, T, 40, 64, 128]` FP32 (escrita non-temporal via `armazenar_f4_nt`).
+ * @param slot_ids Índices dos slots `[B]` int32.
+ * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
+ * @param out_bf16 Saída normalizada pronta para `wo` `[B * T, 2560]` BF16.
+ * @param B Número de sequências.
+ * @param T Passos especulativos (`1..8`).
+ * @param stride_cols Passo em elementos BF16 entre linhas (`>= 30880`, múltiplo de 8).
+ * @param lower_bound Piso do log-decaimento (`-20.0f`).
+ * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
+ * @llmdoc `2,048 B` (`2.0 KiB`) LDS (`Occ=2` com 512t = 16 waves/CU), `1` único `__syncthreads()`, `0` `ds_bpermute`,
+ *         gravação NT de `S_snap` blindando o MALL de `256 MiB`, `0-ULP` bit-idêntico.
+ */
+__launch_bounds__(512, 2)
+__global__ void kernel_m5_gdp_hh3_onorm_spec_strided_bf16(
+    const uint16_t* __restrict__ qkv_gate_db,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    const float* __restrict__ S_pool,
+    float* __restrict__ S_snap,
+    const int32_t* __restrict__ slot_ids,
+    const uint16_t* __restrict__ o_norm_w,
+    uint16_t* __restrict__ out_bf16,
+    int B,
+    int T,
+    int stride_cols,
+    float lower_bound,
+    float eps
+) {
+    const int h = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= B || h >= kGdpCabecasM5 || T <= 0) return;
+
+    const int slot = slot_ids[b];
+    if (slot < 0) return;
+
+    const int tid     = static_cast<int>(threadIdx.x); // 0..511
+    const int v_tile  = tid >> 6;                      // 0..7
+    const int lane    = tid & 63;                      // 0..63
+    const int v_loc   = lane >> 4;                     // 0..3
+    const int k_lane  = lane & 15;                     // 0..15
+    const int v_glob0 = v_tile * 8 + v_loc;
+    const int v_glob1 = v_glob0 + 4;
+
+    __shared__ float lds_y[8][kGdpDimVM5]; // 2048 B
+
+    const int64_t s_head_base = (static_cast<int64_t>(slot) * kGdpCabecasM5 + h) * kGdpDimVM5;
+    const float* S_row0 = S_pool + (s_head_base + v_glob0) * kGdpDimKM5;
+    const float* S_row1 = S_pool + (s_head_base + v_glob1) * kGdpDimKM5;
+
+    struct Entradas {
+        uint4 k[3];
+        uint4 q;
+        uint32_t v[3][2];
+        uint32_t beta[3];
+        uint32_t decay;
+    };
+    auto ler_u4 = [](const uint16_t* e) __attribute__((always_inline)) {
+        const uint4 u = *reinterpret_cast<const uint4*>(e);
+        return make_uint4(u.x, u.y, u.z, u.w);
+    };
+    auto emitir = [&](Entradas& e, int t) __attribute__((always_inline)) {
+        const uint16_t* row = qkv_gate_db + static_cast<int64_t>(b * T + (t < T ? t : T - 1)) * stride_cols;
+        e.decay = row[kGdpOffDecayM5 + h];
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            e.k[hh]    = ler_u4(row + 5120 + (h * 3 + hh) * 128 + k_lane * 8);
+            e.beta[hh] = row[kGdpOffBetaM5 + h * 3 + hh];
+            e.v[hh][0] = row[20480 + (h * 3 + hh) * 64 + v_glob0];
+            e.v[hh][1] = row[20480 + (h * 3 + hh) * 64 + v_glob1];
+        }
+        e.q = ler_u4(row + h * 128 + k_lane * 8);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    Entradas ea, eb;
+    emitir(ea, 0);
+
+    float s0[8], s1[8];
+    {
+        const float4* src0 = reinterpret_cast<const float4*>(S_row0 + k_lane * 8);
+        const float4* src1 = reinterpret_cast<const float4*>(S_row1 + k_lane * 8);
+        const float4 p00 = src0[0], p01 = src0[1];
+        const float4 p10 = src1[0], p11 = src1[1];
+        s0[0] = p00.x; s0[1] = p00.y; s0[2] = p00.z; s0[3] = p00.w;
+        s0[4] = p01.x; s0[5] = p01.y; s0[6] = p01.z; s0[7] = p01.w;
+        s1[0] = p10.x; s1[1] = p10.y; s1[2] = p10.z; s1[3] = p10.w;
+        s1[4] = p11.x; s1[5] = p11.y; s1[6] = p11.z; s1[7] = p11.w;
+    }
+
+    __builtin_amdgcn_sched_barrier(0);
+    if (T > 1) {
+        emitir(eb, 1);
+    }
+
+    const float exp_alog = expf(bf16_para_f32(a_log[h]));
+    const float dtb      = bf16_para_f32(dt_bias[h]);
+    constexpr float kQScale = 0.08838834764831844f;
+
+    auto unpack_u4_bf16 = [](uint4 u, float dst[8]) {
+        dst[0] = bf16_para_f32(static_cast<uint16_t>(u.x & 0xFFFFu));
+        dst[1] = bf16_para_f32(static_cast<uint16_t>(u.x >> 16));
+        dst[2] = bf16_para_f32(static_cast<uint16_t>(u.y & 0xFFFFu));
+        dst[3] = bf16_para_f32(static_cast<uint16_t>(u.y >> 16));
+        dst[4] = bf16_para_f32(static_cast<uint16_t>(u.z & 0xFFFFu));
+        dst[5] = bf16_para_f32(static_cast<uint16_t>(u.z >> 16));
+        dst[6] = bf16_para_f32(static_cast<uint16_t>(u.w & 0xFFFFu));
+        dst[7] = bf16_para_f32(static_cast<uint16_t>(u.w >> 16));
+    };
+
+    auto passo = [&](const Entradas& e, int t) __attribute__((always_inline)) {
+        const float dx    = bf16_para_f32(static_cast<uint16_t>(e.decay)) + dtb;
+        const float sp    = (dx <= 20.0f) ? logf(1.0f + expf(dx)) : dx;
+        const float g_dec = expf(fmaxf(-exp_alog * sp, lower_bound));
+
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            if (hh == 0) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s0[i] *= g_dec;
+                    s1[i] *= g_dec;
+                }
+            }
+            float kv[8];
+            unpack_u4_bf16(e.k[hh], kv);
+
+            float kn2 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kn2 = fmaf(kv[i], kv[i], kn2);
+            const float k_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(kn2)) + 1e-6f);
+
+            float pred0 = 0.0f;
+            float pred1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv[i] *= k_inv;
+                pred0 = fmaf(s0[i], kv[i], pred0);
+                pred1 = fmaf(s1[i], kv[i], pred1);
+            }
+            const float pred0_tot = broadcast_dpp16(reduzir_soma_dpp16(pred0));
+            const float pred1_tot = broadcast_dpp16(reduzir_soma_dpp16(pred1));
+
+            const float bh     = 1.0f / (1.0f + expf(-bf16_para_f32(static_cast<uint16_t>(e.beta[hh]))));
+            const float delta0 = (bf16_para_f32(static_cast<uint16_t>(e.v[hh][0])) - pred0_tot) * bh;
+            const float delta1 = (bf16_para_f32(static_cast<uint16_t>(e.v[hh][1])) - pred1_tot) * bh;
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s0[i] = fmaf(delta0, kv[i], s0[i]);
+                s1[i] = fmaf(delta1, kv[i], s1[i]);
+            }
+        }
+
+        const int64_t snap_head_base = ((static_cast<int64_t>(b) * T + t) * kGdpCabecasM5 + h) * kGdpDimVM5;
+        float* snap_0 = S_snap + (snap_head_base + v_glob0) * kGdpDimKM5 + k_lane * 8;
+        float* snap_1 = S_snap + (snap_head_base + v_glob1) * kGdpDimKM5 + k_lane * 8;
+        armazenar_f4_nt(snap_0 + 0, s0[0], s0[1], s0[2], s0[3]);
+        armazenar_f4_nt(snap_0 + 4, s0[4], s0[5], s0[6], s0[7]);
+        armazenar_f4_nt(snap_1 + 0, s1[0], s1[1], s1[2], s1[3]);
+        armazenar_f4_nt(snap_1 + 4, s1[4], s1[5], s1[6], s1[7]);
+
+        float qv[8];
+        unpack_u4_bf16(e.q, qv);
+
+        float qn2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) qn2 = fmaf(qv[i], qv[i], qn2);
+        const float q_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(qn2)) + 1e-6f) * kQScale;
+
+        float ot0 = 0.0f;
+        float ot1 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float qhat = qv[i] * q_inv;
+            ot0 = fmaf(s0[i], qhat, ot0);
+            ot1 = fmaf(s1[i], qhat, ot1);
+        }
+        ot0 = reduzir_soma_dpp16(ot0);
+        ot1 = reduzir_soma_dpp16(ot1);
+        if (k_lane == 15) {
+            lds_y[t][v_glob0] = ot0;
+            lds_y[t][v_glob1] = ot1;
+        }
+    };
+
+    #pragma unroll 1
+    for (int t = 0;; t += 2) {
+        passo(ea, t);
+        if (t + 1 >= T) break;
+        emitir(ea, t + 2);
+        passo(eb, t + 1);
+        if (t + 2 >= T) break;
+        emitir(eb, t + 3);
+    }
+
+    __syncthreads();
+
+    if (v_tile < T) {
+        const int tok_out      = b * T + v_tile;
+        const int64_t off_out  = (static_cast<int64_t>(tok_out) * kGdpCabecasM5 + h) * kGdpDimVM5 + lane;
+        const int64_t off_gate = static_cast<int64_t>(tok_out) * stride_cols + kGdpOffGateM5 + h * kGdpDimVM5 + lane;
+        const float o   = lds_y[v_tile][lane];
+        const float g   = bf16_para_f32(qkv_gate_db[off_gate]);
+        const float ga  = o * (g / (1.0f + expf(-g)));
+        const float ss  = reduzir_soma_wave64(ga * ga);
+        const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
+        const float w   = bf16_para_f32(o_norm_w[h * kGdpDimVM5 + lane]);
+        out_bf16[off_out] = f32_para_bf16(ga * inv * w);
+    }
+}
+
+/**
  * @brief Lança cadeia GDP completa zero-unpack lendo diretamente `qkv_gate_db [B * T, 30880]` BF16!
  *
- * Encadeia `conv1d_silu_strided` (in-place em `[0..28159]`) -> `hh3_strided` -> `mamba2_onorm` (com `stride_gate = 30880`),
- * sem desempacotamento e sem um 2º GEMM para `w_decay_beta`.
+ * Encadeia `conv1d_silu_strided` (in-place em `[0..28159]`) -> `hh3_onorm_strided` (com normalização Mamba2 fundida
+ * em `lds_y[8][64]`), sem desempacotamento, sem 2º GEMM para `w_decay_beta` e sem 3º kernel launch para `o_norm`.
  *
  * @param qkv_gate_db Buffer fundido `[B * T, 30880]` BF16 (`28160 qkv | 2560 gate | 40 decay | 120 beta`; `qkv` atualizado in-place).
  * @param conv_state Estado de convolução `[max_slots, 28160, 3]` BF16.
@@ -1510,16 +2556,16 @@ __global__ void kernel_m5_gdp_hh3_spec_strided_fp32(
  * @param dt_bias `dt_bias` `[40]` BF16.
  * @param S_pool Pool de estados `[max_slots, 40, 64, 128]` FP32.
  * @param slot_ids Slots `[B]` int32.
- * @param out_f32 Intermediário `[B * T, 40, 64]` FP32.
+ * @param out_f32 Buffer legado `[B * T, 40, 64]` FP32 (preservado na ABI; não acessado pelo epílogo fundido).
  * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
  * @param out_bf16 Saída pronta para `wo` `[B * T, 2560]` BF16.
  * @param B Número de sequências.
- * @param T Tokens por sequência.
+ * @param T Tokens por sequência (`1..8`).
  * @param lower_bound Piso do log-decaimento (`-20.0f`).
  * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
  * @param stream Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc 100% HIP-Graph-safe.
+ * @llmdoc 100% HIP-Graph-safe, 2 lançamentos por camada GDP (`0-ULP` bit-idêntico).
  */
 extern "C" int mk_m5_gdp_completo_strided_bf16(
     void* qkv_gate_db,
@@ -1541,9 +2587,10 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
     if (B < 0 || T < 0 || T > 8) return -1;
     if (B == 0 || T == 0) return 0;
     if (!qkv_gate_db || !conv_state || !conv_w || !a_log || !dt_bias ||
-        !S_pool || !slot_ids || !out_f32 || !o_norm_w || !out_bf16) {
+        !S_pool || !slot_ids || !o_norm_w || !out_bf16) {
         return -1;
     }
+    (void)out_f32;
 
     hipStream_t st = reinterpret_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
@@ -1559,31 +2606,16 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
     if (err != hipSuccess) return static_cast<int>(err);
 
     hipLaunchKernelGGL(
-        kernel_m5_gdp_hh3_fp32,
-        dim3(kGdpCabecasM5 * 8, B), dim3(64), 0, st,
-        static_cast<const uint16_t*>(qkv_gate_db), kGdpQkvGateDbDimM5,
-        static_cast<const uint16_t*>(qkv_gate_db) + kGdpOffDecayM5,
-        static_cast<const uint16_t*>(qkv_gate_db) + kGdpOffBetaM5, kGdpQkvGateDbDimM5,
+        kernel_m5_gdp_hh3_onorm_strided_bf16,
+        dim3(kGdpCabecasM5, B), dim3(512), 0, st,
+        static_cast<const uint16_t*>(qkv_gate_db),
         static_cast<const uint16_t*>(a_log),
         static_cast<const uint16_t*>(dt_bias),
         static_cast<float*>(S_pool),
         static_cast<const int32_t*>(slot_ids),
-        static_cast<float*>(out_f32),
-        B, T, lower_bound
-    );
-    err = hipGetLastError();
-    if (err != hipSuccess) return static_cast<int>(err);
-
-    const int M = B * T;
-    const uint16_t* gate_ptr = static_cast<const uint16_t*>(qkv_gate_db) + kGdpOffGateM5;
-    hipLaunchKernelGGL(
-        kernel_m5_mamba2_onorm_bf16,
-        dim3((M * kGdpCabecasM5 + 3) / 4), dim3(256), 0, st,
-        static_cast<const float*>(out_f32),
-        gate_ptr,
         static_cast<const uint16_t*>(o_norm_w),
         static_cast<uint16_t*>(out_bf16),
-        eps, M, kGdpQkvGateDbDimM5
+        B, T, kGdpQkvGateDbDimM5, lower_bound, eps
     );
     return static_cast<int>(hipGetLastError());
 }
@@ -1592,7 +2624,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
  * @brief Lança cadeia GDP especulativa zero-unpack lendo diretamente `qkv_gate_db [B * T, 30880]` BF16!
  *
  * Preserva `conv_state` e `S_pool` intactos, grava `conv_ring` e `S_snap` para commit O(1) via `mk_m5_gdp_commit_spec_all`,
- * sem desempacotamento nem 2º GEMM para `w_decay_beta`.
+ * com normalização Mamba2 fundida diretamente no epílogo de `kernel_m5_gdp_hh3_onorm_spec_strided_bf16`.
  *
  * @param qkv_gate_db Buffer fundido `[B * T, 30880]` BF16 (`28160 qkv | 2560 gate | 40 decay | 120 beta`; `qkv` atualizado in-place).
  * @param conv_state Estado persistente `[max_slots, 28160, 3]` BF16 (somente leitura).
@@ -1603,7 +2635,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
  * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (somente leitura).
  * @param S_snap Snapshots `[B, T, 40, 64, 128]` FP32 (gravados com `armazenar_f4_nt` sem poluir o MALL).
  * @param slot_ids Slots `[B]` int32.
- * @param out_f32 Intermediário `[B * T, 40, 64]` FP32.
+ * @param out_f32 Buffer legado `[B * T, 40, 64]` FP32 (preservado na ABI; não acessado pelo epílogo fundido).
  * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
  * @param out_bf16 Saída pronta para `wo` `[B * T, 2560]` BF16.
  * @param B Número de sequências.
@@ -1612,7 +2644,7 @@ extern "C" int mk_m5_gdp_completo_strided_bf16(
  * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
  * @param stream Stream HIP (`hipStream_t`).
  * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
- * @llmdoc 100% HIP-Graph-safe, encadeia `conv1d_spec_strided` -> `hh3_spec_strided` (escrita non-temporal de `S_snap`) -> `kernel_m5_mamba2_onorm_bf16`.
+ * @llmdoc 100% HIP-Graph-safe, encadeia `conv1d_spec_strided` -> `hh3_onorm_spec_strided` (`0-ULP`, 2 launches).
  */
 extern "C" int mk_m5_gdp_spec_strided_bf16(
     void* qkv_gate_db,
@@ -1636,7 +2668,417 @@ extern "C" int mk_m5_gdp_spec_strided_bf16(
     if (B < 0 || T < 0 || T > 8) return -1;
     if (B == 0 || T == 0) return 0;
     if (!qkv_gate_db || !conv_state || !conv_ring || !conv_w || !a_log || !dt_bias ||
-        !S_pool || !S_snap || !slot_ids || !out_f32 || !o_norm_w || !out_bf16) {
+        !S_pool || !S_snap || !slot_ids || !o_norm_w || !out_bf16) {
+        return -1;
+    }
+    (void)out_f32;
+
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        kernel_m5_gdp_conv1d_spec_strided_bf16,
+        dim3((kGdpConvDimM5 + 255) / 256, B), dim3(256), 0, st,
+        static_cast<uint16_t*>(qkv_gate_db),
+        static_cast<const uint16_t*>(conv_state),
+        static_cast<uint16_t*>(conv_ring),
+        static_cast<const uint16_t*>(conv_w),
+        static_cast<const int32_t*>(slot_ids),
+        B, T, kGdpQkvGateDbDimM5
+    );
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return static_cast<int>(err);
+
+    hipLaunchKernelGGL(
+        kernel_m5_gdp_hh3_onorm_spec_strided_bf16,
+        dim3(kGdpCabecasM5, B), dim3(512), 0, st,
+        static_cast<const uint16_t*>(qkv_gate_db),
+        static_cast<const uint16_t*>(a_log),
+        static_cast<const uint16_t*>(dt_bias),
+        static_cast<const float*>(S_pool),
+        static_cast<float*>(S_snap),
+        static_cast<const int32_t*>(slot_ids),
+        static_cast<const uint16_t*>(o_norm_w),
+        static_cast<uint16_t*>(out_bf16),
+        B, T, kGdpQkvGateDbDimM5, lower_bound, eps
+    );
+    return static_cast<int>(hipGetLastError());
+}
+
+/**
+ * @brief Recorrência GDP Householder-3 particionada em `4` CTAs por cabeça (`160 * B` CTAs, `256` threads = `1` linha `S` por grupo de 16 lanes) com `o_norm` last-CTA `0-ULP`.
+ *
+ * Em `B = 1` (`40` cabeças GDP), expande a grade de `40` CTAs (`15,6%` das CUs, `2` waves/SIMD × `2` linhas = `4` linhas/SIMD)
+ * para `160` CTAs (`62,5%` das CUs, `1` wave/SIMD × `1` linha = `1` linha/SIMD -> `4×` menos instruções VALU/DPP sequenciais por SIMD!).
+ * Cada CTA publica suas `16` saídas por passo `t` em `out_f32 [B * T, 40, 64]` e o último dos `4` CTAs da cabeça `(b, h)`
+ * (sincronizado por `onorm_cnt_u32[b * 40 + h]` auto-zerado) executa a RMSNorm Mamba2 `o_norm` na mesma wave64 (`100% 0-ULP`).
+ *
+ * @tparam MODO_SPEC `true` para modo especulativo (preserva `S_pool` e grava `S_snap` com `armazenar_f4_nt`); `false` atualiza `S_pool`.
+ * @param qkv_gate_db Tensor fundido `[B * T, stride_cols]` BF16 pós-conv1d+SiLU nas colunas `0..28159`.
+ * @param a_log Parâmetro `A_log` `[40]` BF16.
+ * @param dt_bias Parâmetro `dt_bias` `[40]` BF16.
+ * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32.
+ * @param S_snap Snapshots por passo `[B, T, 40, 64, 128]` FP32 (usado quando `MODO_SPEC == true`).
+ * @param slot_ids Índices dos slots `[B]` int32.
+ * @param out_f32 Buffer parcial `[B * T, 40, 64]` FP32 em L2/MALL.
+ * @param onorm_cnt_u32 Contadores `[B * 40]` uint32 inicializados com `0` e auto-zerados pelo último CTA da cabeça.
+ * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
+ * @param out_bf16 Saída normalizada pronta para `wo` `[B * T, 2560]` BF16.
+ * @param B Número de sequências.
+ * @param T Passos por sequência (`1..8`).
+ * @param stride_cols Passo em elementos BF16 entre linhas (`>= 30880`).
+ * @param lower_bound Piso do log-decaimento (`-20.0f`).
+ * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
+ * @llmdoc `4 B` LDS (`Occ = 4`), `<= 64` VGPRs, `0` spill, `0` `ds_bpermute`, blindagem NT do MALL em `S_snap`, `0-ULP` bit-idêntico.
+ */
+template <bool MODO_SPEC>
+__launch_bounds__(256, 4)
+__global__ void kernel_m5_gdp_hh3_onorm_4cta_strided_bf16(
+    const uint16_t* __restrict__ qkv_gate_db,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    float* __restrict__ S_pool,
+    float* __restrict__ S_snap,
+    const int32_t* __restrict__ slot_ids,
+    float* __restrict__ out_f32,
+    uint32_t* __restrict__ onorm_cnt_u32,
+    const uint16_t* __restrict__ o_norm_w,
+    uint16_t* __restrict__ out_bf16,
+    int B,
+    int T,
+    int stride_cols,
+    float lower_bound,
+    float eps
+) {
+    const int h     = static_cast<int>(blockIdx.x) >> 2;
+    const int v_cta = static_cast<int>(blockIdx.x) & 3;
+    const int b     = static_cast<int>(blockIdx.y);
+    if (b >= B || h >= kGdpCabecasM5 || T <= 0) return;
+
+    const int slot = slot_ids[b];
+    if (slot < 0) return;
+
+    const int tid    = static_cast<int>(threadIdx.x); // 0..255
+    const int wid    = tid >> 6;                      // 0..3
+    const int lane   = tid & 63;                      // 0..63
+    const int k_lane = lane & 15;                     // 0..15
+    const int v_glob = v_cta * 16 + (tid >> 4);       // 0..63 (1 linha de S por grupo de 16 lanes!)
+
+    __shared__ uint32_t lds_ultimo;
+
+    const int64_t s_head_base = (static_cast<int64_t>(slot) * kGdpCabecasM5 + h) * kGdpDimVM5;
+    float* S_row = S_pool + (s_head_base + v_glob) * kGdpDimKM5;
+
+    struct Entradas1 {
+        uint4 k[3];
+        uint4 q;
+        uint32_t v[3];
+        uint32_t beta[3];
+        uint32_t decay;
+    };
+    auto ler_u4 = [](const uint16_t* e) __attribute__((always_inline)) {
+        const uint4 u = *reinterpret_cast<const uint4*>(e);
+        return make_uint4(u.x, u.y, u.z, u.w);
+    };
+    auto emitir = [&](Entradas1& e, int t) __attribute__((always_inline)) {
+        const uint16_t* row = qkv_gate_db + static_cast<int64_t>(b * T + (t < T ? t : T - 1)) * stride_cols;
+        e.decay = row[kGdpOffDecayM5 + h];
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            e.k[hh]    = ler_u4(row + 5120 + (h * 3 + hh) * 128 + k_lane * 8);
+            e.beta[hh] = row[kGdpOffBetaM5 + h * 3 + hh];
+            e.v[hh]    = row[20480 + (h * 3 + hh) * 64 + v_glob];
+        }
+        e.q = ler_u4(row + h * 128 + k_lane * 8);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    Entradas1 ea, eb;
+    emitir(ea, 0);
+
+    float s0[8];
+    {
+        const float4* src0 = reinterpret_cast<const float4*>(S_row + k_lane * 8);
+        const float4 p00 = src0[0], p01 = src0[1];
+        s0[0] = p00.x; s0[1] = p00.y; s0[2] = p00.z; s0[3] = p00.w;
+        s0[4] = p01.x; s0[5] = p01.y; s0[6] = p01.z; s0[7] = p01.w;
+    }
+
+    __builtin_amdgcn_sched_barrier(0);
+    if (T > 1) {
+        emitir(eb, 1);
+    }
+
+    const float exp_alog = expf(bf16_para_f32(a_log[h]));
+    const float dtb      = bf16_para_f32(dt_bias[h]);
+    constexpr float kQScale = 0.08838834764831844f;
+
+    auto unpack_u4_bf16 = [](uint4 u, float dst[8]) {
+        dst[0] = bf16_para_f32(static_cast<uint16_t>(u.x & 0xFFFFu));
+        dst[1] = bf16_para_f32(static_cast<uint16_t>(u.x >> 16));
+        dst[2] = bf16_para_f32(static_cast<uint16_t>(u.y & 0xFFFFu));
+        dst[3] = bf16_para_f32(static_cast<uint16_t>(u.y >> 16));
+        dst[4] = bf16_para_f32(static_cast<uint16_t>(u.z & 0xFFFFu));
+        dst[5] = bf16_para_f32(static_cast<uint16_t>(u.z >> 16));
+        dst[6] = bf16_para_f32(static_cast<uint16_t>(u.w & 0xFFFFu));
+        dst[7] = bf16_para_f32(static_cast<uint16_t>(u.w >> 16));
+    };
+
+    auto passo = [&](const Entradas1& e, int t) __attribute__((always_inline)) {
+        const float dx    = bf16_para_f32(static_cast<uint16_t>(e.decay)) + dtb;
+        const float sp    = (dx <= 20.0f) ? logf(1.0f + expf(dx)) : dx;
+        const float g_dec = expf(fmaxf(-exp_alog * sp, lower_bound));
+
+        #pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            if (hh == 0) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s0[i] *= g_dec;
+                }
+            }
+            float kv[8];
+            unpack_u4_bf16(e.k[hh], kv);
+
+            float kn2 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kn2 = fmaf(kv[i], kv[i], kn2);
+            const float k_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(kn2)) + 1e-6f);
+
+            float pred0 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv[i] *= k_inv;
+                pred0 = fmaf(s0[i], kv[i], pred0);
+            }
+            const float pred0_tot = broadcast_dpp16(reduzir_soma_dpp16(pred0));
+
+            const float bh     = 1.0f / (1.0f + expf(-bf16_para_f32(static_cast<uint16_t>(e.beta[hh]))));
+            const float delta0 = (bf16_para_f32(static_cast<uint16_t>(e.v[hh])) - pred0_tot) * bh;
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s0[i] = fmaf(delta0, kv[i], s0[i]);
+            }
+        }
+
+        if constexpr (MODO_SPEC) {
+            const int64_t snap_head_base = ((static_cast<int64_t>(b) * T + t) * kGdpCabecasM5 + h) * kGdpDimVM5;
+            float* snap_0 = S_snap + (snap_head_base + v_glob) * kGdpDimKM5 + k_lane * 8;
+            armazenar_f4_nt(snap_0 + 0, s0[0], s0[1], s0[2], s0[3]);
+            armazenar_f4_nt(snap_0 + 4, s0[4], s0[5], s0[6], s0[7]);
+        }
+
+        float qv[8];
+        unpack_u4_bf16(e.q, qv);
+
+        float qn2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) qn2 = fmaf(qv[i], qv[i], qn2);
+        const float q_inv = rsqrtf(broadcast_dpp16(reduzir_soma_dpp16(qn2)) + 1e-6f) * kQScale;
+
+        float ot0 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float qhat = qv[i] * q_inv;
+            ot0 = fmaf(s0[i], qhat, ot0);
+        }
+        ot0 = reduzir_soma_dpp16(ot0);
+        if (k_lane == 15) {
+            const int tok_t = b * T + t;
+            m5_armazenar_f32_mall(
+                out_f32 + (static_cast<int64_t>(tok_t) * kGdpCabecasM5 + h) * kGdpDimVM5 + v_glob,
+                ot0
+            );
+        }
+    };
+
+    #pragma unroll 1
+    for (int t = 0;; t += 2) {
+        passo(ea, t);
+        if (t + 1 >= T) break;
+        emitir(ea, t + 2);
+        passo(eb, t + 1);
+        if (t + 2 >= T) break;
+        emitir(eb, t + 3);
+    }
+
+    if constexpr (!MODO_SPEC) {
+        float4* dst0 = reinterpret_cast<float4*>(S_row + k_lane * 8);
+        dst0[0] = make_float4(s0[0], s0[1], s0[2], s0[3]);
+        dst0[1] = make_float4(s0[4], s0[5], s0[6], s0[7]);
+    }
+
+    m5_aguardar_vmcnt0();
+    __syncthreads();
+
+    const int idx_cnt = b * kGdpCabecasM5 + h;
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(
+            &onorm_cnt_u32[idx_cnt], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+        );
+        lds_ultimo = (prev == 3u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (lds_ultimo != 0u) {
+        if (tid == 0) {
+            __hip_atomic_store(&onorm_cnt_u32[idx_cnt], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        const float w = bf16_para_f32(o_norm_w[h * kGdpDimVM5 + lane]);
+        for (int t_out = wid; t_out < T; t_out += 4) {
+            const int tok_out      = b * T + t_out;
+            const int64_t off_out  = (static_cast<int64_t>(tok_out) * kGdpCabecasM5 + h) * kGdpDimVM5 + lane;
+            const int64_t off_gate = static_cast<int64_t>(tok_out) * stride_cols + kGdpOffGateM5 + h * kGdpDimVM5 + lane;
+            const float o   = m5_carregar_f32_mall(out_f32 + off_out);
+            const float g   = bf16_para_f32(qkv_gate_db[off_gate]);
+            const float ga  = o * (g / (1.0f + expf(-g)));
+            const float ss  = reduzir_soma_wave64(ga * ga);
+            const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
+            out_bf16[off_out] = f32_para_bf16(ga * inv * w);
+        }
+    }
+}
+
+/**
+ * @brief Lança cadeia GDP completa zero-unpack com recorrência `4`-CTA/cabeça (`160 * B` CTAs quando `B <= 2 && T >= 2`) e `o_norm` last-CTA (`0-ULP`).
+ *
+ * @param qkv_gate_db Buffer fundido `[B * T, 30880]` BF16.
+ * @param conv_state Estado de convolução `[max_slots, 28160, 3]` BF16.
+ * @param conv_w Filtro `[28160, 4]` BF16.
+ * @param a_log `A_log` `[40]` BF16.
+ * @param dt_bias `dt_bias` `[40]` BF16.
+ * @param S_pool Pool de estados `[max_slots, 40, 64, 128]` FP32.
+ * @param slot_ids Slots `[B]` int32.
+ * @param out_f32 Scratch parcial `[B * T, 40, 64]` FP32.
+ * @param onorm_cnt_u32 Contadores GPU `[>= B * 40]` uint32 inicializados com `0` e auto-zerados.
+ * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
+ * @param out_bf16 Saída pronta para `wo` `[B * T, 2560]` BF16.
+ * @param B Número de sequências (`0..8`).
+ * @param T Tokens por sequência (`0..8`).
+ * @param lower_bound Piso do log-decaimento (`-20.0f`).
+ * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
+ * @llmdoc Usa `160 * B` CTAs (`256` threads) quando `B <= 2 && T >= 2`, e `40 * B` CTAs (`512` threads) quando `T == 1 || B >= 3`, mantendo `0-ULP`.
+ */
+extern "C" int mk_m5_gdp_completo_strided_4cta_bf16(
+    void* qkv_gate_db,
+    void* conv_state,
+    const void* conv_w,
+    const void* a_log,
+    const void* dt_bias,
+    void* S_pool,
+    const void* slot_ids,
+    void* out_f32,
+    void* onorm_cnt_u32,
+    const void* o_norm_w,
+    void* out_bf16,
+    int B,
+    int T,
+    float lower_bound,
+    float eps,
+    void* stream
+) {
+    if (B < 0 || T < 0 || T > 8) return -1;
+    if (B == 0 || T == 0) return 0;
+    if (!qkv_gate_db || !conv_state || !conv_w || !a_log || !dt_bias ||
+        !S_pool || !slot_ids || !out_f32 || !onorm_cnt_u32 || !o_norm_w || !out_bf16) {
+        return -1;
+    }
+
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        kernel_m5_gdp_conv1d_silu_strided_dec_bf16,
+        dim3((kGdpConvDimM5 + 255) / 256, B), dim3(256), 0, st,
+        static_cast<uint16_t*>(qkv_gate_db),
+        static_cast<uint16_t*>(conv_state),
+        static_cast<const uint16_t*>(conv_w),
+        static_cast<const int32_t*>(slot_ids),
+        B, T, kGdpQkvGateDbDimM5
+    );
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return static_cast<int>(err);
+
+    if (B <= 2 && T >= 2) {
+        hipLaunchKernelGGL(
+            (kernel_m5_gdp_hh3_onorm_4cta_strided_bf16<false>),
+            dim3(kGdpCabecasM5 * 4, B), dim3(256), 0, st,
+            static_cast<const uint16_t*>(qkv_gate_db),
+            static_cast<const uint16_t*>(a_log),
+            static_cast<const uint16_t*>(dt_bias),
+            static_cast<float*>(S_pool),
+            nullptr,
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<float*>(out_f32),
+            static_cast<uint32_t*>(onorm_cnt_u32),
+            static_cast<const uint16_t*>(o_norm_w),
+            static_cast<uint16_t*>(out_bf16),
+            B, T, kGdpQkvGateDbDimM5, lower_bound, eps
+        );
+    } else {
+        hipLaunchKernelGGL(
+            kernel_m5_gdp_hh3_onorm_strided_bf16,
+            dim3(kGdpCabecasM5, B), dim3(512), 0, st,
+            static_cast<const uint16_t*>(qkv_gate_db),
+            static_cast<const uint16_t*>(a_log),
+            static_cast<const uint16_t*>(dt_bias),
+            static_cast<float*>(S_pool),
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<const uint16_t*>(o_norm_w),
+            static_cast<uint16_t*>(out_bf16),
+            B, T, kGdpQkvGateDbDimM5, lower_bound, eps
+        );
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+/**
+ * @brief Lança cadeia GDP especulativa zero-unpack com recorrência `4`-CTA/cabeça (`160 * B` CTAs quando `B <= 2 && T >= 2`) e `o_norm` last-CTA (`0-ULP`).
+ *
+ * @param qkv_gate_db Buffer fundido `[B * T, 30880]` BF16.
+ * @param conv_state Estado persistente `[max_slots, 28160, 3]` BF16 (somente leitura).
+ * @param conv_ring Buffer de histórico `[B, 28160, 3 + T]` BF16.
+ * @param conv_w Filtro `[28160, 4]` BF16.
+ * @param a_log `A_log` `[40]` BF16.
+ * @param dt_bias `dt_bias` `[40]` BF16.
+ * @param S_pool Pool persistente `[max_slots, 40, 64, 128]` FP32 (somente leitura).
+ * @param S_snap Snapshots `[B, T, 40, 64, 128]` FP32 (gravados com `armazenar_f4_nt`).
+ * @param slot_ids Slots `[B]` int32.
+ * @param out_f32 Scratch parcial `[B * T, 40, 64]` FP32.
+ * @param onorm_cnt_u32 Contadores GPU `[>= B * 40]` uint32 inicializados com `0` e auto-zerados.
+ * @param o_norm_w Peso `o_norm.weight` `[2560]` BF16.
+ * @param out_bf16 Saída pronta para `wo` `[B * T, 2560]` BF16.
+ * @param B Número de sequências (`0..8`).
+ * @param T Tamanho do bloco especulativo (`0..8`).
+ * @param lower_bound Piso do log-decaimento (`-20.0f`).
+ * @param eps Épsilon da RMSNorm Mamba2 (`1e-5f`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
+ * @llmdoc Usa `160 * B` CTAs (`256` threads, `4×` menos instruções sequenciais por SIMD) quando `B <= 2 && T >= 2`, e `40 * B` CTAs (`512` threads) quando `T == 1 || B >= 3`, mantendo `0-ULP`.
+ */
+extern "C" int mk_m5_gdp_spec_strided_4cta_bf16(
+    void* qkv_gate_db,
+    const void* conv_state,
+    void* conv_ring,
+    const void* conv_w,
+    const void* a_log,
+    const void* dt_bias,
+    const void* S_pool,
+    void* S_snap,
+    const void* slot_ids,
+    void* out_f32,
+    void* onorm_cnt_u32,
+    const void* o_norm_w,
+    void* out_bf16,
+    int B,
+    int T,
+    float lower_bound,
+    float eps,
+    void* stream
+) {
+    if (B < 0 || T < 0 || T > 8) return -1;
+    if (B == 0 || T == 0) return 0;
+    if (!qkv_gate_db || !conv_state || !conv_ring || !conv_w || !a_log || !dt_bias ||
+        !S_pool || !S_snap || !slot_ids || !out_f32 || !onorm_cnt_u32 || !o_norm_w || !out_bf16) {
         return -1;
     }
 
@@ -1654,32 +3096,37 @@ extern "C" int mk_m5_gdp_spec_strided_bf16(
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return static_cast<int>(err);
 
-    hipLaunchKernelGGL(
-        kernel_m5_gdp_hh3_spec_strided_fp32,
-        dim3(kGdpCabecasM5 * 8, B), dim3(64), 0, st,
-        static_cast<const uint16_t*>(qkv_gate_db),
-        static_cast<const uint16_t*>(a_log),
-        static_cast<const uint16_t*>(dt_bias),
-        static_cast<const float*>(S_pool),
-        static_cast<float*>(S_snap),
-        static_cast<const int32_t*>(slot_ids),
-        static_cast<float*>(out_f32),
-        B, T, kGdpQkvGateDbDimM5, lower_bound
-    );
-    err = hipGetLastError();
-    if (err != hipSuccess) return static_cast<int>(err);
-
-    const int M = B * T;
-    const uint16_t* gate_ptr = static_cast<const uint16_t*>(qkv_gate_db) + kGdpOffGateM5;
-    hipLaunchKernelGGL(
-        kernel_m5_mamba2_onorm_bf16,
-        dim3((M * kGdpCabecasM5 + 3) / 4), dim3(256), 0, st,
-        static_cast<const float*>(out_f32),
-        gate_ptr,
-        static_cast<const uint16_t*>(o_norm_w),
-        static_cast<uint16_t*>(out_bf16),
-        eps, M, kGdpQkvGateDbDimM5
-    );
+    if (B <= 2 && T >= 2) {
+        hipLaunchKernelGGL(
+            (kernel_m5_gdp_hh3_onorm_4cta_strided_bf16<true>),
+            dim3(kGdpCabecasM5 * 4, B), dim3(256), 0, st,
+            static_cast<const uint16_t*>(qkv_gate_db),
+            static_cast<const uint16_t*>(a_log),
+            static_cast<const uint16_t*>(dt_bias),
+            const_cast<float*>(static_cast<const float*>(S_pool)),
+            static_cast<float*>(S_snap),
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<float*>(out_f32),
+            static_cast<uint32_t*>(onorm_cnt_u32),
+            static_cast<const uint16_t*>(o_norm_w),
+            static_cast<uint16_t*>(out_bf16),
+            B, T, kGdpQkvGateDbDimM5, lower_bound, eps
+        );
+    } else {
+        hipLaunchKernelGGL(
+            kernel_m5_gdp_hh3_onorm_spec_strided_bf16,
+            dim3(kGdpCabecasM5, B), dim3(512), 0, st,
+            static_cast<const uint16_t*>(qkv_gate_db),
+            static_cast<const uint16_t*>(a_log),
+            static_cast<const uint16_t*>(dt_bias),
+            static_cast<const float*>(S_pool),
+            static_cast<float*>(S_snap),
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<const uint16_t*>(o_norm_w),
+            static_cast<uint16_t*>(out_bf16),
+            B, T, kGdpQkvGateDbDimM5, lower_bound, eps
+        );
+    }
     return static_cast<int>(hipGetLastError());
 }
 

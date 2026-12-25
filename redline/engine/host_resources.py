@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+import types
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -810,6 +811,7 @@ class CachePrefixoTier2RAM:
 
         # Estruturas LRU + índice por chave de hash com suporte seguro a colisões.
         self._seq_id = 0
+        self._geracao_indice = 0
         self._lru: OrderedDict[int, EntradaPrefixoRAM] = OrderedDict()
         self._indice: dict[tuple[bytes, int], list[int]] = {}
         self._contagem_tamanhos: dict[int, int] = {}
@@ -846,10 +848,12 @@ class CachePrefixoTier2RAM:
         self._bytes_economizados_dedup_total = 0
         self._eids_em_conferencia: list[int] = []
 
-        # Stream dedicada para DMA assíncrono H2D/D2H (criada sob demanda).
+        # Stream dedicada para DMA assíncrono H2D/D2H (criada sob demanda) e anel pré-fixado de índices de páginas.
         self._stream_copia: Any | None = None
         self._estagio_restauracao: Any | None = None
         self._trava_estagio = threading.Lock()
+        self._ring_idx_paginas_pin: dict[str, Any] | None = None
+        self._trava_ring_idx = threading.Lock()
 
         # Telemetria acumulada.
         self._bytes_usados = 0
@@ -857,8 +861,40 @@ class CachePrefixoTier2RAM:
         self._misses = 0
         self._evictions = 0
         self._ultimo_restore_ms = 0.0
+        self._eventos_restore_pendentes: deque[tuple[Any, Any, float]] = deque(maxlen=8)
         self._bytes_transferidos_h2d = 0
         self._bytes_transferidos_d2h = 0
+
+    @property
+    def geracao_indice(self) -> int:
+        """Contador monotônico incrementado a cada mutação na visibilidade do índice de prefixos Tier 2.
+
+        @return Inteiro `>= 0` para invalidação O(1) de sondagens memoizadas pelo escalonador.
+        @llmdoc Incrementado sob `self._trava` em inserções, remoções/expulsões e confirmações de conferência.
+        """
+        return self._geracao_indice
+
+    def _atualizar_ultimo_restore_pendente_locked(self) -> None:
+        """Resolve sem bloquear o tempo real de DMA H2D de restaurações assíncronas já concluídas na GPU.
+
+        @return None
+        @llmdoc Deve ser chamada sob `self._trava`. Consulta `ev_fim.query()` na fila `_eventos_restore_pendentes`
+                e atualiza `self._ultimo_restore_ms` com `prep_ms + ev_ini.elapsed_time(ev_fim)` assim que o DMA
+                PCIe termina, evitando reportar apenas a latência de enfileiramento na CPU em `sincronizar=False`.
+        """
+        while self._eventos_restore_pendentes:
+            ev_ini, ev_fim, prep_ms = self._eventos_restore_pendentes[0]
+            try:
+                fn_query = getattr(ev_fim, "query", None)
+                if callable(fn_query) and not bool(fn_query()):
+                    break
+                self._eventos_restore_pendentes.popleft()
+                fn_elapsed = getattr(ev_ini, "elapsed_time", None)
+                if callable(fn_elapsed):
+                    gpu_ms = max(0.0, float(fn_elapsed(ev_fim)))
+                    self._ultimo_restore_ms = prep_ms + gpu_ms
+            except Exception:
+                self._eventos_restore_pendentes.popleft()
 
     def _obter_torch(self) -> Any:
         """Obtém o módulo `torch` configurado ou realiza importação tardia.
@@ -897,21 +933,176 @@ class CachePrefixoTier2RAM:
             self._stream_copia = t.cuda.Stream()
         return self._stream_copia
 
-    def copiar_para_ram(self, pares: Sequence[tuple[Any, Any]]) -> Any:
+    def _criar_indice_paginas_gpu(
+        self,
+        paginas: Sequence[int],
+        dispositivo: Any,
+        stream_alvo: Any | None = None,
+    ) -> Any:
+        """Materializa um tensor `int64` de índices de páginas em `dispositivo` via anel pré-fixado na carga (`0` `hipHostMalloc` em runtime).
+
+        @param paginas Sequência de índices físicos de páginas KV.
+        @param dispositivo Dispositivo de destino (`torch.device` CUDA/ROCm ou CPU).
+        @param stream_alvo Stream CUDA/ROCm opcional que consumirá o tensor de índices.
+        @return Tensor 1D `torch.long` em `dispositivo`.
+        @llmdoc Copia os índices para o anel CPU pré-fixado em `reservar_na_carga` (`8 × 65.536` `int64` = `4 MiB`,
+                protegido por `cuda.Event` por slot) e transfere com `non_blocking=True` na stream ativa, eliminando
+                tanto `hipMemcpy` H2D síncrono quanto `hipHostMalloc`/`hipHostFree` em tempo de execução.
+        """
+        t = self._obter_torch()
+        n = len(paginas)
+        ring = self._ring_idx_paginas_pin
+        if (
+            ring is not None
+            and 0 < n <= int(ring["cap"])
+            and str(dispositivo) != "cpu"
+        ):
+            cuda = getattr(t, "cuda", None)
+            if cuda is not None and callable(getattr(cuda, "current_stream", None)):
+                with self._trava_ring_idx:
+                    ring_cur = self._ring_idx_paginas_pin
+                    if ring_cur is not None and n <= int(ring_cur["cap"]):
+                        n_slots = int(ring_cur["n_slots"])
+                        slot = int(ring_cur["cursor"])
+                        ring_cur["cursor"] = (slot + 1) % n_slots
+                        ev_prev = ring_cur["eventos"][slot]
+                        if ev_prev is not None:
+                            q_fn = getattr(ev_prev, "query", None)
+                            if not (callable(q_fn) and bool(q_fn())):
+                                sync_fn = getattr(ev_prev, "synchronize", None)
+                                if callable(sync_fn):
+                                    sync_fn()
+                        ring_cur["pin_np"][slot, :n] = paginas
+                        fatia_pin = ring_cur["pin"][slot, :n]
+                        st_eff = stream_alvo if stream_alvo is not None else cuda.current_stream()
+                        with cuda.stream(st_eff):
+                            idx_gpu = t.empty((n,), dtype=t.long, device=dispositivo)
+                            idx_gpu.copy_(fatia_pin, non_blocking=True)
+                            ev_novo = ring_cur["pool_eventos"][slot]
+                            if ev_novo is not None:
+                                ev_novo.record(st_eff)
+                                ring_cur["eventos"][slot] = ev_novo
+                        if stream_alvo is not None and _eh_tensor_cuda(idx_gpu):
+                            _registrar_stream_seguro(idx_gpu, stream_alvo)
+                        return idx_gpu
+        idx_gpu = t.as_tensor(paginas, dtype=t.long, device=dispositivo)
+        if stream_alvo is not None and _eh_tensor_cuda(idx_gpu):
+            _registrar_stream_seguro(idx_gpu, stream_alvo)
+        return idx_gpu
+
+    def _copiar_pares_d2h_coalescidos(
+        self,
+        pares: Sequence[tuple[Any, Any]],
+        stream: Any,
+    ) -> None:
+        """Executa cópias D2H `non_blocking=True` em `stream` fundindo fatias vizinhas de slabs contíguos.
+
+        @param pares Sequência de pares `(destino_cpu_pinned, origem_gpu)` já associados a `stream`.
+        @param stream Stream CUDA/ROCm ativa onde as cópias serão enfileiradas.
+        @return None
+        @llmdoc Colapsa 60+ tensores recorrentes adjacentes (staging HBM3 contíguo -> slabs pinados `32 MiB`) em
+                1–3 transferências D2H contíguas, reduzindo drasticamente lançamentos `__amd_rocclr_copyBuffer` com
+                `HSA_ENABLE_SDMA=0` e mantendo fallback individual transparente para tensores avulsos ou mocks.
+        """
+        if not pares:
+            return
+        t = self._obter_torch()
+        itens_fundiveis: list[tuple[int, int, int, int, int, Any, Any, Any, Any]] = []
+        pares_avulsos: list[tuple[Any, Any]] = []
+        tensor_cls = getattr(t, "Tensor", None)
+        for destino, origem in pares:
+            _registrar_stream_seguro(origem, stream)
+            pode_inspecionar = (
+                tensor_cls is not None
+                and isinstance(destino, tensor_cls)
+                and isinstance(origem, tensor_cls)
+                and destino.is_contiguous()
+                and origem.is_contiguous()
+            )
+            if not pode_inspecionar:
+                pares_avulsos.append((destino, origem))
+                continue
+            nb_d = _nbytes_tensor(destino)
+            nb_o = _nbytes_tensor(origem)
+            if nb_d <= 0 or nb_d != nb_o:
+                pares_avulsos.append((destino, origem))
+                continue
+            arm_d = destino.untyped_storage()
+            arm_o = origem.untyped_storage()
+            ini_arm_d = int(arm_d.data_ptr())
+            ini_arm_o = int(arm_o.data_ptr())
+            ptr_d = int(destino.data_ptr())
+            ptr_o = int(origem.data_ptr())
+            itens_fundiveis.append((ini_arm_d, ptr_d, ini_arm_o, ptr_o, nb_d, arm_d, arm_o, destino, origem))
+
+        if itens_fundiveis:
+            itens_fundiveis.sort(key=lambda x: (x[0], x[1]))
+            inf_mode = getattr(t, "inference_mode", None)
+            i = 0
+            n_it = len(itens_fundiveis)
+            while i < n_it:
+                ini_d, base_d, ini_o, base_o, nb0, arm_d0, arm_o0, dst0, orig0 = itens_fundiveis[i]
+                fim_d = base_d + nb0
+                fim_o = base_o + nb0
+                j = i + 1
+                while j < n_it:
+                    ini_dj, ptr_dj, ini_oj, ptr_oj, nbj, _ad, _ao, _dj, _oj = itens_fundiveis[j]
+                    gap_d = ptr_dj - fim_d
+                    gap_o = ptr_oj - fim_o
+                    if (
+                        ini_dj == ini_d
+                        and ini_oj == ini_o
+                        and gap_d == gap_o
+                        and 0 <= gap_d < ALINHAMENTO_FATIA_SLAB_U8
+                    ):
+                        fim_d = ptr_dj + nbj
+                        fim_o = ptr_oj + nbj
+                        j += 1
+                    else:
+                        break
+                if j - i == 1:
+                    dst0.copy_(orig0, non_blocking=True)
+                else:
+                    tam_lote = fim_d - base_d
+                    with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+                        fatia_dst = t.empty((0,), dtype=t.uint8, device="cpu").set_(
+                            arm_d0, base_d - ini_d, (tam_lote,)
+                        )
+                        fatia_orig = t.empty((0,), dtype=t.uint8, device=orig0.device).set_(
+                            arm_o0, base_o - ini_o, (tam_lote,)
+                        )
+                    _registrar_stream_seguro(fatia_orig, stream)
+                    fatia_dst.copy_(fatia_orig, non_blocking=True)
+                i = j
+        for destino, origem in pares_avulsos:
+            destino.copy_(origem, non_blocking=True)
+
+    def copiar_para_ram(
+        self,
+        pares: Sequence[tuple[Any, Any]],
+        *,
+        evento_espera: Any | None = None,
+    ) -> Any:
         """Copia tensores da GPU para memória fixada na stream de cópia, sem parar a stream corrente.
 
         @param pares Pares `(destino na RAM, origem na GPU)`. A origem não pode mudar até o evento: quem chama passa um
                buffer de staging, ou um tensor que ninguém mais escreve.
+        @param evento_espera Evento CUDA/ROCm opcional já gravado na stream produtora; quando omitido (`None`),
+               sincroniza a stream de cópia com `torch.cuda.current_stream()`.
         @return Evento que marca o fim das cópias.
-        @llmdoc As cópias começam depois do que já está na stream corrente e ficam em ordem entre si.
+        @llmdoc Funde automaticamente fatias vizinhas que compartilham o mesmo armazenamento contíguo tanto na RAM
+                (slabs de `emprestar_estados`) quanto no buffer de staging HBM3, colapsando dezenas de micro-DMAs D2H
+                em 1–2 transferências PCIe contíguas sem bloquear a stream principal.
         """
         t = self._obter_torch()
         stream = self._obter_stream_copia()
-        stream.wait_stream(t.cuda.current_stream())
+        if evento_espera is not None:
+            stream.wait_event(evento_espera)
+        else:
+            stream.wait_stream(t.cuda.current_stream())
+
         with t.cuda.stream(stream):
-            for destino, origem in pares:
-                _registrar_stream_seguro(origem, stream)
-                destino.copy_(origem, non_blocking=True)
+            self._copiar_pares_d2h_coalescidos(pares, stream)
         evento = t.cuda.Event()
         evento.record(stream)
         return evento
@@ -944,6 +1135,73 @@ class CachePrefixoTier2RAM:
         inf_mode = getattr(t, "inference_mode", None)
         with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
             return t.empty(forma, dtype=dtype, device="cpu")
+
+    @staticmethod
+    def _fontes_entrada_todas_fixadas(entrada: EntradaPrefixoRAM) -> bool:
+        """Verifica se 100% dos tensores CPU de `entrada` estão em memória fixada (`is_pinned() == True`).
+
+        @param entrada Snapshot em RAM Tier 2 prestes a ser restaurado via DMA.
+        @return `True` somente quando todos os blocos KV, estados recorrentes e `h_alvo_ultimo` são `pinned`.
+        @llmdoc Garante segurança estrita para substituir `sincronizar_entrada` bloqueante na CPU por `wait_event`
+                na `stream_copia` durante `restaurar_slot_gpu(..., sincronizar=False)`.
+        """
+        def _eh_fixado(obj: Any) -> bool:
+            fn = getattr(obj, "is_pinned", None)
+            return bool(callable(fn) and fn())
+
+        for nome, src_kv in entrada.kv_paginas.items():
+            blocos = (entrada.kv_blocos_pool.get(nome) if entrada.kv_blocos_pool else None) or [src_kv]
+            for b in blocos:
+                if not _eh_fixado(b):
+                    return False
+        for src_est in entrada.estados_gdn_ple.values():
+            if not _eh_fixado(src_est):
+                return False
+        if entrada.h_alvo_ultimo is not None and not _eh_fixado(entrada.h_alvo_ultimo):
+            return False
+        return True
+
+    @staticmethod
+    def _encadear_espera_entrada_em_stream(entrada: EntradaPrefixoRAM, stream_alvo: Any) -> None:
+        """Ordena `stream_alvo` após todos os eventos D2H/H2D pendentes de `entrada` sem bloquear a CPU.
+
+        @param entrada Entrada de cache Tier 2 fixada para leitura.
+        @param stream_alvo Stream CUDA/ROCm (`stream_copia`) onde as leituras H2D serão enfileiradas.
+        @return None
+        @llmdoc Limpa eventos já concluídos (`ev.query() == True`) e encadeia `stream_alvo.wait_event(ev)` nos que
+                ainda estão em voo, preservando ordenação D2H->H2D e dominância de `evento_leitura` com 0 ms de stall CPU.
+        """
+        wait_fn = getattr(stream_alvo, "wait_event", None)
+        if not callable(wait_fn):
+            return
+
+        def _aguardar_ou_limpar(ev: Any) -> bool:
+            if ev is None:
+                return True
+            q_fn = getattr(ev, "query", None)
+            if callable(q_fn) and bool(q_fn()):
+                return True
+            wait_fn(ev)
+            return False
+
+        ev_princ = entrada.evento_copia
+        if ev_princ is not None:
+            if _aguardar_ou_limpar(ev_princ):
+                entrada.evento_copia = None
+                entrada.evento_estados_copia = None
+                for blk in entrada.blocos_kv_compartilhados:
+                    if blk.evento_copia is ev_princ:
+                        blk.evento_copia = None
+        elif entrada.evento_estados_copia is not None:
+            if _aguardar_ou_limpar(entrada.evento_estados_copia):
+                entrada.evento_estados_copia = None
+        for blk in entrada.blocos_kv_compartilhados:
+            if blk.evento_copia is not None and _aguardar_ou_limpar(blk.evento_copia):
+                blk.evento_copia = None
+            if blk.evento_leitura is not None and _aguardar_ou_limpar(blk.evento_leitura):
+                blk.evento_leitura = None
+        if entrada.evento_leitura is not None and _aguardar_ou_limpar(entrada.evento_leitura):
+            entrada.evento_leitura = None
 
     def sincronizar_entrada(self, entrada: EntradaPrefixoRAM) -> None:
         """Sincroniza eventos DMA pendentes (D2H de gravação e eventual H2D de leitura) da entrada e blocos compartilhados.
@@ -1182,17 +1440,54 @@ class CachePrefixoTier2RAM:
         """
         t0 = time.perf_counter()
         folga = max(0, perfil.ram_disponivel_bytes - perfil.reserva_ram_bytes)
+        aviso_ring_idx_pin = ""
         with self._trava:
             self._max_slabs = min(self._orcamento_bytes, folga) // self._tamanho_slab_u8
             alvo = min(self._reserva_slabs, self._max_slabs)
             while len(self._slabs_u8_prontos) < alvo and self._alocar_slab_locked():
                 pass
             reservado = self._bytes_pool_alocados
+            if self._usar_pinned and self._ring_idx_paginas_pin is None and self._max_slabs > 0:
+                t = self._obter_torch()
+                cuda = getattr(t, "cuda", None)
+                if (
+                    isinstance(t, types.ModuleType)
+                    and cuda is not None
+                    and callable(getattr(cuda, "is_available", None))
+                    and cuda.is_available()
+                ):
+                    inf_mode = getattr(t, "inference_mode", None)
+                    try:
+                        n_slots_idx = 8
+                        cap_idx = 65536
+                        with inf_mode(False) if callable(inf_mode) else contextlib.nullcontext():
+                            pin_idx = t.empty((n_slots_idx, cap_idx), dtype=t.long, device="cpu", pin_memory=True)
+                        ev_cls = getattr(cuda, "Event", None)
+                        pool_evs = [ev_cls() if callable(ev_cls) else None for _ in range(n_slots_idx)]
+                        with self._trava_ring_idx:
+                            self._ring_idx_paginas_pin = {
+                                "n_slots": n_slots_idx,
+                                "cap": cap_idx,
+                                "cursor": 0,
+                                "pin": pin_idx,
+                                "pin_np": pin_idx.numpy(),
+                                "pool_eventos": pool_evs,
+                                "eventos": [None] * n_slots_idx,
+                            }
+                            self._aviso_ring_idx_pin = ""
+                    except (RuntimeError, MemoryError, OSError, TypeError, ValueError) as exc:
+                        aviso_ring_idx_pin = f"{type(exc).__name__}: {exc}"
+                        self._aviso_ring_idx_pin = aviso_ring_idx_pin
         linha = f"Tier-2 RAM reserve: {reservado / GIB:.1f} GiB pinned in {time.perf_counter() - t0:.1f} s"
         if reservado < RESERVA_SLABS_U8_BYTES:
             linha += (
                 f" | WARNING: wanted {RESERVA_SLABS_U8_BYTES / GIB:.0f} GiB, "
                 f"host has {folga / GIB:.1f} GiB to spare; older prefixes will be evicted sooner"
+            )
+        if aviso_ring_idx_pin:
+            linha += (
+                f" | WARNING: failed to pin page-index ring ({aviso_ring_idx_pin}); "
+                "falling back to synchronous unpinned index copies"
             )
         return linha
 
@@ -1228,7 +1523,10 @@ class CachePrefixoTier2RAM:
         # Os emprestados saem da conta: o PyTorch os libera quando a última vista morrer.
         self._bytes_pool_alocados -= len(self._slabs_emprestados) * self._tamanho_slab_u8
         self._slabs_emprestados.clear()
-        if self._slabs_u8_prontos:
+        with self._trava_ring_idx:
+            teve_ring_idx = self._ring_idx_paginas_pin is not None
+            self._ring_idx_paginas_pin = None
+        if self._slabs_u8_prontos or teve_ring_idx:
             self._bytes_pool_alocados -= len(self._slabs_u8_prontos) * self._tamanho_slab_u8
             self._slabs_u8_prontos.clear()
             self._liberar_cache_host_pinned()
@@ -1241,6 +1539,8 @@ class CachePrefixoTier2RAM:
         """
         with self._trava:
             self._encerrado = True
+            self._atualizar_ultimo_restore_pendente_locked()
+            self._eventos_restore_pendentes.clear()
             self._descartar_reserva_locked()
 
     def _liberar_cache_host_pinned(self) -> None:
@@ -1456,6 +1756,7 @@ class CachePrefixoTier2RAM:
         """
         entrada = self._lru.pop(eid)
         entrada.expulsa = True
+        self._geracao_indice += 1
         self._slabs_em_entradas -= len(entrada.slabs_emprestados)
         bytes_priv = entrada.nbytes if entrada.nbytes_privados is None else entrada.nbytes_privados
         self._bytes_usados = max(0, self._bytes_usados - bytes_priv)
@@ -2049,10 +2350,7 @@ class CachePrefixoTier2RAM:
             dev_kv = src_det.device
             idx_total = idx_d2h_por_device.get(dev_kv)
             if idx_total is None:
-                t_idx = self._obter_torch()
-                idx_total = t_idx.as_tensor(pags_norm, dtype=t_idx.long, device=dev_kv)
-                if stream_alvo is not None and _eh_tensor_cuda(idx_total):
-                    _registrar_stream_seguro(idx_total, stream_alvo)
+                idx_total = self._criar_indice_paginas_gpu(pags_norm, dev_kv, stream_alvo)
                 idx_d2h_por_device[dev_kv] = idx_total
             idx_sub = idx_total[p_ini:p_fim]
             fatia = src_det.index_select(0, idx_sub)
@@ -2073,25 +2371,25 @@ class CachePrefixoTier2RAM:
                     with t.cuda.stream(stream_copia):
                         def _copiar_estados_gpu_locked_stream() -> bool:
                             nonlocal pos_est_cuda, h_ram
-                            copiou_est = False
+                            pares_est_d2h: list[tuple[Any, Any]] = []
                             for nome, src_est, _fe, _de, _ee, _ce, eh_cuda_e in plano_est:
                                 if not eh_cuda_e:
                                     continue
                                 chave_pool, dst = adquiridos_pinned_todos[pos_est_cuda]
                                 pos_est_cuda += 1
-                                dst.copy_(src_est.detach(), non_blocking=True)
+                                pares_est_d2h.append((dst, src_est.detach()))
                                 estados_ram[nome] = dst
                                 blocos_fixos_privados.append((chave_pool, dst))
-                                copiou_est = True
                             if h_alvo_ultimo is not None and eh_cuda_h:
                                 chave_pool, h_ram = adquiridos_pinned_todos[pos_est_cuda]
                                 pos_est_cuda += 1
                                 h_det = h_alvo_ultimo.detach()
-                                _registrar_stream_seguro(h_det, stream_copia)
-                                h_ram.copy_(h_det, non_blocking=True)
+                                pares_est_d2h.append((h_ram, h_det))
                                 blocos_fixos_privados.append((chave_pool, h_ram))
-                                copiou_est = True
-                            return copiou_est
+                            if not pares_est_d2h:
+                                return False
+                            self._copiar_pares_d2h_coalescidos(pares_est_d2h, stream_copia)
+                            return True
 
                         # 2a. Quando o chamador solicita `registrar_evento_estados=True` (quarentena de páginas QSA),
                         # copia primeiro estados GDN/PLE+h em GPU (~62 MiB) e registra `evento_estados_copia` antes do KV.
@@ -2383,6 +2681,7 @@ class CachePrefixoTier2RAM:
             self._seq_id += 1
             eid = self._seq_id
             self._lru[eid] = entrada
+            self._geracao_indice += 1
             if em_conferencia:
                 self._eids_em_conferencia.append(eid)
             self._indice.setdefault(chave, []).append(eid)
@@ -2405,6 +2704,7 @@ class CachePrefixoTier2RAM:
         """
         with self._trava:
             restantes: list[int] = []
+            confirmou = False
             for eid in self._eids_em_conferencia:
                 entrada = self._lru.get(eid)
                 if entrada is None:
@@ -2413,9 +2713,12 @@ class CachePrefixoTier2RAM:
                     restantes.append(eid)
                     continue
                 entrada.em_conferencia = 0
+                confirmou = True
                 for bloco in entrada.blocos_kv_compartilhados:
                     bloco.em_conferencia = 0
             self._eids_em_conferencia = restantes
+            if confirmou:
+                self._geracao_indice += 1
 
     def descartar_prefixos(self, prompt_ids: Sequence[int]) -> int:
         """Remove toda entrada cujos tokens são prefixo de `prompt_ids`, inclusive as que estão em conferência.
@@ -2439,12 +2742,46 @@ class CachePrefixoTier2RAM:
             self._eids_em_conferencia = [eid for eid in self._eids_em_conferencia if eid in self._lru]
         return len(eids)
 
+    def confirmar_hit_sondado(
+        self,
+        entrada: EntradaPrefixoRAM | None,
+        *,
+        contar_hit: bool = True,
+        atualizar_lru: bool = True,
+    ) -> bool:
+        """Confirma em O(1) uma entrada previamente sondada sem repetir conversão, hash ou comparação de tokens.
+
+        @param entrada Entrada devolvida por uma sondagem recente de `buscar_melhor_prefixo`.
+        @param contar_hit Se `True`, contabiliza o acerto em `self._hits`.
+        @param atualizar_lru Se `True`, promove a entrada ao fim do `OrderedDict` LRU.
+        @return `True` se a entrada continua viva e visível no cache; `False` se foi expulsa ou está em conferência.
+        @llmdoc Permite que `_selecionar_slot` reaproveite em O(1) o resultado já validado pela sondagem de
+                coalescência do escalonador sem re-hashear nem recomparar prefixos de até 128k+ tokens.
+        """
+        if entrada is None:
+            return False
+        with self._trava:
+            if entrada.expulsa or entrada.em_conferencia:
+                return False
+            eids = self._indice.get(entrada.chave)
+            if not eids:
+                return False
+            for eid in eids:
+                if self._lru.get(eid) is entrada:
+                    if atualizar_lru:
+                        self._lru.move_to_end(eid)
+                    self._hits += contar_hit
+                    return True
+            return False
+
     def buscar_melhor_prefixo(
         self,
         prompt_ids: Sequence[int],
         min_tokens: int = 0,
         contar_miss: bool = True,
         contar_hit: bool = True,
+        atualizar_lru: bool = True,
+        mv_prompt_u32: memoryview | None = None,
     ) -> EntradaPrefixoRAM | None:
         """Busca a entrada em RAM com o maior prefixo comum exato em `(min_tokens, len(prompt_ids))`.
 
@@ -2454,11 +2791,14 @@ class CachePrefixoTier2RAM:
         @param contar_miss Se `True` (padrão), contabiliza em `self._misses` quando não houver acerto;
                            passe `False` em sondagens oportunistas após acerto HBM3 para evitar misses espúrios.
         @param contar_hit Passe `False` quando a busca só estima o tamanho da leitura e outra virá na admissão.
+        @param atualizar_lru Se `True` (padrão), move a entrada encontrada para o fim do LRU; passe `False` em
+                             sondagens somente-leitura do escalonador para não perturbar a ordem de expulsão.
+        @param mv_prompt_u32 `memoryview` `uint32` (`format == 'I'`) opcional do prompt para conversão e `memcmp` em C.
         @return `EntradaPrefixoRAM` com maior `min_tokens < len(entrada.tokens) < len(prompt_ids)` satisfazendo
                 `list(entrada.tokens) == list(prompt_ids[:len(entrada.tokens)])`, ou `None` em caso de miss.
         @llmdoc Curto-circuita em O(1) antes de converter `prompt_ids` quando o cache está vazio ou sem prefixos
-                em `(min_tokens, len(prompt_ids))`, converte apenas o prefixo `[:max_n]` necessário e calcula
-                `blake2b` incremental O(max_n) fora da trava (A13).
+                em `(min_tokens, len(prompt_ids))`, converte apenas o prefixo `[:max_n]` necessário a velocidade C
+                (NumPy/`memoryview` quando disponível) e compara em `memcmp` C via `entrada.mv_u32` (A12/A13).
         """
         tam_prompt = len(prompt_ids)
         piso_tokens = max(0, int(min_tokens))
@@ -2475,27 +2815,95 @@ class CachePrefixoTier2RAM:
 
         max_n = tamanhos_asc[-1]
 
-        # Passada incremental O(max_n) fora da trava: converte int64 uma única vez via `islice` (sem fatiar
-        # `list` nem criar `tuple` intermediária de até 2M tokens sob trava do chamador) e acumula blake2b (A13/A4).
-        chaves_por_tam: list[tuple[int, tuple[bytes, int]]] = []
-        buf_q = buf = array.array("q", itertools.islice(prompt_ids, max_n))
-        if buf.itemsize == 8:
-            if sys.byteorder != "little":
-                buf_le = array.array("q", buf)
-                buf_le.byteswap()
-                raw_bytes = memoryview(buf_le).cast("B")
-            else:
-                raw_bytes = memoryview(buf).cast("B")
+        # Passada incremental O(max_n) fora da trava: usa conversão vetorizada em C quando `mv_prompt_u32` ou NumPy
+        # está disponível, mantendo fallback `array('q')` 100% compatível com iteráveis arbitrários e IDs 64-bit.
+        mv_u32_valido = (
+            mv_prompt_u32 is not None
+            and isinstance(mv_prompt_u32, memoryview)
+            and mv_prompt_u32.format == "I"
+            and mv_prompt_u32.ndim == 1
+            and mv_prompt_u32.c_contiguous
+            and len(mv_prompt_u32) >= max_n
+        )
+        arr64_np: Any = None
+        buf_q: Any = None
+        if mv_u32_valido and _np is not None:
+            assert mv_prompt_u32 is not None
+            arr32 = _np.frombuffer(mv_prompt_u32, dtype=_np.uint32, count=max_n)
+            arr64_np = _np.ascontiguousarray(arr32, dtype="<i8")
+            raw_bytes = memoryview(arr64_np).cast("B")
+        elif _np is not None and isinstance(prompt_ids, (list, tuple)):
+            try:
+                fatia_seq = prompt_ids if len(prompt_ids) == max_n else prompt_ids[:max_n]
+                cand64 = _np.ascontiguousarray(_np.asarray(fatia_seq, dtype="<i8"))
+                if cand64.ndim == 1 and cand64.shape[0] == max_n:
+                    arr64_np = cand64
+                    raw_bytes = memoryview(arr64_np).cast("B")
+                else:
+                    raw_bytes = memoryview(b"")
+            except (OverflowError, TypeError, ValueError):
+                arr64_np = None
+                raw_bytes = memoryview(b"")
         else:
-            raw_bytes = memoryview(
-                b"".join(int(x).to_bytes(8, byteorder="little", signed=True) for x in buf)
-            )
+            raw_bytes = memoryview(b"")
+
+        if arr64_np is None:
+            fatia_iter = prompt_ids[:max_n] if isinstance(prompt_ids, (list, tuple)) else itertools.islice(prompt_ids, max_n)
+            buf_q = buf = array.array("q", fatia_iter)
+            if buf.itemsize == 8:
+                if sys.byteorder != "little":
+                    buf_le = array.array("q", buf)
+                    buf_le.byteswap()
+                    raw_bytes = memoryview(buf_le).cast("B")
+                else:
+                    raw_bytes = memoryview(buf).cast("B")
+            else:
+                raw_bytes = memoryview(
+                    b"".join(int(x).to_bytes(8, byteorder="little", signed=True) for x in buf)
+                )
+
         hasher = hashlib.blake2b(digest_size=16)
+        chaves_por_tam: list[tuple[int, tuple[bytes, int]]] = []
         pos_ant = 0
         for n in tamanhos_asc:
             hasher.update(raw_bytes[pos_ant * 8 : n * 8])
             chaves_por_tam.append((n, (hasher.digest(), n)))
             pos_ant = n
+
+        mv_u32_lazy: memoryview | None = mv_prompt_u32 if mv_u32_valido else None
+        mv_u32_tentado = mv_u32_valido
+
+        def _prefixo_igual_entrada(entrada: EntradaPrefixoRAM, n_cmp: int) -> bool:
+            nonlocal mv_u32_lazy, mv_u32_tentado
+            ent_mv = entrada.mv_u32
+            if ent_mv is not None and len(ent_mv) == n_cmp:
+                if not mv_u32_tentado:
+                    mv_u32_tentado = True
+                    if arr64_np is not None and _np is not None:
+                        if int(arr64_np.min()) >= 0 and int(arr64_np.max()) <= 0xFFFFFFFF:
+                            arr32_c = _np.ascontiguousarray(arr64_np, dtype=_np.uint32)
+                            mv_c = memoryview(arr32_c)
+                            mv_u32_lazy = mv_c if mv_c.format == "I" else mv_c.cast("B").cast("I")
+                    elif buf_q is not None:
+                        try:
+                            arr_u = array.array("I", buf_q)
+                            if arr_u.itemsize == 4:
+                                mv_u32_lazy = memoryview(arr_u)
+                        except (OverflowError, TypeError, ValueError):
+                            mv_u32_lazy = None
+                if mv_u32_lazy is not None:
+                    return (
+                        ent_mv[0] == mv_u32_lazy[0]
+                        and ent_mv[n_cmp - 1] == mv_u32_lazy[n_cmp - 1]
+                        and ent_mv[n_cmp >> 1] == mv_u32_lazy[n_cmp >> 1]
+                        and ent_mv == mv_u32_lazy[:n_cmp]
+                    )
+            if isinstance(prompt_ids, tuple):
+                return entrada.tokens == prompt_ids[:n_cmp]
+            if buf_q is not None:
+                return all(a == b for a, b in zip(entrada.tokens, buf_q))
+            assert arr64_np is not None
+            return entrada.tokens == tuple(arr64_np[:n_cmp].tolist())
 
         with self._trava:
             for n, chave in reversed(chaves_por_tam):
@@ -2506,8 +2914,9 @@ class CachePrefixoTier2RAM:
                     entrada = self._lru[eid]
                     if entrada.em_conferencia:
                         continue
-                    if len(entrada.tokens) == n and all(a == b for a, b in zip(entrada.tokens, buf_q)):
-                        self._lru.move_to_end(eid)
+                    if len(entrada.tokens) == n and _prefixo_igual_entrada(entrada, n):
+                        if atualizar_lru:
+                            self._lru.move_to_end(eid)
                         self._hits += contar_hit
                         return entrada
 
@@ -2608,9 +3017,6 @@ class CachePrefixoTier2RAM:
 
         evento_h2d_pendente: Any | None = None
         try:
-            # Garante que a gravação D2H original da entrada foi concluída antes de lê-la.
-            self.sincronizar_entrada(entrada)
-
             pags_dst: list[int] | None = None
             if paginas_destino is not None:
                 pags_dst = [int(p) for p in paginas_destino]
@@ -2642,6 +3048,12 @@ class CachePrefixoTier2RAM:
             if h_alvo_destino is not None:
                 destinos_checar.append(h_alvo_destino)
             usar_dma = self._usar_dma_cuda(destinos_checar)
+            esperar_d2h_na_gpu = bool(
+                usar_dma and not sincronizar and self._fontes_entrada_todas_fixadas(entrada)
+            )
+            if not esperar_d2h_na_gpu:
+                # Garante na CPU que a gravação D2H original da entrada foi concluída antes de lê-la.
+                self.sincronizar_entrada(entrada)
 
             t0 = time.perf_counter()
             bytes_copiados = 0
@@ -2780,17 +3192,37 @@ class CachePrefixoTier2RAM:
                 cap = self.ESTAGIO_RESTAURACAO_BYTES
                 pecas: list[tuple[Any, Any]] = []
                 idx_dst: Any = None
+                runs_h2d_cache: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
 
                 def _gravar_kv(dst_kv: Any, p_ini: int, p_fim: int) -> Any:
                     nonlocal idx_dst
-                    pag = p_ini if pags_dst is None else pags_dst[p_ini]
-                    if pags_dst is None or all(p == pag + k for k, p in enumerate(pags_dst[p_ini:p_fim])):
-                        return dst_kv[pag : pag + p_fim - p_ini].copy_
+                    qtd_f = p_fim - p_ini
+                    if pags_dst is None:
+                        return dst_kv[p_ini:p_fim].copy_
+                    chave_r = (p_ini, p_fim)
+                    runs = runs_h2d_cache.get(chave_r)
+                    if runs is None:
+                        runs = _agrupar_runs_contiguos(pags_dst[p_ini:p_fim])
+                        runs_h2d_cache[chave_r] = runs
+                    if len(runs) == 1:
+                        _off0, pag0, qtd0 = runs[0]
+                        return dst_kv[pag0 : pag0 + qtd0].copy_
+                    if (
+                        len(runs) <= _MAX_RUNS_RESTORE_DIRETO
+                        or qtd_f >= len(runs) * _MIN_MEDIA_RUN_RESTORE_DIRETO
+                        or not hasattr(dst_kv, "index_copy_")
+                    ):
+                        runs_tup = tuple(runs)
+
+                        def _copiar_runs(peca: Any, rs: tuple[tuple[int, int, int], ...] = runs_tup) -> None:
+                            for off_r, pag_r, qtd_r in rs:
+                                dst_kv[pag_r : pag_r + qtd_r].copy_(peca[off_r : off_r + qtd_r])
+
+                        return _copiar_runs
                     if idx_dst is None:
-                        idx_dst = t.as_tensor(pags_dst, dtype=t.long, device=dst_kv.device)
-                        _registrar_stream_seguro(idx_dst, stream_alvo)
+                        idx_dst = self._criar_indice_paginas_gpu(pags_dst, dst_kv.device, stream_alvo)
                     idx = idx_dst[p_ini:p_fim]
-                    return lambda peca: dst_kv.index_copy_(0, idx, peca)
+                    return lambda peca, ix=idx: dst_kv.index_copy_(0, ix, peca)
 
                 for nome, src_kv in entrada.kv_paginas.items():
                     blocos = (entrada.kv_blocos_pool.get(nome) if entrada.kv_blocos_pool else None) or [src_kv]
@@ -2853,13 +3285,30 @@ class CachePrefixoTier2RAM:
                     return h_alvo_destino.copy_(h_ram, non_blocking=True)
                 return h_ram.to(device=destinos_checar[0].device, non_blocking=True)
 
+            evento_ini_h2d_async: Any | None = None
+            prep_ms_async = 0.0
             if usar_dma:
                 t = self._obter_torch()
                 stream_copia = self._obter_stream_copia()
+                if esperar_d2h_na_gpu:
+                    self._encadear_espera_entrada_em_stream(entrada, stream_copia)
                 stream_copia.wait_stream(t.cuda.current_stream())
+                prep_ms_async = (time.perf_counter() - t0) * 1000.0
                 with t.cuda.stream(stream_copia):
+                    if not sincronizar:
+                        try:
+                            evento_ini_h2d_async = t.cuda.Event(enable_timing=True)
+                        except TypeError:
+                            evento_ini_h2d_async = t.cuda.Event()
+                        evento_ini_h2d_async.record(stream_copia)
                     h_restaurado = _copias_em_lotes(stream_copia)
-                    evento_h2d = t.cuda.Event()
+                    if not sincronizar:
+                        try:
+                            evento_h2d = t.cuda.Event(enable_timing=True)
+                        except TypeError:
+                            evento_h2d = t.cuda.Event()
+                    else:
+                        evento_h2d = t.cuda.Event()
                     evento_h2d.record(stream_copia)
                 if sincronizar:
                     evento_h2d.synchronize()
@@ -2871,7 +3320,14 @@ class CachePrefixoTier2RAM:
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             with self._trava:
-                self._ultimo_restore_ms = elapsed_ms
+                self._atualizar_ultimo_restore_pendente_locked()
+                if usar_dma and not sincronizar and evento_ini_h2d_async is not None and evento_h2d_pendente is not None:
+                    self._eventos_restore_pendentes.append((evento_ini_h2d_async, evento_h2d_pendente, prep_ms_async))
+                    self._atualizar_ultimo_restore_pendente_locked()
+                    if self._ultimo_restore_ms <= 0.0 and not callable(getattr(evento_ini_h2d_async, "elapsed_time", None)):
+                        self._ultimo_restore_ms = elapsed_ms
+                else:
+                    self._ultimo_restore_ms = elapsed_ms
                 self._bytes_transferidos_h2d += bytes_copiados
 
             return {
@@ -2902,6 +3358,98 @@ class CachePrefixoTier2RAM:
                 if entrada.expulsa and entrada.leitores_ativos == 0:
                     self._liberar_blocos_entrada_locked(entrada)
 
+    def restaurar_estados_lote_gpu(
+        self,
+        estados_cpu: Mapping[str, Any],
+        estados_gpu: Mapping[str, Any],
+        *,
+        slot_id: int | None = None,
+        sincronizar: bool = False,
+        torch_mod: Any | None = None,
+    ) -> Any | None:
+        """Restaura estados recorrentes da RAM fixada para um slot na GPU consolidando slabs vizinhos em lotes H2D.
+
+        @param estados_cpu Mapa `{nome: tensor_cpu}` dos snapshots em RAM (ex.: `ckpt_prompt_estados` ou `ckpt.estados_cpu`).
+        @param estados_gpu Mapa `{nome: tensor_gpu}` dos estados do motor (indexados por `slot_id` quando fornecido).
+        @param slot_id Índice opcional da vaga no eixo 0 de cada tensor em `estados_gpu`.
+        @param sincronizar Se `True`, aguarda na CPU o término da cópia H2D; se `False` (padrão), encadeia via
+                           `current_stream().wait_event(ev)` sem bloquear a thread do escalonador.
+        @param torch_mod Módulo `torch` opcional do motor chamador (preserva substituições por mocks em testes CPU).
+        @return Evento CUDA/ROCm gravado na `stream_copia` quando assíncrono (`sincronizar=False` em DMA CUDA), ou `None`.
+        @llmdoc Substitui 60+ chamadas `copy_` PCIe fragmentadas por 1–2 DMAs H2D contíguos de 32 MiB via
+                `_copiar_lotes_h2d` + espalhamento D2D em HBM3E, preservando fallback direto para testes CPU/mocks.
+        """
+        pares_validos: list[tuple[Any, Any]] = []
+        destinos_checar: list[Any] = []
+        for nome_est, snap_cpu in estados_cpu.items():
+            tensor_gpu = estados_gpu.get(nome_est)
+            if tensor_gpu is None or snap_cpu is None:
+                continue
+            dst_est = tensor_gpu[int(slot_id)] if slot_id is not None else tensor_gpu
+            pares_validos.append((snap_cpu, dst_est))
+            destinos_checar.append(dst_est)
+        if not pares_validos:
+            return None
+
+        t = torch_mod if torch_mod is not None else self._obter_torch()
+        cuda_t = getattr(t, "cuda", None)
+        tensor_cls = getattr(t, "Tensor", None)
+        cap = self.ESTAGIO_RESTAURACAO_BYTES
+        pode_lotes_dma = (
+            (t is self._obter_torch())
+            and self._usar_dma_cuda(destinos_checar)
+            and cuda_t is not None
+            and callable(getattr(cuda_t, "is_available", None))
+            and cuda_t.is_available()
+            and tensor_cls is not None
+            and all(
+                isinstance(src_c, tensor_cls)
+                and isinstance(dst_g, tensor_cls)
+                and src_c.is_contiguous()
+                and 0 < _nbytes_tensor(src_c) <= cap
+                and tuple(dst_g.shape) == tuple(src_c.shape)
+                for src_c, dst_g in pares_validos
+            )
+        )
+        if pode_lotes_dma:
+            stream_copia = self._obter_stream_copia()
+            stream_copia.wait_stream(t.cuda.current_stream())
+            pecas = [
+                (src_c, (lambda peca, d=dst_g: d.copy_(peca, non_blocking=True)))
+                for src_c, dst_g in pares_validos
+            ]
+            with t.cuda.stream(stream_copia):
+                self._copiar_lotes_h2d(pecas)
+                ev_h2d = t.cuda.Event()
+                ev_h2d.record(stream_copia)
+            if sincronizar:
+                ev_h2d.synchronize()
+                return None
+            t.cuda.current_stream().wait_event(ev_h2d)
+            return ev_h2d
+
+        teve_assinc = False
+        for src_c, dst_g in pares_validos:
+            eh_cuda = _eh_tensor_cuda(dst_g)
+            fn_pin = getattr(src_c, "is_pinned", None)
+            if eh_cuda or bool(callable(fn_pin) and fn_pin()):
+                teve_assinc = True
+            dst_g.copy_(src_c, non_blocking=eh_cuda)
+        if not teve_assinc:
+            return None
+        cuda = getattr(t, "cuda", None)
+        if sincronizar:
+            if cuda is not None and callable(getattr(cuda, "synchronize", None)):
+                cuda.synchronize()
+            return None
+        if cuda is not None and callable(getattr(cuda, "Event", None)):
+            ev_cur = cuda.Event()
+            ev_cur.record()
+            return ev_cur
+        if cuda is not None and callable(getattr(cuda, "synchronize", None)):
+            cuda.synchronize()
+        return None
+
     def limpar(self) -> None:
         """Esvazia o cache Tier 2 e libera a memória fixada sem bloco em uso (A7).
 
@@ -2910,6 +3458,8 @@ class CachePrefixoTier2RAM:
                 slabs com blocos ainda protegidos por `leitores_ativos > 0`.
         """
         with self._trava:
+            self._atualizar_ultimo_restore_pendente_locked()
+            self._eventos_restore_pendentes.clear()
             self._cache_prefixo_hash = None
             for eid in list(self._lru.keys()):
                 self._remover_entrada_id_locked(eid, contar_eviction=False)
@@ -2927,6 +3477,7 @@ class CachePrefixoTier2RAM:
         @llmdoc Seguro para leitura concorrente por threads HTTP de monitoramento.
         """
         with self._trava:
+            self._atualizar_ultimo_restore_pendente_locked()
             tokens_em_ram = sum(len(e.tokens) for e in self._lru.values())
             blocos_comp = sum(1 for blk in self._blocos_compartilhados.values() if blk.refcount > 1)
             bytes_econ_ativos = sum(

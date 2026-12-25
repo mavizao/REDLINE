@@ -59,6 +59,81 @@ __device__ __forceinline__ uint4 pod_para_u4(U4Pod p) {
 }
 
 /**
+ * @brief Grava `float` diretamente no MALL coerente (`sc1`, escopo de agente) sem alojar na L2 privada do XCD nem exigir `buffer_wbl2`.
+ *
+ * @param end Ponteiro global alinhado a 4 bytes.
+ * @param val Valor `float` a publicar entre XCDs.
+ * @llmdoc Compila para `global_store_dword ... sc1` em `gfx950`; combinar com `m5_aguardar_vmcnt0()` (que aguarda confirmação de escrita no MALL) antes do incremento atômico do contador.
+ */
+__device__ __forceinline__ void m5_armazenar_f32_mall(float* end, float val) {
+    __hip_atomic_store(
+        reinterpret_cast<uint32_t*>(end),
+        __float_as_uint(val),
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_AGENT
+    );
+}
+
+/**
+ * @brief Lê `float` diretamente do MALL coerente (`sc1`, escopo de agente), contornando a L2 privada do XCD sem `buffer_inv`.
+ *
+ * @param end Ponteiro global alinhado a 4 bytes.
+ * @return Valor `float` comprometido no MALL.
+ * @llmdoc Compila para `global_load_dword ... sc1` em `gfx950`.
+ */
+__device__ __forceinline__ float m5_carregar_f32_mall(const float* end) {
+    return __uint_as_float(
+        __hip_atomic_load(
+            reinterpret_cast<const uint32_t*>(end),
+            __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT
+        )
+    );
+}
+
+/**
+ * @brief Grava `int32_t` diretamente no MALL coerente (`sc1`, escopo de agente) sem `buffer_wbl2`.
+ *
+ * @param end Ponteiro global alinhado a 4 bytes.
+ * @param val Valor `int32_t` a publicar entre XCDs.
+ * @llmdoc Compila para `global_store_dword ... sc1` em `gfx950`.
+ */
+__device__ __forceinline__ void m5_armazenar_i32_mall(int32_t* end, int32_t val) {
+    __hip_atomic_store(
+        reinterpret_cast<uint32_t*>(end),
+        static_cast<uint32_t>(val),
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_AGENT
+    );
+}
+
+/**
+ * @brief Lê `int32_t` diretamente do MALL coerente (`sc1`, escopo de agente) sem `buffer_inv`.
+ *
+ * @param end Ponteiro global alinhado a 4 bytes.
+ * @return Valor `int32_t` comprometido no MALL.
+ * @llmdoc Compila para `global_load_dword ... sc1` em `gfx950`.
+ */
+__device__ __forceinline__ int32_t m5_carregar_i32_mall(const int32_t* end) {
+    return static_cast<int32_t>(
+        __hip_atomic_load(
+            reinterpret_cast<const uint32_t*>(end),
+            __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT
+        )
+    );
+}
+
+/**
+ * @brief Aguarda confirmação de escrita no MALL para todas as operações `sc1` emitidas pela wave64 corrente (`s_waitcnt vmcnt(0)`).
+ *
+ * @llmdoc Substitui `buffer_wbl2` (varredura de 4 MiB de L2 por CTA) quando tanto as escritas produtoras quanto as leituras consumidoras contornam as L2 privadas dos 8 XCDs via `sc1`.
+ */
+__device__ __forceinline__ void m5_aguardar_vmcnt0() {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+}
+
+/**
  * @brief MFMA nativa CDNA4 (`gfx950`) BF16 `16x16x32` (8 BF16/lane em 1 `uint4`).
  * @param a_u4 8 elementos BF16 de A[row, k0+g*8..+7].
  * @param b_u4 8 elementos BF16 de B[col, k0+g*8..+7].
@@ -2556,6 +2631,189 @@ __global__ void kernel_m5_gemv_bf16_nt(
     float clamp_scale
 ) {
     corpo_gemv_bf16_nt<kXNaLds>(static_cast<int>(blockIdx.x), X, W, C, N, K, aplicar_relu2, clamp_scale);
+}
+
+/**
+ * @brief GEMV `BF16 -> FP32` não temporal `0-ULP` com a exata ordem associativa de `kernel_m5_poda2_refinar_eval_cands_bf16`.
+ *
+ * @tparam kXNaLds Quando `true` (`K <= 8192`), carrega `X` uma vez em `16 KiB` de LDS (`Occ = 4`).
+ * @param X Entrada `[1, K]` BF16.
+ * @param W Matriz de pesos `[N, K]` BF16 lida via `carregar_u4_nt` sem poluir o MALL de `256 MiB`.
+ * @param C Saída `[N]` FP32 exata (sem arredondamento intermediário a BF16).
+ * @param N Número de linhas de `W` (`262144` na cabeça LM).
+ * @param K Dimensão interna (múltiplo de `8`).
+ * @llmdoc `1` CTA (`256` threads) por linha com `dot2_bf16x2_f32` + `reduzir_soma_wave64` + `(lds_w[0]+lds_w[2])+(lds_w[1]+lds_w[3])`,
+ *         reproduzindo bit a bit (`0-ULP`) o logit FP32 calculado por `kernel_m5_poda2_refinar_eval_cands_bf16`.
+ */
+template <bool kXNaLds>
+__launch_bounds__(256, 4)
+__global__ void kernel_m5_gemv_bf16_f32_poda2_nt(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ C,
+    int N,
+    int K
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= N) return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 6;
+    const int lane = tid & 63;
+    const int k_u4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    __shared__ uint4 lds_x[kXNaLds ? 1024 : 1];
+    __shared__ float lds_w[4];
+    if constexpr (kXNaLds) {
+        for (int i = tid; i < k_u4; i += 256) {
+            lds_x[i] = x4[i];
+        }
+        __syncthreads();
+    }
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row) * K);
+    float acc = 0.0f;
+    for (int i = tid; i < k_u4; i += 256) {
+        const uint4 xv = kXNaLds ? lds_x[i] : x4[i];
+        const uint4 wv = carregar_u4_nt(w4 + i);
+        acc = dot2_bf16x2_f32(xv.x, wv.x, acc);
+        acc = dot2_bf16x2_f32(xv.y, wv.y, acc);
+        acc = dot2_bf16x2_f32(xv.z, wv.z, acc);
+        acc = dot2_bf16x2_f32(xv.w, wv.w, acc);
+    }
+    const float ws = reduzir_soma_wave64(acc);
+    if (lane == 0) {
+        lds_w[wid] = ws;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        C[row] = (lds_w[0] + lds_w[2]) + (lds_w[1] + lds_w[3]);
+    }
+}
+
+/**
+ * @brief GEMM skinny `BF16 -> FP32` não temporal `0-ULP` (`4` linhas de `W` × `1..kMCap` linhas de `X` por CTA).
+ *
+ * @tparam kMCap Capacidade de linhas de `X` acumuladas em registradores num único passe (`4`, `8` ou `16`).
+ * @param X Entrada `[M, K]` BF16 (`<= 180 KiB` em `M <= 16`, residente em L1/L2 e reutilizada `4x` em registradores).
+ * @param W Matriz de pesos `[N, K]` BF16 lida uma única vez via `carregar_u4_nt` sem poluir o MALL de `256 MiB`.
+ * @param C Saída `[M, N]` FP32 exata (sem arredondamento intermediário a BF16).
+ * @param M Número de linhas ativas de `X` (`1 <= M <= kMCap`).
+ * @param N Número de linhas de `W` (`262144` na cabeça LM; aceita `N` arbitrário com guarda de cauda).
+ * @param K Dimensão interna (múltiplo de `8`).
+ * @llmdoc `1` CTA (`256` threads, `Occ = 4`, `<= 1 KiB` LDS, `<= 128` VGPRs, `0` spill, `0 ds_bpermute`) processa `4` linhas
+ *         de `W` simultaneamente (`Grid = ceil(N / 4)`), cortando em `4x` a releitura L1 de `X` e preservando para cada par `(r, m)`
+ *         a exata árvore `dot2_bf16x2_f32` + `reduzir_soma_wave64` + `(lds_w[0]+lds_w[2])+(lds_w[1]+lds_w[3])` (`0-ULP` bit-exato).
+ */
+template <int kMCap>
+__launch_bounds__(256, 4)
+__global__ void kernel_m5_gemm_bf16_f32_poda2_nt(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ C,
+    int M,
+    int N,
+    int K
+) {
+    static_assert(kMCap == 4 || kMCap == 8 || kMCap == 16, "invalid kMCap");
+    constexpr int kNRows = 4;
+    const int row_base = static_cast<int>(blockIdx.x) * kNRows;
+    if (row_base >= N) return;
+    const int n_rows = (N - row_base < kNRows) ? (N - row_base) : kNRows;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 6;
+    const int lane = tid & 63;
+    const int k_u4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4_base = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(row_base) * K);
+    __shared__ float lds_w[kNRows][kMCap][4];
+
+    float acc[kNRows][kMCap];
+    #pragma unroll
+    for (int r = 0; r < kNRows; ++r) {
+        #pragma unroll
+        for (int m = 0; m < kMCap; ++m) {
+            acc[r][m] = 0.0f;
+        }
+    }
+
+    if (n_rows == kNRows) {
+        for (int i = tid; i < k_u4; i += 256) {
+            const uint4* wp = w4_base + i;
+            asm volatile("" : "+v"(wp));
+            uint4 wv[kNRows];
+            #pragma unroll
+            for (int r = 0; r < kNRows; ++r) {
+                wv[r] = carregar_u4_nt(wp);
+                wp += k_u4;
+            }
+            const uint4* xp = x4 + i;
+            asm volatile("" : "+v"(xp));
+            #pragma unroll
+            for (int m = 0; m < kMCap; ++m) {
+                if (m < M) {
+                    const uint4 xv = *xp;
+                    #pragma unroll
+                    for (int r = 0; r < kNRows; ++r) {
+                        acc[r][m] = dot2_bf16x2_f32(xv.x, wv[r].x, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.y, wv[r].y, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.z, wv[r].z, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.w, wv[r].w, acc[r][m]);
+                    }
+                }
+                xp += k_u4;
+            }
+        }
+    } else {
+        for (int i = tid; i < k_u4; i += 256) {
+            const uint4* wp = w4_base + i;
+            asm volatile("" : "+v"(wp));
+            uint4 wv[kNRows];
+            #pragma unroll
+            for (int r = 0; r < kNRows; ++r) {
+                wv[r] = (r < n_rows) ? carregar_u4_nt(wp) : make_uint4(0u, 0u, 0u, 0u);
+                wp += k_u4;
+            }
+            const uint4* xp = x4 + i;
+            asm volatile("" : "+v"(xp));
+            #pragma unroll
+            for (int m = 0; m < kMCap; ++m) {
+                if (m < M) {
+                    const uint4 xv = *xp;
+                    #pragma unroll
+                    for (int r = 0; r < kNRows; ++r) {
+                        acc[r][m] = dot2_bf16x2_f32(xv.x, wv[r].x, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.y, wv[r].y, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.z, wv[r].z, acc[r][m]);
+                        acc[r][m] = dot2_bf16x2_f32(xv.w, wv[r].w, acc[r][m]);
+                    }
+                }
+                xp += k_u4;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kNRows; ++r) {
+        if (r < n_rows) {
+            #pragma unroll
+            for (int m = 0; m < kMCap; ++m) {
+                if (m < M) {
+                    const float ws = reduzir_soma_wave64(acc[r][m]);
+                    if (lane == 0) {
+                        lds_w[r][m][wid] = ws;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < kNRows * kMCap) {
+        const int r = tid / kMCap;
+        const int m = tid % kMCap;
+        if (r < n_rows && m < M) {
+            C[static_cast<int64_t>(m) * N + (row_base + r)] =
+                (lds_w[r][m][0] + lds_w[r][m][2]) + (lds_w[r][m][1] + lds_w[r][m][3]);
+        }
+    }
 }
 
 /**
@@ -7437,6 +7695,123 @@ int mk_m5_gemv_bf16_nt(
         else lancar(kernel_m5_gemv_bf16_nt<false>);
     }
     return static_cast<int>(hipGetLastError());
+}
+
+/**
+ * @brief Lança GEMV `BF16 -> FP32` não temporal `0-ULP` frente ao refino da PODA2 (`M = 1`, `K` múltiplo de `8`).
+ *
+ * @param X Vetor oculto `[1, K]` BF16 alinhado a 16 B.
+ * @param W Matriz `[N, K]` BF16 alinhada a 16 B (lida com `carregar_u4_nt`).
+ * @param C_f32 Destino `[N]` FP32 exato.
+ * @param N Número de linhas de `W`.
+ * @param K Dimensão interna (múltiplo de `8`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
+ * @llmdoc Preserva o acumulador FP32 exato (`0-ULP` contra `kernel_m5_poda2_refinar_eval_cands_bf16`) no reparo de `err == 2` e no fallback `T = 1`.
+ */
+int mk_m5_gemv_bf16_f32_nt(
+    const void* X,
+    const void* W,
+    void* C_f32,
+    int N,
+    int K,
+    void* stream
+) {
+    if (N < 0) return -1;
+    if (N == 0) return 0;
+    if (!X || !W || !C_f32 || K <= 0 || (K & 7) != 0) return -1;
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u) return -1;
+    if ((reinterpret_cast<uintptr_t>(C_f32) & 3u) != 0u) return -1;
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    if (K <= 8192) {
+        hipLaunchKernelGGL(
+            kernel_m5_gemv_bf16_f32_poda2_nt<true>,
+            dim3(static_cast<unsigned int>(N)), dim3(256), 0, st,
+            static_cast<const uint16_t*>(X),
+            static_cast<const uint16_t*>(W),
+            static_cast<float*>(C_f32),
+            N, K
+        );
+    } else {
+        hipLaunchKernelGGL(
+            kernel_m5_gemv_bf16_f32_poda2_nt<false>,
+            dim3(static_cast<unsigned int>(N)), dim3(256), 0, st,
+            static_cast<const uint16_t*>(X),
+            static_cast<const uint16_t*>(W),
+            static_cast<float*>(C_f32),
+            N, K
+        );
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+/**
+ * @brief Lança GEMM skinny `BF16 -> FP32` não temporal `0-ULP` frente à PODA2 (`M >= 1`, `1` passada sobre `W` até `M = 16`).
+ *
+ * @param X Matriz oculta `[M, K]` BF16 contígua alinhada a 16 B.
+ * @param W Matriz `[N, K]` BF16 contígua alinhada a 16 B (lida 1 única vez por fatia de até 16 linhas via `carregar_u4_nt`).
+ * @param C_f32 Destino `[M, N]` FP32 exato.
+ * @param M Número de linhas de `X` (`M >= 0`; `1 <= M <= 16` resolvido em 1 único lançamento).
+ * @param N Número de linhas de `W`.
+ * @param K Dimensão interna (múltiplo de `8`).
+ * @param stream Stream HIP (`hipStream_t`).
+ * @return Código `hipError_t` (`0` = sucesso, `-1` se parâmetros/ponteiros inválidos).
+ * @llmdoc Evita reler os `2,95 GB` de `output_weight` `M` vezes nos caminhos densos (`presence_penalty != 0`,
+ *         `min_p == 0`, controle de saída e `usar_poda2=False`), preservando `0-ULP` bit-exato frente à PODA2.
+ */
+int mk_m5_gemm_bf16_f32_nt(
+    const void* X,
+    const void* W,
+    void* C_f32,
+    int M,
+    int N,
+    int K,
+    void* stream
+) {
+    if (M < 0 || N < 0) return -1;
+    if (M == 0 || N == 0) return 0;
+    if (!X || !W || !C_f32 || K <= 0 || (K & 7) != 0) return -1;
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u) return -1;
+    if ((reinterpret_cast<uintptr_t>(C_f32) & 3u) != 0u) return -1;
+    if (M == 1) {
+        return mk_m5_gemv_bf16_f32_nt(X, W, C_f32, N, K, stream);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const uint16_t* x_ptr = static_cast<const uint16_t*>(X);
+    const uint16_t* w_ptr = static_cast<const uint16_t*>(W);
+    float* c_ptr = static_cast<float*>(C_f32);
+    const unsigned int gx = static_cast<unsigned int>((static_cast<int64_t>(N) + 3) / 4);
+    for (int m0 = 0; m0 < M; m0 += 16) {
+        const int m_cur = (M - m0 < 16) ? (M - m0) : 16;
+        const uint16_t* x_sub = x_ptr + static_cast<int64_t>(m0) * K;
+        float* c_sub = c_ptr + static_cast<int64_t>(m0) * N;
+        if (m_cur == 1) {
+            const int rc1 = mk_m5_gemv_bf16_f32_nt(x_sub, w_ptr, c_sub, N, K, stream);
+            if (rc1 != 0) return rc1;
+            continue;
+        } else if (m_cur <= 4) {
+            hipLaunchKernelGGL(
+                kernel_m5_gemm_bf16_f32_poda2_nt<4>,
+                dim3(gx), dim3(256), 0, st,
+                x_sub, w_ptr, c_sub, m_cur, N, K
+            );
+        } else if (m_cur <= 8) {
+            hipLaunchKernelGGL(
+                kernel_m5_gemm_bf16_f32_poda2_nt<8>,
+                dim3(gx), dim3(256), 0, st,
+                x_sub, w_ptr, c_sub, m_cur, N, K
+            );
+        } else {
+            hipLaunchKernelGGL(
+                kernel_m5_gemm_bf16_f32_poda2_nt<16>,
+                dim3(gx), dim3(256), 0, st,
+                x_sub, w_ptr, c_sub, m_cur, N, K
+            );
+        }
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return static_cast<int>(err);
+    }
+    return 0;
 }
 
 /**
