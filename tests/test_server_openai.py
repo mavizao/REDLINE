@@ -143,14 +143,14 @@ class TestOpenAIComCatalogo(unittest.TestCase):
         """Sem limite nem amostragem no corpo, o worker recebe os padrões do motor; com eles, os do cliente.
 
         @return None
-        @llmdoc Sem raciocínio, os padrões oficiais Qwen são 0.7, 0.80, 20 e 1.5.
+        @llmdoc Com `raciocinio_padrao=True`, os padrões oficiais Qwen são 1.0, 0.95, 20 e 0.0.
         """
         corpo = {"messages": [{"role": "user", "content": "oi"}]}
         self.assertEqual(self._chamar("POST", "/v1/chat/completions", corpo)["status"], 200)
         enviada = self.enviadas[-1]
         self.assertEqual(enviada["max_tokens"], self.motor.capabilities.default_max_tokens)
         self.assertEqual((enviada["temperatura"], enviada["top_p"], enviada["top_k"], enviada["presence_penalty"]),
-                         (0.7, 0.80, 20, 1.5))
+                         (1.0, 0.95, 20, 0.0))
         self.assertEqual(self._chamar("POST", "/v1/chat/completions", dict(corpo, top_p=0.85, top_k=40))["status"], 200)
         self.assertEqual((self.enviadas[-1]["top_p"], self.enviadas[-1]["top_k"]), (0.85, 40))
 

@@ -94,11 +94,11 @@ class TesteAnthropicComCatalogo(unittest.TestCase):
         """
         campos = ("temperatura", "top_p", "top_k", "presence_penalty")
         for extra, esperado in (
-            ({}, (0.7, 0.80, 20, 1.5)),
-            ({"temperature": None}, (0.7, 0.80, 20, 1.5)),
-            ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, (1.0, 0.95, 20, 0.0)),
-            ({"top_p": 0.8, "top_k": 40}, (0.7, 0.8, 40, 1.5)),
-            ({"top_p": 0.0, "top_k": 0}, (0.7, 0.0, 0, 1.5)),
+            ({}, (1.0, 0.95, 20, 0.0)),
+            ({"temperature": None}, (1.0, 0.95, 20, 0.0)),
+            ({"thinking": {"type": "disabled"}}, (0.7, 0.80, 20, 1.5)),
+            ({"top_p": 0.8, "top_k": 40}, (1.0, 0.8, 40, 0.0)),
+            ({"top_p": 0.0, "top_k": 0}, (1.0, 0.0, 0, 0.0)),
         ):
             with self.subTest(extra=extra):
                 self.assertEqual(self._chamar(tradutor.handle_messages, **extra)["status"], 200)

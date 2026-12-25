@@ -98,8 +98,8 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "multimodal": True,
         "precisao": None,
         "perfis": (
-            {"id": "8x1048576", "vagas": 8, "contexto": 1048576, "rotulo": "8 slots × 1,048,576 tokens", "producao": "MI350X-QWEN4-35B-A3B-FP8-8X1M", "padrao": False, "alvos": ("gfx950",)},
-            {"id": "8x262144", "vagas": 8, "contexto": 262144, "rotulo": "8 slots × 262,144 tokens", "producao": "MI300X-QWEN4-35B-A3B-FP8-8X262K", "padrao": True, "alvos": ("gfx942", "gfx950")},
+            {"id": "8x1048576", "vagas": 8, "contexto": 1048576, "rotulo": "8 slots × 1,048,576 tokens", "producao": "MI350X-QWEN4-35B-A3B-FP8-8X1M", "padrao": False, "padrao_alvos": ("gfx950",), "alvos": ("gfx950",)},
+            {"id": "8x262144", "vagas": 8, "contexto": 262144, "rotulo": "8 slots × 262,144 tokens", "producao": "MI300X-QWEN4-35B-A3B-FP8-8X262K", "padrao": True, "padrao_alvos": ("gfx942",), "alvos": ("gfx942", "gfx950")},
             {"id": "4x1048576", "vagas": 4, "contexto": 1048576, "rotulo": "4 slots × 1,048,576 tokens", "producao": "MI300X-QWEN4-35B-A3B-FP8-4X1M", "padrao": False, "alvos": ("gfx942", "gfx950")},
             {"id": "1x1048576", "vagas": 1, "contexto": 1048576, "rotulo": "1 slot × 1,048,576 tokens", "producao": "MI300X-QWEN4-35B-A3B-FP8-1X1M", "padrao": False, "alvos": ("gfx942", "gfx950")},
         ),
@@ -145,18 +145,67 @@ _MODELOS_POR_ID: dict[str, dict[str, Any]] = {m["id"]: m for m in MODELOS_CATALO
 _RAIZ_REPO = Path(__file__).resolve().parents[3]
 
 
-def _perfil_padrao_modelo(meta: dict[str, Any]) -> dict[str, Any]:
-    """Retorna o perfil marcado com `padrao=True` (ou `perfis[0]` apenas se nenhum tiver `padrao=True`).
+def _perfil_padrao_modelo(meta: dict[str, Any], alvo: str | None = None) -> dict[str, Any]:
+    """Retorna o perfil padrão do modelo para a arquitetura GPU `alvo` (`gfx950` ou `gfx942`).
 
     @param meta Entrada do modelo em `MODELOS_CATALOGO`.
-    @return Dicionário do perfil padrão do modelo.
-    @llmdoc Evita selecionar perfis exclusivos de MI350X (`8x524288` / `8x1048576`) quando o cliente omite `perfil`.
+    @param alvo Arquitetura da GPU (`gfx942` ou `gfx950`); quando `None`, tenta detectar a GPU ativa.
+    @return Dicionário do perfil padrão do modelo para `alvo`.
+    @llmdoc Prioriza `alvo in pf["padrao_alvos"]` entre os perfis compatíveis com a placa (ex.: `8x1048576` para
+            `Qwen4-35B-A3B` em `gfx950` e `8x262144` em `gfx942`), recuando para `padrao=True` nos demais modelos.
     """
-    perfis = meta["perfis"]
+    if alvo is None:
+        from redline.engine.gpu_arch import PlacaNaoDetectada, detectar_alvo_gpu
+
+        try:
+            alvo = detectar_alvo_gpu()
+        except PlacaNaoDetectada:
+            alvo = None
+    perfis = _perfis_da_placa(meta, alvo) if alvo else list(meta["perfis"])
+    if not perfis:
+        perfis = list(meta["perfis"])
+    if alvo:
+        for pf in perfis:
+            if alvo in tuple(pf.get("padrao_alvos") or ()):
+                return pf
     for pf in perfis:
         if pf.get("padrao"):
             return pf
     return perfis[0]
+
+
+def contexto_padrao_catalogo(modelo: str, alvo: str, vagas: int, padrao_fallback: int = 262144) -> int:
+    """Resolve o contexto padrão catalogado para `(modelo, alvo, vagas)`.
+
+    @param modelo ID canônico do modelo (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` ou `Mistral5-Flash-422B`).
+    @param alvo Arquitetura da GPU (`gfx942` ou `gfx950`).
+    @param vagas Quantidade de vagas pedida (`--slots`).
+    @param padrao_fallback Contexto usado apenas quando `modelo` ou `vagas` está fora do catálogo da placa.
+    @return Contexto por vaga em tokens.
+    @llmdoc Mantém `redline serve` alinhado ao catálogo: com as vagas do perfil padrão da placa usa o próprio
+            `_perfil_padrao_modelo`; com outras vagas catalogadas (ex.: `--slots 4` ou `--slots 1`), prefere entre os
+            perfis da placa com aquelas vagas o que mantém o contexto do perfil padrão (evitando ligar YaRN estático
+            1M sem pedido no `Qwen3.8-Flash-Next`, cujo padrão é `262144`), depois o `contexto_nativo`, e por último o
+            primeiro perfil compatível.
+    """
+    meta = _MODELOS_POR_ID.get(modelo)
+    if meta is None:
+        return padrao_fallback
+    pf_padrao = _perfil_padrao_modelo(meta, alvo)
+    ctx_padrao = int(pf_padrao["contexto"])
+    if pf_padrao["vagas"] == vagas:
+        return ctx_padrao
+    candidatos = [pf for pf in _perfis_da_placa(meta, alvo) if pf["vagas"] == vagas]
+    if not candidatos:
+        return padrao_fallback
+    for pf in candidatos:
+        if int(pf["contexto"]) == ctx_padrao:
+            return ctx_padrao
+    ctx_nativo = int(meta.get("contexto_nativo") or 0)
+    for pf in candidatos:
+        if int(pf["contexto"]) == ctx_nativo:
+            return ctx_nativo
+    return int(candidatos[0]["contexto"])
 
 
 def _perfis_da_placa(meta: dict[str, Any], alvo: str) -> list[dict[str, Any]]:
@@ -382,7 +431,7 @@ class ControladorTrocaModelo:
         """Monta o comando completo e autocontido de `model_switcher.py` com todos os argumentos explícitos.
 
         @param modelo ID canônico do modelo (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` ou `Mistral5-Flash-422B`).
-        @param perfil Perfil `<vagas>x<contexto>` (quando omitido, seleciona o perfil com `padrao=True`).
+        @param perfil Perfil `<vagas>x<contexto>` (quando omitido, seleciona o perfil padrão da GPU ativa).
         @param rotulo Rótulo único opcional (gerado automaticamente se omitido).
         @return Tupla `(argv_switcher, rotulo, estado_inicial)`, o último na forma do arquivo de estado da troca.
         @throws ModelSwitchError Se modelo ou perfil forem inválidos.
@@ -588,6 +637,7 @@ class ControladorTrocaModelo:
                 (pf["contexto"] for pf in _perfis_da_placa(meta, alvo_gpu)), default=meta["contexto_nativo"]
             )
 
+            id_padrao = _perfil_padrao_modelo(meta, alvo_gpu)["id"]
             perfis = []
             perfis_indisponiveis: list[str] = []
             for pf in meta["perfis"]:
@@ -603,7 +653,7 @@ class ControladorTrocaModelo:
                     "side": "mi350x" if hw["target"] == "gfx950" else "mi300x",
                     "switchable": troca_habilitada and pf_disponivel,
                     "on_trial": False,
-                    "default": pf["padrao"],
+                    "default": pf["id"] == id_padrao,
                     "active": eh_ativo and pf["id"] == perfil_vivo["id"],
                 })
             item: dict[str, Any] = {
@@ -678,7 +728,7 @@ class ControladorTrocaModelo:
         @param body Parsed JSON body (`{"model": ..., "profile"?: ...}`).
         @return Tuple `(http_status, response_dict)` (`200` if already active, `202` when started).
         @throws ModelSwitchError On invalid payload, incompatible GPU target, active requests, or missing switcher script.
-        @llmdoc Seleciona o perfil com `padrao=True` quando `profile` é omitido e dispara `model_switcher.py`
+        @llmdoc Seleciona o perfil padrão da GPU ativa (`_perfil_padrao_modelo`) quando `profile` é omitido e dispara `model_switcher.py`
                 via `systemd-run --collect` para sobreviver ao reinício do HTTP. A fila fica reservada desde antes do
                 lançamento; `_vigiar_troca` a libera se a troca terminar sem reiniciar este processo.
         """
@@ -687,17 +737,17 @@ class ControladorTrocaModelo:
             validos = ", ".join(_MODELOS_POR_ID.keys())
             raise ModelSwitchError(400, f"Unsupported model '{modelo}'. Available: {validos}.")
 
+        from redline.engine.gpu_arch import detectar_alvo_gpu
+
+        alvo_gpu = detectar_alvo_gpu()
         meta = _MODELOS_POR_ID[modelo]
-        perfil_req = str(body.get("profile") or "").strip() or _perfil_padrao_modelo(meta)["id"]
+        perfil_req = str(body.get("profile") or "").strip() or _perfil_padrao_modelo(meta, alvo_gpu)["id"]
         perfis_validos = {p["id"]: p for p in meta["perfis"]}
         if perfil_req not in perfis_validos:
             raise ModelSwitchError(
                 400, f"Unsupported profile '{perfil_req}' for {modelo}. Available: {', '.join(perfis_validos)}."
             )
 
-        from redline.engine.gpu_arch import detectar_alvo_gpu
-
-        alvo_gpu = detectar_alvo_gpu()
         pf = perfis_validos[perfil_req]
         alvos_modelo = tuple(meta.get("alvos_suportados") or ("gfx942", "gfx950"))
         alvos_pf = tuple(pf.get("alvos") or alvos_modelo)
@@ -750,7 +800,7 @@ class ControladorTrocaModelo:
         """Launch `model_switcher.py` out-of-band, via `systemd-run --collect`.
 
         @param modelo Target model ID (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B` or `Mistral5-Flash-422B`).
-        @param perfil Target profile `<slots>x<context>` (when omitted, uses the model's `padrao=True` profile).
+        @param perfil Target profile `<slots>x<context>` (when omitted, uses `_perfil_padrao_modelo` for the active GPU).
         @return Initial switch state, as written to the state file.
         @throws ModelSwitchError On active switch (`409`), missing script (`503`), or launch error (`500`).
         @llmdoc Sem trava zumbi em memória: reconcilia estado real em disco + unit systemd e limpa

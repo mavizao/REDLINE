@@ -134,7 +134,7 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
 
     motor = _motor_mi300()
 
-    # Anthropic Non-thinking (padrão quando `thinking` omitido ou `thinking.type == "disabled"`)
+    # Anthropic Thinking por padrão quando `thinking` é omitido (`raciocinio_padrao=True`)
     p_an_padrao = trad_anthropic.convert_body(
         {
             "model": "Qwen4-35B-A3B",
@@ -144,10 +144,10 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
         motor,
     )
     assert (p_an_padrao["temperature"], p_an_padrao["top_p"], p_an_padrao["top_k"], p_an_padrao["presence_penalty"]) == (
-        0.7,
-        0.80,
+        1.0,
+        0.95,
         20,
-        1.5,
+        0.0,
     )
 
     p_an_th = trad_anthropic.convert_body(
@@ -188,12 +188,18 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
         {
             "model": "Qwen4-35B-A3B",
             "max_tokens": 64,
+            "thinking": {"type": "disabled"},
             "presence_penalty": 0.5,
             "messages": [{"role": "user", "content": "oi"}],
         },
         motor,
     )
-    assert p_an_ov["presence_penalty"] == 0.5
+    assert (
+        p_an_ov["temperature"],
+        p_an_ov["top_p"],
+        p_an_ov["top_k"],
+        p_an_ov["presence_penalty"],
+    ) == (0.7, 0.80, 20, 0.5)
 
     p_an_ov_th = trad_anthropic.convert_body(
         {

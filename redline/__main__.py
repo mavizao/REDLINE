@@ -98,6 +98,7 @@ def build_serve_config(
         "contexto_maximo": int(max_context),
         "vagas": int(slots),
         "prazo_s": float(timeout_s),
+        "raciocinio_padrao": True,
     }
 
 
@@ -271,7 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
     engine.add_argument("--model", type=Path, required=True, help="Path to model checkpoint directory")
     engine.add_argument("--core", "--build-dir", dest="core", type=Path, default=None, help="Directory containing compiled native GPU .so libraries (default: auto-detected build/<arch>)")
     engine.add_argument("--slots", type=int, default=8, help="Concurrent continuous-batching slots (default: 8)")
-    engine.add_argument("--max-context", type=int, default=None, help="Max context tokens per slot (default: 262144)")
+    engine.add_argument(
+        "--max-context",
+        type=int,
+        default=None,
+        help="Max context tokens per slot (default: catalog profile for the detected GPU and --slots)",
+    )
     engine.add_argument("--socket", type=Path, default=None, help="Custom UNIX IPC socket path")
     engine.add_argument("--dflash2-path", type=Path, default=None, help="Path to DFlash2 draft checkpoint (forces DFlash2=1 on the active model)")
     engine.add_argument("--no-dflash2", action="store_true", help="Disable DFlash2 speculative decoding even if env is set")
@@ -319,7 +325,12 @@ def _run_serve(args: argparse.Namespace) -> int:
 
     aplicar_tuning_clock_gpu(alvo=alvo)
 
-    max_context = int(args.max_context) if args.max_context is not None else default_ctx
+    if args.max_context is not None:
+        max_context = int(args.max_context)
+    else:
+        from redline.server.core.model_catalog import contexto_padrao_catalogo
+
+        max_context = contexto_padrao_catalogo(model_id, alvo, int(args.slots), padrao_fallback=default_ctx)
 
     run_dir = Path(tempfile.mkdtemp(prefix="redline-serve-"))
     socket_path = args.socket.resolve() if args.socket else (run_dir / "worker-mi300.sock")

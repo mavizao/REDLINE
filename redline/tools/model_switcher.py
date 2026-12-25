@@ -227,6 +227,10 @@ def montar_config_mi300(
     nova["contexto_maximo"] = int(contexto)
     nova["vagas"] = int(vagas)
     nova["prazo_s"] = float(nova.get("prazo_s") or 300.0)
+    raciocinio_bruto = nova.get("raciocinio_padrao", True)
+    if not isinstance(raciocinio_bruto, bool):
+        raise ValueError(f"invalid raciocinio_padrao in the MI300X configuration: {raciocinio_bruto!r}")
+    nova["raciocinio_padrao"] = raciocinio_bruto
     if modelo == "Mistral5-Flash-422B":
         nova["precisao"] = "MXFP4"
     elif nova.get("precisao") == "MXFP4":

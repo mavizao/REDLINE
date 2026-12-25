@@ -294,6 +294,12 @@ def carregar_configuracao_mi300(
     if isinstance(prazo_s, bool) or not isinstance(prazo_s, (int, float)) or prazo_s <= 0:
         raise ErroConfiguracaoMI300(f"invalid prazo_s in the MI300X configuration: {prazo_s!r}")
 
+    raciocinio_bruto = dados.get("raciocinio_padrao", True)
+    if not isinstance(raciocinio_bruto, bool):
+        raise ErroConfiguracaoMI300(
+            f"invalid raciocinio_padrao in the MI300X configuration: {raciocinio_bruto!r}"
+        )
+
     cache_radix = dados.get("cache_radix")
     if cache_radix is not None and not isinstance(cache_radix, dict):
         raise ErroConfiguracaoMI300("cache_radix, when given in the configuration, must be a JSON object")
@@ -316,7 +322,7 @@ def carregar_configuracao_mi300(
         "vagas": vagas_bruto,
         "endpoint": endpoint or None,
         "prazo_s": float(prazo_s),
-        "raciocinio_padrao": bool(dados.get("raciocinio_padrao", False)),
+        "raciocinio_padrao": raciocinio_bruto,
         "cache_radix": dict(cache_radix) if isinstance(cache_radix, dict) else None,
         "caminho_tokenizador": caminho_tokenizador,
         "caminho_modelo": str(dados.get("caminho_modelo") or "").strip() or None,
@@ -2070,11 +2076,13 @@ class MotorMI300(Engine):
         if quantidade < primeira and necessarios <= livres * numerador // denominador:
             quantidade = primeira
         if quantidade < primeira:
+            precisos = antes + necessarios * denominador // numerador + 1
             raise InvalidRequest(
                 REFUSAL_CONTEXT_EXCEEDED,
-                f"the first page of the scanned PDF needs {necessarios} tokens and does not fit: {max(0, livres)} of the "
-                f"{self.capabilities.max_context} context tokens are left at that point of the conversation",
-                tokens_needed=antes + necessarios * denominador // numerador + 1,
+                f"prompt is too long: {precisos} tokens > {self.capabilities.max_context} maximum "
+                f"(the first page of the scanned PDF needs {necessarios} tokens and does not fit: {max(0, livres)} of "
+                f"the {self.capabilities.max_context} context tokens are left at that point of the conversation)",
+                tokens_needed=precisos,
             )
         return quantidade
 
