@@ -61,9 +61,11 @@ from redline.engine.prefill import (
     preparar_entrada_multimodal,
 )
 from redline.engine.gpu_arch import (
+    SondaFilaGPUOciosa,
     bytes_fp8_da_placa,
     carregar_biblioteca,
     limitar_alocador_torch,
+    notificar_se_erro_gpu_fatal,
     pasta_core_padrao_gpu,
     placa_ativa,
 )
@@ -13213,6 +13215,8 @@ class MotorQwen4MI300:
             return
         if self._thread_escalonador is not None and self._thread_escalonador.is_alive():
             return
+        self._sonda_gpu_ociosa = SondaFilaGPUOciosa()
+        self._escalonador_encerrado = False
         self._thread_escalonador = threading.Thread(
             target=self._loop_escalonador,
             name="escalonador-qwen4-mi300",
@@ -13220,11 +13224,12 @@ class MotorQwen4MI300:
         )
         self._thread_escalonador.start()
 
-    def _enfileirar_trabalho(self, trab: _TrabalhoQwen4) -> None:
+    def _enfileirar_trabalho(self, trab: _TrabalhoQwen4) -> bool:
         """Submete um `_TrabalhoQwen4` ao escalonador contínuo de forma segura contra encerramento.
 
         @param trab Instância `_TrabalhoQwen4` já validada.
-        @return None
+        @return `True` quando o trabalho entrou na fila; `False` se a thread do escalonador já encerrou e drenou a fila
+                (permitindo ao chamador seguir pelo caminho síncrono direto sem bloquear em `fila_saida.get()`).
         @throws RuntimeError Se o motor já estiver em encerramento.
         @llmdoc Acorda imediatamente `_loop_escalonador` sem adquirir `_trava_gpu`.
         """
@@ -13234,8 +13239,11 @@ class MotorQwen4MI300:
         with self._cond_escalonador:
             if self._encerrando or self._fechado:
                 raise RuntimeError("MotorQwen4MI300 is already shut down")
+            if getattr(self, "_escalonador_encerrado", False):
+                return False
             self._fila_trabalhos.append(trab)
             self._cond_escalonador.notify()
+            return True
 
     def _consumir_tokens_trabalho(self, trab: _TrabalhoQwen4, lote_toks: list[int]) -> bool:
         """Aplica EOS, sequências de parada e `max_tokens` a um lote de tokens emitidos por `trab`.
@@ -13409,6 +13417,7 @@ class MotorQwen4MI300:
         trab.finalizado_saida = True
         trab.fila_saida.put({"tipo": "erro", "mensagem": mensagem})
         trab.fila_saida.put(None)
+        notificar_se_erro_gpu_fatal(self, mensagem)
 
     def _finalizar_trabalho(self, trab: _TrabalhoQwen4) -> None:
         """Emite eventual cauda de texto, publica evento `fim` com métricas completas e libera o slot LRU.
@@ -19035,6 +19044,7 @@ class MotorQwen4MI300:
         furafila_consecutivos: int = 0
         max_ativos = min(self.vagas, MAX_B_LOTE_QWEN4)
         try:
+            sonda_gpu_ociosa = getattr(self, "_sonda_gpu_ociosa", None) or SondaFilaGPUOciosa()
             while True:
                 # 1. Drena cancelamentos sob `_trava_gpu` (tanto em `ativos` quanto em `prefill_em_curso`).
                 precisa_drenar_ativos = bool(ativos and any(trab.cancelado.is_set() for trab in ativos))
@@ -19089,6 +19099,7 @@ class MotorQwen4MI300:
                 ):
                     self._preaquecer_fila_pendente_em_voo(max(2, max_ativos - len(ativos) + 2))
                 novos_admitir = []
+                rodar_sonda_ociosa = False
                 with self._cond_escalonador:
                     espera_s = ESPERA_OCIOSO_S
                     while (
@@ -19099,7 +19110,13 @@ class MotorQwen4MI300:
                         and not self._fechado
                     ):
                         if not self._cond_escalonador.wait(timeout=espera_s):
-                            espera_s = 0.001 if self._cache_ram.crescer_no_ocioso() else 0.5
+                            cresceu_ocioso = self._cache_ram.crescer_no_ocioso()
+                            espera_s = 0.001 if cresceu_ocioso else 0.5
+                            if not cresceu_ocioso and sonda_gpu_ociosa.vencida(
+                                getattr(self, "_ao_erro_gpu_fatal", None)
+                            ):
+                                rodar_sonda_ociosa = True
+                                break
                     if (self._encerrando or self._fechado) and not ativos and prefill_em_curso is None:
                         while self._fila_trabalhos:
                             p = self._fila_trabalhos.popleft()
@@ -19107,25 +19124,41 @@ class MotorQwen4MI300:
                             p.fila_saida.put(None)
                         self._em_curso_gpu = 0
                         return
-                    if prefill_em_curso is not None:
-                        pode_curto_entre_chunks = (
-                            len(ativos) + 1 < max_ativos
-                            and (not ativos or passos_decode_restantes_preemp <= 0)
-                        )
-                        if pode_curto_entre_chunks:
-                            novos_admitir, furafila_consecutivos = self._retirar_fila_com_prioridade_curta(
-                                max_ativos - len(ativos) - 1,
-                                somente_curtos=True,
-                                furafila_atual=furafila_consecutivos,
+                    if not rodar_sonda_ociosa or self._fila_trabalhos:
+                        rodar_sonda_ociosa = False
+                        if prefill_em_curso is not None:
+                            pode_curto_entre_chunks = (
+                                len(ativos) + 1 < max_ativos
+                                and (not ativos or passos_decode_restantes_preemp <= 0)
                             )
-                    else:
-                        vagas_livres = max(0, max_ativos - len(ativos)) if ativos else max_ativos
-                        novos_admitir, furafila_consecutivos = self._retirar_fila_com_prioridade_curta(
-                            vagas_livres,
-                            somente_curtos=False,
-                            furafila_atual=furafila_consecutivos,
-                            parar_em_longo=bool(ativos),
-                        )
+                            if pode_curto_entre_chunks:
+                                novos_admitir, furafila_consecutivos = self._retirar_fila_com_prioridade_curta(
+                                    max_ativos - len(ativos) - 1,
+                                    somente_curtos=True,
+                                    furafila_atual=furafila_consecutivos,
+                                )
+                        else:
+                            vagas_livres = max(0, max_ativos - len(ativos)) if ativos else max_ativos
+                            novos_admitir, furafila_consecutivos = self._retirar_fila_com_prioridade_curta(
+                                vagas_livres,
+                                somente_curtos=False,
+                                furafila_atual=furafila_consecutivos,
+                                parar_em_longo=bool(ativos),
+                            )
+
+                if rodar_sonda_ociosa:
+                    with self._trava_gpu:
+                        if (
+                            not ativos
+                            and prefill_em_curso is None
+                            and getattr(self, "_voo_megagrafo_lote", None) is None
+                            and getattr(self, "_voo_megagrafo_b1", None) is None
+                            and not self._encerrando
+                            and not self._fechado
+                        ):
+                            sonda_gpu_ociosa.executar(self.torch, getattr(self, "_ao_erro_gpu_fatal", None))
+                    continue
+                sonda_gpu_ociosa.marcar_atividade()
 
                 # 3. Admite prefills (direto se `ativos` vazio; 1 chunk preemptivo se `ativos` não vazio) + 1 decode.
                 with self._trava_gpu:
@@ -19591,8 +19624,11 @@ class MotorQwen4MI300:
                             proximos.append(trab)
                     ativos = proximos
                     self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-        except Exception as exc_fatal:
+        except BaseException as exc_fatal:
             # A11: garante que nenhuma falha inesperada deixe consumidores pendurados em `fila_saida.get()` ou slots presos.
+            # Não marca `_fechado=True` em erros não-fatais de contexto GPU para preservar o fallback síncrono direto
+            # (`th_esc.is_alive() == False` em `_executar_geracao_interna`); em contexto HIP morto, `notificar_se_erro_gpu_fatal`
+            # encerra o `worker_daemon` com status 75.
             tinha_voo_fatal = bool(
                 getattr(self, "_voo_megagrafo_lote", None) is not None
                 or getattr(self, "_voo_megagrafo_b1", None) is not None
@@ -19647,11 +19683,13 @@ class MotorQwen4MI300:
                 self._falhar_trabalho(p, msg_fatal, resetar_slot=False)
             novos_admitir.clear()
             with self._cond_escalonador:
+                self._escalonador_encerrado = True
                 while self._fila_trabalhos:
                     p = self._fila_trabalhos.popleft()
                     p.fila_saida.put({"tipo": "erro", "mensagem": msg_fatal})
                     p.fila_saida.put(None)
             self._em_curso_gpu = 0
+            notificar_se_erro_gpu_fatal(self, exc_fatal)
 
     # =============================================================================================
     # API PÚBLICA COMPATÍVEL COM `MotorStandaloneMI300`
@@ -19828,21 +19866,22 @@ class MotorQwen4MI300:
                 leitura_fixa=leitura_fixa,
             )
             try:
-                self._enfileirar_trabalho(trab)
+                enfileirou = self._enfileirar_trabalho(trab)
             except RuntimeError as exc:
                 yield {"tipo": "erro", "mensagem": str(exc)}
                 return
-            try:
-                while True:
-                    ev = trab.fila_saida.get()
-                    if ev is None:
-                        break
-                    yield ev
-            finally:
-                trab.cancelado.set()
-                with self._cond_escalonador:
-                    self._cond_escalonador.notify()
-            return
+            if enfileirou is not False:
+                try:
+                    while True:
+                        ev = trab.fila_saida.get()
+                        if ev is None:
+                            break
+                        yield ev
+                finally:
+                    trab.cancelado.set()
+                    with self._cond_escalonador:
+                        self._cond_escalonador.notify()
+                return
 
         n_entrada = len(prompt_ids)
         estado: EstadoSlotQwen4 | None = None

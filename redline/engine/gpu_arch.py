@@ -9,21 +9,60 @@ um arquivo por arquitetura.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import ctypes
 import functools
 import importlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 ALVOS_GPU_SUPORTADOS = ("gfx942", "gfx950")
+CODIGO_SAIDA_CONTEXTO_GPU_MORTO = 75
+INTERVALO_SONDA_GPU_OCIOSA_S = 15.0
+# Unrecoverable hipError_t numeric codes from ROCm <hip/hip_runtime_api.h>:
+# 214 = hipErrorECCNotCorrectable, 700 = hipErrorIllegalAddress, 702 = hipErrorLaunchTimeOut,
+# 709 = hipErrorContextIsDestroyed, 710 = hipErrorAssert, 715 = illegal instruction,
+# 719 = hipErrorLaunchFailure (post-GPU-reset dead queue), 999 = hipErrorUnknown.
+_CODIGOS_HIP_CONTEXTO_FATAL = frozenset({214, 700, 702, 709, 710, 715, 719, 999})
+_RE_CODIGO_HIP_NATIVO = re.compile(
+    r"(?:\bhip code\s+|\bfailed with rc=|\bfailed\s*\(rc=|\bfailed with return code\s+)(-?\d+)(?!\d)",
+    re.IGNORECASE,
+)
+_PADROES_ERRO_CONTEXTO_GPU_FATAL = (
+    "unspecified launch failure",
+    "hiperrorlaunchfailure",
+    "illegal memory access",
+    "hiperrorillegaladdress",
+    "illegal instruction",
+    "hiperrorillegalinstruction",
+    "launch timed out",
+    "hiperrorlaunchtimeout",
+    "device-side assert",
+    "hiperrorassert",
+    "uncorrectable ecc",
+    "hiperroreccnotcorrectable",
+    "hiperroreccuncorrectable",
+    "context is destroyed",
+    "hiperrorcontextisdestroyed",
+    "gpu hang",
+    "memory access fault by gpu",
+    "hsa_status_error_exception",
+    "hsa_status_error_invalid_queue",
+    "queues of 1 process",
+    "no longer usable",
+    "cuda error: unknown error",
+    "hip error: unknown error",
+    "hiperrorunknown",
+)
 _VALORES_DESABILITAR_ENV = ("0", "false", "no", "off", "nao")
 _CAMINHOS_AMD_SMI_PADRAO = (
     "/opt/rocm/bin/amd-smi",
@@ -185,6 +224,169 @@ def limitar_alocador_torch() -> None:
         raise RuntimeError(f"Only {livre >> 20} MiB of HBM are free after loading; the engine needs {folga >> 20} MiB for ROCm.")
     teto = torch.cuda.memory_reserved() + livre - folga
     torch.cuda.set_per_process_memory_fraction(teto / torch.cuda.get_device_properties(0).total_memory)
+
+
+def eh_erro_contexto_gpu_fatal(erro_ou_msg: BaseException | str | None) -> bool:
+    """Indica se a exceção ou mensagem representa morte irrecuperável da fila/contexto HIP/ROCm do processo.
+
+    @param erro_ou_msg Exceção capturada ou texto de erro emitido pelo motor.
+    @return `True` quando as filas HSA/HIP do processo ficaram inutilizáveis (ex.: após `amdgpu GPU reset`
+            do hipervisor SR-IOV -> `hipErrorLaunchFailure` / `unspecified launch failure`, `illegal memory access`,
+            `device-side assert`, `uncorrectable ECC` ou `HSA_STATUS_ERROR_INVALID_QUEUE`), exigindo encerrar o worker
+            com código `!= 0` para o `systemd` recriar o contexto ROCm; `False` para OOM, NaN/Inf ou validação.
+    """
+    if erro_ou_msg is None or isinstance(erro_ou_msg, ValueError):
+        return False
+    if isinstance(erro_ou_msg, BaseException):
+        nome_tipo = type(erro_ou_msg).__name__
+        if "OutOfMemory" in nome_tipo:
+            return False
+        texto = f"{nome_tipo}: {erro_ou_msg}"
+    else:
+        texto = str(erro_ou_msg)
+    msg_low = texto.strip().lower()
+    if not msg_low or "out of memory" in msg_low:
+        return False
+    if any(padrao in msg_low for padrao in _PADROES_ERRO_CONTEXTO_GPU_FATAL):
+        return True
+    for m_rc in _RE_CODIGO_HIP_NATIVO.finditer(texto):
+        if int(m_rc.group(1)) in _CODIGOS_HIP_CONTEXTO_FATAL:
+            return True
+    return False
+
+
+def registrar_monitor_gpu_fatal(motor: Any, callback: Callable[[str], None] | None) -> None:
+    """Registra no motor o callback do daemon chamado ao detectar contexto/fila HIP irrecuperável.
+
+    @param motor Instância residente do motor (`Qwen4`, `Flash-Next` ou `Mistral5`).
+    @param callback Função `callback(motivo)` que sinaliza saída `!= 0` do daemon, ou `None` para desarmar.
+    @return None
+    """
+    if callback is not None:
+        ler_intervalo_sonda_gpu_ociosa_s()
+    setattr(motor, "_ao_erro_gpu_fatal", callback)
+    cond = getattr(motor, "_cond_escalonador", None)
+    if cond is not None and hasattr(cond, "acquire") and hasattr(cond, "notify_all"):
+        try:
+            with cond:
+                cond.notify_all()
+        except Exception:
+            pass
+
+
+def notificar_se_erro_gpu_fatal(motor: Any, erro_ou_msg: BaseException | str | None) -> bool:
+    """Aciona `_ao_erro_gpu_fatal` do motor quando `erro_ou_msg` indica contexto HIP/ROCm morto.
+
+    @param motor Instância do motor onde o erro ocorreu.
+    @param erro_ou_msg Exceção ou texto do erro.
+    @return `True` se o erro era fatal de contexto GPU e o monitor foi notificado; `False` caso contrário.
+    """
+    cb = getattr(motor, "_ao_erro_gpu_fatal", None)
+    if not callable(cb) or not eh_erro_contexto_gpu_fatal(erro_ou_msg):
+        return False
+    if isinstance(erro_ou_msg, BaseException):
+        nome = type(erro_ou_msg).__name__
+        bruto = str(erro_ou_msg)
+        motivo = bruto if bruto.startswith(f"{nome}:") else f"{nome}: {bruto}"
+    else:
+        motivo = str(erro_ou_msg)
+    cb(motivo.splitlines()[0] if motivo else "GPU context failure")
+    return True
+
+
+def ler_intervalo_sonda_gpu_ociosa_s() -> float:
+    """Lê `REDLINE_GPU_IDLE_PROBE_S` com validação explícita (`<= 0` desabilita a sonda ociosa)."""
+    bruto = os.environ.get("REDLINE_GPU_IDLE_PROBE_S", "").strip()
+    if not bruto:
+        return INTERVALO_SONDA_GPU_OCIOSA_S
+    try:
+        valor = float(bruto)
+    except ValueError as exc:
+        raise ValueError(f"Invalid REDLINE_GPU_IDLE_PROBE_S={bruto!r}; expected a finite number of seconds.") from exc
+    if not math.isfinite(valor):
+        raise ValueError(f"Invalid REDLINE_GPU_IDLE_PROBE_S={bruto!r}; expected a finite number of seconds.")
+    return valor
+
+
+class SondaFilaGPUOciosa:
+    """Sonda periódica leve (4 B na stream padrão) executada pela thread dona da GPU apenas em ociosidade total.
+
+    @llmdoc Detecta em até `INTERVALO_SONDA_GPU_OCIOSA_S` um `GPU reset` externo do hipervisor SR-IOV ocorrido
+            com o servidor ocioso (`amdgpu: GPU reset: queues of 1 process(es) are no longer usable`), permitindo ao
+            `worker_daemon` encerrar com código `!= 0` e ser recriado pelo supervisor antes da chegada de novos pedidos.
+            Só dispara quando `_ao_erro_gpu_fatal` foi registrado pelo `worker_daemon`, evitando qualquer lançamento
+            assíncrono em testes diretos de motor fora do daemon.
+    """
+
+    def __init__(self, intervalo_s: float | None = None) -> None:
+        self._intervalo_s = ler_intervalo_sonda_gpu_ociosa_s() if intervalo_s is None else float(intervalo_s)
+        self._proxima_sonda = time.monotonic() + max(0.0, self._intervalo_s)
+        self._buf_gpu: Any = None
+
+    def marcar_atividade(self, agora: float | None = None) -> None:
+        """Adia a próxima sonda ociosa após qualquer passo real de prefill ou decode."""
+        if self._intervalo_s > 0.0:
+            t_atual = time.monotonic() if agora is None else agora
+            self._proxima_sonda = t_atual + self._intervalo_s
+
+    def vencida(self, ao_erro_fatal: Any, agora: float | None = None) -> bool:
+        """Indica se o monitor fatal está armado e o prazo de ociosidade para sondar a fila HIP venceu."""
+        if self._intervalo_s <= 0.0 or not callable(ao_erro_fatal):
+            return False
+        t_atual = time.monotonic() if agora is None else agora
+        return t_atual >= self._proxima_sonda
+
+    def executar(
+        self,
+        torch_mod: Any,
+        ao_erro_fatal: Callable[[str], None] | None,
+        agora: float | None = None,
+    ) -> bool:
+        """Despacha um `zero_()` de 4 B + `synchronize()` na stream padrão (deve rodar sob a trava GPU do motor).
+
+        @param torch_mod Módulo `torch` do motor.
+        @param ao_erro_fatal Callback registrado pelo `worker_daemon`.
+        @param agora Timestamp monotônico opcional (para testes determinísticos).
+        @return `True` quando a fila HIP está saudável (ou sem GPU CUDA ativa); `False` quando detectou contexto morto.
+        """
+        t_atual = time.monotonic() if agora is None else agora
+        if self._intervalo_s > 0.0:
+            self._proxima_sonda = t_atual + self._intervalo_s
+        if not callable(ao_erro_fatal) or self._intervalo_s <= 0.0:
+            return True
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        fn_disp = getattr(cuda_mod, "is_available", None) if cuda_mod is not None else None
+        if not callable(fn_disp) or not bool(fn_disp()):
+            return True
+        try:
+            with torch_mod.inference_mode(False), torch_mod.no_grad():
+                if self._buf_gpu is None:
+                    self._buf_gpu = torch_mod.zeros((1,), dtype=torch_mod.int32, device="cuda")
+                self._buf_gpu.zero_()
+            fn_cur = getattr(cuda_mod, "current_stream", None)
+            if callable(fn_cur):
+                st_cur = fn_cur()
+                if hasattr(st_cur, "synchronize"):
+                    st_cur.synchronize()
+                    return True
+            if hasattr(cuda_mod, "synchronize"):
+                cuda_mod.synchronize()
+            return True
+        except BaseException as exc:
+            if eh_erro_contexto_gpu_fatal(exc):
+                nome = type(exc).__name__
+                bruto = str(exc)
+                motivo = bruto if bruto.startswith(f"{nome}:") else f"{nome}: {bruto}"
+                ao_erro_fatal(motivo.splitlines()[0] if motivo else nome)
+                return False
+            if isinstance(exc, Exception):
+                print(
+                    f"[gpu] Warning: non-fatal error during idle GPU queue probe: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return True
+            raise
 
 
 def _sclk_nominal_mhz(alvo: str) -> int:

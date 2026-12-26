@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +40,14 @@ from redline.engine.flash_next_engine import (
     MotorStandaloneMI300,
 )
 from redline.engine.gpu_arch import (
+    CODIGO_SAIDA_CONTEXTO_GPU_MORTO,
     aplicar_tuning_clock_gpu,
     detectar_alvo_gpu,
+    eh_erro_contexto_gpu_fatal,
+    ler_intervalo_sonda_gpu_ociosa_s,
     pasta_core_padrao_gpu,
     placa_ativa,
+    registrar_monitor_gpu_fatal,
 )
 from redline.engine.host_resources import travar_ram_do_processo
 from redline.engine.paginas_pdf import PRAZO_POR_PAGINA_S
@@ -250,12 +255,18 @@ def versao_do_motor(pasta_core: Path) -> str:
     return f"REDLINE {__version__} ({resumo.hexdigest()[:7]})"
 
 
-def _atender_conexao(conn: socket.socket, motor: Any, versao: str) -> None:
+def _atender_conexao(
+    conn: socket.socket,
+    motor: Any,
+    versao: str,
+    ao_erro_gpu_fatal: Callable[[str], None] | None = None,
+) -> None:
     """Processa uma conexão NDJSON do servidor HTTP 8080 e envia eventos de streaming em tempo real.
 
     @param conn Socket Unix aceito pelo servidor.
     @param motor Instância residente de `MotorStandaloneMI300`, `MotorQwen4MI300` ou `MotorMistral5MI350`.
     @param versao Resultado de `versao_do_motor`, enviado na resposta de `estado`.
+    @param ao_erro_gpu_fatal Callback opcional disparado após enviar o erro NDJSON quando a falha indica contexto HIP morto.
     @return None
     @llmdoc Preserva integralmente o campo `pedido_invalido` (e `recusa`) em eventos `{"tipo": "erro", ...}`
             emitidos pelo motor ou por validação de payload, evitando marcar o backend como `erro` em falhas 400.
@@ -326,6 +337,13 @@ def _atender_conexao(conn: socket.socket, motor: Any, versao: str) -> None:
                         carga = (json.dumps(evento_out, ensure_ascii=False) + "\n").encode("utf-8")
                         escritor.write(carga)
                         escritor.flush()
+                        msg_ev = str(evento_out.get("mensagem") or "")
+                        if (
+                            not evento_out.get("pedido_invalido")
+                            and ao_erro_gpu_fatal is not None
+                            and eh_erro_contexto_gpu_fatal(msg_ev)
+                        ):
+                            ao_erro_gpu_fatal(msg_ev.splitlines()[0] if msg_ev else "GPU context failure")
                         break
                     carga = (json.dumps(evento, ensure_ascii=False) + "\n").encode("utf-8")
                     escritor.write(carga)
@@ -357,6 +375,8 @@ def _atender_conexao(conn: socket.socket, motor: Any, versao: str) -> None:
                     escritor.flush()
                 except OSError:
                     pass
+                if not eh_pedido_invalido and ao_erro_gpu_fatal is not None and eh_erro_contexto_gpu_fatal(exc):
+                    ao_erro_gpu_fatal(f"{type(exc).__name__}: {exc}".splitlines()[0])
             finally:
                 if sinal is not None:
                     sinal.parar()
@@ -439,6 +459,19 @@ def executar_daemon(motor: Any, caminho_socket: Path, versao: str) -> int:
     servidor.settimeout(0.25)
 
     parar = threading.Event()
+    erro_gpu_fatal_msg: list[str] = []
+    trava_fatal = threading.Lock()
+
+    def _notificar_erro_gpu_fatal(motivo: str) -> None:
+        with trava_fatal:
+            if erro_gpu_fatal_msg:
+                return
+            erro_gpu_fatal_msg.append(motivo)
+        _log(
+            f"[worker] Fatal unrecoverable GPU/HIP context error detected ({motivo}); "
+            f"exiting with status {CODIGO_SAIDA_CONTEXTO_GPU_MORTO} so the supervisor can recreate the ROCm context."
+        )
+        parar.set()
 
     def _sinal(signum: int, _frame: Any) -> None:
         _log(f"[worker] Signal {signum} received; shutting down daemon...")
@@ -446,6 +479,7 @@ def executar_daemon(motor: Any, caminho_socket: Path, versao: str) -> int:
 
     signal.signal(signal.SIGTERM, _sinal)
     signal.signal(signal.SIGINT, _sinal)
+    registrar_monitor_gpu_fatal(motor, _notificar_erro_gpu_fatal)
 
     gc.collect()
     gc.freeze()
@@ -467,10 +501,15 @@ def executar_daemon(motor: Any, caminho_socket: Path, versao: str) -> int:
                 if parar.is_set():
                     break
                 raise
-            t_req = threading.Thread(target=_atender_conexao, args=(conn, motor, versao), daemon=True)
+            t_req = threading.Thread(
+                target=_atender_conexao,
+                args=(conn, motor, versao, _notificar_erro_gpu_fatal),
+                daemon=True,
+            )
             t_req.start()
             atendentes.append(t_req)
     finally:
+        registrar_monitor_gpu_fatal(motor, None)
         try:
             servidor.close()
         except OSError:
@@ -480,9 +519,18 @@ def executar_daemon(motor: Any, caminho_socket: Path, versao: str) -> int:
                 caminho_socket.unlink()
         except OSError:
             pass
-        motor.fechar()
-        _log("[worker] REDLINE daemon stopped.")
-    return 0
+        if erro_gpu_fatal_msg:
+            prazo_join = time.monotonic() + 1.0
+            for t_at in list(atendentes):
+                restante = prazo_join - time.monotonic()
+                if restante <= 0.0:
+                    break
+                t_at.join(timeout=restante)
+            _log(f"[worker] REDLINE daemon stopped (exit={CODIGO_SAIDA_CONTEXTO_GPU_MORTO}, dead GPU context).")
+        else:
+            motor.fechar()
+            _log("[worker] REDLINE daemon stopped.")
+    return CODIGO_SAIDA_CONTEXTO_GPU_MORTO if erro_gpu_fatal_msg else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -525,6 +573,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.core is None:
         args.core = pasta_core_padrao_gpu()
+    try:
+        ler_intervalo_sonda_gpu_ociosa_s()
+    except ValueError as exc:
+        parser.error(str(exc))
     versao = versao_do_motor(args.core)
     _log(f"[worker] {versao}")
 

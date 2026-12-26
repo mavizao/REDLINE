@@ -18,7 +18,7 @@ This guide takes a fresh **Ubuntu 24.04 + ROCm 10.2** server with an **AMD Insti
 - **ROCm:** 10.2 (`rocm_agent_enumerator`, `hipcc`, `llvm-readobj`, `llvm-objdump`, `llvm-objcopy`, `clang-offload-bundler`, `amd-smi`)
 - **CPU / RAM:** Linux x86_64, Python 3.11+ (3.12 validated), >= 128 GiB Host RAM (`236 GiB` recommended for `Qwen3.8-Flash-Next` 47.7 GiB PLE + 86 GiB Tier-2 KV cache)
 - **Video (Qwen models):** the `ffmpeg` package, 5.1 or newer, which also has `ffprobe`. `deploy/install.sh` installs it when it runs as root on a system with `apt`; otherwise it prints the command. Without it, a request with video gets an error. Images and PDFs do not need it.
-- **Kernel setting:** `vm.compact_unevictable_allowed=0`. The worker locks its RAM, and this keeps the kernel from moving it: each move stops the GPU queues, and every request with them, until the driver maps the pages again. `deploy/install.sh --install-systemd` writes it to `/etc/sysctl.d/60-redline.conf`. Without `systemd`, run `echo "vm.compact_unevictable_allowed = 0" | sudo tee /etc/sysctl.d/60-redline.conf && sudo sysctl -p /etc/sysctl.d/60-redline.conf` and start the worker as root or with an unlimited `memlock`; otherwise it runs with a warning in the log.
+- **Kernel setting:** `vm.compact_unevictable_allowed=0`. The worker locks its RAM, and this keeps the kernel from moving it: each move stops the GPU queues, and every request with them, until the driver maps the pages again. `deploy/install.sh --install-systemd` writes it to `/etc/sysctl.d/60-redline.conf` (and excludes `redline-*.service` in `/etc/needrestart/conf.d/60-redline.conf` so `unattended-upgrades` does not restart a loaded worker). Without `systemd`, run `echo "vm.compact_unevictable_allowed = 0" | sudo tee /etc/sysctl.d/60-redline.conf && sudo sysctl -p /etc/sysctl.d/60-redline.conf` and start the worker as root or with an unlimited `memlock`; otherwise it runs with a warning in the log.
 - **Disk:** ~200 GiB free for `Qwen3.8-Flash-Next` FP8, ~260 GiB with `Qwen4-35B-A3B` too, and ~500 GiB for the three models on MI350X
 
 ### MI350X: keep GPU counters off while serving
@@ -47,6 +47,8 @@ cd /opt/redline
   --dflash2-path /srv/redline/models/dflash2/qwen38-flash-next-incoai \
   --slots 8 --max-context 262144 --port 8080
 ```
+
+> **Note:** `redline serve` runs without an external service supervisor. If the GPU undergoes a hardware or SR-IOV reset that invalidates the worker's ROCm queues, the worker and `redline serve` exit fail-loud with status `75` (`EX_TEMPFAIL`); use **Option B (`systemd`)** when you want automatic respawn (`Restart=on-failure`).
 
 Verify the server once the model finishes loading (~72 s for Flash-Next, ~37 s for Qwen4):
 

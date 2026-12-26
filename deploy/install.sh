@@ -196,6 +196,11 @@ if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
   sysctl -q -p /etc/sysctl.d/60-redline.conf ||
     echo "[REDLINE][WARNING] could not set vm.compact_unevictable_allowed=0: generation can stall when the kernel moves memory." >&2
 
+  # Keep unattended-upgrades / apt needrestart from restarting REDLINE mid-inference or wiping the warm Tier-2 RAM cache.
+  if [[ -d /etc/needrestart/conf.d ]]; then
+    echo '$nrconf{override_rc}{qr(^redline-.*\.service$)} = 0;' > /etc/needrestart/conf.d/60-redline.conf
+  fi
+
   systemctl daemon-reload
   systemctl enable redline-clock-gfx.service redline-worker.service redline-server.service
   systemctl start redline-clock-gfx.service || true

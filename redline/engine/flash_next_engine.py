@@ -56,9 +56,11 @@ from redline.engine.prefill import (
 )
 
 from redline.engine.gpu_arch import (
+    SondaFilaGPUOciosa,
     bytes_fp8_da_placa,
     carregar_biblioteca,
     limitar_alocador_torch,
+    notificar_se_erro_gpu_fatal,
     pasta_core_padrao_gpu,
     placa_ativa,
 )
@@ -3461,6 +3463,7 @@ class MotorStandaloneMI300:
         limitar_alocador_torch()
 
         # Inicia thread dedicada do escalonador contínuo de GPU (`B=1..8`).
+        self._sonda_gpu_ociosa = SondaFilaGPUOciosa()
         self._thread_escalonador = threading.Thread(
             target=self._laco_escalonador_gpu,
             name="mi300-escalonador-continuo",
@@ -10030,6 +10033,7 @@ class MotorStandaloneMI300:
                 trab.fila_saida.put(None)
                 trab._sentinel_emitido = True
             trab._encerrado = True
+            notificar_se_erro_gpu_fatal(self, mensagem)
 
     @staticmethod
     def _gdn_snaps_cap_flash(bufs: dict[str, Any], T: int) -> tuple[int, int]:
@@ -15025,64 +15029,484 @@ class MotorStandaloneMI300:
                 decode. Entre dois chunks de uma leitura longa, com ou sem `ativos`, entram antes os pedidos curtos da fila.
         """
         ativos: list[_TrabalhoDecodificacao] = []
+        novos_admitir: list[_TrabalhoDecodificacao] = []
         prefill_em_curso: _PrefillEmCursoMI300 | None = None
         passos_decode_restantes_preemp: int = 0
         furafila_consecutivos: int = 0
-        while True:
-            # 0. Fast-path Overlap Host-GPU: se o passo anterior já lançou `grafo.replay()` na GPU
-            #    para `ativos` e há novos pedidos aguardando admissão, pré-aquece em CPU o lookup Radix/Tier-2 ANTES de
-            #    drenar a GPU e segue direto para a admissão na mesma iteração; caso contrário, mantém o fast-path direto.
-            voo_atual = getattr(self, "_passo_megagrafo_em_voo", None)
-            if voo_atual is not None:
-                if self._fechado:
-                    with self._trava_gpu:
-                        self._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
-                elif ativos and voo_atual["trabalhos"] == tuple(ativos):
-                    tem_cancelado_voo = any(trab.cancelado.is_set() for trab in ativos)
-                    tem_vaga_livre_voo = len(ativos) < self.vagas
-                    precisa_admitir_apos_voo = (
-                        not tem_cancelado_voo
-                        and bool(self._fila_pendentes)
-                        and (
-                            (prefill_em_curso is None and tem_vaga_livre_voo)
-                            or (
-                                prefill_em_curso is not None
-                                and passos_decode_restantes_preemp <= 1
-                                and (len(ativos) + 1) < self.vagas
+        try:
+            sonda_gpu_ociosa = getattr(self, "_sonda_gpu_ociosa", None) or SondaFilaGPUOciosa()
+            while True:
+                # 0. Fast-path Overlap Host-GPU: se o passo anterior já lançou `grafo.replay()` na GPU
+                #    para `ativos` e há novos pedidos aguardando admissão, pré-aquece em CPU o lookup Radix/Tier-2 ANTES de
+                #    drenar a GPU e segue direto para a admissão na mesma iteração; caso contrário, mantém o fast-path direto.
+                voo_atual = getattr(self, "_passo_megagrafo_em_voo", None)
+                if voo_atual is not None:
+                    if self._fechado:
+                        with self._trava_gpu:
+                            self._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
+                    elif ativos and voo_atual["trabalhos"] == tuple(ativos):
+                        tem_cancelado_voo = any(trab.cancelado.is_set() for trab in ativos)
+                        tem_vaga_livre_voo = len(ativos) < self.vagas
+                        precisa_admitir_apos_voo = (
+                            not tem_cancelado_voo
+                            and bool(self._fila_pendentes)
+                            and (
+                                (prefill_em_curso is None and tem_vaga_livre_voo)
+                                or (
+                                    prefill_em_curso is not None
+                                    and passos_decode_restantes_preemp <= 1
+                                    and (len(ativos) + 1) < self.vagas
+                                )
                             )
                         )
-                    )
-                    if precisa_admitir_apos_voo:
-                        self._prepreparar_pendentes_cpu_em_voo(max_sondar=max(1, self.vagas - len(ativos) + 2))
+                        if precisa_admitir_apos_voo:
+                            self._prepreparar_pendentes_cpu_em_voo(max_sondar=max(1, self.vagas - len(ativos) + 2))
+                        with self._trava_gpu:
+                            if prefill_em_curso is not None and passos_decode_restantes_preemp > 0:
+                                passos_decode_restantes_preemp -= 1
+                            tem_vaga_livre = len(ativos) < self.vagas
+                            em_rajada_preemp_voo = (
+                                prefill_em_curso is not None and passos_decode_restantes_preemp > 0
+                            )
+                            pode_overlap_voo = (
+                                not self._fechado
+                                and not any(trab.cancelado.is_set() for trab in ativos)
+                            )
+                            if em_rajada_preemp_voo:
+                                self._overlap_autorizado_passo = (
+                                    pode_overlap_voo
+                                    and not prefill_em_curso.trab.cancelado.is_set()
+                                )
+                            else:
+                                self._overlap_autorizado_passo = (
+                                    pode_overlap_voo
+                                    and prefill_em_curso is None
+                                    and (not tem_vaga_livre or not self._fila_pendentes)
+                                )
+                            usou_overlap_voo = bool(self._overlap_autorizado_passo)
+                            try:
+                                t0_dec_voo = time.perf_counter()
+                                self._executar_passo_lote_mtp3(ativos)
+                                self._atualizar_ema_decode_a6_ms((time.perf_counter() - t0_dec_voo) * 1000.0)
+                            except Exception as exc:
+                                self._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
+                                msg = f"{type(exc).__name__}: {exc}"
+                                for trab in ativos:
+                                    self._falhar_trabalho(trab, msg, resetar_slot=True)
+                                ativos.clear()
+                                self._em_curso_gpu = 1 if prefill_em_curso is not None else 0
+                                continue
+                            finally:
+                                self._overlap_autorizado_passo = False
+                            proximos = []
+                            for trab in ativos:
+                                if getattr(trab, "_encerrado", False):
+                                    continue
+                                if trab.tok_atual < 0:
+                                    self._finalizar_trabalho(trab)
+                                else:
+                                    proximos.append(trab)
+                            ativos = proximos
+                            self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
+                        if usou_overlap_voo or tem_cancelado_voo or not ativos:
+                            continue
+                    else:
+                        with self._trava_gpu:
+                            trabs_voo = list(voo_atual.get("trabalhos") or ())
+                            try:
+                                self._drenar_passo_megagrafo_em_voo_se_ativo()
+                            except _ErroColetaVooDrenado:
+                                trabs_voo_ids = {id(tr) for tr in trabs_voo}
+                                ativos = [tr for tr in ativos if id(tr) not in trabs_voo_ids and tr.estado is not None]
+                                self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
+                            except Exception as exc_dreno:
+                                msg_dreno = f"{type(exc_dreno).__name__}: {exc_dreno}"
+                                for trab in ativos:
+                                    self._falhar_trabalho(trab, msg_dreno, resetar_slot=True)
+                                ativos.clear()
+                                self._em_curso_gpu = 1 if prefill_em_curso is not None else 0
+                                continue
+                            else:
+                                finalizados_ids: set[int] = set()
+                                for trab_v in trabs_voo:
+                                    if not getattr(trab_v, "_encerrado", False) and trab_v.tok_atual < 0 and trab_v.estado is not None:
+                                        self._finalizar_trabalho(trab_v)
+                                        finalizados_ids.add(id(trab_v))
+                                proximos_v: list[_TrabalhoDecodificacao] = []
+                                for trab in ativos:
+                                    if id(trab) in finalizados_ids or getattr(trab, "_encerrado", False):
+                                        continue
+                                    if trab.tok_atual < 0:
+                                        self._finalizar_trabalho(trab)
+                                    else:
+                                        proximos_v.append(trab)
+                                ativos = proximos_v
+                                self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
+
+                # 1. Drena cancelamentos de clientes que desconectaram (tanto em `ativos` quanto em `prefill_em_curso`).
+                precisa_drenar_ativos = bool(ativos and any(trab.cancelado.is_set() for trab in ativos))
+                precisa_drenar_prefill = bool(
+                    prefill_em_curso is not None and prefill_em_curso.trab.cancelado.is_set()
+                )
+                if precisa_drenar_ativos or precisa_drenar_prefill:
                     with self._trava_gpu:
-                        if prefill_em_curso is not None and passos_decode_restantes_preemp > 0:
-                            passos_decode_restantes_preemp -= 1
+                        if precisa_drenar_prefill and prefill_em_curso is not None:
+                            self._abortar_prefill_em_curso(prefill_em_curso)
+                            prefill_em_curso = None
+                            passos_decode_restantes_preemp = 0
+                        if ativos:
+                            restantes: list[_TrabalhoDecodificacao] = []
+                            for trab in ativos:
+                                if trab.cancelado.is_set():
+                                    self._acumular_lookup_compartilhado_trabalho(trab, [], forcar_flush=True)
+                                    if trab.estado is not None:
+                                        self._materializar_estado_b1_se_pendente(trab.estado, descartar=True)
+                                        if getattr(trab, "descartar_cache", False):
+                                            self._resetar_estado_slot(trab.estado, salvar_em_ram=False)
+                                        trab.estado.ultimo_acesso = time.monotonic()
+                                        trab.estado.ocupado = False
+                                        trab.estado = None
+                                    trab.fila_saida.put(None)
+                                else:
+                                    restantes.append(trab)
+                            ativos = restantes
+
+                # 2. Aguarda trabalho quando não há ativos, prefill em curso nem pendentes (respeitando shutdown A18).
+                fn_adm_base = inspect.unwrap(self._admitir_e_prefillar)
+                admitir_sobrescrito = (
+                    getattr(fn_adm_base, "__func__", fn_adm_base)
+                    is not MotorStandaloneMI300._admitir_e_prefillar
+                )
+                novos_admitir = []
+                rodar_sonda_ociosa = False
+                with self._cond_escalonador:
+                    espera_s = ESPERA_OCIOSO_S
+                    while not ativos and prefill_em_curso is None and not self._fila_pendentes and not self._fechado:
+                        if not self._cond_escalonador.wait(timeout=espera_s):
+                            cresceu_ocioso = self._cache_ram.crescer_no_ocioso()
+                            espera_s = 0.001 if cresceu_ocioso else 0.5
+                            if not cresceu_ocioso and sonda_gpu_ociosa.vencida(
+                                getattr(self, "_ao_erro_gpu_fatal", None)
+                            ):
+                                rodar_sonda_ociosa = True
+                                break
+                    if self._fechado and not ativos and prefill_em_curso is None:
+                        while self._fila_pendentes:
+                            p = self._fila_pendentes.popleft()
+                            p.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
+                            p.fila_saida.put(None)
+                        self._em_curso_gpu = 0
+                        return
+                    if not rodar_sonda_ociosa or self._fila_pendentes:
+                        rodar_sonda_ociosa = False
+                        if prefill_em_curso is not None:
+                            vagas_livres = 0
+                        elif ativos and not admitir_sobrescrito:
+                            novos_admitir, furafila_consecutivos = self._retirar_pendentes_prioridade_curta_locked(
+                                max(0, self.vagas - len(ativos)),
+                                ativos,
+                                furafila_consecutivos,
+                                exigir_curto=False,
+                            )
+                            vagas_livres = 0
+                        elif ativos:
+                            vagas_livres = 1 if len(ativos) < self.vagas else 0
+                        else:
+                            vagas_livres = self.vagas
+                        while vagas_livres > 0 and self._fila_pendentes and not self._fechado:
+                            p = self._fila_pendentes.popleft()
+                            if p.cancelado.is_set():
+                                p.fila_saida.put(None)
+                                continue
+                            novos_admitir.append(p)
+                            vagas_livres -= 1
+
+                if rodar_sonda_ociosa:
+                    with self._trava_gpu:
+                        if (
+                            not ativos
+                            and prefill_em_curso is None
+                            and getattr(self, "_passo_megagrafo_em_voo", None) is None
+                            and not self._fechado
+                        ):
+                            sonda_gpu_ociosa.executar(self.torch, getattr(self, "_ao_erro_gpu_fatal", None))
+                    continue
+                sonda_gpu_ociosa.marcar_atividade()
+
+                # 3. Admite prefills (direto apenas para a 1ª requisição se `ativos` vazio; 1 chunk preemptivo se `ativos` não vazio) + 1 decode.
+                devolver_pendentes: list[_TrabalhoDecodificacao] = []
+                try:
+                    with self._trava_gpu:
+                        if self._fechado:
+                            if prefill_em_curso is not None:
+                                trab_pre = prefill_em_curso.trab
+                                self._limpar_contexto_prefill(prefill_em_curso)
+                                prefill_em_curso = None
+                                self._falhar_trabalho(trab_pre, "worker shutting down", resetar_slot=True)
+                            for p in novos_admitir:
+                                p.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
+                                p.fila_saida.put(None)
+                            for trab in ativos:
+                                if trab.estado is not None:
+                                    trab.estado.ocupado = False
+                                    trab.estado = None
+                                trab.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
+                                trab.fila_saida.put(None)
+                            ativos.clear()
+                            self._em_curso_gpu = 0
+                            return
+
+                        if prefill_em_curso is not None and (not ativos or passos_decode_restantes_preemp <= 0):
+                            passos_decode_restantes_preemp = 0
+                            self._admitir_curtos_entre_chunks(prefill_em_curso, ativos)
+
+                        if not ativos:
+                            passos_decode_restantes_preemp = 0
+                            # Sem ninguém decodificando: um chunk cheio da leitura em curso por volta do laço.
+                            if prefill_em_curso is not None:
+                                self._em_curso_gpu = 1
+                                furafila_consecutivos = 0
+                                if not self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=False):
+                                    prefill_em_curso = None
+
+                            # A6 + Coalescência de Admissão Curta:
+                            # - Quando `ativos` está vazio e chegam múltiplos prefills CURTOS de 1 chunk (ex. rajada B=8),
+                            #   coalesce até `self.vagas` dentro de `ORCAMENTO_PREFILL_CURTO_COALESCENCIA` (com re-poll
+                            #   não-bloqueante de `_fila_pendentes`) para saltar direto ao bucket cheio sem 14 passos
+                            #   subutilizados de rampa de subida/descida.
+                            # - Uma leitura maior que `LIMIAR_PREFILL_CURTO` vira `prefill_em_curso` e anda um chunk por volta do
+                            #   laço, para os pedidos curtos entrarem antes de cada um. As outras vão até o fim aqui.
+                            coalescer_ativo = bool(not admitir_sobrescrito)
+                            tokens_rajada = 0
+                            rajada_curta_ativa = False
+                            idx_restante = len(novos_admitir)
+                            for idx_p, p in enumerate(novos_admitir):
+                                if ativos:
+                                    idx_restante = idx_p
+                                    break
+                                if p.cancelado.is_set():
+                                    p.fila_saida.put(None)
+                                    continue
+                                self._em_curso_gpu = len(ativos) + 1
+                                self._lote_previsto_prefill = (
+                                    len(ativos) + (len(novos_admitir) - idx_p) + len(self._fila_pendentes)
+                                )
+                                try:
+                                    if not coalescer_ativo:
+                                        if self._admitir_e_prefillar(p):
+                                            ativos.append(p)
+                                        continue
+                                    pre_p0, entrou_p0 = self._iniciar_prefill_trabalho(p)
+                                finally:
+                                    self._lote_previsto_prefill = 0
+                                if pre_p0 is None:
+                                    if entrou_p0:
+                                        ativos.append(p)
+                                        novos_p0_im = max(0, len(p.prompt_ids) - int(getattr(p, "reaproveitados", 0)))
+                                        rajada_curta_ativa = novos_p0_im <= LIMIAR_PREFILL_CURTO_COALESCENCIA
+                                        tokens_rajada += novos_p0_im
+                                    continue
+                                novos_p0 = len(p.prompt_ids) - pre_p0.reaproveitados
+                                if novos_p0 > LIMIAR_PREFILL_CURTO:
+                                    prefill_em_curso = pre_p0
+                                    idx_restante = idx_p + 1
+                                    break
+                                era_curto_p0 = self._prefill_elegivel_coalescencia_curta(pre_p0)
+                                while self._avancar_prefill_em_curso(pre_p0, ativos, preemptivo=False):
+                                    pass
+                                if ativos:
+                                    rajada_curta_ativa = era_curto_p0
+                                    tokens_rajada += novos_p0
+
+                            fila_coalescer = novos_admitir[idx_restante:]
+                            while (
+                                coalescer_ativo
+                                and rajada_curta_ativa
+                                and ativos
+                                and prefill_em_curso is None
+                                and len(ativos) < self.vagas
+                                and tokens_rajada < ORCAMENTO_PREFILL_CURTO_COALESCENCIA
+                                and not self._fechado
+                            ):
+                                if not fila_coalescer:
+                                    with self._cond_escalonador:
+                                        folga_q = self.vagas - len(ativos)
+                                        novos_rep_c, furafila_consecutivos = (
+                                            self._retirar_pendentes_prioridade_curta_locked(
+                                                folga_q,
+                                                ativos,
+                                                furafila_consecutivos,
+                                                exigir_curto=True,
+                                            )
+                                        )
+                                        if novos_rep_c:
+                                            fila_coalescer.extend(novos_rep_c)
+                                if not fila_coalescer:
+                                    break
+                                p_cand = fila_coalescer[0]
+                                if p_cand.cancelado.is_set():
+                                    fila_coalescer.pop(0)
+                                    p_cand.fila_saida.put(None)
+                                    continue
+                                novos_est = self._estimar_novos_tokens_coalescencia(p_cand)
+                                if (
+                                    novos_est > LIMIAR_PREFILL_CURTO_COALESCENCIA
+                                    or tokens_rajada + novos_est > ORCAMENTO_PREFILL_CURTO_COALESCENCIA
+                                ):
+                                    break
+                                fila_coalescer.pop(0)
+                                self._em_curso_gpu = len(ativos) + 1
+                                self._lote_previsto_prefill = (
+                                    len(ativos) + len(fila_coalescer) + len(self._fila_pendentes) + 1
+                                )
+                                self._decode_ativo_durante_admissao = bool(ativos)
+                                try:
+                                    pre_c, entrou_c = self._iniciar_prefill_trabalho(p_cand)
+                                finally:
+                                    self._decode_ativo_durante_admissao = False
+                                    self._lote_previsto_prefill = 0
+                                if pre_c is None:
+                                    if entrou_c:
+                                        ativos.append(p_cand)
+                                        tokens_rajada += max(
+                                            0, len(p_cand.prompt_ids) - int(getattr(p_cand, "reaproveitados", 0))
+                                        )
+                                    continue
+                                if not self._prefill_elegivel_coalescencia_curta(pre_c):
+                                    # Multi-chunk detectado: preserva A6 sem rodar nenhum chunk antes do 1º decode de `ativos`.
+                                    prefill_em_curso = pre_c
+                                    break
+                                tokens_rajada += max(0, len(p_cand.prompt_ids) - int(pre_c.reaproveitados))
+                                while self._avancar_prefill_em_curso(pre_c, ativos, preemptivo=False):
+                                    pass
+                            if fila_coalescer:
+                                devolver_pendentes = fila_coalescer
+                        else:
+                            if prefill_em_curso is not None and passos_decode_restantes_preemp > 0:
+                                passos_decode_restantes_preemp -= 1
+                            else:
+                                passos_decode_restantes_preemp = 0
+                                if prefill_em_curso is None and novos_admitir and admitir_sobrescrito:
+                                    p = novos_admitir.pop(0)
+                                    if p.cancelado.is_set():
+                                        p.fila_saida.put(None)
+                                    elif self._admitir_e_prefillar(p):
+                                        ativos.append(p)
+                                    if novos_admitir:
+                                        devolver_pendentes.extend(novos_admitir)
+                                        novos_admitir.clear()
+                                elif prefill_em_curso is None and not admitir_sobrescrito:
+                                    admitiu_curto_lote = False
+                                    try:
+                                        while (
+                                            prefill_em_curso is None
+                                            and len(ativos) < self.vagas
+                                            and not self._fechado
+                                        ):
+                                            if not novos_admitir:
+                                                if not admitiu_curto_lote:
+                                                    break
+                                                with self._cond_escalonador:
+                                                    novos_rep, furafila_consecutivos = (
+                                                        self._retirar_pendentes_prioridade_curta_locked(
+                                                            self.vagas - len(ativos),
+                                                            ativos,
+                                                            furafila_consecutivos,
+                                                            exigir_curto=True,
+                                                        )
+                                                    )
+                                                if not novos_rep:
+                                                    break
+                                                novos_admitir.extend(novos_rep)
+                                            p = novos_admitir.pop(0)
+                                            if p.cancelado.is_set():
+                                                p.fila_saida.put(None)
+                                                continue
+                                            if admitiu_curto_lote and (
+                                                not self._eh_pedido_curto_fila(p)
+                                                or not tem_folga_paginas_entre_chunks(
+                                                    self._alocador_qsa, self._slots, self.contexto_max, p, ativos, None
+                                                )
+                                            ):
+                                                devolver_pendentes.append(p)
+                                                continue
+                                            self._em_curso_gpu = len(ativos) + 1
+                                            self._lote_previsto_prefill = (
+                                                len(ativos) + len(novos_admitir) + len(self._fila_pendentes) + 1
+                                            )
+                                            self._decode_ativo_durante_admissao = True
+                                            try:
+                                                ctx_novo, entrou_imed = self._iniciar_prefill_trabalho(p)
+                                            finally:
+                                                self._decode_ativo_durante_admissao = False
+                                                self._lote_previsto_prefill = 0
+                                            if ctx_novo is None:
+                                                if entrou_imed:
+                                                    ativos.append(p)
+                                                    admitiu_curto_lote = True
+                                                continue
+                                            if not self._prefill_elegivel_admissao_curta_com_ativos(ctx_novo):
+                                                if admitiu_curto_lote:
+                                                    self._abortar_prefill_em_curso(ctx_novo, encerrar_trabalho=False)
+                                                    p.leitura_longa = True
+                                                    devolver_pendentes.append(p)
+                                                    devolver_pendentes.extend(novos_admitir)
+                                                    novos_admitir.clear()
+                                                    break
+                                                prefill_em_curso = ctx_novo
+                                                if novos_admitir:
+                                                    devolver_pendentes.extend(novos_admitir)
+                                                    novos_admitir.clear()
+                                                break
+                                            while self._avancar_prefill_em_curso(ctx_novo, ativos, preemptivo=False):
+                                                pass
+                                            admitiu_curto_lote = True
+                                    finally:
+                                        if novos_admitir:
+                                            devolver_pendentes.extend(novos_admitir)
+                                            novos_admitir.clear()
+
+                                if prefill_em_curso is not None:
+                                    self._em_curso_gpu = len(ativos) + 1
+                                    furafila_consecutivos = 0
+                                    t0_chunk_pre = time.perf_counter()
+                                    if self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=True):
+                                        dt_chunk_ms = (time.perf_counter() - t0_chunk_pre) * 1000.0
+                                        passos_decode_restantes_preemp = (
+                                            self._calcular_passos_decode_preemptivo_a6(dt_chunk_ms) - 1
+                                        )
+                                    else:
+                                        prefill_em_curso = None
+
+                        self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
+                        if not ativos:
+                            continue
+
+                        # 4. Executa 1 passo de decode em lote `B in 1..8` para TODOS os `ativos` juntos!
                         tem_vaga_livre = len(ativos) < self.vagas
-                        em_rajada_preemp_voo = (
-                            prefill_em_curso is not None and passos_decode_restantes_preemp > 0
-                        )
-                        pode_overlap_voo = (
+                        em_rajada_preemp = prefill_em_curso is not None and passos_decode_restantes_preemp > 0
+                        pode_overlap_passo = (
                             not self._fechado
                             and not any(trab.cancelado.is_set() for trab in ativos)
                         )
-                        if em_rajada_preemp_voo:
+                        if em_rajada_preemp:
                             self._overlap_autorizado_passo = (
-                                pode_overlap_voo
+                                pode_overlap_passo
                                 and not prefill_em_curso.trab.cancelado.is_set()
                             )
                         else:
                             self._overlap_autorizado_passo = (
-                                pode_overlap_voo
+                                pode_overlap_passo
                                 and prefill_em_curso is None
-                                and (not tem_vaga_livre or not self._fila_pendentes)
+                                and (not tem_vaga_livre or (not self._fila_pendentes and not devolver_pendentes))
                             )
-                        usou_overlap_voo = bool(self._overlap_autorizado_passo)
                         try:
-                            t0_dec_voo = time.perf_counter()
+                            t0_dec_passo = time.perf_counter()
                             self._executar_passo_lote_mtp3(ativos)
-                            self._atualizar_ema_decode_a6_ms((time.perf_counter() - t0_dec_voo) * 1000.0)
+                            self._atualizar_ema_decode_a6_ms((time.perf_counter() - t0_dec_passo) * 1000.0)
                         except Exception as exc:
                             self._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
+                            # Erro fatal de GPU: encerra todos os ativos com mensagem explícita e limpa slots.
                             msg = f"{type(exc).__name__}: {exc}"
                             for trab in ativos:
                                 self._falhar_trabalho(trab, msg, resetar_slot=True)
@@ -15091,7 +15515,9 @@ class MotorStandaloneMI300:
                             continue
                         finally:
                             self._overlap_autorizado_passo = False
-                        proximos = []
+
+                        # 5. Finaliza trabalhos que terminaram neste passo, mantendo os demais no próximo lote.
+                        proximos: list[_TrabalhoDecodificacao] = []
                         for trab in ativos:
                             if getattr(trab, "_encerrado", False):
                                 continue
@@ -15101,409 +15527,45 @@ class MotorStandaloneMI300:
                                 proximos.append(trab)
                         ativos = proximos
                         self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-                    if usou_overlap_voo or tem_cancelado_voo or not ativos:
-                        continue
-                else:
-                    with self._trava_gpu:
-                        trabs_voo = list(voo_atual.get("trabalhos") or ())
-                        try:
-                            self._drenar_passo_megagrafo_em_voo_se_ativo()
-                        except _ErroColetaVooDrenado:
-                            trabs_voo_ids = {id(tr) for tr in trabs_voo}
-                            ativos = [tr for tr in ativos if id(tr) not in trabs_voo_ids and tr.estado is not None]
-                            self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-                        except Exception as exc_dreno:
-                            msg_dreno = f"{type(exc_dreno).__name__}: {exc_dreno}"
-                            for trab in ativos:
-                                self._falhar_trabalho(trab, msg_dreno, resetar_slot=True)
-                            ativos.clear()
-                            self._em_curso_gpu = 1 if prefill_em_curso is not None else 0
-                            continue
-                        else:
-                            finalizados_ids: set[int] = set()
-                            for trab_v in trabs_voo:
-                                if not getattr(trab_v, "_encerrado", False) and trab_v.tok_atual < 0 and trab_v.estado is not None:
-                                    self._finalizar_trabalho(trab_v)
-                                    finalizados_ids.add(id(trab_v))
-                            proximos_v: list[_TrabalhoDecodificacao] = []
-                            for trab in ativos:
-                                if id(trab) in finalizados_ids or getattr(trab, "_encerrado", False):
-                                    continue
-                                if trab.tok_atual < 0:
-                                    self._finalizar_trabalho(trab)
-                                else:
-                                    proximos_v.append(trab)
-                            ativos = proximos_v
-                            self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-
-            # 1. Drena cancelamentos de clientes que desconectaram (tanto em `ativos` quanto em `prefill_em_curso`).
-            precisa_drenar_ativos = bool(ativos and any(trab.cancelado.is_set() for trab in ativos))
-            precisa_drenar_prefill = bool(
-                prefill_em_curso is not None and prefill_em_curso.trab.cancelado.is_set()
-            )
-            if precisa_drenar_ativos or precisa_drenar_prefill:
-                with self._trava_gpu:
-                    if precisa_drenar_prefill and prefill_em_curso is not None:
-                        self._abortar_prefill_em_curso(prefill_em_curso)
-                        prefill_em_curso = None
-                        passos_decode_restantes_preemp = 0
-                    if ativos:
-                        restantes: list[_TrabalhoDecodificacao] = []
-                        for trab in ativos:
-                            if trab.cancelado.is_set():
-                                self._acumular_lookup_compartilhado_trabalho(trab, [], forcar_flush=True)
-                                if trab.estado is not None:
-                                    self._materializar_estado_b1_se_pendente(trab.estado, descartar=True)
-                                    if getattr(trab, "descartar_cache", False):
-                                        self._resetar_estado_slot(trab.estado, salvar_em_ram=False)
-                                    trab.estado.ultimo_acesso = time.monotonic()
-                                    trab.estado.ocupado = False
-                                    trab.estado = None
-                                trab.fila_saida.put(None)
-                            else:
-                                restantes.append(trab)
-                        ativos = restantes
-
-            # 2. Aguarda trabalho quando não há ativos, prefill em curso nem pendentes (respeitando shutdown A18).
-            fn_adm_base = inspect.unwrap(self._admitir_e_prefillar)
-            admitir_sobrescrito = (
-                getattr(fn_adm_base, "__func__", fn_adm_base)
-                is not MotorStandaloneMI300._admitir_e_prefillar
-            )
-            novos_admitir: list[_TrabalhoDecodificacao] = []
-            with self._cond_escalonador:
-                espera_s = ESPERA_OCIOSO_S
-                while not ativos and prefill_em_curso is None and not self._fila_pendentes and not self._fechado:
-                    if not self._cond_escalonador.wait(timeout=espera_s):
-                        espera_s = 0.001 if self._cache_ram.crescer_no_ocioso() else 0.5
-                if self._fechado and not ativos and prefill_em_curso is None:
-                    while self._fila_pendentes:
-                        p = self._fila_pendentes.popleft()
-                        p.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
-                        p.fila_saida.put(None)
-                    self._em_curso_gpu = 0
-                    return
-                if prefill_em_curso is not None:
-                    vagas_livres = 0
-                elif ativos and not admitir_sobrescrito:
-                    novos_admitir, furafila_consecutivos = self._retirar_pendentes_prioridade_curta_locked(
-                        max(0, self.vagas - len(ativos)),
-                        ativos,
-                        furafila_consecutivos,
-                        exigir_curto=False,
-                    )
-                    vagas_livres = 0
-                elif ativos:
-                    vagas_livres = 1 if len(ativos) < self.vagas else 0
-                else:
-                    vagas_livres = self.vagas
-                while vagas_livres > 0 and self._fila_pendentes and not self._fechado:
-                    p = self._fila_pendentes.popleft()
-                    if p.cancelado.is_set():
-                        p.fila_saida.put(None)
-                        continue
-                    novos_admitir.append(p)
-                    vagas_livres -= 1
-
-            # 3. Admite prefills (direto apenas para a 1ª requisição se `ativos` vazio; 1 chunk preemptivo se `ativos` não vazio) + 1 decode.
-            devolver_pendentes: list[_TrabalhoDecodificacao] = []
+                finally:
+                    if devolver_pendentes:
+                        with self._cond_escalonador:
+                            for p_rest in reversed(devolver_pendentes):
+                                self._fila_pendentes.appendleft(p_rest)
+        except BaseException as exc_fatal:
+            self._erro_fatal_escalonador = exc_fatal
+            self._fechado = True
+            self._passo_megagrafo_em_voo = None
+            msg_fatal = f"Fatal failure in the Flash-Next scheduler: {type(exc_fatal).__name__}: {exc_fatal}"
+            log_fn = getattr(self, "_log", None)
+            if callable(log_fn):
+                log_fn(f"[engine] {msg_fatal}")
+            if prefill_em_curso is not None:
+                trab_pre_f = prefill_em_curso.trab
+                try:
+                    self._limpar_contexto_prefill(prefill_em_curso)
+                except Exception:
+                    pass
+                prefill_em_curso = None
+                if trab_pre_f is not None:
+                    self._falhar_trabalho(trab_pre_f, msg_fatal, resetar_slot=False)
+            for trab in list(ativos):
+                self._falhar_trabalho(trab, msg_fatal, resetar_slot=False)
+            ativos.clear()
+            for p in list(novos_admitir):
+                self._falhar_trabalho(p, msg_fatal, resetar_slot=False)
+            novos_admitir.clear()
             try:
-                with self._trava_gpu:
-                    if self._fechado:
-                        if prefill_em_curso is not None:
-                            trab_pre = prefill_em_curso.trab
-                            self._limpar_contexto_prefill(prefill_em_curso)
-                            prefill_em_curso = None
-                            self._falhar_trabalho(trab_pre, "worker shutting down", resetar_slot=True)
-                        for p in novos_admitir:
-                            p.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
-                            p.fila_saida.put(None)
-                        for trab in ativos:
-                            if trab.estado is not None:
-                                trab.estado.ocupado = False
-                                trab.estado = None
-                            trab.fila_saida.put({"tipo": "erro", "mensagem": "worker shutting down"})
-                            trab.fila_saida.put(None)
-                        ativos.clear()
-                        self._em_curso_gpu = 0
-                        return
-
-                    if prefill_em_curso is not None and (not ativos or passos_decode_restantes_preemp <= 0):
-                        passos_decode_restantes_preemp = 0
-                        self._admitir_curtos_entre_chunks(prefill_em_curso, ativos)
-
-                    if not ativos:
-                        passos_decode_restantes_preemp = 0
-                        # Sem ninguém decodificando: um chunk cheio da leitura em curso por volta do laço.
-                        if prefill_em_curso is not None:
-                            self._em_curso_gpu = 1
-                            furafila_consecutivos = 0
-                            if not self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=False):
-                                prefill_em_curso = None
-
-                        # A6 + Coalescência de Admissão Curta:
-                        # - Quando `ativos` está vazio e chegam múltiplos prefills CURTOS de 1 chunk (ex. rajada B=8),
-                        #   coalesce até `self.vagas` dentro de `ORCAMENTO_PREFILL_CURTO_COALESCENCIA` (com re-poll
-                        #   não-bloqueante de `_fila_pendentes`) para saltar direto ao bucket cheio sem 14 passos
-                        #   subutilizados de rampa de subida/descida.
-                        # - Uma leitura maior que `LIMIAR_PREFILL_CURTO` vira `prefill_em_curso` e anda um chunk por volta do
-                        #   laço, para os pedidos curtos entrarem antes de cada um. As outras vão até o fim aqui.
-                        coalescer_ativo = bool(not admitir_sobrescrito)
-                        tokens_rajada = 0
-                        rajada_curta_ativa = False
-                        idx_restante = len(novos_admitir)
-                        for idx_p, p in enumerate(novos_admitir):
-                            if ativos:
-                                idx_restante = idx_p
-                                break
-                            if p.cancelado.is_set():
-                                p.fila_saida.put(None)
-                                continue
-                            self._em_curso_gpu = len(ativos) + 1
-                            self._lote_previsto_prefill = (
-                                len(ativos) + (len(novos_admitir) - idx_p) + len(self._fila_pendentes)
-                            )
-                            try:
-                                if not coalescer_ativo:
-                                    if self._admitir_e_prefillar(p):
-                                        ativos.append(p)
-                                    continue
-                                pre_p0, entrou_p0 = self._iniciar_prefill_trabalho(p)
-                            finally:
-                                self._lote_previsto_prefill = 0
-                            if pre_p0 is None:
-                                if entrou_p0:
-                                    ativos.append(p)
-                                    novos_p0_im = max(0, len(p.prompt_ids) - int(getattr(p, "reaproveitados", 0)))
-                                    rajada_curta_ativa = novos_p0_im <= LIMIAR_PREFILL_CURTO_COALESCENCIA
-                                    tokens_rajada += novos_p0_im
-                                continue
-                            novos_p0 = len(p.prompt_ids) - pre_p0.reaproveitados
-                            if novos_p0 > LIMIAR_PREFILL_CURTO:
-                                prefill_em_curso = pre_p0
-                                idx_restante = idx_p + 1
-                                break
-                            era_curto_p0 = self._prefill_elegivel_coalescencia_curta(pre_p0)
-                            while self._avancar_prefill_em_curso(pre_p0, ativos, preemptivo=False):
-                                pass
-                            if ativos:
-                                rajada_curta_ativa = era_curto_p0
-                                tokens_rajada += novos_p0
-
-                        fila_coalescer = novos_admitir[idx_restante:]
-                        while (
-                            coalescer_ativo
-                            and rajada_curta_ativa
-                            and ativos
-                            and prefill_em_curso is None
-                            and len(ativos) < self.vagas
-                            and tokens_rajada < ORCAMENTO_PREFILL_CURTO_COALESCENCIA
-                            and not self._fechado
-                        ):
-                            if not fila_coalescer:
-                                with self._cond_escalonador:
-                                    folga_q = self.vagas - len(ativos)
-                                    novos_rep_c, furafila_consecutivos = (
-                                        self._retirar_pendentes_prioridade_curta_locked(
-                                            folga_q,
-                                            ativos,
-                                            furafila_consecutivos,
-                                            exigir_curto=True,
-                                        )
-                                    )
-                                    if novos_rep_c:
-                                        fila_coalescer.extend(novos_rep_c)
-                            if not fila_coalescer:
-                                break
-                            p_cand = fila_coalescer[0]
-                            if p_cand.cancelado.is_set():
-                                fila_coalescer.pop(0)
-                                p_cand.fila_saida.put(None)
-                                continue
-                            novos_est = self._estimar_novos_tokens_coalescencia(p_cand)
-                            if (
-                                novos_est > LIMIAR_PREFILL_CURTO_COALESCENCIA
-                                or tokens_rajada + novos_est > ORCAMENTO_PREFILL_CURTO_COALESCENCIA
-                            ):
-                                break
-                            fila_coalescer.pop(0)
-                            self._em_curso_gpu = len(ativos) + 1
-                            self._lote_previsto_prefill = (
-                                len(ativos) + len(fila_coalescer) + len(self._fila_pendentes) + 1
-                            )
-                            self._decode_ativo_durante_admissao = bool(ativos)
-                            try:
-                                pre_c, entrou_c = self._iniciar_prefill_trabalho(p_cand)
-                            finally:
-                                self._decode_ativo_durante_admissao = False
-                                self._lote_previsto_prefill = 0
-                            if pre_c is None:
-                                if entrou_c:
-                                    ativos.append(p_cand)
-                                    tokens_rajada += max(
-                                        0, len(p_cand.prompt_ids) - int(getattr(p_cand, "reaproveitados", 0))
-                                    )
-                                continue
-                            if not self._prefill_elegivel_coalescencia_curta(pre_c):
-                                # Multi-chunk detectado: preserva A6 sem rodar nenhum chunk antes do 1º decode de `ativos`.
-                                prefill_em_curso = pre_c
-                                break
-                            tokens_rajada += max(0, len(p_cand.prompt_ids) - int(pre_c.reaproveitados))
-                            while self._avancar_prefill_em_curso(pre_c, ativos, preemptivo=False):
-                                pass
-                        if fila_coalescer:
-                            devolver_pendentes = fila_coalescer
-                    else:
-                        if prefill_em_curso is not None and passos_decode_restantes_preemp > 0:
-                            passos_decode_restantes_preemp -= 1
-                        else:
-                            passos_decode_restantes_preemp = 0
-                            if prefill_em_curso is None and novos_admitir and admitir_sobrescrito:
-                                p = novos_admitir.pop(0)
-                                if p.cancelado.is_set():
-                                    p.fila_saida.put(None)
-                                elif self._admitir_e_prefillar(p):
-                                    ativos.append(p)
-                                if novos_admitir:
-                                    devolver_pendentes.extend(novos_admitir)
-                                    novos_admitir.clear()
-                            elif prefill_em_curso is None and not admitir_sobrescrito:
-                                admitiu_curto_lote = False
-                                try:
-                                    while (
-                                        prefill_em_curso is None
-                                        and len(ativos) < self.vagas
-                                        and not self._fechado
-                                    ):
-                                        if not novos_admitir:
-                                            if not admitiu_curto_lote:
-                                                break
-                                            with self._cond_escalonador:
-                                                novos_rep, furafila_consecutivos = (
-                                                    self._retirar_pendentes_prioridade_curta_locked(
-                                                        self.vagas - len(ativos),
-                                                        ativos,
-                                                        furafila_consecutivos,
-                                                        exigir_curto=True,
-                                                    )
-                                                )
-                                            if not novos_rep:
-                                                break
-                                            novos_admitir.extend(novos_rep)
-                                        p = novos_admitir.pop(0)
-                                        if p.cancelado.is_set():
-                                            p.fila_saida.put(None)
-                                            continue
-                                        if admitiu_curto_lote and (
-                                            not self._eh_pedido_curto_fila(p)
-                                            or not tem_folga_paginas_entre_chunks(
-                                                self._alocador_qsa, self._slots, self.contexto_max, p, ativos, None
-                                            )
-                                        ):
-                                            devolver_pendentes.append(p)
-                                            continue
-                                        self._em_curso_gpu = len(ativos) + 1
-                                        self._lote_previsto_prefill = (
-                                            len(ativos) + len(novos_admitir) + len(self._fila_pendentes) + 1
-                                        )
-                                        self._decode_ativo_durante_admissao = True
-                                        try:
-                                            ctx_novo, entrou_imed = self._iniciar_prefill_trabalho(p)
-                                        finally:
-                                            self._decode_ativo_durante_admissao = False
-                                            self._lote_previsto_prefill = 0
-                                        if ctx_novo is None:
-                                            if entrou_imed:
-                                                ativos.append(p)
-                                                admitiu_curto_lote = True
-                                            continue
-                                        if not self._prefill_elegivel_admissao_curta_com_ativos(ctx_novo):
-                                            if admitiu_curto_lote:
-                                                self._abortar_prefill_em_curso(ctx_novo, encerrar_trabalho=False)
-                                                p.leitura_longa = True
-                                                devolver_pendentes.append(p)
-                                                devolver_pendentes.extend(novos_admitir)
-                                                novos_admitir.clear()
-                                                break
-                                            prefill_em_curso = ctx_novo
-                                            if novos_admitir:
-                                                devolver_pendentes.extend(novos_admitir)
-                                                novos_admitir.clear()
-                                            break
-                                        while self._avancar_prefill_em_curso(ctx_novo, ativos, preemptivo=False):
-                                            pass
-                                        admitiu_curto_lote = True
-                                finally:
-                                    if novos_admitir:
-                                        devolver_pendentes.extend(novos_admitir)
-                                        novos_admitir.clear()
-
-                            if prefill_em_curso is not None:
-                                self._em_curso_gpu = len(ativos) + 1
-                                furafila_consecutivos = 0
-                                t0_chunk_pre = time.perf_counter()
-                                if self._avancar_prefill_em_curso(prefill_em_curso, ativos, preemptivo=True):
-                                    dt_chunk_ms = (time.perf_counter() - t0_chunk_pre) * 1000.0
-                                    passos_decode_restantes_preemp = (
-                                        self._calcular_passos_decode_preemptivo_a6(dt_chunk_ms) - 1
-                                    )
-                                else:
-                                    prefill_em_curso = None
-
-                    self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-                    if not ativos:
-                        continue
-
-                    # 4. Executa 1 passo de decode em lote `B in 1..8` para TODOS os `ativos` juntos!
-                    tem_vaga_livre = len(ativos) < self.vagas
-                    em_rajada_preemp = prefill_em_curso is not None and passos_decode_restantes_preemp > 0
-                    pode_overlap_passo = (
-                        not self._fechado
-                        and not any(trab.cancelado.is_set() for trab in ativos)
-                    )
-                    if em_rajada_preemp:
-                        self._overlap_autorizado_passo = (
-                            pode_overlap_passo
-                            and not prefill_em_curso.trab.cancelado.is_set()
-                        )
-                    else:
-                        self._overlap_autorizado_passo = (
-                            pode_overlap_passo
-                            and prefill_em_curso is None
-                            and (not tem_vaga_livre or (not self._fila_pendentes and not devolver_pendentes))
-                        )
-                    try:
-                        t0_dec_passo = time.perf_counter()
-                        self._executar_passo_lote_mtp3(ativos)
-                        self._atualizar_ema_decode_a6_ms((time.perf_counter() - t0_dec_passo) * 1000.0)
-                    except Exception as exc:
-                        self._drenar_passo_megagrafo_em_voo_se_ativo(descartar_em_falha=True)
-                        # Erro fatal de GPU: encerra todos os ativos com mensagem explícita e limpa slots.
-                        msg = f"{type(exc).__name__}: {exc}"
-                        for trab in ativos:
-                            self._falhar_trabalho(trab, msg, resetar_slot=True)
-                        ativos.clear()
-                        self._em_curso_gpu = 1 if prefill_em_curso is not None else 0
-                        continue
-                    finally:
-                        self._overlap_autorizado_passo = False
-
-                    # 5. Finaliza trabalhos que terminaram neste passo, mantendo os demais no próximo lote.
-                    proximos: list[_TrabalhoDecodificacao] = []
-                    for trab in ativos:
-                        if getattr(trab, "_encerrado", False):
-                            continue
-                        if trab.tok_atual < 0:
-                            self._finalizar_trabalho(trab)
-                        else:
-                            proximos.append(trab)
-                    ativos = proximos
-                    self._em_curso_gpu = len(ativos) + (1 if prefill_em_curso is not None else 0)
-            finally:
-                if devolver_pendentes:
-                    with self._cond_escalonador:
-                        for p_rest in reversed(devolver_pendentes):
-                            self._fila_pendentes.appendleft(p_rest)
+                with self._cond_escalonador:
+                    while self._fila_pendentes:
+                        p_q = self._fila_pendentes.popleft()
+                        p_q.fila_saida.put({"tipo": "erro", "mensagem": msg_fatal})
+                        p_q.fila_saida.put(None)
+                    self._cond_escalonador.notify_all()
+            except Exception:
+                pass
+            self._em_curso_gpu = 0
+            notificar_se_erro_gpu_fatal(self, exc_fatal)
 
     def _enfileirar_trabalho(self, trab: _TrabalhoDecodificacao) -> None:
         """Submete um trabalho ao escalonador contínuo da GPU de forma segura contra encerramento (A18).
@@ -15522,6 +15584,9 @@ class MotorStandaloneMI300:
         if len(getattr(trab, "prompt_ids", ()) or ()) >= CHUNK_GDN_WY:
             _obter_mv_prompt_trabalho(trab)
         with self._cond_escalonador:
+            err_esc = getattr(self, "_erro_fatal_escalonador", None)
+            if err_esc is not None:
+                raise RuntimeError(f"MotorStandaloneMI300 scheduler failed: {type(err_esc).__name__}: {err_esc}")
             if self._fechado:
                 raise RuntimeError("MotorStandaloneMI300 is already shut down")
             self._fila_pendentes.append(trab)

@@ -48,7 +48,12 @@ from safetensors import safe_open
 
 from redline.engine.controle_saida import ControleSaida, VocabularioControle
 from redline.engine.fila_curta import LIMIAR_PREFILL_CURTO, MAX_CURTOS_POR_INTERVALO, retirar_curto
-from redline.engine.gpu_arch import carregar_biblioteca, limitar_alocador_torch
+from redline.engine.gpu_arch import (
+    SondaFilaGPUOciosa,
+    carregar_biblioteca,
+    limitar_alocador_torch,
+    notificar_se_erro_gpu_fatal,
+)
 from redline.engine.host_resources import (
     ESPERA_OCIOSO_S,
     CachePrefixoTier2RAM,
@@ -952,6 +957,7 @@ class MotorMistral5MI350:
         self._precapturar_grafos_boot()
         self._aquecer_prefill()
         limitar_alocador_torch()
+        self._sonda_gpu_ociosa = SondaFilaGPUOciosa()
         self._thread_escalonador: threading.Thread | None = None
         self._thread_escalonador = threading.Thread(
             target=self._loop_escalonador_m5,
@@ -5677,6 +5683,8 @@ class MotorMistral5MI350:
                     )
             self._lote_assinatura_ativa = ()
             self._lote_em_mtp = False
+            if erro_ef is not None:
+                notificar_se_erro_gpu_fatal(self, erro_ef)
 
     def _publicar_passo_trabalho_m5(
         self,
@@ -8125,16 +8133,32 @@ class MotorMistral5MI350:
                     pass
 
         try:
+            sonda_gpu_ociosa = getattr(self, "_sonda_gpu_ociosa", None) or SondaFilaGPUOciosa()
             while True:
                 # 1) Aguarda trabalho quando completamente ocioso
                 if not ativos and prefill_em_curso is None and self._voo_m5 is None:
+                    rodar_sonda_ociosa = False
                     with self._cond_escalonador:
                         espera_s = ESPERA_OCIOSO_S
                         while not self._fila_trabalhos and not self._fechado:
                             if not self._cond_escalonador.wait(timeout=espera_s):
-                                espera_s = 0.001 if self._cache_tier2.crescer_no_ocioso() else 0.2
+                                cresceu_ocioso = self._cache_tier2.crescer_no_ocioso()
+                                espera_s = 0.001 if cresceu_ocioso else 0.2
+                                if not cresceu_ocioso and sonda_gpu_ociosa.vencida(
+                                    getattr(self, "_ao_erro_gpu_fatal", None)
+                                ):
+                                    rodar_sonda_ociosa = True
+                                    break
                         if self._fechado and not self._fila_trabalhos:
                             break
+                        if self._fila_trabalhos:
+                            rodar_sonda_ociosa = False
+                    if rodar_sonda_ociosa:
+                        with self._lock:
+                            if not ativos and prefill_em_curso is None and self._voo_m5 is None and not self._fechado:
+                                sonda_gpu_ociosa.executar(torch, getattr(self, "_ao_erro_gpu_fatal", None))
+                        continue
+                sonda_gpu_ociosa.marcar_atividade()
 
                 if self._fechado:
                     with self._lock:
@@ -8360,6 +8384,7 @@ class MotorMistral5MI350:
                     self._cond_escalonador.notify_all()
             except Exception:
                 pass
+            notificar_se_erro_gpu_fatal(self, exc_fatal)
 
     def gerar_streaming_requisicao(
         self,
