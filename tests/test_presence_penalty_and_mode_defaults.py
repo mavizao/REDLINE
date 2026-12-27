@@ -1,13 +1,14 @@
 """Testes CPU de `presence_penalty`, defaults por modo (Thinking vs Non-thinking) e telemetria em `/api/requests`.
 
 Responsabilidades:
-- Validar resolução de defaults oficiais Qwen por modo (`Thinking` vs `Non-thinking`) e overrides via variáveis de
-  ambiente (`REDLINE_PRESENCE_PENALTY`, `REDLINE_PRESENCE_PENALTY_THINKING`, `REDLINE_PRESENCE_PENALTY_NON_THINKING`).
+- Validar resolução de defaults Qwen por modo (`Thinking` vs `Non-thinking`), Mistral 5 e overrides via variáveis de
+  ambiente (`REDLINE_PRESENCE_PENALTY`, `REDLINE_PRESENCE_PENALTY_THINKING`, `REDLINE_PRESENCE_PENALTY_NON_THINKING`,
+  `REDLINE_PRESENCE_PENALTY_MISTRAL`).
 - Validar tradutores HTTP Anthropic (`/v1/messages`) e OpenAI (`/v1/chat/completions`), além de `MotorMI300` e da fila
   (registro de `temperature`, `top_p`, `top_k` e `presence_penalty` na linha de `/api/requests`).
 - Validar aplicação matemática exata de `presence_penalty` (1× por token único, sem dupla contagem em drafts repetidos,
-  greedy e Leviathan especulativo, D-R32-1 fail-loud, e roteamento bypass de DFlash2) em `MotorQwen4MI300` e
-  `MotorStandaloneMI300` (Flash-Next).
+  greedy e Leviathan especulativo, D-R32-1 fail-loud, e elegibilidade de DFlash2 com `presence_penalty`) em
+  `MotorQwen4MI300` e `MotorStandaloneMI300` (Flash-Next).
 
 @package tests
 @llmdoc Suíte 100% CPU-only que cobre ponta a ponta HTTP -> Fila/Registro -> MotorMI300 -> Qwen4 e Flash-Next.
@@ -29,18 +30,24 @@ from llm_http_server.translators import openai as trad_openai
 
 from redline.server.__main__ import MARCA
 from redline.server.backend.mi300_worker import MotorMI300
-from redline.server.backend.sampling import padroes_amostragem_modo, validar_presence_penalty
+from redline.server.backend.sampling import (
+    padrao_min_p,
+    padroes_amostragem_modo,
+    validar_min_p,
+    validar_presence_penalty,
+)
 from redline.server.core.model_catalog import ControladorTrocaModelo
 from redline.engine.gpu_arch import carregar_biblioteca, configurar_simbolos, placa_ativa
 from motor_simulado import motor_vazio
 
 
 def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Confere defaults oficiais Qwen (Thinking vs Non-thinking) e precedência das variáveis de ambiente."""
+    """Confere defaults Qwen (Thinking vs Non-thinking), Mistral 5 e precedência das variáveis de ambiente."""
     for var in (
         "REDLINE_PRESENCE_PENALTY",
         "REDLINE_PRESENCE_PENALTY_THINKING",
         "REDLINE_PRESENCE_PENALTY_NON_THINKING",
+        "REDLINE_PRESENCE_PENALTY_MISTRAL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -56,17 +63,31 @@ def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.Mon
         "top_k": 20,
         "presence_penalty": 1.5,
     }
+    esperado_m5 = {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.02,
+        "presence_penalty": 0.0,
+    }
+    assert padroes_amostragem_modo(True, modelo="Mistral5-Flash-422B") == esperado_m5
+    assert padroes_amostragem_modo(False, modelo="Mistral5-Flash-422B") == esperado_m5
+    assert padrao_min_p("Mistral5-Flash-422B") == 0.02
+    assert padrao_min_p("Qwen4-35B-A3B") == 0.0
 
     # Global override REDLINE_PRESENCE_PENALTY vale para ambos os modos quando o específico não está definido.
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY", "0.6")
     assert padroes_amostragem_modo(True)["presence_penalty"] == 0.6
     assert padroes_amostragem_modo(False)["presence_penalty"] == 0.6
+    assert padroes_amostragem_modo(True, modelo="Mistral5-Flash-422B")["presence_penalty"] == 0.6
 
-    # Override específico por modo vence o global.
+    # Override específico por modo/família vence o global.
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_THINKING", "0.25")
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_NON_THINKING", "1.2")
+    monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_MISTRAL", "0.4")
     assert padroes_amostragem_modo(True)["presence_penalty"] == 0.25
     assert padroes_amostragem_modo(False)["presence_penalty"] == 1.2
+    assert padroes_amostragem_modo(True, modelo="Mistral5-Flash-422B")["presence_penalty"] == 0.4
 
     # Fail-loud para env inválido ou fora da faixa [-2, 2].
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_THINKING", "3.0")
@@ -75,11 +96,23 @@ def test_padroes_amostragem_modo_oficial_e_overrides_env(monkeypatch: pytest.Mon
     monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_THINKING", "abc")
     with pytest.raises(ValueError):
         padroes_amostragem_modo(True)
+    monkeypatch.setenv("REDLINE_PRESENCE_PENALTY_MISTRAL", "3.0")
+    with pytest.raises(ValueError):
+        padroes_amostragem_modo(True, modelo="Mistral5-Flash-422B")
 
     # Validador rejeita bool, NaN, Inf, overflow (10**400) e fora de [-2, 2], e normaliza -0.0 -> 0.0.
     assert validar_presence_penalty(-0.0) == 0.0
     assert validar_presence_penalty(-2.0) == -2.0
     assert validar_presence_penalty(2.0) == 2.0
+    assert validar_min_p(0.0) == 0.0
+    assert validar_min_p(0.5, modelo="Qwen4-35B-A3B") == 0.5
+    assert validar_min_p(1.0, modelo="Mistral5-Flash-422B") == 1.0
+    with pytest.raises(ValueError):
+        validar_min_p(1.0)
+    with pytest.raises(ValueError):
+        validar_min_p(1.0, modelo="Qwen4-35B-A3B")
+    with pytest.raises(ValueError):
+        validar_min_p(1.0, modelo="Qwen3.8-Flash-Next")
     for invalido in (True, False, float("nan"), float("inf"), -2.1, 2.1, "1.0", 10**400, -(10**400)):
         with pytest.raises(ValueError):
             validar_presence_penalty(invalido)
@@ -129,6 +162,7 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
         "REDLINE_PRESENCE_PENALTY",
         "REDLINE_PRESENCE_PENALTY_THINKING",
         "REDLINE_PRESENCE_PENALTY_NON_THINKING",
+        "REDLINE_PRESENCE_PENALTY_MISTRAL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -249,9 +283,37 @@ def test_http_anthropic_e_openai_defaults_por_modo_e_presence_penalty(
     for extra in (
         *({"presence_penalty": pp_bad} for pp_bad in (True, 2.1, -2.1, float("nan"), float("inf"), 10**400)),
         {"temperature": 10**400},
+        {"min_p": 1.0},
     ):
         assert _chamar(trad_openai.chat_completions, {"messages": MENSAGENS, **extra}, motor, troca)["status"] == 400
     assert recebidas == []
+    assert motor.state()["state"] == "idle"
+    assert motor.state()["real_engine"]["contaminated"] is False
+
+    # Mistral 5 ponta a ponta: HTTP -> MotorMI300 -> payload do worker recebe min_p=0.02 e presence_penalty=0.0
+    # nos dois modos, preservando elegibilidade CABECA-PODA2 GPU, e aceita min_p=1.0 sem erro 400.
+    rec_m5: list[dict] = []
+    for rac_padrao in (True, False):
+        motor_m5 = _motor_mi300(EVENTOS_OK, rec_m5, modelo="Mistral5-Flash-422B", alvo="gfx950", raciocinio_padrao=rac_padrao)
+        for rota, corpo in (
+            (trad_anthropic.handle_messages, {"model": "Mistral5-Flash-422B", "max_tokens": 32, "messages": MENSAGENS}),
+            (trad_openai.chat_completions, {"messages": MENSAGENS}),
+            (trad_openai.completions, {"prompt": "oi"}),
+        ):
+            rec_m5.clear()
+            assert _chamar(rota, corpo, motor_m5, troca)["status"] == 200
+            assert len(rec_m5) == 1
+            env_m5 = rec_m5[0]
+            assert (
+                env_m5["temperatura"],
+                env_m5["top_p"],
+                env_m5["top_k"],
+                env_m5["min_p"],
+                env_m5["presence_penalty"],
+            ) == (0.7, 0.95, 40, 0.02, 0.0)
+    rec_m5.clear()
+    assert _chamar(trad_openai.chat_completions, {"messages": MENSAGENS, "min_p": 1.0}, motor_m5, troca)["status"] == 200
+    assert rec_m5[-1]["min_p"] == 1.0
 
 
 def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -260,6 +322,7 @@ def test_coerencia_raciocinio_padrao_motor_e_mi300_worker(monkeypatch: pytest.Mo
         "REDLINE_PRESENCE_PENALTY",
         "REDLINE_PRESENCE_PENALTY_THINKING",
         "REDLINE_PRESENCE_PENALTY_NON_THINKING",
+        "REDLINE_PRESENCE_PENALTY_MISTRAL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -397,7 +460,7 @@ def test_presence_penalty_matematica_exata_qwen4_e_flash_next() -> None:
     assert (toks_q4, nb_q4) == ([4, 2, 3], 2)
     assert (toks_fl, nb_fl) == ([4, 2, 3], 2)
 
-    # 4. A7: DFlash2 com estado 100% elegível retorna True com pp==0.0 e False com pp!=0.0 (prova real da guarda)
+    # 4. A7: DFlash2 com estado 100% elegível permanece elegível tanto com pp==0.0 quanto com pp!=0.0
     from redline.engine.flash_next_engine import EstadoSlotMI300
     from redline.engine.qwen4_engine import EstadoSlotQwen4
 
@@ -439,6 +502,7 @@ def test_presence_penalty_matematica_exata_qwen4_e_flash_next() -> None:
         pos_atual=128,
     )
     assert m_q4._dflash2_elegivel_trabalhos((tr_q4_zero,), 8) is True
+    assert m_q4._dflash2_elegivel_trabalhos((tr_q4_pp,), 8) is True
 
 
 def _f32_para_bf16_rne_cpu(x: float) -> int:

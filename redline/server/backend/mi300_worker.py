@@ -1241,7 +1241,7 @@ class MotorMI300(Engine):
         )
 
     def sampling_defaults(self, thinking: bool) -> dict[str, float | int]:
-        """Devolve os padrões oficiais do modelo (Qwen ou Mistral 5) para os campos de amostragem que o cliente omite.
+        """Devolve os padrões do modelo (Qwen ou Mistral 5) para os campos de amostragem que o cliente omite.
 
         @param thinking True quando o pedido abre com raciocínio.
         @return Dicionário com `temperature`, `top_p`, `top_k`, `presence_penalty` e, no Mistral 5, `min_p`.
@@ -2114,6 +2114,7 @@ class MotorMI300(Engine):
         limite_saida = output_budget(tokens_prompt, request.get("max_tokens"), self.capabilities)
         raciocinio_aberto = self._raciocinio_aberto(request)
         self._resolver_amostragem_pedido(request, raciocinio_aberto)
+        self._resolver_min_p_pedido(request)
         self._campos_opcionais_worker(request, raciocinio_aberto, limite_saida)
 
     def _resolver_amostragem_pedido(
@@ -2148,17 +2149,17 @@ class MotorMI300(Engine):
         return temperatura_ef, top_p_ef, top_k_ef, presence_penalty_ef
 
     def _resolver_min_p_pedido(self, pedido: Request) -> float:
-        """Resolve e valida `min_p` do pedido ou o padrão oficial do modelo ativo (`0.005` no Mistral 5; `0.0` em Qwen).
+        """Resolve e valida `min_p` do pedido ou o padrão do modelo ativo (`0.02` no Mistral 5; `0.0` em Qwen).
 
         @param pedido Pedido recebido pela rota ou por um chamador interno.
-        @return Float finito validado em `[0.0, 1.0]`.
-        @throws InvalidRequest Se `min_p` estiver fora de `[0.0, 1.0]` ou não for número.
+        @return Float finito validado (`[0.0, 1.0]` no Mistral 5; `[0.0, 1.0)` em Qwen).
+        @throws InvalidRequest Se `min_p` estiver fora da faixa suportada pelo modelo ativo ou não for número.
         @llmdoc Não consulta `sampling_defaults`, que falha com `REDLINE_PRESENCE_PENALTY*` inválida: `min_p` não
                 depende dela (A7).
         """
         bruto = pedido.get("min_p")
         try:
-            return padrao_min_p(self.modelo) if bruto is None else validar_min_p(bruto)
+            return padrao_min_p(self.modelo) if bruto is None else validar_min_p(bruto, modelo=self.modelo)
         except ValueError as erro:
             raise InvalidRequest(REFUSAL_INVALID_CONTENT, str(erro)) from erro
 

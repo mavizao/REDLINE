@@ -1,13 +1,13 @@
-"""Sampling defaults of the Qwen and Mistral 5 checkpoints.
+"""Sampling defaults of the Qwen and Mistral 5 models.
 
 Responsibilities:
-- Hold the official values, by thinking mode for Qwen, used for the fields a request leaves out.
+- Hold the default values, by thinking mode for Qwen and unified for Mistral 5, used for the fields a request leaves out.
 - Read the `presence_penalty` overrides of the operator from the environment.
 - Validate the sampling parameters of a request: the penalties, `min_p`, `logit_bias` and the integers.
 
 @package redline.server.backend
 @llmdoc Used by `MotorMI300`. `REDLINE_PRESENCE_PENALTY_THINKING` and `REDLINE_PRESENCE_PENALTY_NON_THINKING` win over
-        `REDLINE_PRESENCE_PENALTY`, which wins over the official value. For Mistral 5, `REDLINE_PRESENCE_PENALTY_MISTRAL`
+        `REDLINE_PRESENCE_PENALTY`, which wins over the default value. For Mistral 5, `REDLINE_PRESENCE_PENALTY_MISTRAL`
         takes the place of the first two.
 """
 
@@ -21,8 +21,8 @@ PADROES_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_pe
 """Official values with thinking on."""
 PADROES_NON_THINKING = {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}
 """Official values with thinking off."""
-PADROES_MISTRAL5 = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005, "presence_penalty": 0.0}
-"""Official values of Mistral 5 Flash, the same in both modes (`README.md` of the checkpoint)."""
+PADROES_MISTRAL5 = {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p": 0.02, "presence_penalty": 0.0}
+"""Default values of Mistral 5 Flash, the same in both modes."""
 
 PRESENCE_PENALTY_MIN = -2.0
 PRESENCE_PENALTY_MAX = 2.0
@@ -54,9 +54,12 @@ def validar_presence_penalty(valor: Any) -> float:
     return _numero_no_intervalo("presence_penalty", valor, PRESENCE_PENALTY_MIN, PRESENCE_PENALTY_MAX)
 
 
-def validar_min_p(valor: Any) -> float:
-    """Validate and normalize a `min_p`, as `_numero_no_intervalo` in [0, 1]."""
-    return _numero_no_intervalo("min_p", valor, 0.0, 1.0)
+def validar_min_p(valor: Any, *, modelo: str | None = None) -> float:
+    """Validate and normalize a `min_p`: `[0, 1]` on Mistral 5, `[0, 1)` on Qwen."""
+    numero = _numero_no_intervalo("min_p", valor, 0.0, 1.0)
+    if numero >= 1.0 and not modelo_eh_mistral(modelo):
+        raise ValueError(f"min_p must be a finite number in [0, 1), got {valor!r}")
+    return numero
 
 
 def validar_frequency_penalty(valor: Any) -> float:
@@ -112,7 +115,7 @@ def modelo_eh_mistral(modelo: str | None) -> bool:
 
 
 def padrao_min_p(modelo: str | None) -> float:
-    """Return the official `min_p` of a model, 0 for Qwen."""
+    """Return the default `min_p` of a model, 0 for Qwen."""
     return PADROES_MISTRAL5["min_p"] if modelo_eh_mistral(modelo) else 0.0
 
 
